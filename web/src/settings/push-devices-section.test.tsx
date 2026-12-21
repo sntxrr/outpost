@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  browserSubscriptionToPushDevice,
   formatPushDevicePlatform,
   partitionPushDevices,
   PushDevicesSection,
@@ -18,11 +17,12 @@ vi.mock('../components/ui/relative-time', () => ({
 }));
 
 function makeDevice(overrides: Partial<PushDeviceItem> & Pick<PushDeviceItem, 'id' | 'kind' | 'device_label'>): PushDeviceItem {
+  const defaultActivity = overrides.last_push_at ?? '2026-12-20T10:00:00.000Z';
   return {
     current: false,
     enabled: true,
     created_at: '2026-12-01T10:00:00.000Z',
-    last_seen_at: '2026-12-20T10:00:00.000Z',
+    last_seen_at: defaultActivity,
     last_push_at: '2026-12-20T10:00:00.000Z',
     ...overrides,
   };
@@ -45,21 +45,29 @@ function renderDevicesSection(props: Partial<PushDevicesSectionProps>): string {
 }
 
 describe('PushDevicesSection sorting, partitioning, and formatting', () => {
-  it('pins This device first and orders remaining devices by most recently active', () => {
+  it('pins This device first and orders remaining devices by the latest of last_push_at, last_seen_at, and created_at', () => {
     const items: PushDeviceItem[] = [
-      makeDevice({ id: 'old', kind: 'android', device_label: 'Old Pixel', last_push_at: '2026-12-10T00:00:00.000Z' }),
-      makeDevice({ id: 'newest', kind: 'ios', device_label: 'iPhone 16', last_push_at: '2026-12-20T18:00:00.000Z' }),
+      makeDevice({ id: 'old', kind: 'android', device_label: 'Old Pixel', last_push_at: '2026-12-10T00:00:00.000Z', last_seen_at: '2026-12-10T00:00:00.000Z' }),
+      makeDevice({ id: 'pushed-yesterday', kind: 'ios', device_label: 'iPhone 16', last_push_at: '2026-12-19T18:00:00.000Z', last_seen_at: '2026-12-19T18:00:00.000Z' }),
+      makeDevice({ id: 'opened-today', kind: 'android', device_label: 'Pixel 9', last_push_at: '2026-12-12T00:00:00.000Z', last_seen_at: '2026-12-20T18:00:00.000Z' }),
       makeDevice({
         id: 'current-browser',
         kind: 'browser',
         device_label: 'Chrome on macOS',
         current: true,
         last_push_at: '2026-12-01T00:00:00.000Z',
+        last_seen_at: '2026-12-01T00:00:00.000Z',
       }),
       makeDevice({ id: 'mid', kind: 'ios', device_label: 'iPad Air', last_push_at: null, last_seen_at: '2026-12-18T00:00:00.000Z' }),
     ];
 
-    expect(sortPushDevices(items).map((d) => d.id)).toEqual(['current-browser', 'newest', 'mid', 'old']);
+    expect(sortPushDevices(items).map((d) => d.id)).toEqual([
+      'current-browser',
+      'opened-today',
+      'pushed-yesterday',
+      'mid',
+      'old',
+    ]);
   });
 
   it('shows This device plus 5 most recently active other devices before Show all', () => {
@@ -95,26 +103,20 @@ describe('PushDevicesSection sorting, partitioning, and formatting', () => {
     expect(formatPushDevicePlatform({ kind: 'android', device_label: 'Pixel 9' })).toBe('Android');
   });
 
-  it('maps existing browser PushSubscription rows into unified PushDeviceItem objects', () => {
-    const mapped = browserSubscriptionToPushDevice({
-      id: 'sub-1',
-      device_label: 'Brave on macOS',
-      endpoint_hash: 'hash-1',
-      endpoint_host: 'fcm.googleapis.com',
-      current: true,
-      created_at: '2026-12-10T08:00:00.000Z',
-      last_used_at: '2026-12-20T09:00:00.000Z',
-    });
-    expect(mapped).toEqual({
-      id: 'sub-1',
-      kind: 'browser',
-      device_label: 'Brave on macOS',
-      current: true,
-      enabled: true,
-      created_at: '2026-12-10T08:00:00.000Z',
-      last_seen_at: '2026-12-20T09:00:00.000Z',
-      last_push_at: '2026-12-20T09:00:00.000Z',
-    });
+  it('reports hasOverflow as false when This device plus exactly 5 other devices exist', () => {
+    const items: PushDeviceItem[] = [
+      makeDevice({ id: 'curr', kind: 'browser', device_label: 'This Chrome', current: true }),
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeDevice({
+          id: `dev-${i + 1}`,
+          kind: 'ios',
+          device_label: `Device ${i + 1}`,
+        }),
+      ),
+    ];
+
+    expect(partitionPushDevices(items, false).hasOverflow).toBe(false);
+    expect(partitionPushDevices(items, true).hasOverflow).toBe(false);
   });
 });
 
@@ -162,7 +164,7 @@ describe('PushDevicesSection rendering', () => {
     expect(html).toContain('iPhone');
     expect(html).toContain('iPad');
     expect(html).toContain('Android');
-    expect(html).toContain('Paused on this device');
+    expect(html).toContain('Notifications paused');
     expect(html).toContain('System notifications turned off on device');
     expect(html).toContain('Added ');
     expect(html).toContain('Last push ');

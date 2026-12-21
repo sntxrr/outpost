@@ -6,7 +6,8 @@ import { preferencesQuery, useCapabilities } from '../api/queries';
 import type { components } from '../api/schema';
 import {
   isWebPushSupported,
-  pushSubscriptionsQuery,
+  pushDevicesQuery,
+  pushDevicesQueryKey,
   pushSubscriptionsQueryKey,
   subscribeCurrentBrowser,
 } from '../notifications/web-push';
@@ -16,6 +17,65 @@ import '../calendar/calendar.css';
 import './notifications.css';
 
 type PreferencesPatch = components['schemas']['PreferencePatch'];
+
+export type NotificationCategory = 'calendar' | 'mail' | 'mail_followup' | 'tasks';
+
+/**
+ * Returns plain-English copy for each Workspace notification category switch,
+ * covering browsers, phones, and tablets accurately for the Instance's active
+ * Web Push and Mobile Push states.
+ */
+export function notificationCategoryDescription(
+  category: NotificationCategory,
+  { webPushEnabled, mobilePushEnabled }: { webPushEnabled: boolean; mobilePushEnabled: boolean },
+): string {
+  switch (category) {
+    case 'calendar':
+      if (webPushEnabled && mobilePushEnabled) {
+        return 'Show calendar reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.';
+      }
+      if (webPushEnabled) {
+        return 'Show calendar reminders on your signed-up browsers, even when Outpost isn’t open, and as local reminders on phones and tablets.';
+      }
+      if (mobilePushEnabled) {
+        return 'Show calendar reminders on your signed-up phones and tablets even when Outpost isn’t open, and in browsers while an Outpost tab is open.';
+      }
+      return 'Show calendar reminders in browsers while an Outpost tab is open, and as local reminders on phones and tablets.';
+    case 'mail':
+      if (webPushEnabled && mobilePushEnabled) {
+        return 'Show a notification on your signed-up browsers, phones, and tablets when new mail reaches All Inboxes, even when Outpost isn’t open.';
+      }
+      if (webPushEnabled) {
+        return 'Show a notification on your signed-up browsers when new mail reaches All Inboxes. Phones and tablets require mobile push to be enabled by your administrator.';
+      }
+      if (mobilePushEnabled) {
+        return 'Show a notification on your signed-up phones and tablets when new mail reaches All Inboxes, and in browsers while an Outpost tab is open.';
+      }
+      return 'Show a notification in browsers while an Outpost tab is open when new mail reaches All Inboxes. Phones and tablets require mobile push to be enabled by your administrator.';
+    case 'mail_followup':
+      if (webPushEnabled && mobilePushEnabled) {
+        return 'Show a notification on your signed-up browsers, phones, and tablets when a Mail follow-up reminder becomes due, even when Outpost isn’t open.';
+      }
+      if (webPushEnabled) {
+        return 'Show a notification on your signed-up browsers when a Mail follow-up reminder becomes due, and as local reminders on phones and tablets.';
+      }
+      if (mobilePushEnabled) {
+        return 'Show a notification on your signed-up phones and tablets when a Mail follow-up reminder becomes due, and in browsers while an Outpost tab is open.';
+      }
+      return 'Show a notification in browsers while an Outpost tab is open when a Mail follow-up reminder becomes due, and as local reminders on phones and tablets.';
+    case 'tasks':
+      if (webPushEnabled && mobilePushEnabled) {
+        return 'Show task reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.';
+      }
+      if (webPushEnabled) {
+        return 'Show task reminders on your signed-up browsers, even when Outpost isn’t open, and as local reminders on phones and tablets.';
+      }
+      if (mobilePushEnabled) {
+        return 'Show task reminders on your signed-up phones and tablets even when Outpost isn’t open, and in browsers while an Outpost tab is open.';
+      }
+      return 'Show task reminders in browsers while an Outpost tab is open, and as local reminders on phones and tablets.';
+  }
+}
 
 /** Saves one change to the User's preferences with the current ETag. */
 function usePreferencePatch(userID: string, onSaved: (key: string) => void) {
@@ -37,15 +97,26 @@ function usePreferencePatch(userID: string, onSaved: (key: string) => void) {
 type NotificationPermissionState = ReturnType<typeof useNotificationPermission>;
 
 /**
- * The browser's permission for desktop notifications, plus automatic Web Push
- * sign-up when Web Push is enabled on the Instance. It asks only when the User
- * flips a switch or clicks a button, never when the page loads.
+ * The browser's permission for notifications, plus automatic Web Push sign-up
+ * when Web Push is enabled on the Instance. It asks only when the User flips a
+ * switch or clicks a button, never when the page loads.
  */
-function useNotificationPermission(userID: string, webPushEnabled: boolean, currentBrowserSignedUp: boolean) {
+function useNotificationPermission(
+  userID: string,
+  webPushEnabled: boolean,
+  mobilePushEnabled: boolean,
+  hasMobileCoverage: boolean,
+  currentBrowserSignedUp: boolean,
+) {
   const queryClient = useQueryClient();
-  const supported = window.isSecureContext && typeof window.Notification?.requestPermission === 'function';
+  const supported =
+    typeof window !== 'undefined' &&
+    window.isSecureContext &&
+    typeof window.Notification?.requestPermission === 'function';
   const pushSupported = isWebPushSupported();
-  const [permission, setPermission] = useState<NotificationPermission>(supported ? Notification.permission : 'default');
+  const [permission, setPermission] = useState<NotificationPermission>(
+    supported ? Notification.permission : 'default',
+  );
   const [requesting, setRequesting] = useState(false);
   const [failed, setFailed] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
@@ -61,16 +132,26 @@ function useNotificationPermission(userID: string, webPushEnabled: boolean, curr
     setPushError(null);
     setRequesting(true);
     try {
-      const result = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
+      const result =
+        Notification.permission === 'default'
+          ? await Notification.requestPermission()
+          : Notification.permission;
       setPermission(result);
       if (result !== 'granted') return false;
       if (webPushEnabled && pushSupported && !currentBrowserSignedUp) {
         try {
           await subscribeCurrentBrowser();
-          await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: pushDevicesQueryKey(userID) }),
+            queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) }),
+          ]);
         } catch (err) {
           // Keep tab-open notifications working even if the push service is unreachable.
-          setPushError(err instanceof Error ? err.message : 'Could not sign this browser up for background notifications.');
+          setPushError(
+            err instanceof Error
+              ? err.message
+              : 'Could not sign this browser up for background notifications.',
+          );
         }
       }
       return true;
@@ -81,101 +162,200 @@ function useNotificationPermission(userID: string, webPushEnabled: boolean, curr
       setRequesting(false);
     }
   }
-  return { supported, pushSupported, webPushEnabled, currentBrowserSignedUp, permission, requesting, failed, pushError, request: requestAndSubscribe };
+  return {
+    supported,
+    pushSupported,
+    webPushEnabled,
+    mobilePushEnabled,
+    hasMobileCoverage,
+    currentBrowserSignedUp,
+    permission,
+    requesting,
+    failed,
+    pushError,
+    request: requestAndSubscribe,
+  };
 }
 
 export function NotificationSettings({ userID }: { userID: string }) {
-  const queryClient = useQueryClient();
   const { data: capabilities } = useCapabilities(userID);
-  const webPushEnabled = capabilities?.features.web_push !== false;
-  const subscriptions = useQuery(pushSubscriptionsQuery(userID));
-  const currentBrowserSignedUp = Boolean(subscriptions.data?.items?.some((item) => item.current));
-  const notifPermission = useNotificationPermission(userID, webPushEnabled, currentBrowserSignedUp);
+  const pushDevices = useQuery(pushDevicesQuery(userID));
+  const webPushEnabled =
+    pushDevices.data?.web_push_enabled ?? (capabilities?.features.web_push !== false);
+  const mobilePushEnabled =
+    pushDevices.data?.mobile_push_enabled ?? capabilities?.features.mobile_push === true;
+  const mobilePushRevoked = pushDevices.data?.mobile_push_revoked ?? false;
+  const devices = pushDevices.data?.items ?? [];
+  const hasMobileCoverage =
+    mobilePushEnabled || devices.some((item) => item.kind === 'ios' || item.kind === 'android');
+  const currentBrowserSignedUp = devices.some((item) => item.kind === 'browser' && item.current);
+  const notifPermission = useNotificationPermission(
+    userID,
+    webPushEnabled,
+    mobilePushEnabled,
+    hasMobileCoverage,
+    currentBrowserSignedUp,
+  );
   const canSignUpCurrentBrowser =
     webPushEnabled &&
     notifPermission.pushSupported &&
     notifPermission.permission !== 'denied' &&
     !notifPermission.currentBrowserSignedUp;
+  const showWebPushDisabledNotice =
+    ((capabilities && !capabilities.features.web_push) ||
+      pushDevices.data?.web_push_enabled === false) &&
+    !webPushEnabled;
+
   return (
     <>
-      {capabilities && !capabilities.features.web_push && (
+      {showWebPushDisabledNotice && (
         <p className="muted notification-push-off-note" role="status" data-testid="web-push-disabled-notice">
-          Background desktop notifications are turned off by your administrator. Desktop notifications arrive only while an Outpost tab is open.
+          {mobilePushEnabled
+            ? 'Background browser notifications are turned off by your administrator. Browser notifications arrive only while an Outpost tab is open; mobile push notifications stay active on phones and tablets.'
+            : 'Background browser notifications are turned off by your administrator. Browser notifications arrive only while an Outpost tab is open.'}
         </p>
       )}
       <BadgeSettings userID={userID} />
       <CalendarNotificationSettings userID={userID} notifPermission={notifPermission} />
-      {capabilities?.features.mail && <MailNotificationSettings userID={userID} notifPermission={notifPermission} />}
+      {capabilities?.features.mail && (
+        <MailNotificationSettings userID={userID} notifPermission={notifPermission} />
+      )}
       <TasksNotificationSettings userID={userID} notifPermission={notifPermission} />
       <PushDevicesSection
         userID={userID}
-        webPushEnabled={capabilities ? capabilities.features.web_push : true}
+        webPushEnabled={webPushEnabled}
+        mobilePushEnabled={mobilePushEnabled}
+        mobilePushRevoked={mobilePushRevoked}
         canSignUpCurrentBrowser={canSignUpCurrentBrowser}
         signingUpCurrentBrowser={notifPermission.requesting}
         onSignUpCurrentBrowser={async () => {
-          const granted = await notifPermission.request();
-          if (granted) {
-            await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
-          }
+          await notifPermission.request();
         }}
-        browserSubscriptions={subscriptions.data?.items ?? []}
-        isPending={subscriptions.isPending}
-        error={subscriptions.error}
+        devices={devices}
+        isPending={pushDevices.isPending}
+        error={pushDevices.error}
       />
     </>
   );
 }
 
 /**
- * A desktop-notification switch. It is on only when the setting is on and the
- * browser allows it; turning it on asks the browser first and signs this
- * browser up for Web Push when enabled. When the browser blocks notifications
- * the switch is off and says how to allow them.
+ * A Workspace notification category switch. When mobile push is enabled or
+ * mobile devices are signed up, the switch always reflects and saves the shared
+ * Workspace preference even if this browser blocks or lacks notifications; on
+ * browser-only setups it requires browser notification permission first.
  */
-function DesktopNotificationSwitch({ label, description, enabled, notifPermission, pending, saved, save }: {
-  label: string; description: string; enabled: boolean; notifPermission: NotificationPermissionState;
-  pending: boolean; saved: number; save: (on: boolean) => void;
+function DesktopNotificationSwitch({
+  label,
+  description,
+  enabled,
+  notifPermission,
+  pending,
+  saved,
+  save,
+}: {
+  label: string;
+  description: string;
+  enabled: boolean;
+  notifPermission: NotificationPermissionState;
+  pending: boolean;
+  saved: number;
+  save: (on: boolean) => void;
 }) {
-  const { supported, pushSupported, webPushEnabled, currentBrowserSignedUp, permission, requesting, failed, pushError, request } = notifPermission;
+  const {
+    supported,
+    pushSupported,
+    webPushEnabled,
+    hasMobileCoverage,
+    currentBrowserSignedUp,
+    permission,
+    requesting,
+    failed,
+    pushError,
+    request,
+  } = notifPermission;
   const unavailable = !supported || failed;
   const blocked = !unavailable && permission === 'denied';
-  const note = unavailable ? 'This browser or connection can’t show desktop notifications.'
-    : blocked ? 'Blocked by the browser. To allow it, set Notifications to Allow in the site settings next to the address bar.'
-    : enabled && permission !== 'granted' ? 'On for your account, but this browser hasn’t allowed it yet. Turn it on to allow it here.'
-    : enabled && permission === 'granted' && webPushEnabled && pushSupported && !currentBrowserSignedUp
-      ? 'On for your account while a tab is open, but this browser isn’t signed up for background notifications yet. Click “Sign up this browser” below.'
-    : pushError ?? undefined;
+  const note = unavailable
+    ? hasMobileCoverage
+      ? 'This browser or connection can’t show desktop notifications; phones and tablets still follow this setting.'
+      : 'This browser or connection can’t show desktop notifications.'
+    : blocked
+      ? hasMobileCoverage
+        ? 'Blocked by the browser. To allow it here, set Notifications to Allow in the site settings next to the address bar. Phones and tablets still follow this setting.'
+        : 'Blocked by the browser. To allow it, set Notifications to Allow in the site settings next to the address bar.'
+      : enabled && permission !== 'granted'
+        ? hasMobileCoverage
+          ? 'On for your account (including phones and tablets), but this browser hasn’t allowed notifications yet.'
+          : 'On for your account, but this browser hasn’t allowed it yet. Turn it on to allow it here.'
+        : enabled && permission === 'granted' && webPushEnabled && pushSupported && !currentBrowserSignedUp
+          ? 'On for your account while a tab is open, but this browser isn’t signed up for background notifications yet. Click “Sign up this browser” below.'
+          : pushError ?? undefined;
   return (
-    <SwitchRow label={label} description={description} note={note}
-      checked={enabled && permission === 'granted'} disabled={unavailable || blocked} busy={requesting || pending} saved={saved}
+    <SwitchRow
+      label={label}
+      description={description}
+      note={note}
+      checked={hasMobileCoverage ? enabled : enabled && permission === 'granted'}
+      disabled={!hasMobileCoverage && (unavailable || blocked)}
+      busy={requesting || pending}
+      saved={saved}
       onChange={(on) => {
-        if (!on) save(false);
-        else void request().then((granted) => { if (granted) save(true); });
-      }} />
+        if (!on) {
+          save(false);
+          return;
+        }
+        if (hasMobileCoverage) {
+          if (unavailable || blocked) {
+            save(true);
+            return;
+          }
+          void request().finally(() => save(true));
+          return;
+        }
+        void request().then((granted) => {
+          if (granted) save(true);
+        });
+      }}
+    />
   );
 }
 
-function CalendarNotificationSettings({ userID, notifPermission }: { userID: string; notifPermission: NotificationPermissionState }) {
+function CalendarNotificationSettings({
+  userID,
+  notifPermission,
+}: {
+  userID: string;
+  notifPermission: NotificationPermissionState;
+}) {
   const { data: prefs, isError } = useQuery(preferencesQuery(userID));
   const marks = useSavedMarks();
   const change = usePreferencePatch(userID, marks.saved);
   // Show a change while it saves, so the switch moves as soon as it is pressed.
   const [draft, setDraft] = useState<boolean | null>(null);
   return (
-    <section id="calendar-reminders" className="settings-group notification-settings" aria-labelledby="calendar-notifications-title">
+    <section
+      id="calendar-reminders"
+      className="settings-group notification-settings"
+      aria-labelledby="calendar-notifications-title"
+    >
       <h2 id="calendar-notifications-title">Calendar</h2>
       <p className="muted">Reminders always show inside Outpost while a tab is open.</p>
       {isError && <p role="alert">Could not load notification settings.</p>}
-      {prefs && <DesktopNotificationSwitch label="Desktop notifications"
-        description={notifPermission.webPushEnabled
-          ? 'Show calendar reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.'
-          : 'Show calendar reminders on your desktop while an Outpost tab is open, and as local reminders on mobile.'}
-        enabled={draft ?? prefs.calendar_desktop_notifications === true}
-        notifPermission={notifPermission} pending={change.isPending} saved={marks.count('calendar_desktop_notifications')}
-        save={(on) => {
-          setDraft(on);
-          change.mutate({ calendar_desktop_notifications: on }, { onSettled: () => setDraft(null) });
-        }} />}
+      {prefs && (
+        <DesktopNotificationSwitch
+          label="Desktop notifications"
+          description={notificationCategoryDescription('calendar', notifPermission)}
+          enabled={draft ?? prefs.calendar_desktop_notifications === true}
+          notifPermission={notifPermission}
+          pending={change.isPending}
+          saved={marks.count('calendar_desktop_notifications')}
+          save={(on) => {
+            setDraft(on);
+            change.mutate({ calendar_desktop_notifications: on }, { onSettled: () => setDraft(null) });
+          }}
+        />
+      )}
       {change.error && <p role="alert">{change.error.message}</p>}
     </section>
   );
@@ -198,7 +378,12 @@ function BadgeSettings({ userID }: { userID: string }) {
   const [draft, setDraft] = useState<BadgeMode | null>(null);
   const badgeMode = draft ?? prefs?.badge_mode ?? 'dot';
   return (
-    <section id="badge-settings" className="settings-group notification-settings" aria-labelledby="badge-settings-title" data-testid="badge-settings">
+    <section
+      id="badge-settings"
+      className="settings-group notification-settings"
+      aria-labelledby="badge-settings-title"
+      data-testid="badge-settings"
+    >
       <h2 id="badge-settings-title">Badges</h2>
       {isError && <p role="alert">Could not load badge settings.</p>}
       {prefs && (
@@ -223,7 +408,9 @@ function BadgeSettings({ userID }: { userID: string }) {
               </label>
             ))}
           </div>
-          <p id={badgeHelp} className="muted">Applies to Mail and Tasks in the navigation rail, Mail Views and Follow-ups, and the Workbench button.</p>
+          <p id={badgeHelp} className="muted">
+            Applies to Mail and Tasks in the navigation rail, Mail Views and Follow-ups, and the Workbench button.
+          </p>
         </fieldset>
       )}
       {change.error && <p role="alert">{change.error.message}</p>}
@@ -231,7 +418,13 @@ function BadgeSettings({ userID }: { userID: string }) {
   );
 }
 
-function MailNotificationSettings({ userID, notifPermission }: { userID: string; notifPermission: NotificationPermissionState }) {
+function MailNotificationSettings({
+  userID,
+  notifPermission,
+}: {
+  userID: string;
+  notifPermission: NotificationPermissionState;
+}) {
   const { data: prefs } = useQuery(preferencesQuery(userID));
   const marks = useSavedMarks();
   const change = usePreferencePatch(userID, marks.saved);
@@ -243,38 +436,59 @@ function MailNotificationSettings({ userID, notifPermission }: { userID: string;
   };
   const titleCount = draft?.mail_tab_title_count ?? prefs?.mail_tab_title_count;
   const desktop = draft?.mail_desktop_notifications ?? prefs?.mail_desktop_notifications;
-  const followUpDesktop = draft?.mail_followup_desktop_notifications ?? prefs?.mail_followup_desktop_notifications;
+  const followUpDesktop =
+    draft?.mail_followup_desktop_notifications ?? prefs?.mail_followup_desktop_notifications;
   return (
-    <section id="mail-notifications" className="settings-group notification-settings mail-notification-settings" aria-labelledby="mail-notifications-title">
+    <section
+      id="mail-notifications"
+      className="settings-group notification-settings mail-notification-settings"
+      aria-labelledby="mail-notifications-title"
+    >
       <h2 id="mail-notifications-title">Mail</h2>
-      {prefs && <>
-        <DesktopNotificationSwitch label="New mail notifications"
-          description={notifPermission.webPushEnabled
-            ? 'Show a notification on your signed-up browsers, phones, and tablets when new mail reaches All Inboxes.'
-            : 'Show a notification when new mail reaches All Inboxes while an Outpost tab is open.'}
-          enabled={desktop === true} notifPermission={notifPermission} pending={change.isPending}
-          saved={marks.count('mail_desktop_notifications')}
-          save={(on) => save({ mail_desktop_notifications: on })} />
-        <div id="mail-followup-notifications" data-testid="mail-followup-notifications-setting">
-          <DesktopNotificationSwitch label="Follow-up reminders"
-            description={notifPermission.webPushEnabled
-              ? 'Show a notification on your signed-up browsers, phones, and tablets when a Mail follow-up reminder becomes due.'
-              : 'Show a notification when a Mail follow-up reminder becomes due while an Outpost tab is open.'}
-            enabled={followUpDesktop === true} notifPermission={notifPermission} pending={change.isPending}
-            saved={marks.count('mail_followup_desktop_notifications')}
-            save={(on) => save({ mail_followup_desktop_notifications: on })} />
-        </div>
-        <SwitchRow label="Unread count in the tab title"
-          description="The browser tab reads “(3) Mail | Outpost” while you have unread mail."
-          checked={titleCount === true} busy={change.isPending} saved={marks.count('mail_tab_title_count')}
-          onChange={(on) => save({ mail_tab_title_count: on })} />
-      </>}
+      {prefs && (
+        <>
+          <DesktopNotificationSwitch
+            label="New mail notifications"
+            description={notificationCategoryDescription('mail', notifPermission)}
+            enabled={desktop === true}
+            notifPermission={notifPermission}
+            pending={change.isPending}
+            saved={marks.count('mail_desktop_notifications')}
+            save={(on) => save({ mail_desktop_notifications: on })}
+          />
+          <div id="mail-followup-notifications" data-testid="mail-followup-notifications-setting">
+            <DesktopNotificationSwitch
+              label="Follow-up reminders"
+              description={notificationCategoryDescription('mail_followup', notifPermission)}
+              enabled={followUpDesktop === true}
+              notifPermission={notifPermission}
+              pending={change.isPending}
+              saved={marks.count('mail_followup_desktop_notifications')}
+              save={(on) => save({ mail_followup_desktop_notifications: on })}
+            />
+          </div>
+          <SwitchRow
+            label="Unread count in the tab title"
+            description="The browser tab reads “(3) Mail | Outpost” while you have unread mail."
+            checked={titleCount === true}
+            busy={change.isPending}
+            saved={marks.count('mail_tab_title_count')}
+            onChange={(on) => save({ mail_tab_title_count: on })}
+          />
+        </>
+      )}
       {change.error && <p role="alert">{change.error.message}</p>}
     </section>
   );
 }
 
-function TasksNotificationSettings({ userID, notifPermission }: { userID: string; notifPermission: NotificationPermissionState }) {
+function TasksNotificationSettings({
+  userID,
+  notifPermission,
+}: {
+  userID: string;
+  notifPermission: NotificationPermissionState;
+}) {
   const { data: prefs, isError } = useQuery(preferencesQuery(userID));
   const marks = useSavedMarks();
   const change = usePreferencePatch(userID, marks.saved);
@@ -286,18 +500,24 @@ function TasksNotificationSettings({ userID, notifPermission }: { userID: string
   };
   const desktop = draft?.tasks_desktop_notifications ?? prefs?.tasks_desktop_notifications;
   return (
-    <section id="tasks-notifications" className="settings-group notification-settings" aria-labelledby="tasks-notifications-title">
+    <section
+      id="tasks-notifications"
+      className="settings-group notification-settings"
+      aria-labelledby="tasks-notifications-title"
+    >
       <h2 id="tasks-notifications-title">Tasks</h2>
       <p className="muted">Task reminders always show inside Outpost while a tab is open.</p>
       {isError && <p role="alert">Could not load notification settings.</p>}
       {prefs && (
-        <DesktopNotificationSwitch label="Task reminder notifications"
-          description={notifPermission.webPushEnabled
-            ? 'Show task reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.'
-            : 'Show task reminders on your desktop while an Outpost tab is open, and as local reminders on mobile.'}
-          enabled={desktop === true} notifPermission={notifPermission} pending={change.isPending}
+        <DesktopNotificationSwitch
+          label="Task reminder notifications"
+          description={notificationCategoryDescription('tasks', notifPermission)}
+          enabled={desktop === true}
+          notifPermission={notifPermission}
+          pending={change.isPending}
           saved={marks.count('tasks_desktop_notifications')}
-          save={(on) => save({ tasks_desktop_notifications: on })} />
+          save={(on) => save({ tasks_desktop_notifications: on })}
+        />
       )}
       {change.error && <p role="alert">{change.error.message}</p>}
     </section>
