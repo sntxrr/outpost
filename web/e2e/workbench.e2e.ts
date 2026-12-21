@@ -1076,6 +1076,7 @@ test('Workbench Scratchpad uses private on-disk storage, exposes rich-text toolb
   await expect(scratchpadNavBtn).toBeVisible();
   await expect(notesDrawerNav.locator('> ul.notes-tree > li .notes-folder-top')).toHaveText([
     'All notes',
+    'Recent',
     'Pinned',
     'Scratchpad',
   ]);

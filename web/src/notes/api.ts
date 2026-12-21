@@ -1,7 +1,7 @@
-import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
+import { infiniteQueryOptions, useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
-import type { components } from '../api/schema';
+import type { components, operations } from '../api/schema';
 import { isIndexing } from '../drive/listing';
 import { resolveDateTimePrefs } from '../lib/date-time';
 
@@ -88,12 +88,26 @@ export function useNoteTags(
   });
 }
 
+export const NOTES_RECENT_VIEW_CAPABILITY = 'notes_recent_view';
+
+export function serverSupportsNotesRecentView(
+  capabilities: { capabilities?: readonly string[] } | undefined,
+): boolean {
+  return Boolean(capabilities?.capabilities?.includes(NOTES_RECENT_VIEW_CAPABILITY));
+}
+
+export type NotesListView = 'all' | 'recent';
+
+type ListNotesQuery = NonNullable<operations['listNotes']['parameters']['query']>;
+
 export interface NotesListQueryParams {
+  view: NotesListView;
   parentID: string | null;
   sort: NotesSort;
   direct: boolean;
   preview: boolean;
   pinned: boolean;
+  serverRecent: boolean;
 }
 
 export function notesListQueryKey(userID: string, params: NotesListQueryParams) {
@@ -112,18 +126,88 @@ export function isPinnedNotesListQueryKey(key: QueryKey): boolean {
 }
 
 export interface UseNotesListOptions {
+  view?: NotesListView;
   sort: NotesSort;
   parentID?: string;
   direct?: boolean;
   preview?: boolean;
   enabled?: boolean;
   pinned?: boolean;
+  /** Whether the connected server advertises ADR-0037 capability `notes_recent_view`. */
+  serverRecent?: boolean;
 }
 
-export function useNotesList(userID: string, options: UseNotesListOptions) {
-  const { sort, parentID, direct = false, preview = false, enabled = true, pinned = false } = options;
-  return useInfiniteQuery<NoteList, Error, InfiniteData<NoteList>, QueryKey, string | undefined>({
-    queryKey: notesListQueryKey(userID, { parentID: parentID ?? null, sort, direct, preview, pinned }),
+export function buildNotesListQuery(
+  options: Omit<UseNotesListOptions, 'enabled'>,
+  cursor: string | undefined,
+): ListNotesQuery {
+  const { view = 'all', sort, parentID, direct = false, preview = false, pinned = false, serverRecent = false } = options;
+  if (view === 'recent') {
+    if (serverRecent) {
+      return {
+        view: 'recent',
+        preview,
+        cursor,
+      };
+    }
+    return {
+      sort: 'modified',
+      direct: false,
+      preview,
+      cursor,
+    };
+  }
+  return {
+    parent_id: parentID,
+    sort,
+    direct,
+    preview,
+    ...(pinned ? { pinned: true } : {}),
+    cursor,
+  };
+}
+
+export function compareNotesByRecent(
+  a: Pick<ListedNote, 'id' | 'title' | 'modified_at'>,
+  b: Pick<ListedNote, 'id' | 'title' | 'modified_at'>,
+): number {
+  const aTime = Date.parse(a.modified_at);
+  const bTime = Date.parse(b.modified_at);
+  if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+    return bTime - aTime;
+  }
+  if (a.modified_at !== b.modified_at) {
+    return a.modified_at < b.modified_at ? 1 : -1;
+  }
+  const aName = a.title.toLowerCase();
+  const bName = b.title.toLowerCase();
+  if (aName !== bName) return aName < bName ? -1 : 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
+
+export function orderNotesForView(
+  rawNotes: readonly ListedNote[],
+  viewKind: 'all' | 'recent' | 'pinned' | 'folder',
+  serverRecent: boolean,
+): { ordered: ListedNote[]; pinned: ListedNote[]; others: ListedNote[] } {
+  if (viewKind === 'recent') {
+    const ordered = serverRecent ? [...rawNotes] : [...rawNotes].sort(compareNotesByRecent);
+    return { ordered, pinned: [], others: ordered };
+  }
+  const pinned = rawNotes.filter((note) => note.pinned);
+  const others = rawNotes.filter((note) => !note.pinned);
+  return { ordered: [...pinned, ...others], pinned, others };
+}
+
+export function notesListInfiniteQueryOptions(userID: string, options: UseNotesListOptions) {
+  const { view = 'all', sort, parentID, direct = false, preview = false, enabled = true, pinned = false, serverRecent = false } = options;
+  const isRecent = view === 'recent';
+  const normalizedParams: NotesListQueryParams = isRecent
+    ? { view: 'recent', parentID: null, sort: 'modified', direct: false, preview, pinned: false, serverRecent }
+    : { view: 'all', parentID: parentID ?? null, sort, direct, preview, pinned, serverRecent: false };
+  return infiniteQueryOptions<NoteList, Error, InfiniteData<NoteList>, QueryKey, string | undefined>({
+    queryKey: notesListQueryKey(userID, normalizedParams),
     enabled,
     initialPageParam: undefined,
     retry: (failureCount, error) => !isIndexing(error) && failureCount < 1,
@@ -133,18 +217,15 @@ export function useNotesList(userID: string, options: UseNotesListOptions) {
       await apiClient.GET('/api/v1/notes', {
         signal,
         params: {
-          query: {
-            parent_id: parentID,
-            sort,
-            direct,
-            preview,
-            ...(pinned ? { pinned: true } : {}),
-            cursor: pageParam,
-          },
+          query: buildNotesListQuery({ view, sort, parentID, direct, preview, pinned, serverRecent }, pageParam),
         },
       }),
     ),
   });
+}
+
+export function useNotesList(userID: string, options: UseNotesListOptions) {
+  return useInfiniteQuery(notesListInfiniteQueryOptions(userID, options));
 }
 
 export async function getNoteRequest(itemID: string, signal?: AbortSignal): Promise<NoteDocument> {
