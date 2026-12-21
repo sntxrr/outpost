@@ -1314,6 +1314,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
           ...current.selection,
           etag: updated.etag,
           participation: updated.participation ?? current.selection.participation,
+          has_guests: updated.has_guests ?? current.selection.has_guests,
         },
       };
     });
@@ -1322,6 +1323,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         ...selectedEvent.current,
         etag: updated.etag,
         participation: updated.participation ?? selectedEvent.current.participation,
+        has_guests: updated.has_guests ?? selectedEvent.current.has_guests,
       };
     }
   }

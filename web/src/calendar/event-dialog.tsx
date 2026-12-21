@@ -45,9 +45,17 @@ import {
 import type { PendingDelete } from './pending-deletes';
 import type { LinkedEmailSeed } from '../shell/create-actions';
 
-import { AlarmEditor, type AlarmDraft } from './alarm-editor';
+import { AlarmEditor, alarmDraftToMinutes, formatAlarmOffset } from './alarm-editor';
 import { AttendeeField } from './attendee-field';
-import { addAttendees, splitAddresses } from './attendees';
+import {
+  addAttendees,
+  filterExternalAttendees,
+  isReceivedInvitation,
+  mergeAttendeesForPatch,
+  resolveReadOnlyGuestList,
+  selfEmailSet,
+  splitAddresses,
+} from './attendees';
 import { CounterProposalForm } from './counter-proposal-form';
 import type { CounterProposalPayload, CounterProposalSource } from './counter-proposal';
 import { EventUrlText, JoinMeetingButton, LinkedText } from './event-links';
@@ -134,18 +142,32 @@ function initialDraft(
   event?: EventEditSource,
   alarmSource = event,
   linkedEmailSource?: EventDocument['linked_email'],
+  attendeeStatuses = event?.attendee_statuses,
 ): Draft {
-  return createCalendarDraftFields(date, calendar, timezone, event, alarmSource, linkedEmailSource);
+  return createCalendarDraftFields(date, calendar, timezone, event, alarmSource, linkedEmailSource, attendeeStatuses);
 }
 
 function isCalendarDraftMode(mode: Mode): mode is Exclude<CalendarDraftMode, 'quickCreate'> {
   return mode === 'quick' || mode === 'create' || mode === 'edit' || mode === 'quickEdit';
 }
 
-function payload(draft: Draft, original?: Draft) {
-  const attendees = addAttendees(draft.attendees, splitAddresses(draft.attendeeText));
-  const alarmOffsets = draft.alarms.map(({ position, minutes }) => ({ position, minutes_before: Number(minutes) }));
-  const alarmsChanged = JSON.stringify(draft.alarms) !== JSON.stringify(original?.alarms ?? []);
+function payload(draft: Draft, original?: Draft, originalAttendeeOrder?: readonly string[] | null) {
+  const visibleGuests = addAttendees(draft.attendees, splitAddresses(draft.attendeeText), draft.hiddenSelfAttendees);
+  const attendees = mergeAttendeesForPatch(visibleGuests, draft.hiddenSelfAttendees, originalAttendeeOrder);
+  const originalAttendees = original
+    ? mergeAttendeesForPatch(original.attendees, original.hiddenSelfAttendees, originalAttendeeOrder)
+    : undefined;
+  const alarmOffsets = draft.alarms.map(({ position, value, unit }) => ({
+    position,
+    minutes_before: alarmDraftToMinutes({ value, unit }),
+  }));
+  const originalAlarmOffsets = original?.alarms.map(({ position, value, unit }) => ({
+    position,
+    minutes_before: alarmDraftToMinutes({ value, unit }),
+  }));
+  const alarmsChanged = !original
+    ? alarmOffsets.length > 0
+    : JSON.stringify(alarmOffsets) !== JSON.stringify(originalAlarmOffsets);
   return {
     ...(alarmsChanged ? { alarm_offsets: alarmOffsets } : {}),
     ...(!original || original.calendar_id !== draft.calendar_id ? { calendar_id: draft.calendar_id } : {}),
@@ -159,7 +181,7 @@ function payload(draft: Draft, original?: Draft) {
     ...(!original || original.url !== draft.url ? { url: draft.url } : {}),
     ...(!original || original.description !== draft.description ? { description: draft.description } : {}),
     ...(!original || original.availability !== draft.availability ? { availability: draft.availability } : {}),
-    ...(!original || original.attendees.join('\n') !== attendees.join('\n') ? { attendees } : {}),
+    ...(!original || originalAttendees!.join('\n') !== attendees.join('\n') ? { attendees } : {}),
     ...(draft.recurrence ? { recurrence: draft.recurrence } : {}),
   };
 }
@@ -532,14 +554,23 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const seriesLocked = !!timeChange && !!event && (!event.recurrence ||
     (timeChange.kind === 'move' && !!timeChange.newDay && !!event.recurrence.weekdays?.length));
   // Only the organizer emails attendees, and only from a local Calendar: a
-  // synced Calendar's provider sends its own invitations.
+  // synced Calendar's provider sends its own invitations, and a received
+  // invitation belongs to its external organizer.
   // Until the sending addresses load, an event that names its organizer
   // may be the User's own, so the save still asks.
   const organizer = mode === 'create' || mode === 'quick' ? undefined : snapshot?.organizer;
-  const { senders, failed: sendersFailed } = useInvitationSenders(userID, organizer);
-  const organizes = !providerSynced && (!organizer || senders?.length !== 0);
-  const draftAttendees = addAttendees(draft.attendees, splitAddresses(draft.attendeeText));
-  const noSender = full && organizes && senders?.length === 0 && draftAttendees.length > 0;
+  const { senders, ownEmails, failed: sendersFailed } = useInvitationSenders(userID, organizer);
+  const snapshotIsReceived = snapshot ? isReceivedInvitation(snapshot, ownEmails) : false;
+  const organizes = !providerSynced && !snapshotIsReceived && (!organizer || senders?.length !== 0);
+  const selfKeys = selfEmailSet(snapshot?.attendee_statuses ?? event?.attendee_statuses, [
+    ...draft.hiddenSelfAttendees,
+    ...(ownEmails ?? []),
+  ]);
+  const draftExternalGuests = filterExternalAttendees(
+    addAttendees(draft.attendees, splitAddresses(draft.attendeeText), draft.hiddenSelfAttendees),
+    selfKeys,
+  );
+  const noSender = full && organizes && senders?.length === 0 && draftExternalGuests.length > 0;
   const chosenSender = senders?.some(({ id }) => id === senderID) ? senderID : senders && defaultSender(senders)?.id || '';
   const title = mode === 'invite' ? 'Email the attendees?' : mode === 'details'
     ? (shown ?? (selection === 'new' ? undefined : selection))?.summary || 'Untitled event'
@@ -723,7 +754,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   }
 
   function prepareEdit(source?: EventEditSource, alarmSource = source) {
-    const next = initialDraft(date, defaultCalendar, timezone, source, alarmSource, snapshot?.linked_email ?? event?.linked_email);
+    const next = initialDraft(
+      date,
+      defaultCalendar,
+      timezone,
+      source,
+      alarmSource,
+      snapshot?.linked_email ?? event?.linked_email,
+      snapshot?.attendee_statuses ?? event?.attendee_statuses,
+    );
     rememberedTimedRef.current = undefined;
     setTimingError(undefined);
     setOriginal(next);
@@ -743,7 +782,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     setSnapshot(event);
     setScope(recurrenceID ? 'occurrence' : 'series');
     // A plain event with nobody to tell goes at once; Undo brings it back.
-    if (next === 'delete' && canDeleteEventImmediately(event)) {
+    if (next === 'delete' && canDeleteEventImmediately(event, ownEmails)) {
       onDelete({ id: event.id, etag: event.etag, title: event.summary });
       return;
     }
@@ -816,7 +855,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   function saveQuick() {
     if (pending || !quick?.draft.summary.trim()) return;
     const next = quickDraft();
-    if (Object.keys(payload(next, original)).length === 0) {
+    if (Object.keys(payload(next, original, snapshot?.attendees)).length === 0) {
       onClose();
       return;
     }
@@ -1060,9 +1099,20 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   // Who this save would email, or undefined when it emails nobody.
   function invitationAsk(action: SavingMode, using = draft): InvitationPlan | undefined {
     if (!organizes) return undefined;
-    const before = action === 'edit' || action === 'delete' ? snapshot?.attendees ?? [] : [];
-    const body: Record<string, unknown> = action === 'delete' ? {} : payload(using, action === 'edit' ? original : undefined);
-    const plan = invitationPlan(before, addAttendees(using.attendees, splitAddresses(using.attendeeText)), {
+    const knownSelf = selfEmailSet(snapshot?.attendee_statuses, [
+      ...using.hiddenSelfAttendees,
+      ...(ownEmails ?? []),
+    ]);
+    const beforeSource = action === 'edit' || action === 'delete'
+      ? ((!scoped || !wholeSeries) && snapshot?.has_guests === false ? [] : (snapshot?.attendees ?? []))
+      : [];
+    const before = filterExternalAttendees(beforeSource, knownSelf);
+    const after = filterExternalAttendees(
+      addAttendees(using.attendees, splitAddresses(using.attendeeText), using.hiddenSelfAttendees),
+      knownSelf,
+    );
+    const body: Record<string, unknown> = action === 'delete' ? {} : payload(using, action === 'edit' ? original : undefined, snapshot?.attendees);
+    const plan = invitationPlan(before, after, {
       changed: noticedChanges.some((key) => key in body) || (action === 'delete' && !wholeSeries),
       deleting: action === 'delete' && (!snapshot?.recurring || wholeSeries),
     });
@@ -1102,7 +1152,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       }
       if (action === 'edit' && snapshot) {
         const body = {
-          ...payload(using, original),
+          ...payload(using, original, snapshot.attendees),
           ...(!scoped || wholeSeries ? linkedEmailPatch(using, original) : {}),
         };
         if (Object.keys(body).length === 0) return;
@@ -1342,6 +1392,12 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       <IconButton icon={X} label="Close" onClick={onClose} />
     </div>
   );
+  const guestList = resolveReadOnlyGuestList(
+    event ?? (selection === 'new' ? undefined : selection),
+    shown?.attendees,
+    ownEmails,
+  );
+  const showInvitationResponse = Boolean(event && isReceivedInvitation(event, ownEmails) && !readOnly && !staleSelection);
   const readBody = <>
     {error && <p role="alert" tabIndex={-1} ref={errorMessage}>{error}</p>}
     {details.isPending && <p role="status">Loading event…</p>}
@@ -1363,12 +1419,12 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     {shown && <dl className="calendar-event-details">
       {shown.availability === 'free' && <><dt>Availability</dt><dd>Free</dd></>}
       {shown.organizer && <><dt>Organizer</dt><dd><ComposeLink address={shown.organizer} onOpen={onClose} /></dd></>}
-      {event?.attendee_statuses?.length ? (
+      {guestList.kind === 'statuses' ? (
         <>
           <dt>Attendees</dt>
           <dd>
             <ul className="calendar-attendee-statuses" aria-label="Attendees" data-testid="calendar-attendee-statuses">
-              {event.attendee_statuses.map((attendee, index) => (
+              {guestList.items.map((attendee, index) => (
                 <li key={`${attendee.email.toLowerCase()}-${index}`} className="calendar-attendee-status-row" data-status={attendee.status}>
                   <span className="calendar-attendee-person">
                     {attendee.name && attendee.name.toLowerCase() !== attendee.email.toLowerCase() && (
@@ -1384,16 +1440,16 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
             </ul>
           </dd>
         </>
-      ) : !!shown.attendees?.length && <><dt>Attendees</dt><dd><ComposeLinks addresses={shown.attendees} onOpen={onClose} /></dd></>}
+      ) : guestList.kind === 'addresses' && <><dt>Attendees</dt><dd><ComposeLinks addresses={guestList.items} onOpen={onClose} /></dd></>}
       {!!shown.alarm_offsets?.length && <><dt>Reminders</dt><dd>{shown.alarm_offsets
-        .map(({ minutes_before }) => minutes_before === 0 ? 'At start' : minutes_before + ' min before start').join(', ')}</dd></>}
+        .map(({ minutes_before }) => formatAlarmOffset(minutes_before)).join(', ')}</dd></>}
       {recurring && <><dt>Repeats</dt><dd>{event?.recurrence_summary || 'Recurring series'}</dd></>}
       {event?.sync_state && <><dt>Sync</dt><dd role="status">{event.sync_state === 'failed'
         ? 'Not sent to the provider yet. Outpost will retry' + (event.sync_detail ? ': ' + event.sync_detail : '.')
         : 'Waiting to send to the provider'}</dd></>}
     </dl>}
     {shown && providerSynced && <p className="text-xs">Edits and deletes here also change this event on the provider.</p>}
-    {event?.participation && !readOnly && !staleSelection && (
+    {showInvitationResponse && event && (
       <InvitationResponse
         event={event}
         source={{
@@ -1920,7 +1976,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                   <label>Availability<select value={draft.availability} onChange={(change) => update('availability', change.currentTarget.value === 'free' ? 'free' : 'busy')}>
                     <option value="busy">Busy</option><option value="free">Free</option>
                   </select></label>
-                  <AttendeeField userID={userID} attendees={draft.attendees} text={draft.attendeeText}
+                  <AttendeeField userID={userID} attendees={draft.attendees} excludedSelf={draft.hiddenSelfAttendees} text={draft.attendeeText}
                     setAttendees={(change) => setDraft((current) => ({ ...current, attendees: change(current.attendees) }))}
                     setText={(attendeeText) => update('attendeeText', attendeeText)} />
                   {noSender && <NoSenderNotice />}

@@ -656,7 +656,9 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
       // Single-line search stays vertically centered: no inherited multi-line lineHeight.
       const searchStyle = StyleSheet.flatten(screen.getByTestId('tag-picker-search').props.style);
       expect(searchStyle.lineHeight).toBeUndefined();
-      expect(searchStyle.alignSelf).toBe('stretch');
+      expect(searchStyle.paddingTop).toBe(0);
+      expect(searchStyle.paddingBottom).toBe(0);
+      expect(searchStyle.alignSelf).toBe('center');
 
       const sheetStyle = StyleSheet.flatten(sheet.props.style);
       expect(sheetStyle.width).toBe('100%');
