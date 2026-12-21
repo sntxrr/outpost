@@ -44,6 +44,10 @@ const (
 	// startup enrollment with exponential retry backoff without blocking boot.
 	JobKindConfigEnroll = "maintenance.mobile_push_enroll"
 
+	// JobKindDeliver is the PoolIO worker that sends zero-content notify,
+	// Android dismiss, and Android/iOS sweep pushes through the Push Relay.
+	JobKindDeliver = "mobilepush.deliver"
+
 	// JobKindDrainUnregisterOutbox is the PoolIO worker that drains
 	// mobile_push_unregister_outbox via signed POST /v1/devices/unregister calls.
 	JobKindDrainUnregisterOutbox = "mobilepush.drain_unregister_outbox"
@@ -71,6 +75,7 @@ const (
 
 	configEnrollMaxAttempts = 8
 	outboxDrainMaxAttempts  = 8
+	deliverMaxAttempts      = 5
 
 	defaultRevokedReason = "Instance access was revoked by the Push Relay"
 )
@@ -125,46 +130,59 @@ type AdminStatus struct {
 	Notices            []Notice   `json:"notices" nullable:"false" doc:"Active plain-text Push Relay operator notices (at most 5)."`
 }
 
+// WorkspacePreferences supplies Workspace-level preferences needed when
+// delivering zero-content mobile pushes (badge_mode for iOS badge counts and
+// calendar timezone for live pre-send resolution checks).
+type WorkspacePreferences struct {
+	BadgeMode string
+	Timezone  string
+}
+
 // Options configures a mobilepush Service.
 type Options struct {
-	Store             *db.Store
-	Crypto            *crypto.Service
-	Jobs              *jobs.Manager
-	Config            func() *config.Config
-	ApplyConfig       func(*config.Config)
-	SettingsLock      OperationalSettingsLock
-	AuthorizeMutation httpx.AuthorizeMutationFunc
-	AdminStream       *adminstream.Hub
-	Clock             clock.Clock
-	Logger            *slog.Logger
-	ProviderNetwork   outbound.Network
-	OutpostVersion    string
-	OnReenrolled      ReenrolledHook
+	Store                *db.Store
+	Crypto               *crypto.Service
+	Jobs                 *jobs.Manager
+	Config               func() *config.Config
+	ApplyConfig          func(*config.Config)
+	SettingsLock         OperationalSettingsLock
+	AuthorizeMutation    httpx.AuthorizeMutationFunc
+	AdminStream          *adminstream.Hub
+	Clock                clock.Clock
+	Logger               *slog.Logger
+	ProviderNetwork      outbound.Network
+	OutpostVersion       string
+	OnReenrolled         ReenrolledHook
+	WorkspacePreferences func(ctx context.Context, workspaceID string) (WorkspacePreferences, error)
+	FallbackTimezone     func(ctx context.Context, workspaceID string) string
 }
 
 // Service owns Instance-level Push Relay enrollment, signing keys, weekly
 // heartbeats, operator notices, and revocation state.
 type Service struct {
-	store          *db.Store
-	crypto         *crypto.Service
-	jobs           *jobs.Manager
-	cfgFn          func() *config.Config
-	applyConfig    func(*config.Config)
-	settingsLock   OperationalSettingsLock
-	authorize      httpx.AuthorizeMutationFunc
-	adminStream    *adminstream.Hub
-	clock          clock.Clock
-	logger         *slog.Logger
-	relay          *RelayClient
-	outpostVersion string
+	store            *db.Store
+	crypto           *crypto.Service
+	jobs             *jobs.Manager
+	cfgFn            func() *config.Config
+	applyConfig      func(*config.Config)
+	settingsLock     OperationalSettingsLock
+	authorize        httpx.AuthorizeMutationFunc
+	adminStream      *adminstream.Hub
+	clock            clock.Clock
+	logger           *slog.Logger
+	relay            *RelayClient
+	outpostVersion   string
+	workspacePrefsFn func(ctx context.Context, workspaceID string) (WorkspacePreferences, error)
 
-	opMu           sync.Mutex
-	deviceRelayMu  sync.Mutex // serializes relay device register + commit against outbox unregister (always acquired before opMu)
-	keyMu          sync.Mutex
-	signingKey     ed25519.PrivateKey
-	onReenrolledMu sync.RWMutex
-	onReenrolled   ReenrolledHook
-	drainPending   atomic.Bool
+	opMu               sync.Mutex
+	deviceRelayMu      sync.Mutex // serializes relay device register + commit against outbox unregister (always acquired before opMu)
+	keyMu              sync.Mutex
+	signingKey         ed25519.PrivateKey
+	onReenrolledMu     sync.RWMutex
+	onReenrolled       ReenrolledHook
+	fallbackTimezoneMu sync.RWMutex
+	fallbackTimezoneFn func(ctx context.Context, workspaceID string) string
+	drainPending       atomic.Bool
 }
 
 // NewService constructs a mobilepush Service.
@@ -196,19 +214,21 @@ func NewService(opts Options) (*Service, error) {
 		outpostVer = version.ServerVersion
 	}
 	return &Service{
-		store:          opts.Store,
-		crypto:         opts.Crypto,
-		jobs:           opts.Jobs,
-		cfgFn:          cfgFn,
-		applyConfig:    opts.ApplyConfig,
-		settingsLock:   opts.SettingsLock,
-		authorize:      opts.AuthorizeMutation,
-		adminStream:    opts.AdminStream,
-		clock:          clk,
-		logger:         logger,
-		relay:          NewRelayClient(cfgFn, clk, opts.ProviderNetwork),
-		outpostVersion: outpostVer,
-		onReenrolled:   opts.OnReenrolled,
+		store:            opts.Store,
+		crypto:           opts.Crypto,
+		jobs:             opts.Jobs,
+		cfgFn:            cfgFn,
+		applyConfig:      opts.ApplyConfig,
+		settingsLock:     opts.SettingsLock,
+		authorize:        opts.AuthorizeMutation,
+		adminStream:      opts.AdminStream,
+		clock:            clk,
+		logger:           logger,
+		relay:            NewRelayClient(cfgFn, clk, opts.ProviderNetwork),
+		outpostVersion:     outpostVer,
+		onReenrolled:       opts.OnReenrolled,
+		workspacePrefsFn:   opts.WorkspacePreferences,
+		fallbackTimezoneFn: opts.FallbackTimezone,
 	}, nil
 }
 
@@ -237,6 +257,25 @@ func (s *Service) reenrolledHook() ReenrolledHook {
 	s.onReenrolledMu.RLock()
 	defer s.onReenrolledMu.RUnlock()
 	return s.onReenrolled
+}
+
+// SetFallbackTimezone wires the Workspace fallback timezone lookup (matching
+// pushcoord.Coordinator.WorkspaceFallbackTimezone) used when a Workspace has no
+// explicit calendar_timezone preference set.
+func (s *Service) SetFallbackTimezone(fn func(ctx context.Context, workspaceID string) string) {
+	s.fallbackTimezoneMu.Lock()
+	s.fallbackTimezoneFn = fn
+	s.fallbackTimezoneMu.Unlock()
+}
+
+func (s *Service) fallbackTimezone(ctx context.Context, workspaceID string) string {
+	s.fallbackTimezoneMu.RLock()
+	fn := s.fallbackTimezoneFn
+	s.fallbackTimezoneMu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn(ctx, workspaceID))
 }
 
 // RelayClient returns the underlying signed Push Relay client for sibling
@@ -276,6 +315,9 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if err := mgr.Register(JobKindConfigEnroll, jobs.PoolIO, func(ctx context.Context, _ jobs.RunContext) error {
 		return s.EnsureConfigManagedEnrollment(ctx)
 	}); err != nil {
+		return err
+	}
+	if err := mgr.Register(JobKindDeliver, jobs.PoolIO, s.runDeliverJob); err != nil {
 		return err
 	}
 	if err := mgr.Register(JobKindDrainUnregisterOutbox, jobs.PoolIO, func(ctx context.Context, _ jobs.RunContext) error {
@@ -388,6 +430,18 @@ func (s *Service) PublishStatusUpdate(ctx context.Context) {
 func (s *Service) Enabled() bool {
 	cfg := s.cfgFn()
 	return cfg != nil && cfg.MobilePush.Enabled
+}
+
+// CanEnqueue reports whether the Mobile Push service has a durable jobs manager
+// wired for enqueueing delivery and dismissal jobs.
+func (s *Service) CanEnqueue() bool {
+	return s != nil && s.jobs != nil
+}
+
+// CanDeliver reports whether mobile push is enabled, has a jobs manager wired,
+// is enrolled with a signing key, and is not revoked.
+func (s *Service) CanDeliver() bool {
+	return s != nil && s.jobs != nil && s.IsActive(context.Background())
 }
 
 // IsActive reports whether mobile push is enabled, enrolled with the Push

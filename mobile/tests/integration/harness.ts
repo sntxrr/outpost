@@ -33,6 +33,8 @@ const DEFAULT_FAKEMAIL_PASSWORD = 'test-app-password';
 
 let cachedBuiltBinaryPromise: Promise<string> | null = null;
 let cachedBuiltFakeMailBinaryPromise: Promise<string> | null = null;
+let cachedBuiltFakePushBinaryPromise: Promise<string> | null = null;
+let cachedBuiltPushRelayBinaryPromise: Promise<string> | null = null;
 const trustedCaPems = new Set<string>();
 
 export interface LocalTlsMaterial {
@@ -154,6 +156,101 @@ export interface ExpectedSmtpDelivery {
   readonly bodyContains?: string;
 }
 
+export interface StartTestFakePushOptions {
+  readonly binaryPath?: string;
+  readonly artifactsDir?: string;
+  readonly apnsTeamId?: string;
+  readonly apnsKeyId?: string;
+  readonly fcmProjectId?: string;
+  /** Optional AbortSignal (e.g. `t.signal` from `node:test`) to cancel readiness wait cleanly. */
+  readonly signal?: AbortSignal;
+}
+
+export interface FakePushRecordedRequest {
+  readonly service: 'apns' | 'fcm';
+  readonly environment?: string;
+  readonly proto: string;
+  readonly method: string;
+  readonly path: string;
+  readonly project_id?: string;
+  readonly device_token: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+  readonly raw_body: string;
+  readonly status: number;
+  readonly reason?: string;
+  readonly received_at: string;
+}
+
+export interface FakePushFaultRule {
+  readonly service: 'apns' | 'fcm' | 'oauth';
+  readonly device_token?: string;
+  readonly status: number;
+  readonly reason?: string;
+  readonly count?: number;
+}
+
+export interface TestFakePushServer {
+  readonly apnsUrl: string;
+  readonly apnsSandboxUrl: string;
+  readonly fcmUrl: string;
+  readonly oauthTokenUrl: string;
+  readonly controlUrl: string;
+  readonly caFile: string;
+  readonly apnsKeyFile: string;
+  readonly apnsTeamId: string;
+  readonly apnsKeyId: string;
+  readonly fcmCredentialsFile: string;
+  readonly fcmProjectId: string;
+  readonly logs: () => string;
+  requests(filter?: {
+    readonly service?: 'apns' | 'fcm';
+    readonly deviceToken?: string;
+  }): Promise<FakePushRecordedRequest[]>;
+  addFault(rule: FakePushFaultRule): Promise<void>;
+  clearFaults(): Promise<void>;
+  reset(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export interface PushRelayInstanceDiagnostic {
+  readonly relay_instance_id: string;
+  readonly outpost_version: string;
+  readonly enrolled_at: string;
+  readonly last_seen_at: string;
+  readonly revoked: boolean;
+  readonly revoked_at?: string;
+  readonly revoked_reason?: string;
+  readonly has_contact_email: boolean;
+  readonly active_devices: number;
+}
+
+export interface StartTestPushRelayOptions {
+  readonly binaryPath?: string;
+  readonly fakePushBinaryPath?: string;
+  readonly fakePush?: TestFakePushServer;
+  readonly apnsBundleIds?: readonly string[];
+  readonly fcmPackageIds?: readonly string[];
+  /** Optional AbortSignal (e.g. `t.signal` from `node:test`) to cancel readiness wait cleanly. */
+  readonly signal?: AbortSignal;
+}
+
+export interface TestPushRelayServer {
+  readonly relayUrl: string;
+  readonly addr: string;
+  readonly caFile: string;
+  readonly adminUrl: string;
+  readonly fakePush: TestFakePushServer;
+  readonly logs: () => string;
+  listInstances(): Promise<PushRelayInstanceDiagnostic[]>;
+  publishNotice(
+    id: string,
+    text: string,
+  ): Promise<{ id: string; text: string; published_at: string }>;
+  revokeInstance(relayInstanceId: string, reason?: string): Promise<void>;
+  stop(): Promise<void>;
+}
+
 export interface StartTestOutpostOptions {
   readonly binaryPath?: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
@@ -164,6 +261,12 @@ export interface StartTestOutpostOptions {
    * process alongside `./cmd/outpost` and stops it automatically in `server.stop()`.
    */
   readonly fakeMail?: boolean | StartTestFakeMailOptions;
+  /**
+   * When true, an options object, or an already-running `TestPushRelayServer`,
+   * wires `OUTPOST_MOBILE_PUSH_RELAY_URL` and `OUTPOST_MOBILE_PUSH_RELAY_CA_FILE`
+   * into `./cmd/outpost`. Servers started here are stopped automatically in `server.stop()`.
+   */
+  readonly pushRelay?: boolean | StartTestPushRelayOptions | TestPushRelayServer;
 }
 
 export interface BootstrapMobileSessionOptions {
@@ -208,6 +311,7 @@ export interface TestOutpostServer {
   readonly tempDir: string;
   readonly tls: LocalTlsMaterial;
   readonly fakeMail: TestFakeMailServer | null;
+  readonly pushRelay: TestPushRelayServer | null;
   readonly logs: () => string;
   bootstrapMobileSession(options?: BootstrapMobileSessionOptions): Promise<TestMobileSession>;
   createApiClient(accessToken: string): OutpostApiClient;
@@ -341,6 +445,560 @@ export async function resolveFakeMailBinary(explicitPath?: string): Promise<stri
   return cachedBuiltFakeMailBinaryPromise;
 }
 
+/**
+ * Locates the pre-built `outpost-fakepush` binary from `OUTPOST_FAKEPUSH_BIN`
+ * (set by CI), falls back to a compiled repo-root `./outpost-fakepush` binary
+ * (from `make build-binary`), or builds `./cmd/outpost-fakepush` once per Node
+ * test process into a temporary directory cleaned up on process exit.
+ */
+export async function resolveFakePushBinary(explicitPath?: string): Promise<string> {
+  const fromArg = explicitPath?.trim();
+  if (fromArg) {
+    if (!(await isExecutable(fromArg))) {
+      throw new Error(`Explicit outpost-fakepush binary is not executable: ${fromArg}`);
+    }
+    return fromArg;
+  }
+
+  const fromEnv = process.env.OUTPOST_FAKEPUSH_BIN?.trim();
+  if (fromEnv) {
+    if (!(await isExecutable(fromEnv))) {
+      throw new Error(`OUTPOST_FAKEPUSH_BIN is not executable: ${fromEnv}`);
+    }
+    return fromEnv;
+  }
+
+  const repoRootBin = path.join(REPO_ROOT, 'outpost-fakepush');
+  if (await isExecutable(repoRootBin)) {
+    return repoRootBin;
+  }
+
+  if (!cachedBuiltFakePushBinaryPromise) {
+    cachedBuiltFakePushBinaryPromise = (async () => {
+      const buildDir = await mkdtemp(path.join(tmpdir(), 'outpost-mobile-fakepush-bin-'));
+      process.once('exit', () => {
+        try {
+          rmSync(buildDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup on process exit.
+        }
+      });
+      const outPath = path.join(buildDir, 'outpost-fakepush');
+      await execFileAsync('go', ['build', '-o', outPath, './cmd/outpost-fakepush'], {
+        cwd: REPO_ROOT,
+      });
+      return outPath;
+    })().catch((error) => {
+      cachedBuiltFakePushBinaryPromise = null;
+      throw error;
+    });
+  }
+
+  return cachedBuiltFakePushBinaryPromise;
+}
+
+/**
+ * Locates the pre-built `outpost-push-relay` binary from `OUTPOST_PUSH_RELAY_BIN`
+ * (set by CI), falls back to a compiled repo-root `./outpost-push-relay` binary
+ * (from `make build-binary`), or builds `./cmd/outpost-push-relay` once per Node
+ * test process into a temporary directory cleaned up on process exit.
+ */
+export async function resolvePushRelayBinary(explicitPath?: string): Promise<string> {
+  const fromArg = explicitPath?.trim();
+  if (fromArg) {
+    if (!(await isExecutable(fromArg))) {
+      throw new Error(`Explicit outpost-push-relay binary is not executable: ${fromArg}`);
+    }
+    return fromArg;
+  }
+
+  const fromEnv = process.env.OUTPOST_PUSH_RELAY_BIN?.trim();
+  if (fromEnv) {
+    if (!(await isExecutable(fromEnv))) {
+      throw new Error(`OUTPOST_PUSH_RELAY_BIN is not executable: ${fromEnv}`);
+    }
+    return fromEnv;
+  }
+
+  const repoRootBin = path.join(REPO_ROOT, 'outpost-push-relay');
+  if (await isExecutable(repoRootBin)) {
+    return repoRootBin;
+  }
+
+  if (!cachedBuiltPushRelayBinaryPromise) {
+    cachedBuiltPushRelayBinaryPromise = (async () => {
+      const buildDir = await mkdtemp(path.join(tmpdir(), 'outpost-mobile-push-relay-bin-'));
+      process.once('exit', () => {
+        try {
+          rmSync(buildDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup on process exit.
+        }
+      });
+      const outPath = path.join(buildDir, 'outpost-push-relay');
+      await execFileAsync('go', ['build', '-o', outPath, './cmd/outpost-push-relay'], {
+        cwd: REPO_ROOT,
+      });
+      return outPath;
+    })().catch((error) => {
+      cachedBuiltPushRelayBinaryPromise = null;
+      throw error;
+    });
+  }
+
+  return cachedBuiltPushRelayBinaryPromise;
+}
+
+interface FakePushListeningEvent {
+  readonly msg?: string;
+  readonly apns_url?: string;
+  readonly apns_sandbox_url?: string;
+  readonly fcm_url?: string;
+  readonly oauth_token_url?: string;
+  readonly control_url?: string;
+  readonly ca_file?: string;
+  readonly apns_key_file?: string;
+  readonly apns_team_id?: string;
+  readonly apns_key_id?: string;
+  readonly fcm_credentials_file?: string;
+  readonly fcm_project_id?: string;
+}
+
+/**
+ * Starts a compiled `./cmd/outpost-fakepush` loopback APNs HTTP/2 + FCM HTTP v1
+ * + Google OAuth2 fake upstream push server with its JSON inspection control API.
+ */
+export async function startTestFakePushServer(
+  options: StartTestFakePushOptions = {},
+): Promise<TestFakePushServer> {
+  const binaryPath = await resolveFakePushBinary(options.binaryPath);
+  const ownedDir = options.artifactsDir
+    ? null
+    : await mkdtemp(path.join(tmpdir(), 'outpost-mobile-fakepush-'));
+  const artifactsDir = options.artifactsDir ?? ownedDir!;
+
+  const args = ['-artifacts-dir', artifactsDir];
+  if (options.apnsTeamId) {
+    args.push('-apns-team-id', options.apnsTeamId);
+  }
+  if (options.apnsKeyId) {
+    args.push('-apns-key-id', options.apnsKeyId);
+  }
+  if (options.fcmProjectId) {
+    args.push('-fcm-project-id', options.fcmProjectId);
+  }
+
+  let logs = '';
+  const spawned = spawn(binaryPath, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const closedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      spawned.once('close', (code, sig) => resolve({ code, signal: sig }));
+    },
+  );
+  const errorPromise = new Promise<never>((_resolve, reject) => {
+    spawned.once('error', (error) => {
+      logs += `${error.message}\n`;
+      reject(error);
+    });
+  });
+
+  let resolveListening!: (event: Required<FakePushListeningEvent>) => void;
+  const listeningPromise = new Promise<Required<FakePushListeningEvent>>((resolve) => {
+    resolveListening = resolve;
+  });
+
+  spawned.stderr.on('data', (chunk) => {
+    logs += String(chunk);
+  });
+
+  const stdoutLines = createInterface({ input: spawned.stdout });
+  stdoutLines.on('line', (line) => {
+    logs += `${line}\n`;
+    if (!line.startsWith('{')) {
+      return;
+    }
+    try {
+      const entry = JSON.parse(line) as FakePushListeningEvent;
+      if (
+        entry.msg === 'listening' &&
+        typeof entry.apns_url === 'string' &&
+        typeof entry.apns_sandbox_url === 'string' &&
+        typeof entry.fcm_url === 'string' &&
+        typeof entry.oauth_token_url === 'string' &&
+        typeof entry.control_url === 'string' &&
+        typeof entry.ca_file === 'string' &&
+        typeof entry.apns_key_file === 'string' &&
+        typeof entry.apns_team_id === 'string' &&
+        typeof entry.apns_key_id === 'string' &&
+        typeof entry.fcm_credentials_file === 'string' &&
+        typeof entry.fcm_project_id === 'string'
+      ) {
+        resolveListening(entry as Required<FakePushListeningEvent>);
+      }
+    } catch {
+      // Ignore non-JSON lines.
+    }
+  });
+
+  const cleanupOnProcessExit = () => {
+    if (spawned.exitCode === null && spawned.signalCode === null) {
+      spawned.kill('SIGKILL');
+    }
+  };
+  process.once('exit', cleanupOnProcessExit);
+
+  let stopPromise: Promise<void> | null = null;
+  const stop = async (): Promise<void> => {
+    if (stopPromise) {
+      return stopPromise;
+    }
+    stopPromise = (async () => {
+      process.off('exit', cleanupOnProcessExit);
+      try {
+        await terminateChild(spawned, closedPromise);
+      } finally {
+        stdoutLines.close();
+        if (ownedDir) {
+          await rm(ownedDir, { recursive: true, force: true });
+        }
+      }
+    })();
+    return stopPromise;
+  };
+
+  try {
+    const info = await raceWithAbort(
+      Promise.race([
+        listeningPromise,
+        errorPromise,
+        closedPromise.then(({ code, signal: sig }) => {
+          throw new Error(
+            `outpost-fakepush exited before listening (code=${String(code)}, signal=${String(sig)}):\n${logs}`,
+          );
+        }),
+      ]),
+      options.signal,
+      () => `Aborted while waiting for outpost-fakepush listening event:\n${logs}`,
+    );
+
+    await waitForReadyz(
+      info.control_url,
+      spawned,
+      closedPromise,
+      () => logs,
+      options.signal,
+      'outpost-fakepush',
+    );
+
+    return {
+      apnsUrl: info.apns_url,
+      apnsSandboxUrl: info.apns_sandbox_url,
+      fcmUrl: info.fcm_url,
+      oauthTokenUrl: info.oauth_token_url,
+      controlUrl: info.control_url,
+      caFile: info.ca_file,
+      apnsKeyFile: info.apns_key_file,
+      apnsTeamId: info.apns_team_id,
+      apnsKeyId: info.apns_key_id,
+      fcmCredentialsFile: info.fcm_credentials_file,
+      fcmProjectId: info.fcm_project_id,
+      logs: () => logs,
+      async requests(filter) {
+        const params = new URLSearchParams();
+        if (filter?.service) {
+          params.set('service', filter.service);
+        }
+        if (filter?.deviceToken) {
+          params.set('device_token', filter.deviceToken);
+        }
+        const qs = params.toString();
+        const response = await fetch(`${info.control_url}/requests${qs ? `?${qs}` : ''}`);
+        if (!response.ok) {
+          throw new Error(
+            `fakepush requests failed (${response.status}): ${await response.text()}`,
+          );
+        }
+        const body = (await response.json()) as { requests?: FakePushRecordedRequest[] };
+        return body.requests ?? [];
+      },
+      async addFault(rule) {
+        const response = await fetch(`${info.control_url}/faults`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(rule),
+        });
+        if (!response.ok) {
+          throw new Error(
+            `fakepush addFault failed (${response.status}): ${await response.text()}`,
+          );
+        }
+      },
+      async clearFaults() {
+        const response = await fetch(`${info.control_url}/faults`, { method: 'DELETE' });
+        if (!response.ok) {
+          throw new Error(
+            `fakepush clearFaults failed (${response.status}): ${await response.text()}`,
+          );
+        }
+      },
+      async reset() {
+        const response = await fetch(`${info.control_url}/reset`, { method: 'POST' });
+        if (!response.ok) {
+          throw new Error(`fakepush reset failed (${response.status}): ${await response.text()}`);
+        }
+      },
+      stop,
+    };
+  } catch (error) {
+    await stop().catch(() => undefined);
+    throw error;
+  }
+}
+
+interface PushRelayListeningEvent {
+  readonly msg?: string;
+  readonly addr?: string;
+  readonly url?: string;
+  readonly tls?: boolean;
+  readonly ca_file?: string;
+  readonly admin_addr?: string;
+  readonly admin_url?: string;
+}
+
+const DEFAULT_PUSH_RELAY_APP_IDS = [
+  'com.tumbleweedlabs.outpost',
+  'com.tumbleweedlabs.outpost.dev',
+] as const;
+
+/**
+ * Starts a compiled `./cmd/outpost-push-relay` loopback HTTPS server wired
+ * against a real `outpost-fakepush` upstream (starting one automatically unless
+ * provided), exposing its TLS CA file, operator admin URL, and fakepush handle.
+ */
+export async function startTestPushRelayServer(
+  options: StartTestPushRelayOptions = {},
+): Promise<TestPushRelayServer> {
+  const binaryPath = await resolvePushRelayBinary(options.binaryPath);
+  const relayDir = await mkdtemp(path.join(tmpdir(), 'outpost-mobile-push-relay-'));
+  const ownsFakePush = !options.fakePush;
+  let fakePush: TestFakePushServer | null = options.fakePush ?? null;
+
+  try {
+    if (!fakePush) {
+      fakePush = await startTestFakePushServer({
+        binaryPath: options.fakePushBinaryPath,
+        artifactsDir: path.join(relayDir, 'fakepush'),
+        signal: options.signal,
+      });
+    }
+
+    const relayCaOut = path.join(relayDir, 'relay-ca.pem');
+    const apnsBundleIds = options.apnsBundleIds ?? DEFAULT_PUSH_RELAY_APP_IDS;
+    const fcmPackageIds = options.fcmPackageIds ?? DEFAULT_PUSH_RELAY_APP_IDS;
+
+    const args = [
+      'serve',
+      '-listen',
+      '127.0.0.1:0',
+      '-db',
+      path.join(relayDir, 'push-relay.db'),
+      '-admin-listen',
+      '127.0.0.1:0',
+      '-tls-self-signed',
+      '-tls-ca-out',
+      relayCaOut,
+      '-prune-interval',
+      '0',
+      '-upstream-ca-file',
+      fakePush.caFile,
+      '-apns-key-file',
+      fakePush.apnsKeyFile,
+      '-apns-team-id',
+      fakePush.apnsTeamId,
+      '-apns-key-id',
+      fakePush.apnsKeyId,
+      '-apns-bundle-ids',
+      apnsBundleIds.join(','),
+      '-apns-production-url',
+      fakePush.apnsUrl,
+      '-apns-development-url',
+      fakePush.apnsSandboxUrl,
+      '-fcm-credentials-file',
+      fakePush.fcmCredentialsFile,
+      '-fcm-project-id',
+      fakePush.fcmProjectId,
+      '-fcm-package-ids',
+      fcmPackageIds.join(','),
+      '-fcm-endpoint',
+      fakePush.fcmUrl,
+    ];
+
+    let logs = '';
+    const spawned = spawn(binaryPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const closedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        spawned.once('close', (code, sig) => resolve({ code, signal: sig }));
+      },
+    );
+    const errorPromise = new Promise<never>((_resolve, reject) => {
+      spawned.once('error', (error) => {
+        logs += `${error.message}\n`;
+        reject(error);
+      });
+    });
+
+    let resolveListening!: (event: PushRelayListeningEvent) => void;
+    const listeningPromise = new Promise<PushRelayListeningEvent>((resolve) => {
+      resolveListening = resolve;
+    });
+
+    spawned.stderr.on('data', (chunk) => {
+      logs += String(chunk);
+    });
+
+    const stdoutLines = createInterface({ input: spawned.stdout });
+    stdoutLines.on('line', (line) => {
+      logs += `${line}\n`;
+      if (!line.startsWith('{')) {
+        return;
+      }
+      try {
+        const entry = JSON.parse(line) as PushRelayListeningEvent;
+        if (
+          entry.msg === 'listening' &&
+          typeof entry.url === 'string' &&
+          typeof entry.addr === 'string' &&
+          typeof entry.admin_url === 'string'
+        ) {
+          resolveListening(entry);
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    });
+
+    const cleanupOnProcessExit = () => {
+      if (spawned.exitCode === null && spawned.signalCode === null) {
+        spawned.kill('SIGKILL');
+      }
+    };
+    process.once('exit', cleanupOnProcessExit);
+
+    const activeFakePush = fakePush;
+    let stopPromise: Promise<void> | null = null;
+    const stop = async (): Promise<void> => {
+      if (stopPromise) {
+        return stopPromise;
+      }
+      stopPromise = (async () => {
+        process.off('exit', cleanupOnProcessExit);
+        try {
+          await terminateChild(spawned, closedPromise);
+        } finally {
+          stdoutLines.close();
+          if (ownsFakePush) {
+            await activeFakePush.stop().catch(() => undefined);
+          }
+          await rm(relayDir, { recursive: true, force: true });
+        }
+      })();
+      return stopPromise;
+    };
+
+    try {
+      const info = await raceWithAbort(
+        Promise.race([
+          listeningPromise,
+          errorPromise,
+          closedPromise.then(({ code, signal: sig }) => {
+            throw new Error(
+              `outpost-push-relay exited before listening (code=${String(code)}, signal=${String(sig)}):\n${logs}`,
+            );
+          }),
+        ]),
+        options.signal,
+        () => `Aborted while waiting for outpost-push-relay listening event:\n${logs}`,
+      );
+
+      const adminUrl = info.admin_url!;
+      const relayUrl = info.url!;
+      const caFile = info.ca_file || relayCaOut;
+
+      await waitForReadyz(
+        adminUrl,
+        spawned,
+        closedPromise,
+        () => logs,
+        options.signal,
+        'outpost-push-relay',
+      );
+
+      return {
+        relayUrl,
+        addr: info.addr!,
+        caFile,
+        adminUrl,
+        fakePush: activeFakePush,
+        logs: () => logs,
+        async listInstances() {
+          const response = await fetch(`${adminUrl}/admin/v1/instances`);
+          if (!response.ok) {
+            throw new Error(
+              `push-relay listInstances failed (${response.status}): ${await response.text()}`,
+            );
+          }
+          const body = (await response.json()) as { instances?: PushRelayInstanceDiagnostic[] };
+          return body.instances ?? [];
+        },
+        async publishNotice(id, text) {
+          const response = await fetch(`${adminUrl}/admin/v1/notices`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, text }),
+          });
+          if (!response.ok) {
+            throw new Error(
+              `push-relay publishNotice failed (${response.status}): ${await response.text()}`,
+            );
+          }
+          return (await response.json()) as { id: string; text: string; published_at: string };
+        },
+        async revokeInstance(relayInstanceId, reason) {
+          const response = await fetch(
+            `${adminUrl}/admin/v1/instances/${encodeURIComponent(relayInstanceId)}/revoke`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(reason ? { reason } : {}),
+            },
+          );
+          if (!response.ok) {
+            throw new Error(
+              `push-relay revokeInstance failed (${response.status}): ${await response.text()}`,
+            );
+          }
+        },
+        stop,
+      };
+    } catch (error) {
+      await stop().catch(() => undefined);
+      throw error;
+    }
+  } catch (error) {
+    if (ownsFakePush && fakePush) {
+      await fakePush.stop().catch(() => undefined);
+    }
+    await rm(relayDir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 interface FakeMailListeningEvent {
   readonly msg?: string;
   readonly imap_addr?: string;
@@ -455,17 +1113,28 @@ export async function startTestFakeMailServer(
   };
 
   try {
-    const info = await Promise.race([
-      listeningPromise,
-      errorPromise,
-      closedPromise.then(({ code, signal: sig }) => {
-        throw new Error(
-          `outpost-fakemail exited before listening (code=${String(code)}, signal=${String(sig)}):\n${logs}`,
-        );
-      }),
-    ]);
+    const info = await raceWithAbort(
+      Promise.race([
+        listeningPromise,
+        errorPromise,
+        closedPromise.then(({ code, signal: sig }) => {
+          throw new Error(
+            `outpost-fakemail exited before listening (code=${String(code)}, signal=${String(sig)}):\n${logs}`,
+          );
+        }),
+      ]),
+      options.signal,
+      () => `Aborted while waiting for outpost-fakemail listening event:\n${logs}`,
+    );
 
-    await waitForReadyz(info.control_url, spawned, closedPromise, () => logs, options.signal);
+    await waitForReadyz(
+      info.control_url,
+      spawned,
+      closedPromise,
+      () => logs,
+      options.signal,
+      'outpost-fakemail',
+    );
 
     return {
       imapAddr: info.imap_addr,
@@ -742,12 +1411,61 @@ function extractSessionCookie(response: Response): string {
   throw new Error('Expected outpost session cookie in Set-Cookie header, got none');
 }
 
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbortMessage: () => string,
+): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(new Error(onAbortMessage()));
+  }
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new Error(onAbortMessage()));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  });
+}
+
+async function terminateChild(
+  spawned: ChildProcessByStdio<null, Readable, Readable>,
+  closedPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  if (spawned.exitCode !== null || spawned.signalCode !== null) {
+    await closedPromise;
+    return;
+  }
+  spawned.kill('SIGTERM');
+  const timeoutAbort = new AbortController();
+  try {
+    const exited = await Promise.race([
+      closedPromise.then(() => true),
+      delay(timeoutMs, false, { signal: timeoutAbort.signal }),
+    ]);
+    if (!exited && spawned.exitCode === null && spawned.signalCode === null) {
+      spawned.kill('SIGKILL');
+      await closedPromise;
+    }
+  } finally {
+    timeoutAbort.abort();
+  }
+}
+
 async function waitForReadyz(
   baseUrl: string,
   child: ChildProcessByStdio<null, Readable, Readable>,
   closedPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>,
   getLogs: () => string,
   signal?: AbortSignal,
+  processName = 'outpost',
 ): Promise<void> {
   const exitAbort = new AbortController();
   void closedPromise.then(() => {
@@ -761,7 +1479,7 @@ async function waitForReadyz(
     }
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(
-        `outpost exited before /readyz succeeded (code=${String(child.exitCode)}, signal=${String(child.signalCode)}):\n${getLogs()}`,
+        `${processName} exited before /readyz succeeded (code=${String(child.exitCode)}, signal=${String(child.signalCode)}):\n${getLogs()}`,
       );
     }
     try {
@@ -775,7 +1493,7 @@ async function waitForReadyz(
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(
-          `outpost exited before /readyz succeeded (code=${String(child.exitCode)}, signal=${String(child.signalCode)}):\n${getLogs()}`,
+          `${processName} exited before /readyz succeeded (code=${String(child.exitCode)}, signal=${String(child.signalCode)}):\n${getLogs()}`,
         );
       }
     }
@@ -908,6 +1626,19 @@ async function spawnOutpostOnce(
   }
 }
 
+function isTestPushRelayServer(
+  value: StartTestOutpostOptions['pushRelay'],
+): value is TestPushRelayServer {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'relayUrl' in value &&
+    typeof value.relayUrl === 'string' &&
+    'caFile' in value &&
+    typeof value.caFile === 'string'
+  );
+}
+
 /**
  * Spins up a real compiled `./cmd/outpost` binary over direct local TLS with an
  * ephemeral loopback port matching `OUTPOST_PUBLIC_URL` and an isolated temp data
@@ -921,6 +1652,8 @@ export async function startTestOutpostServer(
   const dataDir = path.join(tempDir, 'data');
   const tlsDir = path.join(tempDir, 'tls');
   let fakeMail: TestFakeMailServer | null = null;
+  let pushRelay: TestPushRelayServer | null = null;
+  let ownsPushRelay = false;
 
   try {
     if (options.fakeMail) {
@@ -931,9 +1664,32 @@ export async function startTestOutpostServer(
       fakeMail = await startTestFakeMailServer(fakeMailOptions);
     }
 
+    if (options.pushRelay) {
+      if (isTestPushRelayServer(options.pushRelay)) {
+        pushRelay = options.pushRelay;
+      } else {
+        const pushRelayOptions: StartTestPushRelayOptions =
+          options.pushRelay === true
+            ? { signal: options.signal }
+            : { signal: options.signal, ...options.pushRelay };
+        pushRelay = await startTestPushRelayServer(pushRelayOptions);
+        ownsPushRelay = true;
+      }
+    }
+
     await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(tlsDir, { recursive: true })]);
     const tls = await generateLocalTlsMaterial(tlsDir);
     trustLocalCaCert(tls.caCertPem);
+
+    const mergedExtraEnv: Record<string, string> = {
+      ...(pushRelay
+        ? {
+            OUTPOST_MOBILE_PUSH_RELAY_URL: pushRelay.relayUrl,
+            OUTPOST_MOBILE_PUSH_RELAY_CA_FILE: pushRelay.caFile,
+          }
+        : {}),
+      ...(options.extraEnv ?? {}),
+    };
 
     let running: {
       readonly addr: string;
@@ -954,7 +1710,7 @@ export async function startTestOutpostServer(
           tls,
           listenAddr,
           publicUrl,
-          options.extraEnv,
+          mergedExtraEnv,
           options.signal,
         );
         break;
@@ -974,6 +1730,7 @@ export async function startTestOutpostServer(
 
     const active = running;
     const activeFakeMail = fakeMail;
+    const activePushRelay = pushRelay;
     let stopPromise: Promise<void> | null = null;
     const stop = async (): Promise<void> => {
       if (stopPromise) {
@@ -984,6 +1741,7 @@ export async function startTestOutpostServer(
           await Promise.all([
             active.stopChild(),
             activeFakeMail ? activeFakeMail.stop() : Promise.resolve(),
+            ownsPushRelay && activePushRelay ? activePushRelay.stop() : Promise.resolve(),
           ]);
         } finally {
           await rm(tempDir, { recursive: true, force: true });
@@ -1097,13 +1855,17 @@ export async function startTestOutpostServer(
       tempDir,
       tls,
       fakeMail: activeFakeMail,
+      pushRelay: activePushRelay,
       logs: active.logs,
       bootstrapMobileSession,
       createApiClient,
       stop,
     };
   } catch (error) {
-    await fakeMail?.stop().catch(() => undefined);
+    await Promise.all([
+      fakeMail?.stop().catch(() => undefined),
+      ownsPushRelay ? pushRelay?.stop().catch(() => undefined) : Promise.resolve(),
+    ]);
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }

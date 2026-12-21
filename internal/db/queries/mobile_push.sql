@@ -14,6 +14,23 @@ SELECT
 FROM mobile_push_devices
 WHERE workspace_id = ? AND id = ?;
 
+-- name: GetActiveMobilePushDevice :one
+SELECT
+    d.id, d.user_id, d.workspace_id, d.oauth_family_id,
+    d.platform, d.app_id, d.apns_environment, d.device_label,
+    d.token_cipher, d.token_hash,
+    d.device_public_key_alg, d.device_public_key, d.key_counter,
+    d.registration_state, d.enabled, d.os_notifications_enabled, d.timezone,
+    d.created_at, d.last_seen_at, d.last_push_at, d.last_sweep_push_at
+FROM mobile_push_devices d
+JOIN users u ON u.id = d.user_id
+WHERE d.workspace_id = ?
+  AND d.id = ?
+  AND u.status = 'active'
+  AND d.registration_state = 'active'
+  AND d.enabled = 1
+  AND d.os_notifications_enabled = 1;
+
 -- name: GetMobilePushDeviceByFamily :one
 SELECT
     id, user_id, workspace_id, oauth_family_id,
@@ -164,6 +181,27 @@ WHERE workspace_id = sqlc.arg(workspace_id)
   AND oauth_family_id = sqlc.arg(oauth_family_id)
   AND (last_seen_at IS NULL OR last_seen_at < sqlc.arg(min_stale_before));
 
+-- name: TouchMobilePushDeviceLastPush :exec
+UPDATE mobile_push_devices
+SET last_push_at = sqlc.arg(last_push_at)
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND id = sqlc.arg(id);
+
+-- name: TouchMobilePushDeviceLastSweepPush :exec
+UPDATE mobile_push_devices
+SET last_push_at = sqlc.arg(last_push_at),
+    last_sweep_push_at = sqlc.arg(last_sweep_push_at)
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND id = sqlc.arg(id);
+
+-- name: MarkMobilePushDeviceNeedsReregister :execrows
+UPDATE mobile_push_devices
+SET registration_state = 'needs_reregister'
+WHERE workspace_id = sqlc.arg(workspace_id)
+  AND id = sqlc.arg(id)
+  AND token_hash = sqlc.arg(token_hash)
+  AND registration_state <> 'needs_reregister';
+
 -- name: MarkAllMobilePushDevicesNeedsReregister :execrows
 UPDATE mobile_push_devices
 SET registration_state = 'needs_reregister'
@@ -172,6 +210,10 @@ WHERE registration_state <> 'needs_reregister';
 -- name: DeleteMobilePushDevice :execrows
 DELETE FROM mobile_push_devices
 WHERE workspace_id = ? AND id = ?;
+
+-- name: DeleteMobilePushDeviceIfTokenHashMatches :execrows
+DELETE FROM mobile_push_devices
+WHERE workspace_id = ? AND id = ? AND token_hash = ?;
 
 -- name: DeleteMobilePushDeviceByTokenHash :execrows
 DELETE FROM mobile_push_devices
