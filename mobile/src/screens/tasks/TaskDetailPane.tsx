@@ -83,6 +83,7 @@ import {
   MODAL_SUPPORTED_ORIENTATIONS,
   SwipeDismissSheet,
   TaskCheckMotion,
+  useSwipeDismissScrollable,
   shadowTokenToStyle,
 } from '@/surfaces';
 import {
@@ -720,6 +721,7 @@ export function TaskDetailPane({
   );
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const overlayScroll = useSwipeDismissScrollable(undefined, 'task-detail-scroll-native');
   const inAppShell = useOptionalShell() !== null;
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
@@ -3191,21 +3193,27 @@ export function TaskDetailPane({
           </Pressable>
         ) : null}
 
-        <KeyboardAwareScrollView
-          testID="task-detail-scroll"
-          style={styles.scroll}
-          bottomOffset={48}
-          extraKeyboardSpace={24}
-          scrollEnabled={liftedSubtaskId === null}
-          contentContainerStyle={{
-            paddingHorizontal: activeMetrics.contentPaddingHorizontal,
-            paddingTop: spacing.xs,
-            paddingBottom: Math.max(spacing.xxxl, phoneSheetBottomInset + spacing.xl),
-            gap: 0,
-          }}
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-        >
+        {(() => {
+          const detailScroll = (
+            <KeyboardAwareScrollView
+              testID="task-detail-scroll"
+              style={styles.scroll}
+              bottomOffset={48}
+              extraKeyboardSpace={24}
+              scrollEnabled={liftedSubtaskId === null}
+              bounces={overlayScroll.gesture ? false : undefined}
+              overScrollMode={overlayScroll.gesture ? 'never' : undefined}
+              scrollEventThrottle={16}
+              onScroll={overlayScroll.handleScroll}
+              contentContainerStyle={{
+                paddingHorizontal: activeMetrics.contentPaddingHorizontal,
+                paddingTop: spacing.xs,
+                paddingBottom: Math.max(spacing.xxxl, phoneSheetBottomInset + spacing.xl),
+                gap: 0,
+              }}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
           {/* Archived banner */}
           {activeTask.archived_at && !activeTask.deleted_at ? (
             <View
@@ -4277,7 +4285,14 @@ export function TaskDetailPane({
               </Text>
             </View>
           ) : null}
-        </KeyboardAwareScrollView>
+            </KeyboardAwareScrollView>
+          );
+          return overlayScroll.gesture ? (
+            <GestureDetector gesture={overlayScroll.gesture}>{detailScroll}</GestureDetector>
+          ) : (
+            detailScroll
+          );
+        })()}
 
         {/* Full-screen MarkdownEditorSheet Modal (#1116) */}
         <Modal
