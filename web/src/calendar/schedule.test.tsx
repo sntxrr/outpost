@@ -1,10 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
-  scheduleEvents, visibleDays,
+  visibleDays,
   type CalendarEvent, type CalendarResource, type CalendarTask,
 } from './dates';
 import { MonthGrid } from './schedule';
+import { scheduleEvents } from './span-layout';
 
 const calendar: CalendarResource = {
   id: 'personal',

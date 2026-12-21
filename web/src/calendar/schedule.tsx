@@ -12,10 +12,10 @@ import { openTaskDialog } from '../workbench/workbench-store';
 import { calendarColor } from './color';
 import {
   addDays, compactTimeRange, eventCardTime, eventRange, eventDayLabel, eventTimeLabel, formatDate, formatMinutes,
-  isScheduledEvent, isScheduledTask, layoutTimedEvents, wallMinutes,
+  isScheduledEvent, isScheduledTask, wallMinutes,
   type CalendarEvent, type CalendarResource, type CalendarTask, type ScheduledEvent, type ScheduleItem, type TimeFormat,
 } from './dates';
-import { layoutDayStrips, layoutMonthWeeks, scheduleItemKey } from './span-layout';
+import { layoutDayStrips, layoutMonthWeeks, layoutTimedEvents, scheduleItemKey } from './span-layout';
 import { calendarEventContextActions, calendarSlotContextActions, getCalendarEventActionRules } from './event-actions';
 import { getCalendarEvent } from './event-mutation';
 import type { GridCreateTime, GridTimeChange } from './event-timing';

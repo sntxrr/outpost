@@ -1,10 +1,12 @@
 import { expect, it } from 'vitest';
 import {
-  compactTimeRange, createCalendarClock, eventRange, isScheduledTask, layoutTimedEvents, scheduleEvents, stepDate,
+  compactTimeRange, createCalendarClock, eventRange, isScheduledTask, stepDate,
   tasksCalendar, todayForView, validateCalendarSearch, visibleDays,
   type CalendarEvent, type CalendarResource, type CalendarTask,
 } from './dates';
-import { layoutDayStrips, layoutMonthWeeks, layoutSpanningLanes, MAX_MONTH_VISIBLE_ROWS } from './span-layout';
+import {
+  layoutDayStrips, layoutMonthWeeks, layoutSpanningLanes, layoutTimedEvents, MAX_MONTH_VISIBLE_ROWS, scheduleEvents,
+} from './span-layout';
 
 const calendar: CalendarResource = {
   id: 'personal', name: 'Personal', slug: 'personal', color: '#3b82f6', hidden: false, dav_exposed: true, read_only: false, order: 0, etag: '1',
