@@ -447,7 +447,7 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
   await page.keyboard.press('#');
   await expect(card3).toHaveCount(0);
   await page
-    .locator('.toast', { hasText: `Moved ${t3.ref} to Trash` })
+    .locator('.toast', { hasText: 'Moved "Gamma task" to Trash' })
     .getByRole('button', { name: 'Undo' })
     .click();
   await expect(card3).toBeVisible();
@@ -460,7 +460,7 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
   await page.keyboard.press('Delete');
   await expect(listRow3).toHaveCount(0);
   await page
-    .locator('.toast', { hasText: `Moved ${t3.ref} to Trash` })
+    .locator('.toast', { hasText: 'Moved "Gamma task" to Trash' })
     .getByRole('button', { name: 'Undo' })
     .click();
   await expect(listRow3).toBeVisible();
@@ -525,7 +525,7 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
   await expect(dialog).toBeHidden();
   await expect(card3).toHaveCount(0);
   await page
-    .locator('.toast', { hasText: `Moved ${t3.ref} to Trash` })
+    .locator('.toast', { hasText: 'Moved "Gamma task" to Trash' })
     .getByRole('button', { name: 'Undo' })
     .click();
   await expect(card3).toBeVisible();
@@ -538,7 +538,7 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
   await expect(dialog).toBeHidden();
   await expect(card3).toHaveCount(0);
   await page
-    .locator('.toast', { hasText: `Moved ${t3.ref} to Trash` })
+    .locator('.toast', { hasText: 'Moved "Gamma task" to Trash' })
     .getByRole('button', { name: 'Undo' })
     .click();
   await expect(card3).toBeVisible();

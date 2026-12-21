@@ -1,3 +1,24 @@
+export {
+  BULK_ACTION_BAR_MIN_HEIGHT,
+  BulkActionBar,
+  type BulkActionBarItemLabel,
+  type BulkActionBarProps,
+} from './BulkActionBar';
+export {
+  DEFAULT_MAX_PRIMARY_BULK_ACTIONS,
+  isBulkActionApplicable,
+  resolveBulkActions,
+  resolveBulkSelectionMode,
+  type BulkActionIconComponent,
+  type BulkActionIconRenderParams,
+  type BulkActionItem,
+  type BulkActionPlacement,
+  type BulkActionScope,
+  type BulkActionSpec,
+  type BulkActionTone,
+  type ResolveBulkActionsOptions,
+  type ResolvedBulkActions,
+} from './bulk-action-resolver';
 export { HairlineDivider, type HairlineDividerProps } from './HairlineDivider';
 export { MODAL_SUPPORTED_ORIENTATIONS } from './modal-orientations';
 export {

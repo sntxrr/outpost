@@ -881,7 +881,7 @@ test('drags mail onto Starred, Spam, Trash, and folders across accounts with mix
   await expect(rows).toHaveCount(2);
   await dragOnto(page, row('Personal report'), personalTrash);
   await expect(row('Personal report')).toHaveCount(0);
-  const singleTrashToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: "Moved 'Personal report' to Trash" });
+  const singleTrashToast = page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved "Personal report" to Trash' });
   await expect(singleTrashToast).toBeVisible();
   await singleTrashToast.getByRole('button', { name: 'Undo' }).click();
   await expect(row('Personal report')).toBeVisible();

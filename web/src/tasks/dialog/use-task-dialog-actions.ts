@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo } from 'react';
 import { APIError } from '../../api/result';
 import { showToast } from '../../components/ui/toast';
+import { formatSingleTrashToast } from '../../components/ui/trash-toast';
 import {
   undoRestoreTask,
   useDeleteTask,
@@ -127,7 +128,7 @@ export function useTaskDialogActions({
         await deleteTask.mutateAsync({ task: snapshot, etag: snapshot.etag });
         showToast({
           id: 'tasks-trash',
-          message: `Moved ${snapshot.ref} to Trash`,
+          ...formatSingleTrashToast(snapshot.title || snapshot.ref, 'task'),
           action: {
             label: 'Undo',
             run: () => {

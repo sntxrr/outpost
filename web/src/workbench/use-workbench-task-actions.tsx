@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo, useState } from 'react';
 import { showToast } from '../components/ui/toast';
+import { formatSingleTrashToast } from '../components/ui/trash-toast';
 import { invalidateTaskSurfaces } from '../tasks/api/cache';
 import { formatDueDate } from '../tasks/api/format';
 import {
@@ -157,7 +158,7 @@ export function useWorkbenchTaskActions(userID: string, today: string) {
         await deleteTask.mutateAsync({ task: target, skipIfMatch: true });
         showToast({
           id: 'tasks-delete',
-          message: `Moved ${target.ref} to Trash`,
+          ...formatSingleTrashToast(target.title || target.ref, 'task'),
           action: {
             label: 'Undo',
             run: () => {
