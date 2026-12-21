@@ -15,6 +15,7 @@ import { useStepUp } from '../account/step-up';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
 import { HTTPSProxyDiagnosticNotice } from './notices';
+import { MobilePushSection } from './mobile-push-section';
 import { EditButton, EditSettingDialog, SettingRow, SettingRows } from './setting-rows';
 
 type Patch = components['schemas']['GeneralSettingsPatch'];
@@ -150,6 +151,8 @@ export function General({ userID }: { userID: string }) {
             action={editable(webPush) && <WebPushSwitch on={Boolean(webPush.value)} save={save} />} />
         </SettingRows>
       )}
+
+      <MobilePushSection />
 
       {externalLookups && (
         <SettingRows title="Privacy" testID="admin-general-privacy">

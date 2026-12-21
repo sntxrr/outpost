@@ -93,6 +93,35 @@ export {
   type ServerPreferences,
   type SyncedAppearanceState,
 } from './appearance-sync';
+export {
+  NOTIFICATION_BADGE_MODE_OPTIONS,
+  NOTIFICATION_CATEGORY_ITEMS,
+  NOTIFICATION_DEVICES_DEFAULT_OTHER_LIMIT,
+  NotificationsSettingsScreen,
+  areAllCategoriesOff,
+  buildNotificationDiagnosticRows,
+  buildWebAdminMobilePushUrl,
+  createPlaceholderNotificationsState,
+  formatNotificationDeviceKind,
+  formatNotificationRelativeTime,
+  partitionNotificationDevices,
+  sortNotificationDevices,
+  type InstanceMobilePushStatus,
+  type MobilePushRegistrationState,
+  type NotificationBadgeMode,
+  type NotificationCategoryKey,
+  type NotificationCategoryPreferences,
+  type NotificationDeviceItem,
+  type NotificationDeviceKind,
+  type NotificationDiagnosticFixAction,
+  type NotificationDiagnosticRow,
+  type NotificationDiagnosticRowId,
+  type NotificationDiagnosticSeverity,
+  type NotificationsSettingsScreenProps,
+  type NotificationsSettingsState,
+  type OsNotificationPermission,
+  type PartitionedNotificationDevices,
+} from './NotificationsSettingsScreen';
 export { PaletteSwatchGrid, type PaletteSwatchGridProps } from './PaletteSwatchGrid';
 export { SecurityScreen, type SecurityScreenProps } from './SecurityScreen';
 export {

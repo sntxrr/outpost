@@ -1,20 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useState } from 'react';
-import { ActionError, useAction } from '../account/controls';
-import { RelativeTime } from '../components/ui/relative-time';
 import { SavedMark, SwitchRow, useSavedMarks } from '../components/ui/switch-row';
-import { showToast } from '../components/ui/toast';
 import { apiClient } from '../api/client';
 import { preferencesQuery, useCapabilities } from '../api/queries';
-import { checkResponse } from '../api/result';
 import type { components } from '../api/schema';
 import {
   isWebPushSupported,
   pushSubscriptionsQuery,
   pushSubscriptionsQueryKey,
   subscribeCurrentBrowser,
-  unsubscribeCurrentBrowser,
 } from '../notifications/web-push';
+import { PushDevicesSection } from './push-devices-section';
 import { savePreferences } from './save-preferences';
 import '../calendar/calendar.css';
 import './notifications.css';
@@ -89,11 +85,17 @@ function useNotificationPermission(userID: string, webPushEnabled: boolean, curr
 }
 
 export function NotificationSettings({ userID }: { userID: string }) {
+  const queryClient = useQueryClient();
   const { data: capabilities } = useCapabilities(userID);
   const webPushEnabled = capabilities?.features.web_push !== false;
   const subscriptions = useQuery(pushSubscriptionsQuery(userID));
   const currentBrowserSignedUp = Boolean(subscriptions.data?.items?.some((item) => item.current));
   const notifPermission = useNotificationPermission(userID, webPushEnabled, currentBrowserSignedUp);
+  const canSignUpCurrentBrowser =
+    webPushEnabled &&
+    notifPermission.pushSupported &&
+    notifPermission.permission !== 'denied' &&
+    !notifPermission.currentBrowserSignedUp;
   return (
     <>
       {capabilities && !capabilities.features.web_push && (
@@ -105,11 +107,18 @@ export function NotificationSettings({ userID }: { userID: string }) {
       <CalendarNotificationSettings userID={userID} notifPermission={notifPermission} />
       {capabilities?.features.mail && <MailNotificationSettings userID={userID} notifPermission={notifPermission} />}
       <TasksNotificationSettings userID={userID} notifPermission={notifPermission} />
-      <PushBrowsersSection
+      <PushDevicesSection
         userID={userID}
         webPushEnabled={capabilities ? capabilities.features.web_push : true}
-        notifPermission={notifPermission}
-        items={subscriptions.data?.items ?? []}
+        canSignUpCurrentBrowser={canSignUpCurrentBrowser}
+        signingUpCurrentBrowser={notifPermission.requesting}
+        onSignUpCurrentBrowser={async () => {
+          const granted = await notifPermission.request();
+          if (granted) {
+            await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
+          }
+        }}
+        browserSubscriptions={subscriptions.data?.items ?? []}
         isPending={subscriptions.isPending}
         error={subscriptions.error}
       />
@@ -159,8 +168,8 @@ function CalendarNotificationSettings({ userID, notifPermission }: { userID: str
       {isError && <p role="alert">Could not load notification settings.</p>}
       {prefs && <DesktopNotificationSwitch label="Desktop notifications"
         description={notifPermission.webPushEnabled
-          ? 'Show reminders on your desktop, even when no Outpost tab is open.'
-          : 'Also show reminders on your desktop while an Outpost tab is open.'}
+          ? 'Show calendar reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.'
+          : 'Show calendar reminders on your desktop while an Outpost tab is open, and as local reminders on mobile.'}
         enabled={draft ?? prefs.calendar_desktop_notifications === true}
         notifPermission={notifPermission} pending={change.isPending} saved={marks.count('calendar_desktop_notifications')}
         save={(on) => {
@@ -241,16 +250,16 @@ function MailNotificationSettings({ userID, notifPermission }: { userID: string;
       {prefs && <>
         <DesktopNotificationSwitch label="New mail notifications"
           description={notifPermission.webPushEnabled
-            ? 'Show a desktop notification when new mail reaches All Inboxes, even when no Outpost tab is open.'
-            : 'Show a desktop notification when new mail reaches All Inboxes while an Outpost tab is open.'}
+            ? 'Show a notification on your signed-up browsers, phones, and tablets when new mail reaches All Inboxes.'
+            : 'Show a notification when new mail reaches All Inboxes while an Outpost tab is open.'}
           enabled={desktop === true} notifPermission={notifPermission} pending={change.isPending}
           saved={marks.count('mail_desktop_notifications')}
           save={(on) => save({ mail_desktop_notifications: on })} />
         <div id="mail-followup-notifications" data-testid="mail-followup-notifications-setting">
           <DesktopNotificationSwitch label="Follow-up reminders"
             description={notifPermission.webPushEnabled
-              ? 'Show a desktop notification when a Mail follow-up reminder becomes due, even when no Outpost tab is open.'
-              : 'Show a desktop notification when a Mail follow-up reminder becomes due while an Outpost tab is open.'}
+              ? 'Show a notification on your signed-up browsers, phones, and tablets when a Mail follow-up reminder becomes due.'
+              : 'Show a notification when a Mail follow-up reminder becomes due while an Outpost tab is open.'}
             enabled={followUpDesktop === true} notifPermission={notifPermission} pending={change.isPending}
             saved={marks.count('mail_followup_desktop_notifications')}
             save={(on) => save({ mail_followup_desktop_notifications: on })} />
@@ -284,95 +293,13 @@ function TasksNotificationSettings({ userID, notifPermission }: { userID: string
       {prefs && (
         <DesktopNotificationSwitch label="Task reminder notifications"
           description={notifPermission.webPushEnabled
-            ? 'Show task reminders on your desktop, even when no Outpost tab is open.'
-            : 'Show task reminders on your desktop while an Outpost tab is open.'}
+            ? 'Show task reminders on your signed-up browsers, phones, and tablets, even when Outpost isn’t open.'
+            : 'Show task reminders on your desktop while an Outpost tab is open, and as local reminders on mobile.'}
           enabled={desktop === true} notifPermission={notifPermission} pending={change.isPending}
           saved={marks.count('tasks_desktop_notifications')}
           save={(on) => save({ tasks_desktop_notifications: on })} />
       )}
       {change.error && <p role="alert">{change.error.message}</p>}
-    </section>
-  );
-}
-
-function PushBrowsersSection({ userID, webPushEnabled, notifPermission, items, isPending, error }: {
-  userID: string;
-  webPushEnabled: boolean;
-  notifPermission: NotificationPermissionState;
-  items: components['schemas']['Subscription'][];
-  isPending: boolean;
-  error: Error | null;
-}) {
-  const queryClient = useQueryClient();
-  const action = useAction();
-  const sorted = [...items].sort((a, b) => Number(b.current) - Number(a.current));
-  const canSignUpHere = webPushEnabled && notifPermission.pushSupported && notifPermission.permission !== 'denied' && !notifPermission.currentBrowserSignedUp;
-
-  const removeBrowser = (sub: components['schemas']['Subscription']) => void action.run(async () => {
-    checkResponse(await apiClient.DELETE('/api/v1/push/subscriptions/{id}', {
-      params: { path: { id: sub.id } },
-    }));
-    if (sub.current) {
-      await unsubscribeCurrentBrowser().catch(() => undefined);
-    }
-    await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
-    showToast({ message: 'Browser removed' });
-  });
-
-  const signUpHere = () => void action.run(async () => {
-    const granted = await notifPermission.request();
-    if (granted) {
-      await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
-    }
-  });
-
-  if (!webPushEnabled && sorted.length === 0) return null;
-
-  return (
-    <section id="push-browsers" className="settings-group notification-settings" aria-labelledby="push-browsers-title" data-testid="push-browsers-section">
-      <div className="settings-group-header">
-        <h2 id="push-browsers-title">Browsers signed up for notifications</h2>
-        {canSignUpHere && (
-          <button type="button" className="secondary-button" disabled={action.pending || notifPermission.requesting} onClick={signUpHere}>
-            Sign up this browser
-          </button>
-        )}
-      </div>
-      <p className="muted">
-        {webPushEnabled
-          ? 'These browsers receive desktop notifications even with every Outpost tab closed. Signing out removes a browser automatically.'
-          : 'Background notifications are turned off by your administrator. You can still remove browsers below.'}
-      </p>
-      {error && <p role="alert">Could not load signed-up browsers.</p>}
-      <ActionError error={action.error} />
-      {!isPending && sorted.length === 0 && (
-        <p className="muted" data-testid="push-browsers-empty">No browsers are signed up yet. Turn on a desktop notification switch above to sign this browser up.</p>
-      )}
-      {sorted.length > 0 && (
-        <ul className="account-list" data-testid="push-browsers-list">
-          {sorted.map((sub) => (
-            <li key={sub.id} className="account-row" data-testid="push-browser-row" data-current={sub.current || undefined}>
-              <div>
-                <strong>{sub.device_label}</strong>
-                {sub.current && <span className="push-browser-current">This browser</span>}
-                <p className="muted">
-                  Added <RelativeTime value={sub.created_at} />
-                  {sub.last_used_at && <> · Last push <RelativeTime value={sub.last_used_at} /></>}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={action.pending}
-                aria-label={`Remove ${sub.device_label}`}
-                onClick={() => removeBrowser(sub)}
-              >
-                Remove
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
     </section>
   );
 }
