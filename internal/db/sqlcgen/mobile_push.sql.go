@@ -119,6 +119,25 @@ func (q *Queries) DeleteMobilePushDeviceByTokenHash(ctx context.Context, tokenHa
 	return result.RowsAffected()
 }
 
+const deleteMobilePushDeviceIfTokenHashMatches = `-- name: DeleteMobilePushDeviceIfTokenHashMatches :execrows
+DELETE FROM mobile_push_devices
+WHERE workspace_id = ? AND id = ? AND token_hash = ?
+`
+
+type DeleteMobilePushDeviceIfTokenHashMatchesParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+	TokenHash   string `json:"token_hash"`
+}
+
+func (q *Queries) DeleteMobilePushDeviceIfTokenHashMatches(ctx context.Context, arg DeleteMobilePushDeviceIfTokenHashMatchesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMobilePushDeviceIfTokenHashMatches, arg.WorkspaceID, arg.ID, arg.TokenHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMobilePushUnregisterOutboxByID = `-- name: DeleteMobilePushUnregisterOutboxByID :execrows
 DELETE FROM mobile_push_unregister_outbox
 WHERE id = ?
@@ -148,6 +167,58 @@ func (q *Queries) DeleteMobilePushUnregisterOutboxByToken(ctx context.Context, a
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const getActiveMobilePushDevice = `-- name: GetActiveMobilePushDevice :one
+SELECT
+    d.id, d.user_id, d.workspace_id, d.oauth_family_id,
+    d.platform, d.app_id, d.apns_environment, d.device_label,
+    d.token_cipher, d.token_hash,
+    d.device_public_key_alg, d.device_public_key, d.key_counter,
+    d.registration_state, d.enabled, d.os_notifications_enabled, d.timezone,
+    d.created_at, d.last_seen_at, d.last_push_at, d.last_sweep_push_at
+FROM mobile_push_devices d
+JOIN users u ON u.id = d.user_id
+WHERE d.workspace_id = ?
+  AND d.id = ?
+  AND u.status = 'active'
+  AND d.registration_state = 'active'
+  AND d.enabled = 1
+  AND d.os_notifications_enabled = 1
+`
+
+type GetActiveMobilePushDeviceParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) GetActiveMobilePushDevice(ctx context.Context, arg GetActiveMobilePushDeviceParams) (MobilePushDevice, error) {
+	row := q.db.QueryRowContext(ctx, getActiveMobilePushDevice, arg.WorkspaceID, arg.ID)
+	var i MobilePushDevice
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.WorkspaceID,
+		&i.OauthFamilyID,
+		&i.Platform,
+		&i.AppID,
+		&i.ApnsEnvironment,
+		&i.DeviceLabel,
+		&i.TokenCipher,
+		&i.TokenHash,
+		&i.DevicePublicKeyAlg,
+		&i.DevicePublicKey,
+		&i.KeyCounter,
+		&i.RegistrationState,
+		&i.Enabled,
+		&i.OsNotificationsEnabled,
+		&i.Timezone,
+		&i.CreatedAt,
+		&i.LastSeenAt,
+		&i.LastPushAt,
+		&i.LastSweepPushAt,
+	)
+	return i, err
 }
 
 const getMobilePushDevice = `-- name: GetMobilePushDevice :one
@@ -636,6 +707,29 @@ func (q *Queries) MarkAllMobilePushDevicesNeedsReregister(ctx context.Context) (
 	return result.RowsAffected()
 }
 
+const markMobilePushDeviceNeedsReregister = `-- name: MarkMobilePushDeviceNeedsReregister :execrows
+UPDATE mobile_push_devices
+SET registration_state = 'needs_reregister'
+WHERE workspace_id = ?1
+  AND id = ?2
+  AND token_hash = ?3
+  AND registration_state <> 'needs_reregister'
+`
+
+type MarkMobilePushDeviceNeedsReregisterParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+	TokenHash   string `json:"token_hash"`
+}
+
+func (q *Queries) MarkMobilePushDeviceNeedsReregister(ctx context.Context, arg MarkMobilePushDeviceNeedsReregisterParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markMobilePushDeviceNeedsReregister, arg.WorkspaceID, arg.ID, arg.TokenHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const pruneInactiveMobilePushDevices = `-- name: PruneInactiveMobilePushDevices :execrows
 DELETE FROM mobile_push_devices
 WHERE COALESCE(last_seen_at, created_at) < ?1
@@ -647,6 +741,24 @@ func (q *Queries) PruneInactiveMobilePushDevices(ctx context.Context, inactiveBe
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const touchMobilePushDeviceLastPush = `-- name: TouchMobilePushDeviceLastPush :exec
+UPDATE mobile_push_devices
+SET last_push_at = ?1
+WHERE workspace_id = ?2
+  AND id = ?3
+`
+
+type TouchMobilePushDeviceLastPushParams struct {
+	LastPushAt  sql.NullString `json:"last_push_at"`
+	WorkspaceID string         `json:"workspace_id"`
+	ID          string         `json:"id"`
+}
+
+func (q *Queries) TouchMobilePushDeviceLastPush(ctx context.Context, arg TouchMobilePushDeviceLastPushParams) error {
+	_, err := q.db.ExecContext(ctx, touchMobilePushDeviceLastPush, arg.LastPushAt, arg.WorkspaceID, arg.ID)
+	return err
 }
 
 const touchMobilePushDeviceLastSeenByFamily = `-- name: TouchMobilePushDeviceLastSeenByFamily :execrows
@@ -675,6 +787,31 @@ func (q *Queries) TouchMobilePushDeviceLastSeenByFamily(ctx context.Context, arg
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const touchMobilePushDeviceLastSweepPush = `-- name: TouchMobilePushDeviceLastSweepPush :exec
+UPDATE mobile_push_devices
+SET last_push_at = ?1,
+    last_sweep_push_at = ?2
+WHERE workspace_id = ?3
+  AND id = ?4
+`
+
+type TouchMobilePushDeviceLastSweepPushParams struct {
+	LastPushAt      sql.NullString `json:"last_push_at"`
+	LastSweepPushAt sql.NullString `json:"last_sweep_push_at"`
+	WorkspaceID     string         `json:"workspace_id"`
+	ID              string         `json:"id"`
+}
+
+func (q *Queries) TouchMobilePushDeviceLastSweepPush(ctx context.Context, arg TouchMobilePushDeviceLastSweepPushParams) error {
+	_, err := q.db.ExecContext(ctx, touchMobilePushDeviceLastSweepPush,
+		arg.LastPushAt,
+		arg.LastSweepPushAt,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	return err
 }
 
 const updateMobilePushDeviceRegistration = `-- name: UpdateMobilePushDeviceRegistration :one

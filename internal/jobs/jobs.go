@@ -139,6 +139,16 @@ func Permanent(err error) error {
 	return permanentError{err}
 }
 
+// RetryAfter marks a retryable handler error with a minimum wait duration
+// (for example, an upstream HTTP 429 Retry-After header). The manager still
+// counts the attempt against MaxAttempts and caps the delay at MaxBackoff.
+func RetryAfter(delay time.Duration, err error) error {
+	if err == nil || delay <= 0 {
+		return err
+	}
+	return retryAfterError{err: err, delay: delay}
+}
+
 // Defer returns a handler result that releases the worker slot and puts the
 // job back in StatusQueued for later execution without counting an attempt or
 // recording an error. Prior failure attempts and last_error are preserved so
@@ -171,6 +181,14 @@ var ErrJobBusy = errors.New("jobs: operation is already active")
 type permanentError struct{ error }
 
 func (e permanentError) Unwrap() error { return e.error }
+
+type retryAfterError struct {
+	err   error
+	delay time.Duration
+}
+
+func (e retryAfterError) Error() string { return e.err.Error() }
+func (e retryAfterError) Unwrap() error { return e.err }
 
 type deferError struct {
 	delay         time.Duration
@@ -1294,6 +1312,13 @@ func (m *Manager) executeJob(job Job, cancelFlag *runningCancelFlag) {
 	var permanent permanentError
 	if job.Attempts < job.MaxAttempts && !errors.As(runErr, &permanent) {
 		backoff := m.computeBackoff(job.Attempts)
+		var retryAfter retryAfterError
+		if errors.As(runErr, &retryAfter) && retryAfter.delay > 0 {
+			delay := min(retryAfter.delay, m.maxBackoff)
+			if delay > backoff {
+				backoff = delay
+			}
+		}
 		now := m.clock.Now().UTC()
 		nextRun := now.Add(backoff)
 		errMsg := runErr.Error()

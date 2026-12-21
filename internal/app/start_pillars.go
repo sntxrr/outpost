@@ -76,9 +76,22 @@ func (i *Instance) startMobilePush(
 		SettingsLock:      settingsSvc,
 		AuthorizeMutation: i.authorizeMutation,
 		AdminStream:       adminStream,
-		Clock:             i.clock,
-		Logger:            logging.WithSubsystem(i.logger, "mobilepush"),
-		ProviderNetwork:   i.opts.ProviderNetwork,
+		Clock:           i.clock,
+		Logger:          logging.WithSubsystem(i.logger, "mobilepush"),
+		ProviderNetwork: i.opts.ProviderNetwork,
+		WorkspacePreferences: func(prefCtx context.Context, wsID string) (mobilepush.WorkspacePreferences, error) {
+			if settingsSvc == nil {
+				return mobilepush.WorkspacePreferences{}, nil
+			}
+			prefs, perr := settingsSvc.Preferences(prefCtx, wsID)
+			if perr != nil {
+				return mobilepush.WorkspacePreferences{}, perr
+			}
+			return mobilepush.WorkspacePreferences{
+				BadgeMode: prefs.BadgeMode,
+				Timezone:  prefs.CalendarTimezone,
+			}, nil
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init mobile push service: %w", err)
@@ -116,15 +129,17 @@ func (c compositeOAuthPushRelayHook) OnOAuthFamilyRevoked(revoked auth.RevokedOA
 }
 
 // startPushCoord initializes the unified push coordinator across pluggable
-// push transports (Web Push and future Mobile Push), registers the shared
-// Calendar and Task reminder pollers, and subscribes the debounced Workspace
-// dismissal observer to syncSvc. Must run before startMail.
+// push transports (Web Push and Mobile Push), registers the shared Calendar
+// and Task reminder pollers, wires cross-device mobile dismissal dispatch, and
+// subscribes the debounced Workspace dismissal observer to syncSvc. Must run
+// before startMail.
 func (i *Instance) startPushCoord(
 	store *db.Store,
 	syncSvc *wsync.Service,
 	jobsMgr *jobs.Manager,
 	settingsSvc *settings.Service,
 	webpushSvc *webpush.Service,
+	mobilepushSvc *mobilepush.Service,
 ) (*pushcoord.Coordinator, error) {
 	coord, err := pushcoord.NewCoordinator(pushcoord.Options{
 		Store:  store,
@@ -133,6 +148,10 @@ func (i *Instance) startPushCoord(
 		Logger: logging.WithSubsystem(i.logger, "pushcoord"),
 		Transports: []pushcoord.Transport{
 			pushcoord.NewWebPushTransport(webpushSvc),
+			pushcoord.NewMobilePushTransport(mobilepushSvc),
+		},
+		DismissalListeners: []pushcoord.DismissalListener{
+			pushcoord.NewMobilePushDismissalListener(mobilepushSvc),
 		},
 		Preferences: func(prefCtx context.Context, wsID string) (pushcoord.WorkspacePreferences, error) {
 			prefs, perr := settingsSvc.Preferences(prefCtx, wsID)

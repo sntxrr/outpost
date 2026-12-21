@@ -7,17 +7,22 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/auth"
@@ -25,10 +30,14 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
 	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
+	"github.com/tumbleweedlabs/outpost/internal/pushcoord"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
+	"github.com/tumbleweedlabs/outpost/internal/sse"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
@@ -42,13 +51,59 @@ func init() {
 type captureAppUpstreamSender struct {
 	mu       sync.Mutex
 	messages []pushrelay.UpstreamMessage
+	sentCh   chan pushrelay.UpstreamMessage
+	nextErr  func(pushrelay.UpstreamMessage) error
 }
 
 func (c *captureAppUpstreamSender) Send(_ context.Context, msg pushrelay.UpstreamMessage) error {
 	c.mu.Lock()
+	errFn := c.nextErr
 	c.messages = append(c.messages, msg)
 	c.mu.Unlock()
+	if errFn != nil {
+		if err := errFn(msg); err != nil {
+			return err
+		}
+	}
+	if c.sentCh != nil {
+		select {
+		case c.sentCh <- msg:
+		default:
+		}
+	}
 	return nil
+}
+
+func (c *captureAppUpstreamSender) setNextErr(fn func(pushrelay.UpstreamMessage) error) {
+	c.mu.Lock()
+	c.nextErr = fn
+	c.mu.Unlock()
+}
+
+func (c *captureAppUpstreamSender) waitMatch(t *testing.T, desc string, pred func(pushrelay.UpstreamMessage) bool) pushrelay.UpstreamMessage {
+	t.Helper()
+	for {
+		select {
+		case msg := <-c.sentCh:
+			if pred(msg) {
+				return msg
+			}
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for upstream push (%s): %v", desc, t.Context().Err())
+		}
+	}
+}
+
+func (c *captureAppUpstreamSender) snapshotNonChallenge() []pushrelay.UpstreamMessage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]pushrelay.UpstreamMessage, 0, len(c.messages))
+	for _, m := range c.messages {
+		if m.Op != wire.OpChallenge {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func (c *captureAppUpstreamSender) lastChallenge() (pushrelay.UpstreamMessage, bool) {
@@ -96,7 +151,9 @@ func newAppLoopbackPushRelay(t *testing.T, clk clock.Clock) *appPushRelayFixture
 	}
 	t.Cleanup(func() { _ = relayStore.Close() })
 
-	upstream := &captureAppUpstreamSender{}
+	upstream := &captureAppUpstreamSender{
+		sentCh: make(chan pushrelay.UpstreamMessage, 256),
+	}
 	relaySrv := pushrelay.NewServer(pushrelay.ServerConfig{
 		Store:  relayStore,
 		Clock:  clk,
@@ -1212,4 +1269,781 @@ func TestMobilePushTeardownOutboxAllReasons(t *testing.T) {
 			t.Fatalf("relay binding state after OAuth revocation = (%v, %v), want SendTargetNotRegistered", state, err)
 		}
 	})
+}
+
+func patchAlicePushPrefsHTTP(t *testing.T, ti *testutil.TestInstance, cookie *http.Cookie, patch map[string]any) {
+	t.Helper()
+	resp, raw := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/preferences", nil, cookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	var prefs struct {
+		ETag string `json:"etag"`
+	}
+	if err := json.Unmarshal(raw, &prefs); err != nil {
+		t.Fatalf("decode preferences: %v", err)
+	}
+	h := sameOriginHeaders(ti)
+	h["If-Match"] = prefs.ETag
+	resp, raw = doJSONReq(t, ti, http.MethodPatch, "/api/v1/me/preferences", patch, cookie, h)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+}
+
+func registerAndVerifyMobileDeviceHTTP(
+	t *testing.T,
+	ti *testutil.TestInstance,
+	relay *appPushRelayFixture,
+	userCookie *http.Cookie,
+	platform, rawToken, label string,
+) (mobilepush.Device, string) {
+	t.Helper()
+	mob := pairMobileDeviceHTTP(t, ti, userCookie, label, platform, "1.0.0", "")
+	priv, pub := newAppDeviceKey(t)
+	apnsEnv := ""
+	if platform == wire.PlatformIOS {
+		apnsEnv = wire.APNsEnvProduction
+	}
+	reg := registerMobileDeviceHTTP(t, ti, mob.AccessToken, priv, pub, platform, rawToken, "com.tumbleweedlabs.outpost", apnsEnv, label, 1)
+	if !reg.ChallengePending {
+		return reg.Device, mob.AccessToken
+	}
+	chal, ok := relay.upstream.lastChallenge()
+	if !ok {
+		t.Fatalf("missing relay challenge for %s (%s)", label, platform)
+	}
+	verified := verifyMobileDeviceHTTP(t, ti, mob.AccessToken, reg.Device.ID, priv, pub, chal.ChallengeNonce, rawToken, chal.InstanceIDHash)
+	return verified, mob.AccessToken
+}
+
+func TestMobilePushDeliverAllTriggersAndErrorsHTTP(t *testing.T) {
+	t.Parallel()
+
+	// Start at 2027-04-10T16:44:00Z == 09:44 America/Los_Angeles (PDT = UTC-7).
+	// Floating 10:00 LA Calendar event (-PT15M alarm) is due at 09:45 PDT (16:45Z).
+	// Floating 10:00 LA Task (at_time reminder) is due at 10:00 PDT (17:00Z).
+	startTime := time.Date(2027, 4, 10, 16, 44, 0, 0, time.UTC)
+	relayClock := clock.NewFake(startTime)
+	relay := newAppLoopbackPushRelay(t, relayClock)
+
+	fake, err := fakemail.Start(fakemail.Options{Hostnames: []string{"imap.example.test"}})
+	if err != nil {
+		t.Fatalf("fakemail.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = fake.Close() })
+	_, portStr, err := net.SplitHostPort(fake.PlainAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	imapPort, _ := strconv.Atoi(portStr)
+	box, err := fake.AddAccount("alice@example.test", "sync-pw")
+	if err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	// Seed one initial message so first sync establishes INBOX cleanly.
+	if _, err := box.DeliverMessage("INBOX", fakemail.SeedMessage{
+		From: "init@example.test", To: []string{"alice@example.test"},
+		Subject: "Seed mail", Body: "Initial", Date: startTime.Add(-time.Hour),
+		Flags: []imap.Flag{imap.FlagSeen},
+	}); err != nil {
+		t.Fatalf("DeliverMessage seed: %v", err)
+	}
+
+	f := newIsolationFixture(t,
+		testutil.WithStartTime(startTime),
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_WEB_PUSH_ENABLED":          "false",
+			"OUTPOST_MOBILE_PUSH_RELAY_URL":     relay.server.URL,
+			"OUTPOST_MOBILE_PUSH_RELAY_CA_FILE": relay.caFile,
+		}),
+	)
+	ti := f.ti
+	advanceBoth := func(d time.Duration) {
+		ti.Clock.Advance(d)
+		relayClock.Advance(d)
+	}
+
+	// Confirm Web Push is OFF and enroll mobile push.
+	if ti.Instance.WebPush().Enabled() {
+		t.Fatal("expected Web Push disabled")
+	}
+	stepUpAccount(t, ti, f.adminCookie, isolationPassword)
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/admin/mobile-push/enroll", map[string]any{}, f.adminCookie, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Register ONLY mobile devices for Alice (zero browser subscriptions), both in America/Los_Angeles.
+	iosDev, iosToken := registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformIOS, "apns-all-triggers-1", "Alice iPhone")
+	andDev, _ := registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformAndroid, "fcm-all-triggers-1", "Alice Pixel")
+	_ = iosDev
+	_ = andDev
+
+	// Enable all 4 categories, set badge_mode = "count", leave calendar_timezone empty (uses mobile device TZ).
+	patchAlicePushPrefsHTTP(t, ti, f.aliceCookie, map[string]any{
+		"mail_desktop_notifications":           true,
+		"mail_followup_desktop_notifications":  true,
+		"calendar_desktop_notifications":       true,
+		"tasks_desktop_notifications":          true,
+		"badge_mode":                           "count",
+		"calendar_timezone":                    "",
+		"tasks_default_timed_reminder":         "at_time",
+		"tasks_default_date_reminder":          "none",
+		"tasks_date_reminder_time":             "09:00",
+	})
+
+	// Seed a floating LA Calendar event & floating LA Task (also makes 1 due-today open task for badge count!).
+	cal := createCalendarHTTP(t, f)
+	floatingICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:mob-deliver-cal@example.test\r\nSUMMARY:LA Standup\r\nDTSTART:20270410T100000\r\nDTEND:20270410T103000\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	ev := createCalendarEventHTTP(t, f, map[string]any{
+		"calendar_id": cal.ID,
+		"icalendar":   floatingICS,
+	}, "")
+	task := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title":    "LA Mobile Task",
+		"due_date": "2027-04-10",
+		"due_time": "10:00",
+	})
+
+	// Connect Alice's IMAP account and run first sync.
+	mailStream := openMailSSE(t, f, f.aliceCookie)
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name": "Personal", "email": "alice@example.test",
+		"imap_host": "127.0.0.1", "imap_port": imapPort, "imap_security": "local_bridge",
+		"imap_username": "alice@example.test", "imap_password": "sync-pw",
+	})
+	triggerMailSyncAndWaitSSE(t, f, mailStream, f.aliceCookie, acct.ID, "succeeded")
+
+	// 1. New mail burst of 4 unread messages in one sync -> capped to MaxMailPushesPerBatch = 3 (6 sends total across iOS + Android).
+	for i := 1; i <= 4; i++ {
+		if _, err := box.DeliverMessage("INBOX", fakemail.SeedMessage{
+			From:    "sender@example.test",
+			To:      []string{"alice@example.test"},
+			Subject: "Burst mail " + strconv.Itoa(i),
+			Body:    "Body " + strconv.Itoa(i),
+			Date:    startTime.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("DeliverMessage %d: %v", i, err)
+		}
+	}
+	triggerMailSyncAndWaitSSE(t, f, mailStream, f.aliceCookie, acct.ID, "succeeded")
+
+	iosMailRefs := make(map[string]pushrelay.UpstreamMessage)
+	andMailRefs := make(map[string]pushrelay.UpstreamMessage)
+	for len(iosMailRefs) < pushcoord.MaxMailPushesPerBatch || len(andMailRefs) < pushcoord.MaxMailPushesPerBatch {
+		msg := relay.upstream.waitMatch(t, "mail notify", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpNotify && m.EventType == wire.EventTypeMail
+		})
+		if msg.TTLSeconds == nil || *msg.TTLSeconds != wire.DefaultMailTTLSeconds {
+			t.Fatalf("mail notify ttl_seconds = %v, want %d", msg.TTLSeconds, wire.DefaultMailTTLSeconds)
+		}
+		if msg.Platform == wire.PlatformIOS {
+			if msg.Badge == nil || *msg.Badge != 5 { // 4 unread inbox mails + 1 due-today task
+				t.Fatalf("iOS mail badge = %v, want 5 (4 unread mails + 1 due task)", msg.Badge)
+			}
+			iosMailRefs[msg.Reference] = msg
+		} else {
+			if msg.Badge != nil {
+				t.Fatalf("Android mail push must not include badge, got %v", *msg.Badge)
+			}
+			andMailRefs[msg.Reference] = msg
+		}
+	}
+	// Verify iOS and Android received the exact same 3 random references & collapse IDs,
+	// and that SQLite queued exactly MaxMailPushesPerBatch*2 (6) deliver jobs (not 8).
+	for ref, im := range iosMailRefs {
+		am, ok := andMailRefs[ref]
+		if !ok || am.CollapseID != im.CollapseID {
+			t.Fatalf("mismatch between iOS (%+v) and Android (%+v) for ref %s", im, am, ref)
+		}
+	}
+	var mailDeliverJobs int
+	if err := ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM jobs WHERE workspace_id = ? AND kind = ?`,
+		f.alice.WorkspaceID, mobilepush.JobKindDeliver,
+	).Scan(&mailDeliverJobs); err != nil {
+		t.Fatalf("count mail deliver jobs: %v", err)
+	}
+	if mailDeliverJobs != pushcoord.MaxMailPushesPerBatch*2 {
+		t.Fatalf("mail mobilepush.deliver jobs = %d, want %d (4 unread emails capped to 3 x 2 devices)", mailDeliverJobs, pushcoord.MaxMailPushesPerBatch*2)
+	}
+
+	// Verify one mail reference hydrates via GET /api/v1/push/notifications/{ref} with mobile OAuth token.
+	for ref := range iosMailRefs {
+		r, b := doJSONReq(t, ti, http.MethodGet, pushNotificationsPath+"/"+ref, nil, nil, map[string]string{
+			"Authorization": "Bearer " + iosToken,
+		})
+		assertAccountStatus(t, r, b, http.StatusOK, "")
+		detail := decodeIsolation[httpapi.PushNotificationDetail](t, b)
+		if detail.Type != webpush.EventTypeMail || detail.Resolved || detail.Reference != ref {
+			t.Fatalf("unexpected hydrated mail detail: %+v", detail)
+		}
+		break
+	}
+
+	// 2. Follow-up reminder trigger -> mail_followup notify with 24h TTL.
+	// Create a sent message + follow-up via mail_follow_ups table and invoke OnFollowUpDue.
+	// First check GET /api/v1/push/devices has last_push_at stamped from the mail deliveries.
+	resp, body = doJSONReq(t, ti, http.MethodGet, pushDevicesPath, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	devList := decodeIsolation[httpapi.PushDevicesResponse](t, body)
+	if len(devList.Items) != 2 {
+		t.Fatalf("push devices = %d, want 2", len(devList.Items))
+	}
+	for _, item := range devList.Items {
+		if item.LastPushAt == nil {
+			t.Fatalf("device %s (%s) missing last_push_at after 2xx notify", item.ID, item.Kind)
+		}
+	}
+
+	// Trigger mail_followup via a real follow-up row (status='due').
+	sentMsgID := ""
+	if err := ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT id FROM mail_messages WHERE workspace_id = ? LIMIT 1`, f.alice.WorkspaceID,
+	).Scan(&sentMsgID); err != nil {
+		t.Fatalf("query mail message: %v", err)
+	}
+	var threadID string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT thread_id FROM mail_messages WHERE id = ?`, sentMsgID,
+	).Scan(&threadID); err != nil {
+		t.Fatalf("query thread_id: %v", err)
+	}
+	fuID := "mfu_01950000-0000-7000-8000-000000000001"
+	nowStr := startTime.UTC().Format("2006-01-02T15:04:05.000000Z")
+	if _, err := ti.DB.Writer().ExecContext(t.Context(), `
+		INSERT INTO mail_follow_ups (id, workspace_id, mail_account_id, thread_id, sent_message_id, message_id_header, outbox_id, remind_at, status, notified_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, '<fu@example.test>', '', ?, 'due', '', ?, ?)
+	`, fuID, f.alice.WorkspaceID, acct.ID, threadID, sentMsgID, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("insert mail_follow_ups: %v", err)
+	}
+	ti.Instance.PushCoord().OnFollowUpDue(t.Context(), pushcoord.FollowUpDueEvent{
+		WorkspaceID:   f.alice.WorkspaceID,
+		UserID:        f.alice.ID,
+		AccountID:     acct.ID,
+		FollowUpID:    fuID,
+		ThreadID:      threadID,
+		SentMessageID: sentMsgID,
+		RemindAt:      nowStr,
+	})
+	for range 2 {
+		m := relay.upstream.waitMatch(t, "mail_followup notify", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpNotify && m.EventType == wire.EventTypeMailFollowUp
+		})
+		if m.TTLSeconds == nil || *m.TTLSeconds != wire.DefaultMailTTLSeconds {
+			t.Fatalf("mail_followup ttl_seconds = %v, want %d", m.TTLSeconds, wire.DefaultMailTTLSeconds)
+		}
+	}
+
+	// 3. Calendar reminder using Alice's mobile device timezone (America/Los_Angeles) with Web Push OFF!
+	adminCtx, cancelAdmin := context.WithCancel(t.Context())
+	defer cancelAdmin()
+	adminResp, adminReader := openSSEWithCookie(t, ti, adminCtx, adminEventsPath, f.adminCookie)
+	defer adminResp.Body.Close()
+
+	waitPollCycles := func(kinds ...string) {
+		t.Helper()
+		succeeded := make(map[string]bool, len(kinds))
+		done := make(map[string]bool, len(kinds))
+		for len(done) < len(kinds) {
+			sseEv, err := readAdminSSEEvent(adminReader)
+			if err != nil {
+				t.Fatalf("read admin SSE waiting for %v: %v", kinds, err)
+			}
+			if sseEv.Event != adminstream.EventJobUpdated {
+				continue
+			}
+			var payload httpapi.AdminJobUpdatedEvent
+			if err := json.Unmarshal([]byte(sseEv.Data), &payload); err != nil {
+				continue
+			}
+			if !slices.Contains(kinds, payload.Job.Kind) || done[payload.Job.Kind] {
+				continue
+			}
+			switch payload.Job.Status {
+			case "failed", "cancelled":
+				t.Fatalf("reminder poll job %s ended unexpectedly: %+v", payload.Job.Kind, payload.Job)
+			case "succeeded":
+				succeeded[payload.Job.Kind] = true
+			case "queued":
+				if succeeded[payload.Job.Kind] {
+					done[payload.Job.Kind] = true
+				}
+			}
+		}
+	}
+
+	advanceBoth(time.Minute) // 16:45Z == 09:45 PDT
+	waitPollCycles(webpush.JobKindPollCalendarReminders, webpush.JobKindPollTaskReminders)
+	for range 2 {
+		m := relay.upstream.waitMatch(t, "calendar_reminder notify", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpNotify && m.EventType == wire.EventTypeCalendarReminder
+		})
+		if m.TTLSeconds == nil || *m.TTLSeconds != wire.DefaultReminderTTLSeconds {
+			t.Fatalf("calendar_reminder ttl_seconds = %v, want %d", m.TTLSeconds, wire.DefaultReminderTTLSeconds)
+		}
+	}
+	_ = ev
+
+	// 4. Task reminder using Alice's mobile device timezone (America/Los_Angeles) with Web Push OFF!
+	advanceBoth(15 * time.Minute) // 17:00Z == 10:00 PDT
+	waitPollCycles(webpush.JobKindPollTaskReminders)
+	for range 2 {
+		m := relay.upstream.waitMatch(t, "task_reminder notify", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpNotify && m.EventType == wire.EventTypeTaskReminder
+		})
+		if m.TTLSeconds == nil || *m.TTLSeconds != wire.DefaultReminderTTLSeconds {
+			t.Fatalf("task_reminder ttl_seconds = %v, want %d", m.TTLSeconds, wire.DefaultReminderTTLSeconds)
+		}
+	}
+	_ = task
+
+	// 5. Upstream 410 device_unregistered deletes the dead device row cleanly on next delivery.
+	// Open a fresh Admin SSE stream right before triggering the 410 delivery so we observe
+	// exactly the 2 new mobilepush.deliver completions cleanly.
+	admin2Ctx, cancelAdmin2 := context.WithCancel(t.Context())
+	defer cancelAdmin2()
+	admin2Resp, admin2Reader := openSSEWithCookie(t, ti, admin2Ctx, adminEventsPath, f.adminCookie)
+	defer admin2Resp.Body.Close()
+
+	relay.upstream.setNextErr(func(m pushrelay.UpstreamMessage) error {
+		if m.Platform == wire.PlatformAndroid {
+			return pushrelay.ErrDeviceUnregistered
+		}
+		return nil
+	})
+	if _, err := box.DeliverMessage("INBOX", fakemail.SeedMessage{
+		From: "dead@example.test", To: []string{"alice@example.test"},
+		Subject: "Trigger 410", Body: "Trigger dead token", Date: ti.Clock.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	triggerMailSyncAndWaitSSE(t, f, mailStream, f.aliceCookie, acct.ID, "succeeded")
+	// Wait for both iOS (2xx) and Android (410 -> delete) deliver jobs to succeed.
+	for done := 0; done < 2; {
+		sseEv, err := readAdminSSEEvent(admin2Reader)
+		if err != nil {
+			t.Fatalf("read admin SSE for 410 deliver completion: %v", err)
+		}
+		if sseEv.Event != adminstream.EventJobUpdated {
+			continue
+		}
+		var payload httpapi.AdminJobUpdatedEvent
+		if err := json.Unmarshal([]byte(sseEv.Data), &payload); err != nil {
+			continue
+		}
+		if payload.Job.Kind == mobilepush.JobKindDeliver && payload.Job.Status == "succeeded" {
+			done++
+		}
+	}
+
+	resp, body = doJSONReq(t, ti, http.MethodGet, pushDevicesPath, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	afterGone := decodeIsolation[httpapi.PushDevicesResponse](t, body)
+	if len(afterGone.Items) != 1 || afterGone.Items[0].Kind != "ios" {
+		t.Fatalf("expected Android device deleted on 410 device_unregistered, got %+v", afterGone.Items)
+	}
+}
+
+func TestMobilePushDismissAndroidBurstAndIOSTrailingEdgeHTTP(t *testing.T) {
+	t.Parallel()
+
+	startTime := time.Date(2027, 4, 10, 17, 0, 0, 0, time.UTC)
+	relayClock := clock.NewFake(startTime)
+	relay := newAppLoopbackPushRelay(t, relayClock)
+
+	f := newIsolationFixture(t,
+		testutil.WithStartTime(startTime),
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_WEB_PUSH_ENABLED":          "false",
+			"OUTPOST_MOBILE_PUSH_RELAY_URL":     relay.server.URL,
+			"OUTPOST_MOBILE_PUSH_RELAY_CA_FILE": relay.caFile,
+		}),
+	)
+	ti := f.ti
+	advanceBoth := func(d time.Duration) {
+		ti.Clock.Advance(d)
+		relayClock.Advance(d)
+	}
+
+	stepUpAccount(t, ti, f.adminCookie, isolationPassword)
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/admin/mobile-push/enroll", map[string]any{}, f.adminCookie, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformIOS, "apns-dismiss-app-1", "Alice iPhone")
+	registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformAndroid, "fcm-dismiss-app-1", "Alice Pixel")
+
+	// Create 14 open tasks and allocate unresolved push_notification_refs for them.
+	taskIDs := make([]string, 14)
+	refs := make([]webpush.NotificationRef, 14)
+	for i := range 14 {
+		tk := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+			"title":    "Dismiss Task " + strconv.Itoa(i),
+			"due_date": "2027-04-10",
+			"due_time": "10:00",
+		})
+		taskIDs[i] = tk.ID
+		ref, err := ti.Instance.WebPush().AllocateNotificationRef(t.Context(), f.alice.WorkspaceID, webpush.NotificationTarget{
+			EventType:  webpush.EventTypeTaskReminder,
+			ResourceID: tk.ID,
+		})
+		if err != nil {
+			t.Fatalf("AllocateNotificationRef(%d): %v", i, err)
+		}
+		refs[i] = ref
+	}
+
+	completeTask := func(taskID string) {
+		t.Helper()
+		r, b := doJSONReq(t, ti, http.MethodPost, tasksAPIPath+"/"+taskID+"/complete", nil, f.aliceCookie, sameOriginHeaders(ti))
+		assertAccountStatus(t, r, b, http.StatusOK, "")
+	}
+
+	adminCtx, cancelAdmin := context.WithCancel(t.Context())
+	defer cancelAdmin()
+	adminResp, adminReader := openSSEWithCookie(t, ti, adminCtx, adminEventsPath, f.adminCookie)
+	defer adminResp.Body.Close()
+
+	// 1. Complete task 0 -> Android gets immediate NORMAL op="dismiss" for refs[0].CollapseID,
+	//    iOS gets immediate ID-free op="sweep" (and stamps last_sweep_push_at).
+	//    Collect both in one loop so delivery order between the two parallel PoolIO jobs cannot flake.
+	completeTask(taskIDs[0])
+	advanceBoth(pushcoord.DefaultDismissalDebounce)
+
+	gotAndDismiss0, gotIOSSweep1 := false, false
+	for !gotAndDismiss0 || !gotIOSSweep1 {
+		m := relay.upstream.waitMatch(t, "initial dismiss+sweep", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpDismiss || m.Op == wire.OpSweep
+		})
+		switch m.Platform {
+		case wire.PlatformAndroid:
+			if m.Op != wire.OpDismiss || m.CollapseID != refs[0].CollapseID {
+				t.Fatalf("Android dismiss 0 = %+v, want op=dismiss collapse_id=%q", m, refs[0].CollapseID)
+			}
+			gotAndDismiss0 = true
+		case wire.PlatformIOS:
+			if m.Op != wire.OpSweep || m.CollapseID != "" || m.Reference != "" || m.Badge != nil {
+				t.Fatalf("iOS sweep 1 must be ID-free, got %+v", m)
+			}
+			gotIOSSweep1 = true
+		}
+	}
+	// Wait for both deliver jobs (Android dismiss + iOS sweep) to complete so
+	// last_sweep_push_at is committed to SQLite before advancing the clock.
+	for done := 0; done < 2; {
+		sseEv, err := readAdminSSEEvent(adminReader)
+		if err != nil {
+			t.Fatalf("read admin SSE waiting for sweep completion: %v", err)
+		}
+		if sseEv.Event != adminstream.EventJobUpdated {
+			continue
+		}
+		var payload httpapi.AdminJobUpdatedEvent
+		if err := json.Unmarshal([]byte(sseEv.Data), &payload); err != nil {
+			continue
+		}
+		if payload.Job.Kind == mobilepush.JobKindDeliver && payload.Job.Status == "succeeded" {
+			done++
+		}
+	}
+
+	// 2. Complete tasks 1 and 2 inside iOS's 20m cooldown (+5m, +10m):
+	//    Android gets immediate op="dismiss" for each, while iOS sends ZERO pushes yet and
+	//    schedules ONE deduped trailing-edge sweep at last_sweep_push_at + 20m.
+	advanceBoth(5 * time.Minute)
+	completeTask(taskIDs[1])
+	advanceBoth(pushcoord.DefaultDismissalDebounce)
+	d1 := relay.upstream.waitMatch(t, "android dismiss 1", func(m pushrelay.UpstreamMessage) bool {
+		return m.Platform == wire.PlatformAndroid && m.Op == wire.OpDismiss
+	})
+	if d1.CollapseID != refs[1].CollapseID {
+		t.Fatalf("Android dismiss 1 collapse_id = %q, want %q", d1.CollapseID, refs[1].CollapseID)
+	}
+
+	advanceBoth(5 * time.Minute)
+	completeTask(taskIDs[2])
+	advanceBoth(pushcoord.DefaultDismissalDebounce)
+	d2 := relay.upstream.waitMatch(t, "android dismiss 2", func(m pushrelay.UpstreamMessage) bool {
+		return m.Platform == wire.PlatformAndroid && m.Op == wire.OpDismiss
+	})
+	if d2.CollapseID != refs[2].CollapseID {
+		t.Fatalf("Android dismiss 2 collapse_id = %q, want %q", d2.CollapseID, refs[2].CollapseID)
+	}
+
+	// Count iOS sweeps sent so far -> must still be 1!
+	iosSweepCount := 0
+	for _, m := range relay.upstream.snapshotNonChallenge() {
+		if m.Platform == wire.PlatformIOS && m.Op == wire.OpSweep {
+			iosSweepCount++
+		}
+	}
+	if iosSweepCount != 1 {
+		t.Fatalf("iOS sweeps during 20m cooldown = %d, want 1", iosSweepCount)
+	}
+
+	// Advance past the 20m trailing-edge flush window (+11m -> total > 20m since sweep 1):
+	// the single deduped trailing-edge iOS sweep fires!
+	advanceBoth(11 * time.Minute)
+	_ = relay.upstream.waitMatch(t, "ios trailing-edge sweep", func(m pushrelay.UpstreamMessage) bool {
+		return m.Platform == wire.PlatformIOS && m.Op == wire.OpSweep
+	})
+
+	// 3. Burst of 11 resolutions (>10) in one dismissal evaluation coalesces Android into ONE op="sweep".
+	for i := 3; i < 14; i++ {
+		if _, err := ti.DB.Writer().ExecContext(t.Context(),
+			`UPDATE tasks SET completed_at = ? WHERE id = ?`,
+			ti.Clock.Now().UTC().Format("2006-01-02T15:04:05.000000Z"), taskIDs[i],
+		); err != nil {
+			t.Fatalf("complete burst task %d: %v", i, err)
+		}
+	}
+	beforeBurstAnd := 0
+	for _, m := range relay.upstream.snapshotNonChallenge() {
+		if m.Platform == wire.PlatformAndroid {
+			beforeBurstAnd++
+		}
+	}
+	resolved, err := ti.Instance.PushCoord().EvaluateWorkspace(t.Context(), f.alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspace burst: %v", err)
+	}
+	if len(resolved) != 11 {
+		t.Fatalf("burst resolved = %d, want 11", len(resolved))
+	}
+	gotBurstSweep := relay.upstream.waitMatch(t, "android burst sweep", func(m pushrelay.UpstreamMessage) bool {
+		return m.Platform == wire.PlatformAndroid && m.Op == wire.OpSweep
+	})
+	if gotBurstSweep.CollapseID != "" || gotBurstSweep.Reference != "" {
+		t.Fatalf("Android burst sweep must be ID-free, got %+v", gotBurstSweep)
+	}
+	afterBurstAnd := 0
+	for _, m := range relay.upstream.snapshotNonChallenge() {
+		if m.Platform == wire.PlatformAndroid {
+			afterBurstAnd++
+		}
+	}
+	if afterBurstAnd-beforeBurstAnd != 1 {
+		t.Fatalf("Android messages for 11-item burst = %d, want 1 coalesced sweep", afterBurstAnd-beforeBurstAnd)
+	}
+}
+
+func TestMobilePushIMAPExternalSeenDismissal(t *testing.T) {
+	t.Parallel()
+
+	startTime := time.Date(2027, 4, 10, 12, 0, 0, 0, time.UTC)
+	relayClock := clock.NewFake(startTime)
+	relay := newAppLoopbackPushRelay(t, relayClock)
+
+	// Start in-process fakemail (same engine backing cmd/outpost-fakemail).
+	fake, err := fakemail.Start(fakemail.Options{Hostnames: []string{"imap.example.test"}})
+	if err != nil {
+		t.Fatalf("fakemail.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = fake.Close() })
+	_, portStr, err := net.SplitHostPort(fake.PlainAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	imapPort, _ := strconv.Atoi(portStr)
+	box, err := fake.AddAccount("alice@example.test", "imap-secret")
+	if err != nil {
+		t.Fatalf("fakemail.AddAccount: %v", err)
+	}
+	if _, err := box.DeliverMessage("INBOX", fakemail.SeedMessage{
+		From: "welcome@example.test", To: []string{"alice@example.test"},
+		Subject: "Already Read", Body: "Seed", Date: startTime.Add(-time.Hour),
+		Flags: []imap.Flag{imap.FlagSeen},
+	}); err != nil {
+		t.Fatalf("DeliverMessage seed: %v", err)
+	}
+
+	f := newIsolationFixture(t,
+		testutil.WithStartTime(startTime),
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_WEB_PUSH_ENABLED":          "false",
+			"OUTPOST_MOBILE_PUSH_RELAY_URL":     relay.server.URL,
+			"OUTPOST_MOBILE_PUSH_RELAY_CA_FILE": relay.caFile,
+		}),
+	)
+	ti := f.ti
+	advanceBoth := func(d time.Duration) {
+		ti.Clock.Advance(d)
+		relayClock.Advance(d)
+	}
+
+	// Enroll mobile push and register both an Android and an iOS device for Alice.
+	stepUpAccount(t, ti, f.adminCookie, isolationPassword)
+	resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/admin/mobile-push/enroll", map[string]any{}, f.adminCookie, sameOriginHeaders(ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	_, iosAccessToken := registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformIOS, "apns-imap-seen-1", "Alice iPhone")
+	registerAndVerifyMobileDeviceHTTP(t, ti, relay, f.aliceCookie, wire.PlatformAndroid, "fcm-imap-seen-1", "Alice Pixel")
+
+	patchAlicePushPrefsHTTP(t, ti, f.aliceCookie, map[string]any{
+		"mail_desktop_notifications": true,
+	})
+
+	// Subscribe to syncSvc AFTER Instance.Start so our callback runs right after
+	// pushcoord.OnSyncChange has already armed its debounce timer on ti.Clock.
+	mailSyncCh := make(chan wsync.Change, 64)
+	unsubSync := ti.Instance.Sync().Subscribe(func(ch wsync.Change) {
+		if ch.WorkspaceID == f.alice.WorkspaceID && ch.Pillar == "mail" {
+			select {
+			case mailSyncCh <- ch:
+			default:
+			}
+		}
+	})
+	t.Cleanup(unsubSync)
+
+	stream := openMailSSE(t, f, f.aliceCookie)
+	acct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name": "Fakemail", "email": "alice@example.test",
+		"imap_host": "127.0.0.1", "imap_port": imapPort, "imap_security": "local_bridge",
+		"imap_username": "alice@example.test", "imap_password": "imap-secret",
+	})
+	triggerMailSyncAndWaitSSE(t, f, stream, f.aliceCookie, acct.ID, "succeeded")
+	folders := listMailFoldersHTTP(t, f, f.aliceCookie, acct.ID)
+	inboxID := folders["INBOX"].ID
+
+	// Wait deterministically for Outpost's IMAP IDLE session on INBOX.
+	if _, err := box.WaitConnections(t.Context(), func(c fakemail.ConnStats) bool { return c.Idling == 1 }); err != nil {
+		t.Fatalf("WaitConnections(Idling==1): %v", err)
+	}
+
+	// 1. Deliver a fresh unread email -> IDLE sync notifies both Android and iOS!
+	uid, err := box.DeliverMessage("INBOX", fakemail.SeedMessage{
+		From:    "friend@example.test",
+		To:      []string{"alice@example.test"},
+		Subject: "Read me on Thunderbird",
+		Body:    "Will be marked \\Seen by a second IMAP client.",
+		Date:    startTime,
+	})
+	if err != nil {
+		t.Fatalf("DeliverMessage unread: %v", err)
+	}
+
+	stream.waitMailCounts(t, func(ev sse.MailCountsUpdatedEvent) bool {
+		if ev.AccountID != acct.ID {
+			return false
+		}
+		for _, fc := range ev.Folders {
+			if fc.FolderID == inboxID && fc.UnreadCount == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	var mailRef, mailCollapseID string
+	gotIOSNotify, gotAndNotify := false, false
+	for !gotIOSNotify || !gotAndNotify {
+		m := relay.upstream.waitMatch(t, "mail notify from IDLE", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpNotify && m.EventType == wire.EventTypeMail
+		})
+		if mailRef == "" {
+			mailRef = m.Reference
+			mailCollapseID = m.CollapseID
+		} else if m.Reference != mailRef || m.CollapseID != mailCollapseID {
+			t.Fatalf("notify ref/collapse mismatch across platforms: (%s,%s) vs (%s,%s)", m.Reference, m.CollapseID, mailRef, mailCollapseID)
+		}
+		if m.Platform == wire.PlatformIOS {
+			gotIOSNotify = true
+		} else {
+			gotAndNotify = true
+		}
+	}
+
+	// Drain any earlier sync events before the second IMAP client marks \Seen.
+drainSync:
+	for {
+		select {
+		case <-mailSyncCh:
+		default:
+			break drainSync
+		}
+	}
+
+	// 2. Connect a second independent IMAP client to fakemail and mark the UID \Seen!
+	extClient, err := imapclient.DialInsecure(fake.PlainAddr(), nil)
+	if err != nil {
+		t.Fatalf("second IMAP client DialInsecure: %v", err)
+	}
+	defer func() { _ = extClient.Close() }()
+	if err := extClient.Login("alice@example.test", "imap-secret").Wait(); err != nil {
+		t.Fatalf("second IMAP client Login: %v", err)
+	}
+	if _, err := extClient.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("second IMAP client Select(INBOX): %v", err)
+	}
+	var uidSet imap.UIDSet
+	uidSet.AddNum(uid)
+	if err := extClient.Store(uidSet, &imap.StoreFlags{
+		Op:     imap.StoreFlagsAdd,
+		Silent: true,
+		Flags:  []imap.Flag{imap.FlagSeen},
+	}, nil).Close(); err != nil {
+		t.Fatalf("second IMAP client UID STORE +FLAGS (\\Seen): %v", err)
+	}
+	_ = extClient.Logout().Wait()
+
+	// Wait for Outpost's IDLE sync to ingest \Seen (observable via SSE unread == 0
+	// AND syncSvc mail change, guaranteeing pushcoord's debounce timer is armed).
+	stream.waitMailCounts(t, func(ev sse.MailCountsUpdatedEvent) bool {
+		if ev.AccountID != acct.ID {
+			return false
+		}
+		for _, fc := range ev.Folders {
+			if fc.FolderID == inboxID && fc.UnreadCount == 0 {
+				return true
+			}
+		}
+		return false
+	})
+	select {
+	case <-mailSyncCh:
+	case <-t.Context().Done():
+		t.Fatal("timed out waiting for syncSvc mail change after external IMAP \\Seen")
+	}
+
+	// Advance clock by pushcoord's debounce delay -> debounced re-check resolves the
+	// reference and queues Android NORMAL op="dismiss" + iOS ID-free op="sweep"!
+	advanceBoth(pushcoord.DefaultDismissalDebounce)
+
+	gotAndDismiss, gotIOSSweep := false, false
+	for !gotAndDismiss || !gotIOSSweep {
+		m := relay.upstream.waitMatch(t, "external IMAP \\Seen dismissal", func(m pushrelay.UpstreamMessage) bool {
+			return m.Op == wire.OpDismiss || m.Op == wire.OpSweep
+		})
+		switch m.Platform {
+		case wire.PlatformAndroid:
+			if m.Op != wire.OpDismiss || m.CollapseID != mailCollapseID {
+				t.Fatalf("unexpected Android dismissal after IMAP \\Seen: %+v (want collapse_id=%s)", m, mailCollapseID)
+			}
+			gotAndDismiss = true
+		case wire.PlatformIOS:
+			if m.Op != wire.OpSweep || m.CollapseID != "" || m.Reference != "" {
+				t.Fatalf("unexpected iOS sweep after IMAP \\Seen: %+v", m)
+			}
+			gotIOSSweep = true
+		}
+	}
+
+	// Confirm push_notification_refs.resolved_at is stamped and /status reports resolved: true.
+	var resolvedAt string
+	if err := ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT COALESCE(resolved_at, '') FROM push_notification_refs WHERE workspace_id = ? AND reference = ?`,
+		f.alice.WorkspaceID, mailRef,
+	).Scan(&resolvedAt); err != nil {
+		t.Fatalf("query resolved_at: %v", err)
+	}
+	if resolvedAt == "" {
+		t.Fatalf("push_notification_refs.resolved_at was not stamped for %s", mailRef)
+	}
+
+	resp, body = doJSONReq(t, ti, http.MethodPost, pushNotificationStatusPath, map[string]any{
+		"references": []string{mailRef},
+	}, nil, map[string]string{
+		"Authorization": "Bearer " + iosAccessToken,
+	})
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	statusResp := decodeIsolation[httpapi.PushNotificationStatusResponse](t, body)
+	if st, ok := statusResp.Statuses[mailRef]; !ok || !st.Resolved {
+		t.Fatalf("/push/notifications/status[%s] = %+v, want resolved=true", mailRef, st)
+	}
 }
