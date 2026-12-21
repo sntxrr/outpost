@@ -19,9 +19,10 @@ type LastHits = {
  * Attendee chips with Contacts suggestions. Typed text that is not yet a chip
  * stays in `text`, so saving the event still includes it.
  */
-export function AttendeeField({ userID, attendees, text, setAttendees, setText }: {
+export function AttendeeField({ userID, attendees, excludedSelf = [], text, setAttendees, setText }: {
   userID: string;
   attendees: string[];
+  excludedSelf?: readonly string[];
   text: string;
   setAttendees: (update: (current: string[]) => string[]) => void;
   setText: (text: string) => void;
@@ -56,7 +57,7 @@ export function AttendeeField({ userID, attendees, text, setAttendees, setText }
     hits = filterMatchingAttendeeHits(text, last.items);
   }
 
-  const options = attendeeOptions(text, attendees, hits);
+  const options = attendeeOptions(text, attendees, hits, excludedSelf);
   const byEmail = new Map(options.map((option) => [option.email, option]));
   const open = !dismissed && options.length > 0;
   const visibleOptions = open ? options : [];
@@ -66,7 +67,7 @@ export function AttendeeField({ userID, attendees, text, setAttendees, setText }
     const parts = value.split(/[,;\n]/);
     // A pasted or typed separator finishes every address before it.
     const rest = parts.pop() ?? '';
-    if (parts.length) setAttendees((current) => addAttendees(current, splitAddresses(parts.join(','))));
+    if (parts.length) setAttendees((current) => addAttendees(current, splitAddresses(parts.join(',')), excludedSelf));
     setText(parts.length ? rest.trimStart() : value);
   }
 
@@ -77,7 +78,7 @@ export function AttendeeField({ userID, attendees, text, setAttendees, setText }
         open={open} onOpenChange={(next) => { if (!next) setDismissed(true); }}
         value={attendees} isItemEqualToValue={(item: string, value: string) => attendeeKey(item) === attendeeKey(value)}
         onValueChange={(next: string[]) => {
-          setAttendees(() => addAttendees([], next));
+          setAttendees(() => addAttendees([], next, excludedSelf));
           setText('');
         }}
         inputValue={text} onInputValueChange={(value, details) => {

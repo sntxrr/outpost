@@ -26,7 +26,7 @@ describe('calendar event draft store', () => {
     expect(isCalendarDraftDirty({ ...baseline, attendeeText: '   ' }, baseline, 'create')).toBe(false);
     expect(isCalendarDraftDirty({
       ...baseline,
-      alarms: [{ key: 1, position: 0, minutes: '15' }],
+      alarms: [{ key: 1, position: 0, value: '15', unit: 'minutes' }],
     }, baseline, 'create')).toBe(true);
     expect(isCalendarDraftDirty({
       ...baseline,
@@ -171,5 +171,48 @@ describe('calendar event draft store', () => {
     expect(fields.url).toBe('https://docs.example.test/design');
     expect(isCalendarDraftDirty(fields, fields, 'edit')).toBe(false);
     expect(isCalendarDraftDirty({ ...fields, conference_url: '' }, fields, 'edit')).toBe(true);
+  });
+
+  it('splits hidden self attendees from editable guests and initializes alarms in cleanest display units', () => {
+    const fields = createCalendarDraftFields(
+      '2027-03-14',
+      'cal-1',
+      'UTC',
+      {
+        summary: 'Synced solo event',
+        calendar_id: 'cal-2',
+        start: '2027-03-14T15:00:00Z',
+        wall_start: '2027-03-14T15:00:00',
+        wall_end: '2027-03-14T16:00:00',
+        timezone: 'UTC',
+        availability: 'busy',
+        attendees: ['Alice.Sync@Gmail.COM', 'bob@example.org'],
+        alarm_offsets: [
+          { position: 1, minutes_before: 43200 },
+          { position: 2, minutes_before: 10080 },
+          { position: 3, minutes_before: 1440 },
+          { position: 4, minutes_before: 60 },
+        ],
+        other_alarms: 0,
+      },
+      undefined,
+      undefined,
+      [
+        { email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' },
+        { email: 'bob@example.org', is_self: false, status: 'needs_action' },
+      ],
+    );
+
+    expect(fields.attendees).toEqual(['bob@example.org']);
+    expect(fields.hiddenSelfAttendees).toEqual(['Alice.Sync@Gmail.COM']);
+    expect(fields.alarms).toEqual([
+      { key: 1, position: 1, value: '30', unit: 'days' },
+      { key: 2, position: 2, value: '1', unit: 'weeks' },
+      { key: 3, position: 3, value: '1', unit: 'days' },
+      { key: 4, position: 4, value: '1', unit: 'hours' },
+    ]);
+    // Equivalent unit representations (e.g. 60 minutes vs 1 hour) should mark dirty only when value/unit changes.
+    expect(isCalendarDraftDirty(fields, fields, 'edit')).toBe(false);
+    expect(isCalendarDraftDirty({ ...fields, attendees: [] }, fields, 'edit')).toBe(true);
   });
 });

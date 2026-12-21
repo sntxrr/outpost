@@ -45,6 +45,7 @@ export {
   type SwipeActionTone,
   type SwipeableExternalGesture,
   type SwipeableRowAction,
+  type SwipeableRowHandle,
   type SwipeableRowProps,
 } from './SwipeableRow';
 export {
@@ -60,15 +61,23 @@ export {
   SWIPE_FAIL_OFFSET_Y,
   SWIPE_LEFT_BEZEL_EXCLUSION,
   SWIPE_OPEN_FLICK_VELOCITY,
+  SWIPE_REMOVE_COLLAPSE_SPRING_CONFIG,
+  SWIPE_REMOVE_EXIT_SPRING_CONFIG,
+  SWIPE_REMOVE_MAX_EXIT_VELOCITY,
+  SWIPE_REMOVE_OFFSCREEN_MARGIN,
   SWIPE_REVEAL_MIN_DISTANCE,
   SWIPE_SPRING_CONFIG,
   applySwipeResistance,
   computeCommitThreshold,
+  computeRemovingExitTarget,
+  computeRemovingExitVelocity,
   computeSwipeDragStep,
   isTouchInLeftBezel,
   resolvePanActiveOffsetX,
   resolvePanHitSlop,
+  resolveSwipeActionKind,
   resolveSwipeRelease,
+  type SwipeActionKind,
   type SwipeDragStepResult,
   type SwipeGestureInput,
   type SwipeReleaseOutcome,
@@ -94,11 +103,17 @@ export {
 } from './SwipeDismissSheet';
 export {
   SHEET_CLOSE_SPRING_CONFIG,
+  SHEET_MAX_RELEASE_VELOCITY,
   SHEET_OPEN_SPRING_CONFIG,
+  SHEET_SETTLE_SPRING_CONFIG,
+  clampSheetSettleVelocity,
+  computeSheetCloseVelocity,
+  computeSheetDetentVelocity,
   computeSheetDragFrame,
   computeSheetMaxHeight,
   resolveDetentHeights,
   resolveSheetRelease,
+  rubberBand,
   type SheetReleaseAction,
   type SheetReleaseResult,
   type SwipeDismissSheetDetent,
@@ -155,3 +170,44 @@ export {
 } from './trash-toast';
 export { useKeyboardHeight } from './useKeyboardHeight';
 export { WorkSurface, type WorkSurfaceProps } from './WorkSurface';
+export {
+  ActionSheet,
+  type ActionSheetAction,
+  type ActionSheetIconComponent,
+  type ActionSheetIconRenderParams,
+  type ActionSheetProps,
+  type ActionSheetTone,
+} from './ActionSheet';
+export {
+  PROGRESS_BAR_DEFAULT_HEIGHT,
+  PROGRESS_BAR_DURATION_MS,
+  AnimatedProgressBar,
+  clampProgress,
+  clearMonotonicProgressStore,
+  getMonotonicProgress,
+  resetMonotonicProgress,
+  resolveMonotonicProgress,
+  type AnimatedProgressBarProps,
+  type ResolveMonotonicProgressOptions,
+} from './AnimatedProgressBar';
+export {
+  ConfirmSheet,
+  type ConfirmSheetProps,
+  type ConfirmSheetTone,
+} from './ConfirmSheet';
+export {
+  ConflictCompareSheet,
+  type ConflictCompareExtraAction,
+  type ConflictCompareSheetProps,
+} from './ConflictCompareSheet';
+export {
+  EmptyState,
+  type EmptyStateAction,
+  type EmptyStateProps,
+} from './EmptyState';
+export {
+  InlineNoticeBanner,
+  type InlineNoticeAction,
+  type InlineNoticeBannerProps,
+  type InlineNoticeTone,
+} from './InlineNoticeBanner';

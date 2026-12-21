@@ -4,10 +4,10 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 
+import { SingleLineSearchInput } from '../surfaces/SingleLineSearchInput';
 import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '../surfaces/SwipeDismissSheet';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import {
@@ -308,7 +308,7 @@ export function TimeZonePicker({
             ]}
           >
             <Search size={15} color={colors.textMuted} />
-            <TextInput
+            <SingleLineSearchInput
               testID={`${testID}-search`}
               value={query}
               onChangeText={setQuery}
@@ -405,7 +405,6 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    paddingVertical: 6,
   },
   clearButton: {
     padding: 4,

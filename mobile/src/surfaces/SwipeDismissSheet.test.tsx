@@ -516,4 +516,111 @@ describe('SwipeDismissSheet', () => {
       expect(StyleSheet.flatten(screen.getByTestId('sheet').props.style).justifyContent).toBe('center');
     },
   );
+
+  it('uses critically damped velocity-carrying springs for open, detent-snap, settle, and close, clamping reverse lift-off jitter', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringMock.mockClear();
+
+    const onDismiss = jest.fn();
+    const onDetentIndexChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        onDismiss={onDismiss}
+        detents={[320, 'max']}
+        onDetentIndexChange={onDetentIndexChange}
+      />,
+    );
+
+    // Open spring: critically damped, ReduceMotion.System
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Expand upward with flick velocity (-900 pt/s): carries +900 pt/s into height growth
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [-40, -100], end: -100, velocityY: -900 });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 900,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Collapse downward with slight upward lift-off jitter (-50 pt/s): clamped to 0, never pulls taller
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [120, 320], end: 320, velocityY: -50 });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(0);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      320,
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 0,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Dismiss downward past distance threshold with slight upward lift-off jitter (-60 pt/s):
+    // close velocity clamped to 0 so sheet never jerks upward before leaving screen
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [100, 220], end: 220, velocityY: -60 });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 0,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it('honors reduceMotion override across open, settle, and close springs', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringMock.mockClear();
+
+    const onDismiss = jest.fn();
+    await renderSheet(<Sheet onDismiss={onDismiss} reduceMotion />);
+
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    // Short drag settles back with ReduceMotion.Always
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [20], end: 20, velocityY: 120 });
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    // Flick dismiss closes with ReduceMotion.Always and carries downward velocity
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [40], end: 40, velocityY: 1100 });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 1100,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+      expect.any(Function),
+    );
+  });
 });
