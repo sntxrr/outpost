@@ -409,9 +409,9 @@ function NotesScreenInner({
 
   // "New from template" requests from the long-press `+ New` sheet. Templates are
   // offered only when the synced Templates folder is set; otherwise it is a plain `+ New`.
-  const createRequestRef = useRef({ handleCreateNote, editorPreferences, scopeId, foldersById, library });
+  const createRequestRef = useRef({ handleCreateNote, handleSelectScope, editorPreferences, scopeId, foldersById, library });
   useEffect(() => {
-    createRequestRef.current = { handleCreateNote, editorPreferences, scopeId, foldersById, library };
+    createRequestRef.current = { handleCreateNote, handleSelectScope, editorPreferences, scopeId, foldersById, library };
   });
   // A request that arrives before synced preferences load (a cold start from the
   // Universal Create sheet) waits for them instead of falling back to a plain note.
@@ -432,7 +432,9 @@ function NotesScreenInner({
     () =>
       subscribeNotesCreateRequests((request) => {
         const latest = createRequestRef.current;
-        if (request.kind !== 'new-from-template') {
+        if (request.kind === 'open-scratchpad') {
+          latest.handleSelectScope(SCRATCHPAD_SCOPE);
+        } else if (request.kind !== 'new-from-template') {
           latest.handleCreateNote();
         } else if (latest.library.preferencesPending) {
           templateRequestWaiting.current = true;

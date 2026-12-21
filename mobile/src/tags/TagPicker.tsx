@@ -323,13 +323,13 @@ function TagPickerView({
         ? null
         : computePopoverPosition(
             anchorRect,
-            { width: layout.windowWidth, height: layout.windowHeight },
+            { width: layout.fullWindowWidth, height: layout.windowHeight },
             insets,
             POPOVER_DEFAULT_WIDTH,
             POPOVER_MAX_HEIGHT,
             keyboardHeight,
           ),
-    [anchorRect, insets, isPhone, keyboardHeight, layout.windowHeight, layout.windowWidth],
+    [anchorRect, insets, isPhone, keyboardHeight, layout.fullWindowWidth, layout.windowHeight],
   );
 
   const renderOption = useCallback(

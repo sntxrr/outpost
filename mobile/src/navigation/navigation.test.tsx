@@ -337,8 +337,16 @@ describe('Unified six-App AppShell navigator', () => {
       expect(StyleSheet.flatten(drawer.props.style).position).toBe('absolute');
       expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
       expect(screen.getByTestId('workbench-tasks-pane')).toBeTruthy();
-      expect(screen.queryByTestId('workbench-tab-scratchpad')).toBeNull();
-      expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
+      // Tasks | Scratchpad tabs, Tasks first; Pin-to-Dock only from 1024pt.
+      expect(screen.getByTestId('workbench-tab-tasks').props.accessibilityState).toEqual(
+        expect.objectContaining({ selected: true }),
+      );
+      expect(screen.getByTestId('workbench-tab-scratchpad')).toBeTruthy();
+      if (width >= 1024) {
+        expect(screen.getByTestId('workbench-pin-button')).toBeTruthy();
+      } else {
+        expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
+      }
       expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityState).toEqual({
         expanded: true,
       });
@@ -637,7 +645,7 @@ describe('Unified six-App AppShell navigator', () => {
     // Reopen and dismiss via backdrop.
     await fireEvent.press(screen.getByTestId('demo-picker'));
     expect(screen.getByTestId('demo-picker-menu')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('demo-picker-backdrop'));
+    await fireEvent.press(screen.getByTestId('demo-picker-sheet-backdrop'));
     expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
   });
 
@@ -1145,6 +1153,34 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
     await view.rerender(renderTree('email', false));
     expect(screen.getByTestId('shell-bottom-tab-bar')).toBeTruthy();
     expect(screen.queryByTestId('shell-bottom-bar-override-slot')).toBeNull();
+  });
+
+  it('tells a narrow App on a rail tablet that no phone bottom bar is drawn, so it keeps its own action bar', async () => {
+    // iPad Split View, or an App beside a docked Workbench: under 768pt but still a rail tablet.
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 700, height: 1000, scale: 2, fontScale: 1 });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 700, height: 1000 },
+      insets: { top: 20, right: 0, bottom: 20, left: 0 },
+    };
+    function ReaderProbe() {
+      const bar = useMemo(() => <View testID="email-reader-5-slot-bar" />, []);
+      const shellDrawsBar = useShellPhoneBottomBar('email', bar);
+      return <Text testID="shell-draws-bar">{String(shellDrawsBar)}</Text>;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <ReaderProbe />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('shell-navigation-rail')).toBeTruthy();
+    expect(screen.getByTestId('shell-draws-bar').props.children).toBe('false');
+    expect(screen.queryByTestId('email-reader-5-slot-bar')).toBeNull();
   });
 
   it('renders persistent composer Minimize bar directly above BottomTabBar and keeps it visible across tab switches', async () => {

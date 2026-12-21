@@ -8,6 +8,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -368,7 +369,15 @@ export const MarkdownEditorSheet = forwardRef<
     onRecover: handleRecover,
   });
 
+  // Read by imperative calls, which can land between DOM_READY and the re-render that
+  // publishes `lifecycle.domReady`.
+  const domReadyRef = useRef(lifecycle.domReady);
+  useLayoutEffect(() => {
+    domReadyRef.current = lifecycle.domReady;
+  }, [lifecycle.domReady]);
+
   const handleDomReady = useCallback(() => {
+    domReadyRef.current = true;
     const recovered = lifecycle.notifyDomReady();
     if (!recovered) {
       pushDocumentToDom(latestPayloadRef.current);
@@ -1059,6 +1068,12 @@ export const MarkdownEditorSheet = forwardRef<
       insertText,
       setMode,
       focus: (position) => {
+        if (!domReadyRef.current) {
+          // The editor is still booting: the document goes over on DOM_READY, so ask it to
+          // focus when it lands instead of dropping the request.
+          latestPayloadRef.current = { ...latestPayloadRef.current, autoFocus: !readOnly };
+          return;
+        }
         safeDomCall((target) => target.focusEditor?.(position));
       },
       blur: () => {

@@ -64,6 +64,7 @@ import {
   OutpostMark,
   ShellHeaderNewButton,
   openInAppLink,
+  useAppCreateRequest,
   resolveAppDrawerMode,
   useIsShellRouteActive,
   useOpenInAppTarget,
@@ -2236,6 +2237,8 @@ function CalendarScreenInner({
   );
 
   const inShellHeader = useShellHeaderSlot('calendar', headerSlot);
+  // Universal Create (long-press `+ New` in any App) → New Event opens Quick Create here.
+  useAppCreateRequest('calendar', handlePressNew);
 
   const handleRefreshCalendar = useCallback(async () => {
     await Promise.all([

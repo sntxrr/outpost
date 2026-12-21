@@ -3,7 +3,10 @@
  * (Universal Create) sheet can offer "New from template" without importing Notes.
  * A request made before Notes mounts waits until it does.
  */
-export type NotesCreateRequest = { readonly kind: 'new-from-template' } | { readonly kind: 'new-note' };
+export type NotesCreateRequest =
+  | { readonly kind: 'new-from-template' }
+  | { readonly kind: 'new-note' }
+  | { readonly kind: 'open-scratchpad' };
 
 type Listener = (request: NotesCreateRequest) => void;
 

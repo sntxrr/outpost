@@ -36,6 +36,20 @@ export interface ScratchpadViewProps {
   readonly onFilterTag?: (tag: string) => void;
   readonly notify: (message: string, isError?: boolean, action?: NotesNoticeAction) => void;
   readonly copyText?: NoteShareActions['copyText'];
+  /**
+   * `'scratchpad'` inside Notes; `'workbench'` inside tablet `Workbench`, which keeps its
+   * own warm editor so it can sit over an open Note without disturbing it.
+   */
+  readonly surface?: 'scratchpad' | 'workbench';
+  /** False keeps the editor warm but hidden (an inactive `Workbench` tab). */
+  readonly visible?: boolean;
+  /** Show the large "Scratchpad" title (off inside `Workbench`, where the tab names it). */
+  readonly showTitle?: boolean;
+  /** Focus the editor with the keyboard up when it opens (default true). */
+  readonly autoFocus?: boolean;
+  /** Each new value puts the cursor at the end of the text with the keyboard up. */
+  readonly focusRequest?: number;
+  readonly testID?: string;
 }
 
 const WIDTHS: Record<NotesEditorWidth, number | undefined> = { standard: 760, wide: 1040, full: undefined };
@@ -73,7 +87,15 @@ export function ScratchpadView({
   onFilterTag,
   notify,
   copyText,
+  surface = 'scratchpad',
+  visible = true,
+  showTitle = true,
+  autoFocus = true,
+  focusRequest = 0,
+  testID = 'scratchpad-view',
 }: ScratchpadViewProps) {
+  const isWorkbench = surface === 'workbench';
+  const idPrefix = isWorkbench ? 'workbench-scratchpad' : 'scratchpad';
   const layout = useResponsiveLayout();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -170,22 +192,31 @@ export function ScratchpadView({
   };
 
   const horizontalPadding = surfaceMetrics.contentPaddingHorizontal;
-  const maxWidth = layout.isPhone ? undefined : WIDTHS[editorWidth];
+  const maxWidth = layout.isPhone || isWorkbench ? undefined : WIDTHS[editorWidth];
   const radius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
   const ready = snapshot.loadState === 'ready' || snapshot.content.length > 0;
 
+  // A focus request that arrives while the Scratchpad is still loading waits for the editor
+  // to mount instead of being dropped.
+  const handledFocusRequestRef = React.useRef(0);
+  useEffect(() => {
+    if (focusRequest <= handledFocusRequestRef.current || !ready || !editorRef.current) return;
+    handledFocusRequestRef.current = focusRequest;
+    editorRef.current.focus('end');
+  }, [focusRequest, ready]);
+
   return (
-    <View testID="scratchpad-view" style={styles.container}>
+    <View testID={testID} style={styles.container}>
       <View style={[styles.column, maxWidth ? { maxWidth, alignSelf: 'center', width: '100%' } : null]}>
         <View style={[styles.toolbar, { paddingHorizontal: horizontalPadding, paddingTop: spacing.xs }]}>
           <View style={styles.statusRow}>
             {isOffline ? <CloudOff size={13} color={colors.textMuted} strokeWidth={2} /> : null}
-            <Text testID="scratchpad-status" numberOfLines={1} style={[typography.micro, { color: colors.textMuted }]}>
+            <Text testID={`${idPrefix}-status`} numberOfLines={1} style={[typography.micro, { color: colors.textMuted }]}>
               {statusLabel(snapshot, isOffline)}
             </Text>
           </View>
           <Pressable
-            testID="scratchpad-mode-toggle"
+            testID={`${idPrefix}-mode-toggle`}
             onPress={toggleMode}
             hitSlop={6}
             accessibilityRole="button"
@@ -206,7 +237,7 @@ export function ScratchpadView({
             )}
           </Pressable>
           <Pressable
-            testID="scratchpad-save-as-note"
+            testID={`${idPrefix}-save-as-note`}
             onPress={() => void saveAsNote()}
             disabled={working || snapshot.promoting || !session || !snapshot.content.trim()}
             accessibilityRole="button"
@@ -225,17 +256,19 @@ export function ScratchpadView({
             <Text style={[typography.caption, { color: colors.textPrimary }]}>Save as Note</Text>
           </Pressable>
         </View>
-        <Text
-          style={[
-            typography.title,
-            { color: colors.textPrimary, paddingHorizontal: horizontalPadding, paddingVertical: spacing.xs },
-          ]}
-        >
-          Scratchpad
-        </Text>
+        {showTitle ? (
+          <Text
+            style={[
+              typography.title,
+              { color: colors.textPrimary, paddingHorizontal: horizontalPadding, paddingVertical: spacing.xs },
+            ]}
+          >
+            Scratchpad
+          </Text>
+        ) : null}
         {snapshot.error ? (
           <Text
-            testID="scratchpad-error"
+            testID={`${idPrefix}-error`}
             accessibilityRole="alert"
             style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
           >
@@ -249,11 +282,11 @@ export function ScratchpadView({
           </Text>
         ) : !ready && loadFailed ? (
           <View
-            testID="scratchpad-load-failed"
+            testID={`${idPrefix}-load-failed`}
             style={{ padding: spacing.lg, gap: spacing.sm, alignItems: 'flex-start' }}
           >
             <Pressable
-              testID="scratchpad-retry"
+              testID={`${idPrefix}-retry`}
               onPress={() => void session.refresh().catch(() => undefined)}
               accessibilityRole="button"
               accessibilityLabel="Try loading the Scratchpad again"
@@ -270,22 +303,23 @@ export function ScratchpadView({
             </Pressable>
           </View>
         ) : !ready ? (
-          <ActivityIndicator testID="scratchpad-loading" style={{ padding: spacing.lg }} color={colors.textMuted} />
+          <ActivityIndicator testID={`${idPrefix}-loading`} style={{ padding: spacing.lg }} color={colors.textMuted} />
         ) : (
           <MarkdownEditorSheet
             ref={editorRef}
             host={host}
-            testID="scratchpad-markdown-editor"
-            docKey="scratchpad:notes"
+            testID={`${idPrefix}-markdown-editor`}
+            docKey={isWorkbench ? 'scratchpad:workbench' : 'scratchpad:notes'}
             initialMarkdown={source.content}
             revision={source.revision}
             title="Scratchpad"
             placeholder="Jot something down…"
-            surface="scratchpad"
+            surface={surface}
             initialMode={mode}
             showHeader={false}
             applyTopSafeArea={false}
-            autoFocus
+            visible={visible}
+            autoFocus={autoFocus}
             supportsNoteWikilinks
             onChangeMarkdown={handleChange}
             onModeChange={(next) => {
@@ -299,7 +333,7 @@ export function ScratchpadView({
         )}
       </View>
       <NoteConflictSheet
-        visible={snapshot.conflict !== null && !conflictDismissed}
+        visible={visible && snapshot.conflict !== null && !conflictDismissed}
         latest={snapshot.conflict?.serverContent ?? null}
         draft={snapshot.conflict?.localContent ?? snapshot.content}
         kind="scratchpad"
@@ -321,11 +355,11 @@ export function ScratchpadView({
           }, 'Could not copy.')
         }
         onDismiss={() => setConflictDismissed(true)}
-        testID="scratchpad-conflict-sheet"
+        testID={`${idPrefix}-conflict-sheet`}
       />
-      {snapshot.conflict && conflictDismissed ? (
+      {visible && snapshot.conflict && conflictDismissed ? (
         <Pressable
-          testID="scratchpad-conflict-reopen"
+          testID={`${idPrefix}-conflict-reopen`}
           onPress={() => setConflictDismissed(false)}
           accessibilityRole="button"
           style={[styles.conflictBar, { backgroundColor: colors.statusWarn, padding: spacing.sm }]}

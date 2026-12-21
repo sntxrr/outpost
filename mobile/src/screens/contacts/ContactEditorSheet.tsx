@@ -616,7 +616,7 @@ export function ContactEditorSheet({
     await executeSave(freshEtag);
   }, [apiClient, baseline, cacheStore, conflictEtag, executeSave, isOffline, saving]);
 
-  const isTabletModal = !layout.isPhone && layout.windowWidth >= 768;
+  const isTabletModal = !layout.isPhone && layout.fullWindowWidth >= 768;
   const tabletSurfaceStyle: ViewStyle =
     surface === 'inset'
       ? {

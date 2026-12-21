@@ -785,7 +785,7 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
     });
   });
 
-  it('renders Mini Calendar with ISO week numbers, today highlight, Today jump button, prev/next month nav, day jump via calendar-nav-bus (no event dots, no Pin, no Scratchpad), and hides Tasks panel inside Tasks App', async () => {
+  it('renders Mini Calendar with ISO week numbers, today highlight, Today jump button, prev/next month nav, day jump via calendar-nav-bus (no event dots), Tasks | Scratchpad tabs, and shows Scratchpad directly inside the Tasks App', async () => {
     const initialMetrics = mockViewport(1024, 768);
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
@@ -824,8 +824,11 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
 
     const view = await render(renderDrawer());
 
+    // A standalone drawer has no pin handler, so no Pin button.
     expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
-    expect(screen.queryByTestId('workbench-tab-scratchpad')).toBeNull();
+    expect(screen.getByTestId('workbench-tab-tasks').props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: true }),
+    );
     expect(screen.queryByTestId('workbench-scratchpad-pane')).toBeNull();
 
     expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
@@ -862,7 +865,9 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
     await view.rerender(renderDrawer({ activeRoute: 'tasks' }));
     expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
     expect(screen.queryByTestId('workbench-tasks-pane')).toBeNull();
-    expect(screen.getByTestId('workbench-tasks-hidden-in-tasks-app')).toBeTruthy();
+    // Inside Tasks the Scratchpad shows directly below the Mini Calendar, with no tabs.
+    expect(screen.queryByTestId('workbench-tabs')).toBeNull();
+    expect(screen.getByTestId('workbench-scratchpad-pane')).toBeTruthy();
 
     unsubCal();
     queryClient.clear();
