@@ -236,9 +236,9 @@ func (s *Service) checkMCPAttendeesAllowedTx(ctx context.Context, q *sqlcgen.Que
 	if origin.Kind() != OriginKindMCP {
 		return nil
 	}
-	selfAddrs, received, err := s.eventSelfContextTx(ctx, q, workspaceID, eventID)
+	selfAddrs, opts, err := s.eventSelfContextTx(ctx, q, workspaceID, "", eventID)
 	if err != nil {
 		return err
 	}
-	return checkMCPAttendeesAllowed(origin, selfAddrs, received, payloads...)
+	return checkMCPAttendeesAllowed(origin, selfAddrs, opts.ReceivedInvitation, payloads...)
 }

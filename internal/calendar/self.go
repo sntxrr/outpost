@@ -13,6 +13,20 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
+// SelfMatchOptions controls how an event's ORGANIZER and received-invitation
+// status affect self-attendee classification.
+type SelfMatchOptions struct {
+	// ReceivedInvitation is true when the event has a local received-invitation
+	// record (calendar_event_invitations).
+	ReceivedInvitation bool
+	// AllowOrganizerFallback permits matching the event's ORGANIZER as self
+	// only when the Workspace has no known self addresses (e.g. a zero-SMTP
+	// local writable Calendar). Must remain false for read-only/subscribed
+	// Calendars, synced Calendars, and MCP safety checks so external organizers
+	// on shared or username-labeled calendars are never misclassified as self.
+	AllowOrganizerFallback bool
+}
+
 // selfAddressKey normalizes an email address for case-insensitive self
 // matching across ORGANIZER, Workspace Sending Identities, and synced Calendar
 // account emails.
@@ -21,62 +35,59 @@ func selfAddressKey(address string) string {
 }
 
 // workspaceSelfAddressesTx resolves the Workspace's known self email addresses
-// (Workspace Sending Identities and synced Calendar account emails) using the
-// injected SelfAddressResolver when configured, or direct SQLite queries as a
-// fallback for standalone tests.
+// (Workspace Sending Identities and synced Calendar account emails) via the
+// injected SelfAddressResolver.
 func (s *Service) workspaceSelfAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) (map[string]bool, error) {
-	if s != nil && s.selfResolver != nil {
-		addrs, err := s.selfResolver.SelfAddressesTx(ctx, q, workspaceID)
-		if err != nil {
-			return nil, err
-		}
-		return NormalizeSelfAddresses(addrs), nil
+	if s == nil || s.selfResolver == nil {
+		return nil, nil
 	}
-	identities, err := q.ListMailIdentities(ctx, workspaceID)
+	addrs, err := s.selfResolver.SelfAddressesTx(ctx, q, workspaceID)
 	if err != nil {
 		return nil, err
-	}
-	syncedLabels, err := q.ListSyncedCalendarAccountAddresses(ctx, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	addrs := make([]string, 0, len(identities)+len(syncedLabels))
-	for _, ident := range identities {
-		if trimmed := strings.TrimSpace(ident.Email); trimmed != "" {
-			addrs = append(addrs, trimmed)
-		}
-	}
-	for _, label := range syncedLabels {
-		if trimmed := strings.TrimSpace(label); trimmed != "" && ValidAttendee(trimmed) {
-			addrs = append(addrs, trimmed)
-		}
 	}
 	return NormalizeSelfAddresses(addrs), nil
 }
 
 // eventSelfContextTx returns the normalized self-address set for one event
 // (Workspace Sending Identities, synced Calendar account emails, and any
-// locally received invitation attendee address) along with whether the event
-// has a local received-invitation record.
-func (s *Service) eventSelfContextTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, eventID string) (map[string]bool, bool, error) {
+// locally received invitation attendee address) along with matching options
+// derived from the event's Calendar and received-invitation status.
+func (s *Service) eventSelfContextTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, calendarID, eventID string) (map[string]bool, SelfMatchOptions, error) {
 	base, err := s.workspaceSelfAddressesTx(ctx, q, workspaceID)
 	if err != nil {
-		return nil, false, err
+		return nil, SelfMatchOptions{}, err
 	}
-	if eventID == "" {
-		return base, false, nil
+	isLocalWritable := false
+	if calendarID != "" {
+		cal, err := q.GetCalendar(ctx, sqlcgen.GetCalendarParams{
+			WorkspaceID: workspaceID,
+			ID:          calendarID,
+		})
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, SelfMatchOptions{}, err
+		}
+		if err == nil {
+			isLocalWritable = !cal.ReadOnly && !cal.SyncConnectionID.Valid
+		}
 	}
-	invited, err := q.GetCalendarEventInvitation(ctx, sqlcgen.GetCalendarEventInvitationParams{
-		WorkspaceID: workspaceID,
-		EventID:     eventID,
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return base, false, nil
+	var received bool
+	if eventID != "" {
+		invited, err := q.GetCalendarEventInvitation(ctx, sqlcgen.GetCalendarEventInvitationParams{
+			WorkspaceID: workspaceID,
+			EventID:     eventID,
+		})
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, SelfMatchOptions{}, err
+		}
+		if err == nil {
+			received = true
+			base = mergeSelfAddresses(base, invited.AttendeeAddress)
+		}
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	return mergeSelfAddresses(base, invited.AttendeeAddress), true, nil
+	return base, SelfMatchOptions{
+		ReceivedInvitation:     received,
+		AllowOrganizerFallback: isLocalWritable && !received && len(base) == 0,
+	}, nil
 }
 
 // HydrateEventGuestsTx populates server-computed AttendeeStatuses (including
@@ -88,12 +99,12 @@ func (s *Service) HydrateEventGuestsTx(ctx context.Context, q *sqlcgen.Queries, 
 		detail.HasGuests = false
 		return nil
 	}
-	selfAddrs, received, err := s.eventSelfContextTx(ctx, q, row.WorkspaceID, row.ID)
+	selfAddrs, opts, err := s.eventSelfContextTx(ctx, q, row.WorkspaceID, row.CalendarID, row.ID)
 	if err != nil {
 		return err
 	}
-	detail.AttendeeStatuses = AttendeeStatusesWithSelfForOccurrence(row.Ical, recurrenceID, selfAddrs, received)
-	detail.HasGuests = HasGuestsForOccurrenceWithSelf(row.Ical, recurrenceID, selfAddrs, received)
+	detail.AttendeeStatuses = AttendeeStatusesWithSelfForOccurrence(row.Ical, recurrenceID, selfAddrs, opts)
+	detail.HasGuests = HasGuestsForOccurrenceWithSelf(row.Ical, recurrenceID, selfAddrs, opts)
 	return nil
 }
 
@@ -113,7 +124,7 @@ type rangeHasGuests struct {
 	hasGuests bool
 }
 
-func newOccurrenceHasGuestsLookup(raw string, workspaceSelf map[string]bool, receivedInvitation bool) func(recurrenceID string) bool {
+func newOccurrenceHasGuestsLookup(raw string, workspaceSelf map[string]bool, opts SelfMatchOptions) func(recurrenceID string) bool {
 	if !containsFoldASCII(raw, "ATTENDEE") {
 		return nil
 	}
@@ -125,7 +136,7 @@ func newOccurrenceHasGuestsLookup(raw string, workspaceSelf map[string]bool, rec
 	if len(events) == 0 {
 		return nil
 	}
-	profile := buildSelfProfile(cal, workspaceSelf, receivedInvitation)
+	profile := buildSelfProfile(cal, workspaceSelf, opts)
 	var master *ical.Component
 	overrideCount := 0
 	var maxWall time.Time
@@ -247,11 +258,9 @@ func mergeSelfAddresses(base map[string]bool, extras ...string) map[string]bool 
 }
 
 type selfProfile struct {
-	workspaceSelf            map[string]bool
-	receivedInvitation       bool
-	hasWorkspaceSelfAttendee bool
-	masterOrganizer          string
-	externalOrganizer        bool
+	workspaceSelf          map[string]bool
+	allowOrganizerFallback bool
+	masterOrganizer        string
 }
 
 func componentOrganizer(comp *ical.Component) string {
@@ -269,17 +278,16 @@ func componentOrganizer(comp *ical.Component) string {
 	return address
 }
 
-func buildSelfProfile(cal *ical.Calendar, workspaceSelf map[string]bool, receivedInvitation bool) selfProfile {
+func buildSelfProfile(cal *ical.Calendar, workspaceSelf map[string]bool, opts SelfMatchOptions) selfProfile {
 	p := selfProfile{
-		workspaceSelf:      workspaceSelf,
-		receivedInvitation: receivedInvitation,
+		workspaceSelf:          workspaceSelf,
+		allowOrganizerFallback: opts.AllowOrganizerFallback && !opts.ReceivedInvitation && len(workspaceSelf) == 0,
 	}
 	if cal == nil {
 		return p
 	}
-	events := cal.Events()
 	var firstOrg string
-	for _, event := range events {
+	for _, event := range cal.Events() {
 		if org := selfAddressKey(componentOrganizer(event.Component)); org != "" {
 			if firstOrg == "" {
 				firstOrg = org
@@ -288,27 +296,9 @@ func buildSelfProfile(cal *ical.Calendar, workspaceSelf map[string]bool, receive
 				p.masterOrganizer = org
 			}
 		}
-		if len(workspaceSelf) > 0 && !p.hasWorkspaceSelfAttendee {
-			for _, prop := range event.Props.Values(ical.PropAttendee) {
-				if email, ok := attendeeEmail(prop.Value); ok && workspaceSelf[selfAddressKey(email)] {
-					p.hasWorkspaceSelfAttendee = true
-					break
-				}
-			}
-		}
 	}
 	if p.masterOrganizer == "" {
 		p.masterOrganizer = firstOrg
-	}
-	for _, event := range events {
-		org := selfAddressKey(componentOrganizer(event.Component))
-		if org == "" {
-			org = p.masterOrganizer
-		}
-		if org != "" && !workspaceSelf[org] && (receivedInvitation || p.hasWorkspaceSelfAttendee) {
-			p.externalOrganizer = true
-			break
-		}
 	}
 	return p
 }
@@ -321,15 +311,14 @@ func (p selfProfile) isSelfForComponent(comp *ical.Component, email string) bool
 	if p.workspaceSelf[key] {
 		return true
 	}
+	if !p.allowOrganizerFallback {
+		return false
+	}
 	org := selfAddressKey(componentOrganizer(comp))
 	if org == "" {
 		org = p.masterOrganizer
 	}
-	if org == "" {
-		return false
-	}
-	orgExternal := !p.workspaceSelf[org] && (p.receivedInvitation || p.hasWorkspaceSelfAttendee)
-	return !orgExternal && key == org
+	return org != "" && key == org
 }
 
 func componentHasExternalGuest(comp *ical.Component, profile selfProfile) bool {
@@ -363,7 +352,7 @@ func calHasExternalGuest(cal *ical.Calendar, profile selfProfile) bool {
 // AttendeeStatusesWithSelfForOccurrence returns every attendee's identity,
 // role, participation status, and server-computed is_self flag for the named
 // occurrence (or series master when recurrenceID is empty).
-func AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID string, workspaceSelf map[string]bool, receivedInvitation bool) []AttendeeStatus {
+func AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID string, workspaceSelf map[string]bool, opts SelfMatchOptions) []AttendeeStatus {
 	if !containsFoldASCII(raw, "ATTENDEE") {
 		return nil
 	}
@@ -372,21 +361,20 @@ func AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID string, workspaceSe
 		return nil
 	}
 	comp := componentForOccurrence(cal, recurrenceID)
-	profile := buildSelfProfile(cal, workspaceSelf, receivedInvitation)
+	profile := buildSelfProfile(cal, workspaceSelf, opts)
 	return componentAttendeeStatusesWithSelf(comp, profile)
 }
 
 // HasGuestsWithSelf reports whether any VEVENT in raw lists at least one
-// external attendee (not matching ORGANIZER, Workspace Sending Identities, or
-// synced Calendar account emails).
-func HasGuestsWithSelf(raw string, workspaceSelf map[string]bool, receivedInvitation bool) bool {
-	return HasGuestsForOccurrenceWithSelf(raw, "", workspaceSelf, receivedInvitation)
+// external attendee.
+func HasGuestsWithSelf(raw string, workspaceSelf map[string]bool, opts SelfMatchOptions) bool {
+	return HasGuestsForOccurrenceWithSelf(raw, "", workspaceSelf, opts)
 }
 
 // HasGuestsForOccurrenceWithSelf reports whether the named occurrence (or any
 // VEVENT in the calendar object when recurrenceID is empty) has at least one
 // attendee other than self.
-func HasGuestsForOccurrenceWithSelf(raw, recurrenceID string, workspaceSelf map[string]bool, receivedInvitation bool) bool {
+func HasGuestsForOccurrenceWithSelf(raw, recurrenceID string, workspaceSelf map[string]bool, opts SelfMatchOptions) bool {
 	if !containsFoldASCII(raw, "ATTENDEE") {
 		return false
 	}
@@ -394,7 +382,7 @@ func HasGuestsForOccurrenceWithSelf(raw, recurrenceID string, workspaceSelf map[
 	if err != nil {
 		return false
 	}
-	profile := buildSelfProfile(cal, workspaceSelf, receivedInvitation)
+	profile := buildSelfProfile(cal, workspaceSelf, opts)
 	if strings.TrimSpace(recurrenceID) == "" {
 		return calHasExternalGuest(cal, profile)
 	}
@@ -402,9 +390,12 @@ func HasGuestsForOccurrenceWithSelf(raw, recurrenceID string, workspaceSelf map[
 }
 
 // CalendarHasExternalParticipants reports whether any VEVENT in raw involves
-// another person (either an external guest ATTENDEE or an external ORGANIZER /
-// received invitation). Unparseable non-empty payloads return an error so MCP
-// safety guards fail closed.
+// another person for MCP safety enforcement. Unlike display helpers, MCP never
+// trusts an unknown ORGANIZER as self: only addresses explicitly known to belong
+// to the Workspace (Sending Identities, synced Calendar account emails, or
+// received-invitation address) are treated as self. Any non-self ATTENDEE, any
+// received invitation, any event with ATTENDEEs and a non-self ORGANIZER, or
+// any unparseable non-empty payload fails closed.
 func CalendarHasExternalParticipants(raw string, workspaceSelf map[string]bool, receivedInvitation bool) (bool, error) {
 	if strings.TrimSpace(raw) == "" {
 		return false, nil
@@ -416,9 +407,26 @@ func CalendarHasExternalParticipants(raw string, workspaceSelf map[string]bool, 
 	if receivedInvitation {
 		return true, nil
 	}
-	profile := buildSelfProfile(cal, workspaceSelf, false)
-	if profile.externalOrganizer {
-		return true, nil
+	hasAnyAttendee := false
+	for _, event := range cal.Events() {
+		for _, prop := range event.Props.Values(ical.PropAttendee) {
+			email, ok := attendeeEmail(prop.Value)
+			if !ok {
+				// Non-mailto or malformed ATTENDEE fails closed for MCP.
+				return true, nil
+			}
+			hasAnyAttendee = true
+			if !workspaceSelf[selfAddressKey(email)] {
+				return true, nil
+			}
+		}
 	}
-	return calHasExternalGuest(cal, profile), nil
+	if hasAnyAttendee {
+		for _, event := range cal.Events() {
+			if org := selfAddressKey(componentOrganizer(event.Component)); org != "" && !workspaceSelf[org] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }

@@ -187,4 +187,74 @@ func TestServiceSelfMatchingPromotionReversionAndMailerExcludesSelf(t *testing.T
 	if msgs := h.mailer.organizerMessages(); len(msgs) != 0 {
 		t.Fatalf("delete solo event queued %+v, want 0 emails", msgs)
 	}
+
+	// 7. Stranger's event on a shared synced calendar or subscribed feed never marks stranger as self.
+	subCal := h.createCalendar(t, "Subscribed Feed", false, true)
+	rawStranger := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:stranger-shared@example.test\r\nDTSTAMP:20270410T090000Z\r\n" +
+		"DTSTART:20270515T100000Z\r\nDTEND:20270515T110000Z\r\nSUMMARY:Bob Solo On Feed\r\n" +
+		"ORGANIZER:mailto:bob@team.test\r\n" +
+		"ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@team.test\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+	var feedEv sqlcgen.CalendarEvent
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		detail, err := h.svc.CreateEventWithLinkTx(ctx, q, calendar.OriginSubscription(), wsID, subCal.ID, rawStranger, calendar.Fields{}, "")
+		if err != nil {
+			return err
+		}
+		if !detail.HasGuests || len(detail.AttendeeStatuses) != 1 || detail.AttendeeStatuses[0].IsSelf {
+			t.Fatalf("subscribed feed stranger event: hasGuests=%v statuses=%+v", detail.HasGuests, detail.AttendeeStatuses)
+		}
+		feedEv = detail.Row
+		return nil
+	}); err != nil {
+		t.Fatalf("create subscribed feed event: %v", err)
+	}
+	if got, err := h.svc.GetEvent(ctx, wsID, feedEv.ID, ""); err != nil || !got.HasGuests || got.AttendeeStatuses[0].IsSelf {
+		t.Fatalf("GetEvent(feed stranger): got=%+v err=%v", got, err)
+	}
+
+	// 8. Invitation record on a synced calendar whose attendee_address is an alias
+	// not in mail_identities: GetEvent, ListEvents, ListOccurrences, and GetOccurrence
+	// must all compute the exact same has_guests.
+	rawSyncedAliasInvite := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:synced-alias-invite@example.test\r\nDTSTAMP:20270410T090000Z\r\n" +
+		"DTSTART:20270518T100000Z\r\nDTEND:20270518T110000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY:Alias Invite\r\n" +
+		"ORGANIZER:mailto:eve@external.org\r\n" +
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice+alias@example.com\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+	var aliasEv sqlcgen.CalendarEvent
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		aliasEv, err = h.svc.CreateEventTx(ctx, q, userNoMail, wsID, syncedCal.ID, rawSyncedAliasInvite, calendar.Fields{})
+		if err != nil {
+			return err
+		}
+		return q.UpsertCalendarEventInvitation(ctx, sqlcgen.UpsertCalendarEventInvitationParams{
+			EventID:         aliasEv.ID,
+			WorkspaceID:     wsID,
+			MailAccountID:   h.mailer.sender.AccountID,
+			AttendeeAddress: "alice+alias@example.com",
+			MessageIDHeader: "<alias@example.org>",
+			ReferencesJson:  "[]",
+			Now:             "2027-04-10T09:00:00Z",
+		})
+	}); err != nil {
+		t.Fatalf("seed synced alias invitation: %v", err)
+	}
+	gotAlias, err := h.svc.GetEvent(ctx, wsID, aliasEv.ID, "")
+	if err != nil {
+		t.Fatalf("GetEvent(alias invite): %v", err)
+	}
+	if gotAlias.HasGuests || len(gotAlias.AttendeeStatuses) != 1 || !gotAlias.AttendeeStatuses[0].IsSelf {
+		t.Fatalf("GetEvent(alias invite): hasGuests=%v statuses=%+v, want hasGuests=false is_self=true", gotAlias.HasGuests, gotAlias.AttendeeStatuses)
+	}
+	occAlias, err := h.svc.ListOccurrences(ctx, wsID, "2027-05-17", "2027-05-20", "UTC", "", 50)
+	if err != nil || len(occAlias.Items) != 1 || occAlias.Items[0].HasGuests != gotAlias.HasGuests {
+		t.Fatalf("ListOccurrences(alias invite) = %+v (err=%v), want HasGuests=%v matching GetEvent", occAlias.Items, err, gotAlias.HasGuests)
+	}
+	singleAlias, err := h.svc.GetOccurrence(ctx, wsID, aliasEv.ID, "2027-05-18", occAlias.Items[0].RecurrenceID)
+	if err != nil || singleAlias.HasGuests != gotAlias.HasGuests {
+		t.Fatalf("GetOccurrence(alias invite) = %+v (err=%v), want HasGuests=%v matching GetEvent", singleAlias, err, gotAlias.HasGuests)
+	}
 }

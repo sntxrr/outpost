@@ -76,9 +76,9 @@ func (i *Instance) startMobilePush(
 		SettingsLock:      settingsSvc,
 		AuthorizeMutation: i.authorizeMutation,
 		AdminStream:       adminStream,
-		Clock:           i.clock,
-		Logger:          logging.WithSubsystem(i.logger, "mobilepush"),
-		ProviderNetwork: i.opts.ProviderNetwork,
+		Clock:             i.clock,
+		Logger:            logging.WithSubsystem(i.logger, "mobilepush"),
+		ProviderNetwork:   i.opts.ProviderNetwork,
 		WorkspacePreferences: func(prefCtx context.Context, wsID string) (mobilepush.WorkspacePreferences, error) {
 			if settingsSvc == nil {
 				return mobilepush.WorkspacePreferences{}, nil
@@ -269,18 +269,18 @@ func (i *Instance) startCalendar(
 	outbox *syncConnOutboxAdapter,
 ) (*calendar.Service, error) {
 	calendarSvc, err := calendar.NewService(calendar.Options{
-		Store:             store,
-		Crypto:            cryptoSvc,
-		Jobs:              jobsMgr,
-		Clock:             i.clock,
-		Logger:            logging.WithSubsystem(i.logger, "calendar"),
-		AuthorizeMutation: i.authorizeMutation,
+		Store:               store,
+		Crypto:              cryptoSvc,
+		Jobs:                jobsMgr,
+		Clock:               i.clock,
+		Logger:              logging.WithSubsystem(i.logger, "calendar"),
+		AuthorizeMutation:   i.authorizeMutation,
 		ProviderOutbox:      outbox,
 		InvitationMailer:    mailInvitationAdapter{mailFn: i.Mail},
 		FeedFetcher:         providerFeedFetcher{},
 		SelfAddressResolver: calendarSelfAddressAdapter{},
 		ProviderNetwork:     i.opts.ProviderNetwork,
-		OnWorkspaceChange: syncSvc.NotifyChange,
+		OnWorkspaceChange:   syncSvc.NotifyChange,
 		OnSyncStatus: func(workspaceID, connectionID, state, detail string) {
 			sseHub.PublishSyncStatus(workspaceID, sse.SyncStatusEvent{
 				Pillar:       "calendar",

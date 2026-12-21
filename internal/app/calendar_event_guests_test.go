@@ -61,12 +61,34 @@ func TestCalendarEventGuestsContractAndLifecycleHTTP(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		_, err = q.LinkDAVCalendar(ctx, sqlcgen.LinkDAVCalendarParams{
+		if _, err := q.LinkDAVCalendar(ctx, sqlcgen.LinkDAVCalendarParams{
 			WorkspaceID:  f.alice.WorkspaceID,
 			ID:           syncedCal.ID,
 			Color:        syncedCal.Color,
 			ReadOnly:     false,
 			ConnectionID: sql.NullString{String: connID, Valid: true},
+		}); err != nil {
+			return err
+		}
+		colID, err := id.New(id.PrefixSyncCollection)
+		if err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID:             colID,
+			ConnectionID:   connID,
+			WorkspaceID:    f.alice.WorkspaceID,
+			Pillar:         "calendar",
+			Href:           "https://www.googleapis.com/calendar/v3/calendars/primary",
+			RemoteName:     "Primary",
+			RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		_, err = q.FollowDAVCollection(ctx, sqlcgen.FollowDAVCollectionParams{
+			WorkspaceID: f.alice.WorkspaceID,
+			ID:          colID,
+			CalendarID:  sql.NullString{String: syncedCal.ID, Valid: true},
 		})
 		return err
 	}); err != nil {
@@ -165,6 +187,22 @@ func TestCalendarEventGuestsContractAndLifecycleHTTP(t *testing.T) {
 		"calendar_id": syncedCal.ID,
 		"icalendar":   rawReceived,
 	}, "")
+	// Contract check for 1-on-1 received invitation whose external organizer is not
+	// listed as an attendee: has_guests is false while participation is non-empty
+	// and self attendee has is_self: true.
+	gotReceived := getCalendarEventDoc(t, f.isolationFixture, receivedEvent.ID, http.StatusOK)
+	if gotReceived.HasGuests {
+		t.Fatalf("1-on-1 received invite without organizer attendee: has_guests = true, want false")
+	}
+	if gotReceived.Participation != calendar.ParticipationNeedsAction {
+		t.Fatalf("1-on-1 received invite participation = %q, want %q", gotReceived.Participation, calendar.ParticipationNeedsAction)
+	}
+	if len(gotReceived.AttendeeStatuses) != 1 || !gotReceived.AttendeeStatuses[0].IsSelf {
+		t.Fatalf("1-on-1 received invite attendee_statuses = %+v, want single self attendee", gotReceived.AttendeeStatuses)
+	}
+	if gotReceived.Organizer != "eve@external.org" {
+		t.Fatalf("1-on-1 received invite organizer = %q, want eve@external.org", gotReceived.Organizer)
+	}
 	if _, err := f.ti.Instance.Calendar().EditEvent(t.Context(), sessionPrincipal, mcpOrigin, receivedEvent.ID, receivedEvent.ETag, calendar.EventScope{}, calendar.Fields{
 		Summary: strPtrApp("Tampered"),
 	}, nil); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {

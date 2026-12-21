@@ -94,7 +94,7 @@ func TestParticipationForOccurrenceAndAttendeeStatuses(t *testing.T) {
 	if len(masterStatuses) != 4 {
 		t.Fatalf("master attendee statuses = %+v", masterStatuses)
 	}
-	if masterStatuses[0] != (AttendeeStatus{Email: "ann@example.test", Name: "Ann", Role: "chair", Status: "accepted", IsSelf: true}) ||
+	if masterStatuses[0] != (AttendeeStatus{Email: "ann@example.test", Name: "Ann", Role: "chair", Status: "accepted"}) ||
 		masterStatuses[1] != (AttendeeStatus{Email: "me@example.test", Name: "Me", Role: "required", Status: "accepted"}) ||
 		masterStatuses[2] != (AttendeeStatus{Email: "bob@example.test", Name: "Bob", Role: "optional", Status: "tentative"}) ||
 		masterStatuses[3] != (AttendeeStatus{Email: "observer@example.test", Name: "", Role: "non_participant", Status: "needs_action"}) {
@@ -103,7 +103,6 @@ func TestParticipationForOccurrenceAndAttendeeStatuses(t *testing.T) {
 
 	overrideStatuses := AttendeeStatusesForOccurrence(series, "2027-03-03T14:00:00Z")
 	if len(overrideStatuses) != 2 ||
-		overrideStatuses[0] != (AttendeeStatus{Email: "ann@example.test", Name: "Ann", Role: "chair", Status: "accepted", IsSelf: true}) ||
 		overrideStatuses[1] != (AttendeeStatus{Email: "me@example.test", Name: "Me", Role: "required", Status: "declined"}) {
 		t.Fatalf("unexpected override statuses: %+v", overrideStatuses)
 	}
@@ -121,27 +120,69 @@ func TestAttendeeStatusesWithSelfAndHasGuests(t *testing.T) {
 
 	self := NormalizeSelfAddresses([]string{"alice@outpost.test", "alice.sync@gmail.com"})
 
-	t.Run("solo event matching organizer case-insensitively", func(t *testing.T) {
+	t.Run("solo local event in zero-identity workspace matches organizer case-insensitively", func(t *testing.T) {
 		raw := mkEvent(
 			"ORGANIZER:mailto:alias@custom.test",
 			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alias@Custom.TEST",
 		)
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, false)
+		opts := SelfMatchOptions{AllowOrganizerFallback: true}
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", nil, opts)
 		if len(statuses) != 1 || !statuses[0].IsSelf || statuses[0].Email != "Alias@Custom.TEST" {
 			t.Fatalf("statuses = %+v, want single self attendee", statuses)
 		}
-		if HasGuestsWithSelf(raw, self, false) {
-			t.Fatal("HasGuestsWithSelf = true, want false for solo event matching ORGANIZER")
+		if HasGuestsWithSelf(raw, nil, opts) {
+			t.Fatal("HasGuestsWithSelf = true, want false for solo local event matching ORGANIZER")
+		}
+	})
+
+	t.Run("stranger organizer on shared, subscribed, or username-labeled calendar is never marked self", func(t *testing.T) {
+		raw := mkEvent(
+			"ORGANIZER:mailto:bob@team.test",
+			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@team.test",
+			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:carol@team.test",
+		)
+		// Even with known workspace self addresses or empty workspace self (e.g. non-email CalDAV username),
+		// when AllowOrganizerFallback is false (or workspaceSelf is non-empty), Bob is never marked self.
+		for _, tc := range []struct {
+			name string
+			ws   map[string]bool
+			opts SelfMatchOptions
+		}{
+			{"with workspace self", self, SelfMatchOptions{AllowOrganizerFallback: true}},
+			{"shared or subscribed without workspace self", nil, SelfMatchOptions{AllowOrganizerFallback: false}},
+		} {
+			statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", tc.ws, tc.opts)
+			if len(statuses) != 2 || statuses[0].IsSelf || statuses[1].IsSelf {
+				t.Fatalf("%s: statuses = %+v, want neither stranger marked is_self", tc.name, statuses)
+			}
+			if !HasGuestsWithSelf(raw, tc.ws, tc.opts) {
+				t.Fatalf("%s: HasGuestsWithSelf = false, want true", tc.name)
+			}
+		}
+
+		// Single-attendee event organized by a stranger on a shared calendar stays has_guests=true and blocked for MCP.
+		rawBobOnly := mkEvent(
+			"ORGANIZER:mailto:bob@team.test",
+			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@team.test",
+		)
+		if !HasGuestsWithSelf(rawBobOnly, self, SelfMatchOptions{AllowOrganizerFallback: false}) {
+			t.Fatal("shared calendar stranger-only event: HasGuestsWithSelf = false, want true")
+		}
+		if ext, err := CalendarHasExternalParticipants(rawBobOnly, self, false); err != nil || !ext {
+			t.Fatalf("MCP gate on stranger organizer event = (%v, %v), want (true, nil)", ext, err)
+		}
+		if ext, err := CalendarHasExternalParticipants(rawBobOnly, nil, false); err != nil || !ext {
+			t.Fatalf("MCP gate with empty workspaceSelf = (%v, %v), want (true, nil)", ext, err)
 		}
 	})
 
 	t.Run("solo event matching workspace sending identity case-insensitively without organizer", func(t *testing.T) {
 		raw := mkEvent("ATTENDEE;PARTSTAT=ACCEPTED:mailto:ALICE@OUTPOST.TEST")
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, false)
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, SelfMatchOptions{})
 		if len(statuses) != 1 || !statuses[0].IsSelf {
 			t.Fatalf("statuses = %+v, want is_self=true", statuses)
 		}
-		if HasGuestsWithSelf(raw, self, false) {
+		if HasGuestsWithSelf(raw, self, SelfMatchOptions{}) {
 			t.Fatal("HasGuestsWithSelf = true, want false for solo event matching sending identity")
 		}
 	})
@@ -151,11 +192,11 @@ func TestAttendeeStatusesWithSelfAndHasGuests(t *testing.T) {
 			"ORGANIZER:mailto:alice.sync@gmail.com",
 			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alice.Sync@Gmail.COM",
 		)
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, false)
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, SelfMatchOptions{})
 		if len(statuses) != 1 || !statuses[0].IsSelf {
 			t.Fatalf("statuses = %+v, want is_self=true", statuses)
 		}
-		if HasGuestsWithSelf(raw, self, false) {
+		if HasGuestsWithSelf(raw, self, SelfMatchOptions{}) {
 			t.Fatal("HasGuestsWithSelf = true, want false for solo synced event")
 		}
 	})
@@ -166,11 +207,11 @@ func TestAttendeeStatusesWithSelfAndHasGuests(t *testing.T) {
 			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alice@Outpost.Test",
 			"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.org",
 		)
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, false)
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, SelfMatchOptions{})
 		if len(statuses) != 2 || !statuses[0].IsSelf || statuses[1].IsSelf {
 			t.Fatalf("statuses = %+v, want [self=true, bob=false]", statuses)
 		}
-		if !HasGuestsWithSelf(raw, self, false) {
+		if !HasGuestsWithSelf(raw, self, SelfMatchOptions{}) {
 			t.Fatal("HasGuestsWithSelf = false, want true when external guest is present")
 		}
 	})
@@ -181,11 +222,11 @@ func TestAttendeeStatusesWithSelfAndHasGuests(t *testing.T) {
 			"ATTENDEE;PARTSTAT=ACCEPTED:mailto:eve@external.org",
 			"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:Alice@Outpost.Test",
 		)
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, false)
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, SelfMatchOptions{})
 		if len(statuses) != 2 || statuses[0].IsSelf || !statuses[1].IsSelf {
 			t.Fatalf("statuses = %+v, want [eve=false, alice=true]", statuses)
 		}
-		if !HasGuestsWithSelf(raw, self, false) {
+		if !HasGuestsWithSelf(raw, self, SelfMatchOptions{}) {
 			t.Fatal("HasGuestsWithSelf = false, want true when external organizer is an attendee")
 		}
 	})
@@ -195,19 +236,17 @@ func TestAttendeeStatusesWithSelfAndHasGuests(t *testing.T) {
 			"ORGANIZER:mailto:eve@external.org",
 			"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:Alice@Outpost.Test",
 		)
-		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, true)
+		statuses := AttendeeStatusesWithSelfForOccurrence(raw, "", self, SelfMatchOptions{ReceivedInvitation: true})
 		if len(statuses) != 1 || !statuses[0].IsSelf {
 			t.Fatalf("statuses = %+v, want [alice=true]", statuses)
 		}
-		if HasGuestsWithSelf(raw, self, true) {
+		if HasGuestsWithSelf(raw, self, SelfMatchOptions{ReceivedInvitation: true}) {
 			t.Fatal("HasGuestsWithSelf = true, want false when no non-self attendee exists")
 		}
 		ext, err := CalendarHasExternalParticipants(raw, self, true)
 		if err != nil || !ext {
 			t.Fatalf("CalendarHasExternalParticipants = (%v, %v), want (true, nil)", ext, err)
 		}
-		// Even without receivedInvitation flag, knowing alice@outpost.test is in self
-		// while ORGANIZER is eve@external.org must still treat eve as external for MCP.
 		ext2, err := CalendarHasExternalParticipants(raw, self, false)
 		if err != nil || !ext2 {
 			t.Fatalf("CalendarHasExternalParticipants(inferred) = (%v, %v), want (true, nil)", ext2, err)

@@ -33,20 +33,20 @@ const OutboxKeyPrefix = "imip:"
 // slog.Default) are required so callers cannot pass partial dependency structs
 // with nil function fields.
 type Options struct {
-	Store             *db.Store
-	Crypto            *crypto.Service
-	Jobs              *jobs.Manager
-	Clock             clock.Clock
-	Logger            *slog.Logger
-	AuthorizeMutation httpx.AuthorizeMutationFunc
+	Store               *db.Store
+	Crypto              *crypto.Service
+	Jobs                *jobs.Manager
+	Clock               clock.Clock
+	Logger              *slog.Logger
+	AuthorizeMutation   httpx.AuthorizeMutationFunc
 	ProviderOutbox      ProviderOutbox
 	InvitationMailer    InvitationMailer
 	FeedFetcher         FeedFetcher
 	SelfAddressResolver SelfAddressResolver
 	ProviderNetwork     outbound.Network
-	OnWorkspaceChange func(wsync.Change)
-	OnSyncStatus      func(workspaceID, connectionID, state, detail string)
-	OnSyncActivity    func(items, errs int64)
+	OnWorkspaceChange   func(wsync.Change)
+	OnSyncStatus        func(workspaceID, connectionID, state, detail string)
+	OnSyncActivity      func(items, errs int64)
 }
 
 // Service owns stateful Calendar persistence, recurrence mutation, FTS5 search,

@@ -706,5 +706,5 @@ func attendeeInviteLine(a OrganizerInviteAttendee) string {
 // HasGuests reports whether raw names at least one attendee other than its
 // organizer (case-insensitively). Unreadable payloads return false.
 func HasGuests(raw string) bool {
-	return HasGuestsWithSelf(raw, nil, false)
+	return HasGuestsWithSelf(raw, nil, SelfMatchOptions{AllowOrganizerFallback: true})
 }

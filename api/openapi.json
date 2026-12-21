@@ -2236,7 +2236,7 @@
             "type": "integer"
           },
           "has_guests": {
-            "description": "Whether the event or occurrence has at least one attendee other than the User.",
+            "description": "Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation.",
             "type": "boolean"
           },
           "icalendar": {
@@ -2364,7 +2364,7 @@
             "type": "string"
           },
           "has_guests": {
-            "description": "Whether the event or occurrence has at least one attendee other than the User.",
+            "description": "Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation.",
             "type": "boolean"
           },
           "id": {

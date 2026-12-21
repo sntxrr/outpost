@@ -7465,7 +7465,7 @@ export interface components {
              * @description Number of active Tasks following this event.
              */
             following_task_count?: number;
-            /** @description Whether the event or occurrence has at least one attendee other than the User. */
+            /** @description Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation. */
             has_guests?: boolean;
             icalendar: string;
             id: string;
@@ -7516,7 +7516,7 @@ export interface components {
             /** @description Source time zone if the end could not be converted to an instant. */
             end_zone?: string;
             etag: string;
-            /** @description Whether the event or occurrence has at least one attendee other than the User. */
+            /** @description Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation. */
             has_guests?: boolean;
             id: string;
             occurrence_details?: components["schemas"]["Details"];

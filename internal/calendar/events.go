@@ -81,7 +81,6 @@ func (s *Service) ListEvents(ctx context.Context, workspaceID, after string, lim
 	var (
 		rows          []sqlcgen.ListCalendarEventsRow
 		workspaceSelf map[string]bool
-		received      map[string]string
 	)
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var err error
@@ -94,36 +93,10 @@ func (s *Service) ListEvents(ctx context.Context, workspaceID, after string, lim
 		if err != nil {
 			return err
 		}
-		needSelf := false
 		for _, row := range rows {
-			if containsFoldASCII(row.Ical, "ATTENDEE") {
-				needSelf = true
-				break
-			}
-		}
-		if !needSelf {
-			return nil
-		}
-		workspaceSelf, err = s.workspaceSelfAddressesTx(ctx, q, workspaceID)
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if !containsFoldASCII(row.Ical, "ATTENDEE") {
-				continue
-			}
-			invited, err := q.GetCalendarEventInvitation(ctx, sqlcgen.GetCalendarEventInvitationParams{
-				WorkspaceID: workspaceID,
-				EventID:     row.ID,
-			})
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if row.ProjectionIcal != "" && containsFoldASCII(row.ProjectionIcal, "ATTENDEE") {
+				workspaceSelf, err = s.workspaceSelfAddressesTx(ctx, q, workspaceID)
 				return err
-			}
-			if err == nil {
-				if received == nil {
-					received = make(map[string]string)
-				}
-				received[row.ID] = invited.AttendeeAddress
 			}
 		}
 		return nil
@@ -133,15 +106,19 @@ func (s *Service) ListEvents(ctx context.Context, workspaceID, after string, lim
 	}
 	items := make([]EventSummary, 0, len(rows))
 	for _, row := range rows {
-		end, zone := CalendarEnd(row.StartsAt, row.UnresolvedStartZone, row.EndsAt, row.UnresolvedEndZone, row.Ical)
+		end, zone := CalendarEnd(row.StartsAt, row.UnresolvedStartZone, row.EndsAt, row.UnresolvedEndZone, row.ProjectionIcal)
 		hasGuests := false
-		if containsFoldASCII(row.Ical, "ATTENDEE") {
+		if row.ProjectionIcal != "" && containsFoldASCII(row.ProjectionIcal, "ATTENDEE") {
 			eventSelf := workspaceSelf
-			invitedAddr, isReceived := received[row.ID]
+			isReceived := row.InvitedAttendeeAddress != ""
 			if isReceived {
-				eventSelf = mergeSelfAddresses(workspaceSelf, invitedAddr)
+				eventSelf = mergeSelfAddresses(workspaceSelf, row.InvitedAttendeeAddress)
 			}
-			hasGuests = HasGuestsWithSelf(row.Ical, eventSelf, isReceived)
+			isLocalWritable := !row.CalendarReadOnly && !row.CalendarSyncConnectionID.Valid
+			hasGuests = HasGuestsWithSelf(row.ProjectionIcal, eventSelf, SelfMatchOptions{
+				ReceivedInvitation:     isReceived,
+				AllowOrganizerFallback: isLocalWritable && !isReceived && len(eventSelf) == 0,
+			})
 		}
 		items = append(items, EventSummary{
 			ID:            row.ID,

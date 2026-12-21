@@ -582,4 +582,26 @@ func TestOriginMCPAllowsSoloSelfAttendeeEventsAndBlocksExternalInvitations(t *te
 	if err := h.svc.DeleteEvent(ctx, h.principal, mcpOrigin, received1on1.ID, recETag, calendar.EventScope{}); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
 		t.Fatalf("OriginMCP delete received 1-on-1 invite: got %v, want ErrMCPAttendeesForbidden", err)
 	}
+
+	// 4. Event on writable synced calendar with a foreign ORGANIZER X (not in Workspace
+	// self addresses): MCP must reject adding X as an attendee or editing an event where X
+	// is listed as attendee, so upstream providers never send an invitation to X.
+	rawForeignOrg := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:mcp-foreign-org@example.test\r\nDTSTAMP:20270501T080000Z\r\n" +
+		"DTSTART:20270613T090000Z\r\nDTEND:20270613T100000Z\r\nSUMMARY:Colleague Event\r\n" +
+		"ORGANIZER:mailto:stranger@other.org\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+	var foreignOrgEvent sqlcgen.CalendarEvent
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		foreignOrgEvent, err = h.svc.CreateEventTx(ctx, q, userOrigin, wsID, syncedCal.ID, rawForeignOrg, calendar.Fields{})
+		return err
+	}); err != nil {
+		t.Fatalf("seed foreign organizer event: %v", err)
+	}
+	if _, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, foreignOrgEvent.ID,
+		calendar.CollectionETag(foreignOrgEvent.ID, foreignOrgEvent.Version), calendar.EventScope{},
+		calendar.Fields{Attendees: []string{"stranger@other.org"}}, nil); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
+		t.Fatalf("OriginMCP adding foreign ORGANIZER as attendee: got %v, want ErrMCPAttendeesForbidden", err)
+	}
 }

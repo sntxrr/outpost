@@ -157,6 +157,13 @@ type SelfAddressResolver interface {
 	SelfAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error)
 }
 
+// SelfAddressResolverFunc adapts a function to SelfAddressResolver.
+type SelfAddressResolverFunc func(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error)
+
+func (f SelfAddressResolverFunc) SelfAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error) {
+	return f(ctx, q, workspaceID)
+}
+
 // EventFollowAction controls how Tasks following a User-deleted event are handled.
 type EventFollowAction string
 

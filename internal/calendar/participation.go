@@ -184,11 +184,10 @@ func containsFoldASCII(s, upperSub string) bool {
 }
 
 // AttendeeStatusesForOccurrence returns every attendee's email, display name,
-// role, participation status, and organizer-derived is_self flag for the named
-// occurrence, reading a matching RECURRENCE-ID override first and falling back
-// to the series master.
+// role and participation status for the named occurrence, reading a matching
+// RECURRENCE-ID override first and falling back to the series master.
 func AttendeeStatusesForOccurrence(raw, recurrenceID string) []AttendeeStatus {
-	return AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID, nil, false)
+	return AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID, nil, SelfMatchOptions{})
 }
 
 func componentForOccurrence(cal *ical.Calendar, recurrenceID string) *ical.Component {
