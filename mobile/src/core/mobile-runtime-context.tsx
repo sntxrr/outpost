@@ -5,6 +5,7 @@ import type {
   OutpostAuthStore,
   PreFirstPaintAppearanceStore,
 } from '../auth';
+import type { ExternalIntentCoordinator } from '../navigation/external-intent-coordinator';
 import type {
   LocalRemindersControllerHandle,
   NotificationTapRouter,
@@ -63,6 +64,7 @@ export interface MobileRuntimeContextValue {
   readonly waitingMailReminder?: WaitingMailReminderController | null;
   readonly pushManager?: PushManager | null;
   readonly tapRouter?: NotificationTapRouter | null;
+  readonly externalIntentCoordinator?: ExternalIntentCoordinator | null;
   readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;
   readonly userProfile: MobileUserProfile | null;

@@ -13,6 +13,7 @@ import {
   ANDROID_FIREBASE_MESSAGING_ACTION,
   ANDROID_GOOGLE_SERVICES_CLASSPATH,
   ANDROID_GOOGLE_SERVICES_PLUGIN,
+  ANDROID_MAILTO_INTENT_ACTIONS,
   ANDROID_PROGUARD_RULES_MARKER,
   ANDROID_PUSH_SERVICE_NAME,
   ANDROID_PUSH_SERVICE_PRIORITY,
@@ -32,6 +33,7 @@ import {
   addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
   applyAndroidBackupExclusionManifest,
+  applyAndroidIdentityManifest,
   applyAndroidNetworkSecurityManifest,
   applyAndroidPermissionHygieneManifest,
   applyAndroidProguardRules,
@@ -1661,5 +1663,70 @@ describe('Android Firebase push config plugin', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Default Mail App mailto: intent-filter & Info.plist plugin (#1238)', () => {
+  it('registers Android ACTION_SENDTO and ACTION_VIEW mailto: intent filters idempotently on MainActivity', () => {
+    const manifest = applyAndroidIdentityManifest(createEmptyAndroidManifest());
+    const mainActivity = manifest.manifest.application?.[0]?.activity?.find(
+      (act) => act.$['android:name'] === '.MainActivity',
+    );
+    expect(mainActivity).toBeDefined();
+
+    const filters = mainActivity?.['intent-filter'] ?? [];
+    for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+      const matching = filters.filter(
+        (filter) =>
+          (filter.action ?? []).some((a) => a.$['android:name'] === actionName) &&
+          (filter.data ?? []).some((d) => d.$['android:scheme'] === 'mailto') &&
+          (filter.category ?? []).some(
+            (c) => c.$['android:name'] === 'android.intent.category.DEFAULT',
+          ) &&
+          (filter.category ?? []).some(
+            (c) => c.$['android:name'] === 'android.intent.category.BROWSABLE',
+          ),
+      );
+      expect(matching).toHaveLength(1);
+    }
+
+    // Applying twice stays deduplicated and preserves MAIN/LAUNCHER filter
+    const twice = applyAndroidIdentityManifest(manifest);
+    const secondActivity = twice.manifest.application?.[0]?.activity?.find(
+      (act) => act.$['android:name'] === '.MainActivity',
+    );
+    expect(secondActivity?.['intent-filter']).toHaveLength(filters.length);
+    expect(
+      (secondActivity?.['intent-filter'] ?? []).some((filter) =>
+        (filter.action ?? []).some((a) => a.$['android:name'] === 'android.intent.action.MAIN'),
+      ),
+    ).toBe(true);
+  });
+
+  it('strips stale mailto CFBundleURLTypes entry when iosMailClient is disabled', () => {
+    const manifest = loadIdentityManifest();
+    const prod = resolveIdentity(manifest, 'production', {});
+    const withStaleMailto = {
+      CFBundleURLTypes: [
+        {
+          CFBundleURLName: 'com.tumbleweedlabs.outpost',
+          CFBundleURLSchemes: ['com.tumbleweedlabs.outpost'],
+        },
+        {
+          CFBundleURLName: 'com.tumbleweedlabs.outpost.mailto',
+          CFBundleURLSchemes: ['mailto'],
+        },
+      ],
+    };
+    const cleaned = applyIosIdentityInfoPlist(withStaleMailto, prod, {});
+    expect(cleaned.OutpostMailClientEnabled).toBe(false);
+    expect(
+      (cleaned.CFBundleURLTypes ?? []).some((e) => e.CFBundleURLSchemes?.includes('mailto')),
+    ).toBe(false);
+    expect(
+      (cleaned.CFBundleURLTypes ?? []).some((e) =>
+        e.CFBundleURLSchemes?.includes('com.tumbleweedlabs.outpost'),
+      ),
+    ).toBe(true);
   });
 });

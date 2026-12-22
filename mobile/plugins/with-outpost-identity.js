@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  AndroidConfig,
+  withAndroidManifest,
   withDangerousMod,
   withEntitlementsPlist,
   withInfoPlist,
@@ -22,6 +24,10 @@ const IOS_FILE_PROVIDER_PODFILE_MARKER = '# [outpost-file-provider]';
 const IOS_NOTIFICATION_FILTERING_ENTITLEMENT = 'com.apple.developer.usernotifications.filtering';
 const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG = 'OUTPOST_NOTIFICATION_FILTERING';
 const IOS_MAIL_CLIENT_ENTITLEMENT = 'com.apple.developer.mail-client';
+const ANDROID_MAILTO_INTENT_ACTIONS = Object.freeze([
+  'android.intent.action.SENDTO',
+  'android.intent.action.VIEW',
+]);
 const IOS_EXTENSION_KEYS = Object.freeze([
   'notificationServiceExtension',
   'shareExtension',
@@ -81,7 +87,16 @@ function applyIosIdentityEntitlements(entitlements, identity, env = process.env)
 function applyIosIdentityInfoPlist(infoPlist, identity, env = process.env) {
   const enableMailClient = resolveIosMailClientEnabled(identity, env);
   const existingUrlTypes = Array.isArray(infoPlist.CFBundleURLTypes)
-    ? [...infoPlist.CFBundleURLTypes]
+    ? infoPlist.CFBundleURLTypes.map((entry) =>
+        entry && typeof entry === 'object'
+          ? {
+              ...entry,
+              ...(Array.isArray(entry.CFBundleURLSchemes)
+                ? { CFBundleURLSchemes: [...entry.CFBundleURLSchemes] }
+                : {}),
+            }
+          : entry,
+      )
     : [];
   const hasScheme = existingUrlTypes.some(
     (entry) =>
@@ -96,20 +111,38 @@ function applyIosIdentityInfoPlist(infoPlist, identity, env = process.env) {
     });
   }
 
-  const hasMailtoScheme = existingUrlTypes.some(
-    (entry) =>
-      Array.isArray(entry.CFBundleURLSchemes) && entry.CFBundleURLSchemes.includes('mailto'),
-  );
-  if (enableMailClient && !hasMailtoScheme) {
-    existingUrlTypes.push({
-      CFBundleURLName: `${identity.ios.bundleIdentifier}.mailto`,
-      CFBundleURLSchemes: ['mailto'],
-    });
+  let finalUrlTypes = existingUrlTypes;
+  if (enableMailClient) {
+    const hasMailtoScheme = finalUrlTypes.some(
+      (entry) =>
+        Array.isArray(entry.CFBundleURLSchemes) && entry.CFBundleURLSchemes.includes('mailto'),
+    );
+    if (!hasMailtoScheme) {
+      finalUrlTypes.push({
+        CFBundleURLName: `${identity.ios.bundleIdentifier}.mailto`,
+        CFBundleURLSchemes: ['mailto'],
+      });
+    }
+  } else {
+    finalUrlTypes = finalUrlTypes
+      .map((entry) => {
+        if (!entry || !Array.isArray(entry.CFBundleURLSchemes)) {
+          return entry;
+        }
+        const filteredSchemes = entry.CFBundleURLSchemes.filter(
+          (scheme) => typeof scheme === 'string' && scheme.toLowerCase() !== 'mailto',
+        );
+        if (filteredSchemes.length === 0) {
+          return null;
+        }
+        return { ...entry, CFBundleURLSchemes: filteredSchemes };
+      })
+      .filter(Boolean);
   }
 
   const nextInfoPlist = {
     ...infoPlist,
-    CFBundleURLTypes: existingUrlTypes,
+    CFBundleURLTypes: finalUrlTypes,
     OutpostIdentityVariant: identity.variant,
     OutpostOAuthClientId: identity.oauth.clientId,
     OutpostOAuthRedirectUri: identity.oauth.redirectUri,
@@ -1284,6 +1317,55 @@ function listCustomExtensionSwiftFiles(projectRoot, sourceDirParts) {
     .sort();
 }
 
+function hasMailtoIntentFilter(intentFilters, actionName) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === actionName) &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:scheme'] === 'mailto') &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+  );
+}
+
+/**
+ * Registers Android Default Mail App `mailto:` intent filters (`ACTION_SENDTO`
+ * and `ACTION_VIEW`) idempotently on `.MainActivity` so Outpost appears in
+ * Android's Default Mail App chooser and handles `mailto:` links across the OS.
+ */
+function applyAndroidIdentityManifest(androidManifest) {
+  const mainActivity =
+    AndroidConfig.Manifest.getMainActivity(androidManifest) ??
+    androidManifest?.manifest?.application?.[0]?.activity?.find(
+      (act) => act?.$?.['android:name'] === '.MainActivity',
+    );
+  if (!mainActivity) {
+    return androidManifest;
+  }
+
+  if (!Array.isArray(mainActivity['intent-filter'])) {
+    mainActivity['intent-filter'] = [];
+  }
+  const intentFilters = mainActivity['intent-filter'];
+
+  for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+    if (!hasMailtoIntentFilter(intentFilters, actionName)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': actionName } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [{ $: { 'android:scheme': 'mailto' } }],
+      });
+    }
+  }
+
+  return androidManifest;
+}
+
 function withOutpostIdentity(config, { identity, env = process.env }) {
   let nextConfig = withEntitlementsPlist(config, (modConfig) => {
     modConfig.modResults = applyIosIdentityEntitlements(modConfig.modResults, identity, env);
@@ -1292,6 +1374,11 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
 
   nextConfig = withInfoPlist(nextConfig, (modConfig) => {
     modConfig.modResults = applyIosIdentityInfoPlist(modConfig.modResults, identity, env);
+    return modConfig;
+  });
+
+  nextConfig = withAndroidManifest(nextConfig, (modConfig) => {
+    modConfig.modResults = applyAndroidIdentityManifest(modConfig.modResults);
     return modConfig;
   });
 
@@ -1415,6 +1502,7 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
 }
 
 module.exports = {
+  ANDROID_MAILTO_INTENT_ACTIONS,
   IOS_EXTENSION_KEYS,
   IOS_FILE_PROVIDER_PODFILE_MARKER,
   IOS_HELPER_PODFILE_MARKER,
@@ -1426,6 +1514,7 @@ module.exports = {
   addIosExtensionTargetToXcodeProject,
   addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
+  applyAndroidIdentityManifest,
   applyIosExtensionPodfileTarget,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,

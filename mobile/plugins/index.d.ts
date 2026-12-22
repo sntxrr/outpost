@@ -175,6 +175,7 @@ export const IOS_FILE_PROVIDER_PODFILE_MARKER: string;
 export const IOS_HELPER_PODFILE_MARKER: string;
 export const IOS_MAIL_CLIENT_ENTITLEMENT: 'com.apple.developer.mail-client';
 export const IOS_MAIL_CLIENT_ENV: string;
+export const ANDROID_MAILTO_INTENT_ACTIONS: readonly string[];
 export const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER: string;
 export const IOS_NOTIFICATION_FILTERING_ENTITLEMENT: 'com.apple.developer.usernotifications.filtering';
 export const IOS_NOTIFICATION_FILTERING_ENV: string;
@@ -226,6 +227,7 @@ export function applyIosIdentityInfoPlist(
   identity: ResolvedOutpostIdentity,
   env?: Readonly<Record<string, string | undefined>>,
 ): InfoPlist;
+export function applyAndroidIdentityManifest(androidManifest: AndroidManifest): AndroidManifest;
 export function applyIosHelperPodfileTarget(
   podfileContents: string,
   helper: IosHelperTargetConfig,

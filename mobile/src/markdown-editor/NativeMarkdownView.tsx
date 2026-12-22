@@ -2,7 +2,6 @@ import * as Haptics from 'expo-haptics';
 import { Check } from 'lucide-react-native';
 import React, { useMemo } from 'react';
 import {
-  Linking,
   Pressable,
   StyleSheet,
   Text,
@@ -12,6 +11,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 
+import { useOpenExternalLink } from '@/navigation/external-link';
 import { useTheme } from '@/theme';
 
 import {
@@ -72,6 +72,7 @@ export function NativeMarkdownView({
 }: NativeMarkdownViewProps) {
   const { theme } = useTheme();
   const { colors, fontFamilies, radii, spacing } = theme;
+  const openExternal = useOpenExternalLink();
 
   const blocks = useMemo(() => parseNativeMarkdownBlocks(markdown), [markdown]);
   const checkboxesInteractive =
@@ -91,7 +92,7 @@ export function NativeMarkdownView({
       onPressExternalLink(href);
       return;
     }
-    void Linking.openURL(href).catch(() => undefined);
+    void openExternal(href).catch(() => undefined);
   };
 
   const renderInlineNodes = (

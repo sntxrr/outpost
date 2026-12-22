@@ -1,4 +1,3 @@
-import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   Linking,
@@ -18,6 +17,7 @@ import {
   type MailHtmlLinkPressEvent,
   type MailHtmlZoomChangeEvent,
 } from '../../modules/mail-html-webview/src';
+import { useOpenExternalLink } from '../navigation/external-link';
 import { useTheme } from '../theme';
 
 import { classifyLinkUrl, type PreparedMailHtml } from './html-pipeline';
@@ -75,6 +75,7 @@ function MailHtmlReaderInner({
   onContentSizeChange,
 }: MailHtmlReaderInnerProps) {
   const { theme } = useTheme();
+  const openExternal = useOpenExternalLink();
 
   const [measuredHeight, setMeasuredHeight] = useState<number>(MIN_MAIL_HTML_HEIGHT);
   const [isZoomed, setIsZoomed] = useState<boolean>(false);
@@ -127,7 +128,7 @@ function MailHtmlReaderInner({
         if (onOpenExternalUrl) {
           onOpenExternalUrl(classified.href);
         } else {
-          void WebBrowser.openBrowserAsync(classified.href);
+          void openExternal(classified.href);
         }
         return;
       }
@@ -147,7 +148,7 @@ function MailHtmlReaderInner({
         }
       }
     },
-    [onComposeMailto, onDialTel, onOpenExternalUrl],
+    [onComposeMailto, onDialTel, onOpenExternalUrl, openExternal],
   );
 
   const modalTitle = (subject ?? '').trim() || 'Full message';

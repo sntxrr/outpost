@@ -21,6 +21,7 @@ import {
   getOverlayDetailStack,
   isBuiltLinkApp,
   isBuiltLinkTargetKind,
+  normalizeInstanceOrigin,
   openInAppLink,
   parseOutpostLink,
   parseWorkspacePath,
@@ -32,6 +33,7 @@ import {
   resolvePushTargetFields,
   resolveTaskOverlayTarget,
   updateOverlayDetailStatus,
+  validateLinkInstanceOrigin,
   type WorkspaceLinkTarget,
 } from './link-router';
 
@@ -1722,5 +1724,166 @@ describe('web-parity Calendar event & Task overlay target resolution', () => {
       await rm(dir, { recursive: true, force: true });
       queryClient.clear();
     }
+  });
+});
+
+describe('link-router instance origin parsing, validation, web routes, and URL builder (#1238)', () => {
+  it('normalizes valid instance origins and rejects malformed, userinfo, non-http, or path-bearing values', () => {
+    expect(normalizeInstanceOrigin('https://Outpost.Example.COM:443/')).toBe(
+      'https://outpost.example.com',
+    );
+    expect(normalizeInstanceOrigin('https://outpost.example.com:8443')).toBe(
+      'https://outpost.example.com:8443',
+    );
+    expect(normalizeInstanceOrigin('http://localhost:8080/')).toBe('http://localhost:8080');
+
+    for (const invalid of [
+      '',
+      '   ',
+      null,
+      undefined,
+      'javascript:alert(1)',
+      'com.tumbleweedlabs.outpost://open',
+      'https://user:pass@outpost.example.com',
+      'https://outpost.example.com/mail',
+      'https://outpost.example.com/?a=1',
+      'https://outpost.example.com/#frag',
+      'not-a-url',
+    ]) {
+      expect(normalizeInstanceOrigin(invalid)).toBeNull();
+    }
+  });
+
+  it('parses and round-trips instance origin on com.tumbleweedlabs.outpost(.dev)://open URLs', () => {
+    const parsed = parseOutpostLink(
+      'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2FOutpost.Example.com%2F&path=%2Ftasks%2FT-42',
+    );
+    expect(parsed).toEqual({
+      type: 'workspace-item',
+      built: true,
+      rawUrl:
+        'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2FOutpost.Example.com%2F&path=%2Ftasks%2FT-42',
+      instanceOrigin: 'https://outpost.example.com',
+      target: {
+        kind: 'task',
+        appId: 'tasks',
+        id: 'T-42',
+        canonicalPath: '/tasks/T-42',
+      },
+    });
+
+    if (parsed?.type === 'workspace-item') {
+      expect(
+        buildOutpostOpenUrl(parsed.target, {
+          instanceUrl: 'https://outpost.example.com/',
+        }),
+      ).toBe(
+        'com.tumbleweedlabs.outpost://open?path=%2Ftasks%2FT-42&instance=https%3A%2F%2Foutpost.example.com',
+      );
+      expect(
+        buildOutpostOpenUrl('/mail/threads/thr_7', {
+          scheme: 'com.tumbleweedlabs.outpost.dev',
+          instanceUrl: 'https://dev.example.com:8443/',
+        }),
+      ).toBe(
+        'com.tumbleweedlabs.outpost.dev://open?path=%2Fmail%2Fthreads%2Fthr_7&instance=https%3A%2F%2Fdev.example.com%3A8443',
+      );
+    }
+
+    // Rejects deep links with malformed or unsafe instance origin values
+    expect(
+      parseOutpostLink(
+        'com.tumbleweedlabs.outpost://open?path=%2Ftasks%2FT-42&instance=https%3A%2F%2Fevil.test%2Fextra',
+      ),
+    ).toBeNull();
+    expect(
+      parseOutpostLink(
+        'com.tumbleweedlabs.outpost://open?path=%2Ftasks%2FT-42&instance=javascript%3Aalert(1)',
+      ),
+    ).toBeNull();
+  });
+
+  it('validates link instance origin against signed-in Instance origin', () => {
+    expect(validateLinkInstanceOrigin(undefined, 'https://outpost.example.com')).toEqual({
+      valid: true,
+    });
+    expect(
+      validateLinkInstanceOrigin('https://outpost.example.com', 'https://OUTPOST.EXAMPLE.COM:443/'),
+    ).toEqual({ valid: true });
+    expect(validateLinkInstanceOrigin('https://outpost.example.com', null)).toEqual({
+      valid: false,
+      reason: 'signed_out',
+      expectedOrigin: 'https://outpost.example.com',
+    });
+    expect(
+      validateLinkInstanceOrigin('https://other.example.com', 'https://outpost.example.com'),
+    ).toEqual({
+      valid: false,
+      reason: 'instance_mismatch',
+      expectedOrigin: 'https://other.example.com',
+      actualOrigin: 'https://outpost.example.com',
+    });
+  });
+
+  it('parses web query item routes (/contacts?contact=, /drive?file=/preview=/folder=) and Workspace App roots while rejecting /s/<token>', () => {
+    expect(parseWorkspacePath('/contacts?contact=cnt_12')).toEqual({
+      kind: 'contact',
+      appId: 'contacts',
+      id: 'cnt_12',
+      canonicalPath: '/contacts/cnt_12',
+    });
+    expect(parseWorkspacePath('/drive?file=drv_9')).toEqual({
+      kind: 'drive-file',
+      appId: 'drive',
+      id: 'drv_9',
+      canonicalPath: '/drive/files/drv_9',
+    });
+    expect(parseWorkspacePath('/drive?preview=drv_10')).toEqual({
+      kind: 'drive-file',
+      appId: 'drive',
+      id: 'drv_10',
+      canonicalPath: '/drive/files/drv_10',
+    });
+    expect(parseWorkspacePath('/drive?folder=fld_3')).toEqual({
+      kind: 'drive-file',
+      appId: 'drive',
+      id: 'fld_3',
+      isFolder: true,
+      canonicalPath: '/drive/folders/fld_3',
+    });
+
+    // App-root Workspace paths from Smart App Banner / Android handoff
+    expect(
+      parseOutpostLink(
+        'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2Foutpost.example.com&path=%2Fmail%3Fview%3Dfollow_ups',
+      ),
+    ).toEqual({
+      type: 'workspace-app',
+      appId: 'email',
+      view: 'follow_ups',
+      canonicalPath: '/mail?view=follow_ups',
+      instanceOrigin: 'https://outpost.example.com',
+      rawUrl:
+        'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2Foutpost.example.com&path=%2Fmail%3Fview%3Dfollow_ups',
+    });
+    expect(
+      parseOutpostLink(
+        'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2Foutpost.example.com&path=%2Fcalendar',
+      ),
+    ).toEqual({
+      type: 'workspace-app',
+      appId: 'calendar',
+      canonicalPath: '/calendar',
+      instanceOrigin: 'https://outpost.example.com',
+      rawUrl:
+        'com.tumbleweedlabs.outpost://open?instance=https%3A%2F%2Foutpost.example.com&path=%2Fcalendar',
+    });
+
+    // Public Share Links and non-Workspace paths are never parsed as Workspace routes
+    expect(parseOutpostLink('/s/abc123token')).toBeNull();
+    expect(
+      parseOutpostLink('com.tumbleweedlabs.outpost://open?path=%2Fs%2Fabc123token'),
+    ).toBeNull();
+    expect(parseOutpostLink('/settings/mail')).toBeNull();
   });
 });
