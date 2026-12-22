@@ -761,6 +761,10 @@ function StandaloneMarkdownEditor({
           writeEditorScroll(view, 0, 0);
         }
       }
+      if (trackFormatBarRef.current) {
+        const next = readFormatState(view.state);
+        setFormatState((current) => (sameFormatState(current, next) ? current : next));
+      }
       return;
     }
     if (liveContent !== undefined) {
@@ -772,6 +776,10 @@ function StandaloneMarkdownEditor({
     if (!view.hasFocus && serializeEditorDoc(view.state) !== initialContent) {
       const state = buildStandaloneState(initialContent);
       view.setState(state);
+      if (trackFormatBarRef.current) {
+        const next = readFormatState(view.state);
+        setFormatState((current) => (sameFormatState(current, next) ? current : next));
+      }
     }
   }, [buildStandaloneState, docKey, editorOrigin, initialContent, liveContent, liveOrigin]);
 
@@ -802,7 +810,11 @@ function StandaloneMarkdownEditor({
   const formatBar = formatSlot
     ? createPortal(<FormatBar viewRef={viewRef} active={formatState} surface={surface} disabled={readOnly} />, formatSlot)
     : showFormatBar
-      ? <FormatBar viewRef={viewRef} active={formatState} surface={surface} disabled={readOnly} />
+      ? (
+          <div className="notes-format-slot notes-standalone-format-slot">
+            <FormatBar viewRef={viewRef} active={formatState} surface={surface} disabled={readOnly} />
+          </div>
+        )
       : null;
 
   return (

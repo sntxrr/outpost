@@ -130,6 +130,8 @@ export interface DomEditorScopeDeps {
 export interface DomAttachmentRanges {
   /** Remembers the insertion range and asks native to show the attach tray. */
   begin(view: EditorView, from: number, to: number, query?: string): string | null;
+  /** Whether a tracked range still exists for `token` (false after WebView reload). */
+  has(token: string): boolean;
   /** Inserts the Markdown native produced for a pending attach request. */
   complete(view: EditorView, token: string, source: string): boolean;
   cancel(token: string): void;
@@ -291,6 +293,9 @@ export function createDomEditorScope(deps: DomEditorScopeDeps): DomEditorScope {
       pendingAttachments.set(token, range);
       deps.callbacks().requestAttach?.(token, query);
       return token;
+    },
+    has(token) {
+      return pendingAttachments.has(token);
     },
     complete(view, token, source) {
       const range = pendingAttachments.get(token);

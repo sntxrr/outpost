@@ -16,7 +16,7 @@ import { openInAppLink } from '@/navigation';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
-import type { DrivePreviewRenderProps } from '../preview-host';
+import type { DrivePreviewItemActions, DrivePreviewRenderProps } from '../preview-host';
 import { DrivePreviewNeedsConnectionError, loadDriveText, type DrivePreviewEnv } from './drive-file-source';
 import {
   createMarkdownAutosave,
@@ -123,6 +123,8 @@ export function MarkdownFilePreview({
   request,
   apiClient,
   isOffline,
+  isAvailableOffline,
+  itemActions,
   onClose,
   onOpenDetails,
   embedded = false,
@@ -320,6 +322,40 @@ export function MarkdownFilePreview({
     void saveNow().then(() => share.share());
   }, [saveNow, share]);
 
+  const wrappedItemActions = useMemo<DrivePreviewItemActions | undefined>(() => {
+    if (!itemActions) {
+      return undefined;
+    }
+    return {
+      ...itemActions,
+      ...(itemActions.onRename
+        ? { onRename: (target: DriveItem) => void saveNow().finally(() => itemActions.onRename?.(target)) }
+        : {}),
+      ...(itemActions.onMove
+        ? { onMove: (target: DriveItem) => void saveNow().finally(() => itemActions.onMove?.(target)) }
+        : {}),
+      ...(itemActions.onCopy
+        ? { onCopy: (target: DriveItem) => void saveNow().finally(() => itemActions.onCopy?.(target)) }
+        : {}),
+      ...(itemActions.onTrash
+        ? {
+            onTrash: async (target: DriveItem) => {
+              // Persist pending edits before trashing so Undo restores the latest content,
+              // and mark discarded BEFORE calling onTrash so unmount never fires a stale
+              // PUT against a trashed file.
+              await saveNow().catch(() => undefined);
+              discardedRef.current = true;
+              const result = await itemActions.onTrash?.(target);
+              if (result === false) {
+                discardedRef.current = false;
+              }
+              return result;
+            },
+          }
+        : {}),
+    };
+  }, [itemActions, saveNow]);
+
   const reloadLatest = () => {
     if (!autosave || !conflict?.etag || conflict.latest === null) return;
     autosave.reloadLatest(conflict.latest, conflict.etag);
@@ -406,6 +442,8 @@ export function MarkdownFilePreview({
         readOnly={loaded.readOnly}
         autoFocus={!loaded.readOnly}
         showHeader={false}
+        framed={!embedded}
+        hostSlot={embedded ? 'overlay' : 'primary'}
         initialMode={mode}
         onModeChange={setMode}
         host={host}
@@ -430,11 +468,17 @@ export function MarkdownFilePreview({
       onOpenDetails={onOpenDetails}
       onShare={shareMarkdown}
       shareBusy={share.busy}
+      shareProgress={share.progressState}
+      onCancelShare={share.cancel}
+      isOffline={isOffline}
+      isAvailableOffline={isAvailableOffline}
+      itemActions={wrappedItemActions}
       notice={closeNotice ?? share.notice ?? (snapshot?.status === 'failed' ? snapshot.error : null)}
       toolbarActions={toolbarActions}
       embedded={embedded}
       testID="drive-md-preview"
       frameBody={false}
+      childOwnsBottomSafeArea
     >
       <View style={styles.fill}>{body}</View>
       {conflictOpen && !conflictHidden && conflict && snapshot ? (

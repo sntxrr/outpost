@@ -14,6 +14,7 @@ export interface DriveTrashViewProps {
   readonly isOffline: boolean;
   readonly busyId: string | null;
   readonly hasMore: boolean;
+  readonly refreshControl?: React.ReactElement;
   readonly onLoadMore: () => void;
   readonly onRestore: (item: DriveTrashItem) => void;
   readonly onDeleteForever: (item: DriveTrashItem) => void;
@@ -35,6 +36,7 @@ export function DriveTrashView({
   isOffline,
   busyId,
   hasMore,
+  refreshControl,
   onLoadMore,
   onRestore,
   onDeleteForever,
@@ -92,6 +94,7 @@ export function DriveTrashView({
       data={items}
       keyExtractor={(item) => item.id}
       removeClippedSubviews={false}
+      refreshControl={refreshControl}
       ListHeaderComponent={header}
       onEndReached={hasMore ? onLoadMore : undefined}
       onEndReachedThreshold={0.5}

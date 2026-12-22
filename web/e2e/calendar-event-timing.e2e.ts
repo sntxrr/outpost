@@ -425,6 +425,7 @@ test('desktop + New event and c seed nextWholeHourRange, and EventDialog TimeZon
 
   // 4) Phone viewport (390x844): TimeZoneField opens in top layer inside viewport without clipping.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(fullDialog.getByRole('button', { name: 'Back' })).toBeVisible();
   await tzInput.scrollIntoViewIfNeeded();
   await tzInput.click();
   await expect(tzPopover).toBeVisible();

@@ -3,6 +3,7 @@ import './dialog/dialog.css';
 export {
   dialogSiblings,
   formatFooterDate,
+  isOverlayPopupTarget,
   orderedBoardTasks,
   resolveTitleForSave,
   shouldDropNewTaskDraft,

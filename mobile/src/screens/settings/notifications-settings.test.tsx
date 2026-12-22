@@ -85,7 +85,6 @@ async function renderNotifications(options?: {
       <ThemeProvider
         initialPaletteId={options?.paletteId ?? 'graphite'}
         initialMode={options?.mode ?? 'light'}
-        initialSurface="flat"
       >
         <NotificationsSettingsScreen nowMs={FIXED_NOW_MS} {...options?.props} />
       </ThemeProvider>
@@ -120,7 +119,7 @@ describe('Settings -> NotificationsSettingsScreen', () => {
       const initialMetrics = mockViewport(vp.width, vp.height);
       const { unmount } = await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <SettingsScreen devDiagnosticsEnabled={false} />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -138,7 +137,7 @@ describe('Settings -> NotificationsSettingsScreen', () => {
     const initialMetrics = mockViewport(1024, 768);
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -240,7 +239,7 @@ describe('Settings -> NotificationsSettingsScreen', () => {
     const onOpenOsNotificationSettings = jest.fn();
     await view.rerender(
       <SafeAreaProvider initialMetrics={mockViewport(390, 844)}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <NotificationsSettingsScreen
             nowMs={FIXED_NOW_MS}
             state={{
@@ -296,7 +295,7 @@ describe('Settings -> NotificationsSettingsScreen', () => {
     // Server without mobile_push capability shows ADR-0037 notice while keeping local alerts.
     await view.rerender(
       <SafeAreaProvider initialMetrics={mockViewport(390, 844)}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <NotificationsSettingsScreen
             nowMs={FIXED_NOW_MS}
             state={{
@@ -1210,7 +1209,6 @@ function createRuntimeWrappers(options: {
         foregroundLifecycleSource={foregroundLifecycleSource}
         initialPaletteId="graphite"
         initialMode="light"
-        initialSurface="flat"
       >
         <MobileRuntimeProvider value={mobileValue}>{children}</MobileRuntimeProvider>
       </RootProviders>

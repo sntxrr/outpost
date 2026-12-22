@@ -135,13 +135,58 @@ describe('calendar event action rules', () => {
     expect(canStartEventAction('duplicate', readOnlyOnly)).toBe(false);
   });
 
-  it('determines immediate-delete eligibility', () => {
+  it('determines immediate-delete eligibility using has_guests, participation, and older-server fallback', () => {
     expect(canDeleteEventImmediately({ recurring: false, attendees: [] })).toBe(true);
     expect(canDeleteEventImmediately({ recurring: false, attendees: null })).toBe(true);
     expect(canDeleteEventImmediately({ recurring: false, attendees: [], following_task_count: 0 })).toBe(true);
     expect(canDeleteEventImmediately({ recurring: false, attendees: [], following_task_count: 1 })).toBe(false);
     expect(canDeleteEventImmediately({ recurring: true, attendees: [] })).toBe(false);
+    // Older-server fallback (has_guests undefined): raw attendees block immediate delete.
     expect(canDeleteEventImmediately({ recurring: false, attendees: ['a@example.com'] })).toBe(false);
+    // Synced solo Event with stored self attendee and provider participation="accepted": deletes immediately!
+    expect(canDeleteEventImmediately({
+      recurring: false,
+      has_guests: false,
+      participation: 'accepted',
+      organizer: 'me@gmail.com',
+      attendees: ['me@gmail.com'],
+      attendee_statuses: [{ email: 'me@gmail.com', is_self: true, status: 'accepted' }],
+    })).toBe(true);
+    // 1-on-1 Received Invitation (has_guests=false, participation non-empty, external organizer): still confirms before delete!
+    expect(canDeleteEventImmediately({
+      recurring: false,
+      has_guests: false,
+      participation: 'accepted',
+      organizer: 'ada@example.com',
+      attendees: ['me@example.com'],
+      attendee_statuses: [{ email: 'me@example.com', is_self: true, status: 'accepted' }],
+    })).toBe(false);
+    // Missing organizer with participation set still confirms before delete.
+    expect(canDeleteEventImmediately({
+      recurring: false,
+      has_guests: false,
+      participation: 'accepted',
+      attendees: ['me@example.com'],
+      attendee_statuses: [{ email: 'me@example.com', is_self: true, status: 'accepted' }],
+    })).toBe(false);
+    // Sent Invitation (has_guests=true, even on synced calendar with organizer=self): confirms before delete!
+    expect(canDeleteEventImmediately({
+      recurring: false,
+      has_guests: true,
+      participation: 'accepted',
+      organizer: 'me@example.com',
+      attendees: ['me@example.com', 'bob@example.com'],
+      attendee_statuses: [
+        { email: 'me@example.com', is_self: true, status: 'accepted' },
+        { email: 'bob@example.com', is_self: false, status: 'needs_action' },
+      ],
+    })).toBe(false);
+    // Partial older server with is_self flags but no has_guests field.
+    expect(canDeleteEventImmediately({
+      recurring: false,
+      attendees: ['me@example.com'],
+      attendee_statuses: [{ email: 'me@example.com', is_self: true, status: 'accepted' }],
+    })).toBe(true);
   });
 
   it('resolves event context menu entries for writable, recurring, and read-only events', () => {

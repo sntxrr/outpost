@@ -463,6 +463,14 @@ FROM dav_collections c
 JOIN dav_connections d ON d.connection_id = c.connection_id
 WHERE c.workspace_id = ? AND c.calendar_id = ?;
 
+-- name: ListSyncedCalendarAccountAddresses :many
+-- Provider account labels for DAV and Google sync connections in a Workspace,
+-- used to match the User's own synced Calendar account addresses.
+SELECT DISTINCT d.account_label
+FROM sync_connections sc
+JOIN dav_connections d ON d.connection_id = sc.id
+WHERE sc.workspace_id = ? AND sc.kind IN ('caldav', 'google') AND trim(d.account_label) <> '';
+
 -- name: SampleAddressBookCardHead :one
 -- The start of one person card in an Address Book, enough to read its VERSION.
 SELECT CAST(substr(card, 1, 512) AS TEXT) AS head FROM contacts

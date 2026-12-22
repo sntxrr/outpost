@@ -25,7 +25,6 @@ import {
   type CapabilitySource,
 } from '@/auth/capabilities';
 import { useOptionalCoreRuntime } from '@/core';
-import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskWaitingOnInputPayload, TaskWaitingOnKind } from '@/queue';
 import { useMeCapabilitiesQuery } from '@/settings/me-capabilities';
@@ -80,6 +79,11 @@ export interface TaskWaitingOnPickerProps {
   readonly onDismissDeletedBlocker?: (targetId: string) => void | Promise<void>;
   readonly onPressTaskBlocker?: (taskIdOrRef: string) => void;
   readonly onPressEmailBlocker?: (blocker: TaskWaitingOnResource) => void | Promise<void>;
+  /** Optional controlled open state for launching the Waiting On picker sheet directly (e.g. from BulkActionBar). */
+  readonly pickerOpen?: boolean;
+  readonly onPickerOpenChange?: (open: boolean) => void;
+  /** When `false`, renders only the picker `SwipeDismissSheet` without the inline section card. Defaults to `true`. */
+  readonly renderInlineSection?: boolean;
   readonly testID?: string;
 }
 
@@ -136,18 +140,38 @@ export function TaskWaitingOnPicker({
   onDismissDeletedBlocker,
   onPressTaskBlocker,
   onPressEmailBlocker,
+  pickerOpen: controlledPickerOpen,
+  onPickerOpenChange,
+  renderInlineSection = true,
   testID = 'task-waiting-on-section',
 }: TaskWaitingOnPickerProps) {
-  const layout = useResponsiveLayout();
   const coreRuntime = useOptionalCoreRuntime();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [internalPickerOpen, setInternalPickerOpen] = useState(false);
+  const pickerOpen = controlledPickerOpen ?? internalPickerOpen;
+  const setPickerOpen = useCallback(
+    (next: boolean) => {
+      if (controlledPickerOpen === undefined) {
+        setInternalPickerOpen(next);
+      }
+      onPickerOpenChange?.(next);
+    },
+    [controlledPickerOpen, onPickerOpenChange],
+  );
   const [tab, setTab] = useState<WaitingTab>('all');
   const [query, setQuery] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [prevPickerOpen, setPrevPickerOpen] = useState(pickerOpen);
+  if (prevPickerOpen !== pickerOpen) {
+    setPrevPickerOpen(pickerOpen);
+    if (pickerOpen) {
+      setErrorMsg(null);
+      setQuery('');
+      setTab('all');
+    }
+  }
   const [remoteResult, setRemoteResult] = useState<{
     readonly key: string;
     readonly tasks: readonly TaskResource[];
@@ -470,7 +494,7 @@ export function TaskWaitingOnPicker({
       setQuery('');
       setPickerOpen(false);
     },
-    [allFlatTasks, onAddWaitingOn, task],
+    [allFlatTasks, onAddWaitingOn, setPickerOpen, task],
   );
 
   const handleSelectContactBlocker = useCallback(
@@ -487,7 +511,7 @@ export function TaskWaitingOnPicker({
       setQuery('');
       setPickerOpen(false);
     },
-    [onAddWaitingOn],
+    [onAddWaitingOn, setPickerOpen],
   );
 
   const handleSelectEmailBlocker = useCallback(
@@ -509,7 +533,7 @@ export function TaskWaitingOnPicker({
       setQuery('');
       setPickerOpen(false);
     },
-    [onAddWaitingOn],
+    [onAddWaitingOn, setPickerOpen],
   );
 
   const handlePressEmailBlocker = useCallback(
@@ -542,7 +566,7 @@ export function TaskWaitingOnPicker({
       setQuery('');
       setPickerOpen(false);
     },
-    [onAddWaitingOn],
+    [onAddWaitingOn, setPickerOpen],
   );
 
   const handleSelectTextBlocker = useCallback(
@@ -559,247 +583,208 @@ export function TaskWaitingOnPicker({
       setQuery('');
       setPickerOpen(false);
     },
-    [onAddWaitingOn],
+    [onAddWaitingOn, setPickerOpen],
   );
 
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
 
-  return (
-    <View testID={testID} style={styles.section}>
-      <View style={styles.headerRow}>
-        <View style={styles.labelRow}>
-          <Hourglass size={13} color={colors.statusWarn} strokeWidth={2} />
-          <Text style={[typography.micro, { color: colors.textMuted }]}>
-            WAITING ON
-          </Text>
-        </View>
-        {!disabled ? (
-          <Pressable
-            testID="task-waiting-add-button"
-            onPress={() => {
-              setErrorMsg(null);
-              setQuery('');
-              setTab('all');
-              setPickerOpen(true);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Add Waiting On blocker"
-            style={({ pressed }) => [
-              styles.addTrigger,
-              {
-                borderRadius: chipRadius,
-                borderColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-              },
-            ]}
-          >
-            <Plus size={12} color={colors.accentText} strokeWidth={2.2} />
-            <Text style={[typography.caption, { color: colors.accentText }]}>
-              Add blocker
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
+  const blockersListView =
+    blockers.length > 0 ? (
+      <View
+        testID="task-waiting-surface"
+        style={[
+          styles.waitingSurface,
+          {
+            backgroundColor: colors.waitingSurface,
+            borderColor: colors.borderHairline,
+            borderRadius: controlRadius,
+          },
+        ]}
+      >
+        {blockers.map((blocker) => {
+          const chipKey = `${blocker.kind}:${blocker.target_id}`;
+          const isDeleted = blocker.status === 'deleted';
+          const contactMeta =
+            blocker.kind === 'contact' ? contactById.get(blocker.target_id) : undefined;
+          const safeLabel =
+            blocker.label?.trim() ||
+            contactMeta?.label?.trim() ||
+            blocker.task_ref?.trim() ||
+            blocker.target_id ||
+            '';
 
-      {blockers.length > 0 ? (
-        <View
-          testID="task-waiting-surface"
-          style={[
-            styles.waitingSurface,
-            {
-              backgroundColor: colors.waitingSurface,
-              borderColor: colors.borderHairline,
-              borderRadius: controlRadius,
-            },
-          ]}
-        >
-          {blockers.map((blocker) => {
-            const chipKey = `${blocker.kind}:${blocker.target_id}`;
-            const isDeleted = blocker.status === 'deleted';
-            const contactMeta =
-              blocker.kind === 'contact' ? contactById.get(blocker.target_id) : undefined;
-            const safeLabel =
-              blocker.label?.trim() ||
-              contactMeta?.label?.trim() ||
-              blocker.task_ref?.trim() ||
-              blocker.target_id ||
-              '';
+          return (
+            <View
+              key={chipKey}
+              testID={`task-waiting-chip-${blocker.kind}-${blocker.target_id}`}
+              style={[
+                styles.chip,
+                {
+                  borderRadius: chipRadius,
+                  borderColor: isDeleted ? colors.borderHairline : colors.borderStrong,
+                  backgroundColor: isDeleted ? colors.bgSubtle : colors.bgElevated,
+                  opacity: isDeleted ? 0.8 : 1,
+                },
+              ]}
+            >
+              {blocker.kind === 'contact' ? (
+                <PersonAvatar
+                  testID={`task-waiting-avatar-${blocker.target_id}`}
+                  name={contactMeta?.label ?? safeLabel}
+                  email={contactMeta?.email ?? null}
+                  photoUrl={contactMeta?.photoUrl ?? null}
+                  size={20}
+                />
+              ) : blocker.kind === 'task' ? (
+                <CheckSquare size={13} color={colors.textSecondary} strokeWidth={2} />
+              ) : blocker.kind === 'email' ? (
+                <Mail
+                  size={13}
+                  color={isDeleted ? colors.textMuted : colors.accentText}
+                  strokeWidth={2}
+                />
+              ) : blocker.kind === 'tag' ? (
+                <Hash size={13} color={colors.accentText} strokeWidth={2} />
+              ) : (
+                <MessageSquareText size={13} color={colors.textSecondary} strokeWidth={2} />
+              )}
 
-            return (
-              <View
-                key={chipKey}
-                testID={`task-waiting-chip-${blocker.kind}-${blocker.target_id}`}
-                style={[
-                  styles.chip,
-                  {
-                    borderRadius: chipRadius,
-                    borderColor: isDeleted ? colors.borderHairline : colors.borderStrong,
-                    backgroundColor: isDeleted ? colors.bgSubtle : colors.bgElevated,
-                    opacity: isDeleted ? 0.8 : 1,
-                  },
-                ]}
-              >
-                {blocker.kind === 'contact' ? (
-                  <PersonAvatar
-                    testID={`task-waiting-avatar-${blocker.target_id}`}
-                    name={contactMeta?.label ?? safeLabel}
-                    email={contactMeta?.email ?? null}
-                    photoUrl={contactMeta?.photoUrl ?? null}
-                    size={20}
-                  />
-                ) : blocker.kind === 'task' ? (
-                  <CheckSquare size={13} color={colors.textSecondary} strokeWidth={2} />
-                ) : blocker.kind === 'email' ? (
-                  <Mail
-                    size={13}
-                    color={isDeleted ? colors.textMuted : colors.accentText}
-                    strokeWidth={2}
-                  />
-                ) : blocker.kind === 'tag' ? (
-                  <Hash size={13} color={colors.accentText} strokeWidth={2} />
-                ) : (
-                  <MessageSquareText size={13} color={colors.textSecondary} strokeWidth={2} />
-                )}
-
-                {blocker.kind === 'task' && isDeleted ? (
-                  <View style={styles.deletedBlockerRow}>
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.statusWarn }]}
-                    >
-                      Blocker deleted
-                    </Text>
-                    {!disabled && onDismissDeletedBlocker ? (
-                      <Pressable
-                        testID={`task-waiting-dismiss-${blocker.target_id}`}
-                        onPress={() => void onDismissDeletedBlocker(blocker.target_id)}
-                        accessibilityRole="button"
-                        accessibilityLabel="Dismiss deleted blocker"
-                        style={[
-                          styles.dismissBtn,
-                          {
-                            borderRadius: radii.xs,
-                            backgroundColor: colors.bgHover,
-                          },
-                        ]}
-                      >
-                        <Text style={[typography.micro, { color: colors.textPrimary }]}>
-                          Dismiss
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : blocker.kind === 'task' && onPressTaskBlocker ? (
-                  <Pressable
-                    onPress={() => onPressTaskBlocker(blocker.task_ref || blocker.target_id)}
-                    style={styles.chipTextPress}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.accentText }]}
-                    >
-                      {blocker.task_ref
-                        ? `${blocker.task_ref} · ${safeLabel}`
-                        : safeLabel}
-                    </Text>
-                  </Pressable>
-                ) : blocker.kind === 'email' && !isDeleted ? (
-                  <Pressable
-                    testID={`task-waiting-open-email-${blocker.target_id}`}
-                    onPress={() => handlePressEmailBlocker(blocker, safeLabel)}
-                    accessibilityRole="link"
-                    accessibilityLabel={`Open email ${safeLabel}`}
-                    style={styles.chipTextPress}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.accentText }]}
-                    >
-                      {safeLabel}
-                    </Text>
-                  </Pressable>
-                ) : (
+              {blocker.kind === 'task' && isDeleted ? (
+                <View style={styles.deletedBlockerRow}>
                   <Text
                     numberOfLines={1}
-                    style={[
-                      typography.caption,
-                      styles.chipLabel,
-                      {
-                        color: isDeleted ? colors.textMuted : colors.textPrimary,
-                        textDecorationLine: isDeleted ? 'line-through' : 'none',
-                      },
-                    ]}
+                    style={[typography.caption, { color: colors.statusWarn }]}
                   >
-                    {blocker.kind === 'contact'
-                      ? safeLabel.startsWith('@')
-                        ? safeLabel
-                        : `@${safeLabel}`
-                      : blocker.kind === 'tag'
-                        ? safeLabel.startsWith('#')
-                          ? safeLabel
-                          : `#${safeLabel}`
-                        : safeLabel}
+                    Blocker deleted
                   </Text>
-                )}
-
-                {!disabled && !(blocker.kind === 'task' && isDeleted && onDismissDeletedBlocker) ? (
-                  <Pressable
-                    testID={`task-waiting-remove-${blocker.kind}-${blocker.target_id}`}
-                    onPress={() => void onRemoveWaitingOn(blocker)}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Remove waiting on ${safeLabel}`}
-                    style={styles.removeBtn}
+                  {!disabled && onDismissDeletedBlocker ? (
+                    <Pressable
+                      testID={`task-waiting-dismiss-${blocker.target_id}`}
+                      onPress={() => void onDismissDeletedBlocker(blocker.target_id)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Dismiss deleted blocker"
+                      style={[
+                        styles.dismissBtn,
+                        {
+                          borderRadius: radii.xs,
+                          backgroundColor: colors.bgHover,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.micro, { color: colors.textPrimary }]}>
+                        Dismiss
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : blocker.kind === 'task' && onPressTaskBlocker ? (
+                <Pressable
+                  onPress={() => onPressTaskBlocker(blocker.task_ref || blocker.target_id)}
+                  style={styles.chipTextPress}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.accentText }]}
                   >
-                    <X size={12} color={colors.textMuted} strokeWidth={2.2} />
-                  </Pressable>
-                ) : null}
-              </View>
-            );
-          })}
-        </View>
-      ) : (
-        <Text style={[typography.caption, { color: colors.textMuted }]}>
-          Not waiting on anything
-        </Text>
-      )}
+                    {blocker.task_ref
+                      ? `${blocker.task_ref} · ${safeLabel}`
+                      : safeLabel}
+                  </Text>
+                </Pressable>
+              ) : blocker.kind === 'email' && !isDeleted ? (
+                <Pressable
+                  testID={`task-waiting-open-email-${blocker.target_id}`}
+                  onPress={() => handlePressEmailBlocker(blocker, safeLabel)}
+                  accessibilityRole="link"
+                  accessibilityLabel={`Open email ${safeLabel}`}
+                  style={styles.chipTextPress}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.accentText }]}
+                  >
+                    {safeLabel}
+                  </Text>
+                </Pressable>
+              ) : (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    typography.caption,
+                    styles.chipLabel,
+                    {
+                      color: isDeleted ? colors.textMuted : colors.textPrimary,
+                      textDecorationLine: isDeleted ? 'line-through' : 'none',
+                    },
+                  ]}
+                >
+                  {blocker.kind === 'contact'
+                    ? safeLabel.startsWith('@')
+                      ? safeLabel
+                      : `@${safeLabel}`
+                    : blocker.kind === 'tag'
+                      ? safeLabel.startsWith('#')
+                        ? safeLabel
+                        : `#${safeLabel}`
+                      : safeLabel}
+                </Text>
+              )}
 
-      {/* Waiting On Picker Sheet (SwipeDismissSheet) */}
-      <SwipeDismissSheet
-        visible={pickerOpen}
-        onDismiss={() => setPickerOpen(false)}
-        backdropAccessibilityLabel="Close Waiting On picker"
-        testID="task-waiting-picker"
-        sheetTestID="task-waiting-picker-modal"
+              {!disabled && !(blocker.kind === 'task' && isDeleted && onDismissDeletedBlocker) ? (
+                <Pressable
+                  testID={`task-waiting-remove-${blocker.kind}-${blocker.target_id}`}
+                  onPress={() => void onRemoveWaitingOn(blocker)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove waiting on ${safeLabel}`}
+                  style={styles.removeBtn}
+                >
+                  <X size={12} color={colors.textMuted} strokeWidth={2.2} />
+                </Pressable>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+    ) : null;
+
+  const pickerSheet = (
+    <SwipeDismissSheet
+      visible={pickerOpen}
+      onDismiss={() => setPickerOpen(false)}
+      backdropAccessibilityLabel="Close Waiting On picker"
+      testID="task-waiting-picker"
+      sheetTestID="task-waiting-picker-modal"
+    >
+      <View
+        style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
       >
-        <View
-          style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
+        <Hourglass size={16} color={colors.statusWarn} strokeWidth={2} />
+        <Text
+          style={[
+            typography.bodySemibold,
+            { color: colors.textPrimary, flex: 1 },
+          ]}
         >
-          <Hourglass size={16} color={colors.statusWarn} strokeWidth={2} />
-          <Text
-            style={[
-              typography.bodySemibold,
-              { color: colors.textPrimary, flex: 1 },
-            ]}
-          >
-            Waiting on
-          </Text>
-          <Pressable
-            testID="task-waiting-picker-close"
-            onPress={() => setPickerOpen(false)}
-            hitSlop={10}
-            accessibilityRole="button"
-            accessibilityLabel="Close Waiting On picker"
-          >
-            <X size={18} color={colors.textMuted} strokeWidth={2} />
-          </Pressable>
+          Waiting on
+        </Text>
+        <Pressable
+          testID="task-waiting-picker-close"
+          onPress={() => setPickerOpen(false)}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel="Close Waiting On picker"
+        >
+          <X size={18} color={colors.textMuted} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      {!renderInlineSection && blockersListView ? (
+        <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
+          {blockersListView}
         </View>
+      ) : null}
 
         {/* Kind tabs */}
         <View style={styles.tabsRow}>
@@ -1142,6 +1127,56 @@ export function TaskWaitingOnPicker({
                 ) : null}
         </SwipeDismissSheetScrollView>
       </SwipeDismissSheet>
+  );
+
+  if (!renderInlineSection) {
+    return pickerSheet;
+  }
+
+  return (
+    <View testID={testID} style={styles.section}>
+      <View style={styles.headerRow}>
+        <View style={styles.labelRow}>
+          <Hourglass size={13} color={colors.statusWarn} strokeWidth={2} />
+          <Text style={[typography.micro, { color: colors.textMuted }]}>
+            WAITING ON
+          </Text>
+        </View>
+        {!disabled ? (
+          <Pressable
+            testID="task-waiting-add-button"
+            onPress={() => {
+              setErrorMsg(null);
+              setQuery('');
+              setTab('all');
+              setPickerOpen(true);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Add Waiting On blocker"
+            style={({ pressed }) => [
+              styles.addTrigger,
+              {
+                borderRadius: chipRadius,
+                borderColor: colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+              },
+            ]}
+          >
+            <Plus size={12} color={colors.accentText} strokeWidth={2.2} />
+            <Text style={[typography.caption, { color: colors.accentText }]}>
+              Add blocker
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {blockersListView ?? (
+        <Text style={[typography.caption, { color: colors.textMuted }]}>
+          Not waiting on anything
+        </Text>
+      )}
+
+      {pickerSheet}
     </View>
   );
 }

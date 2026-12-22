@@ -38,7 +38,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
     const portraitMetrics = mockViewport(390, 844);
     const portraitView = await render(
       <SafeAreaProvider initialMetrics={portraitMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -56,7 +56,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
     const landscapeMetrics = mockViewport(844, 390);
     await render(
       <SafeAreaProvider initialMetrics={landscapeMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -70,7 +70,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
     const metrics = mockViewport(390, 844);
     const first = await render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -82,7 +82,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
 
     const explicit = await render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen initialSection="security" devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -96,7 +96,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,

@@ -33,7 +33,7 @@ One of the six core areas of a Workspace: Email, Drive, Notes, Calendar, Contact
 _Avoid_: Pillar, tool, module
 
 **Navigation Rail**:
-The vertical bar on the left edge of the Workspace used to switch between Apps; can be collapsed to icons or pinned open with labels. Shown on desktop and on tablets; on upright phones the same Apps are switched from a bar along the bottom edge, and on sideways phones they move to a slim icon-only strip along the left edge clear of the camera cut-out.
+The fixed slim icons-only vertical bar on the left edge of the **Workspace** used to switch between **App**s, showing hover tooltips with shortcut hints on desktop web and long-press scrub labels on native tablets. Shown on desktop and on tablets; on upright phones the same Apps are switched from a bar along the bottom edge, and on sideways phones they move to a slim icon-only strip along the left edge clear of the camera cut-out.
 _Avoid_: Left bar, app bar, nav bar
 
 **Phone look**:
@@ -41,7 +41,7 @@ The single edge-to-edge layout (`data-surface="phone"`) used across every web sc
 _Avoid_: Mobile theme, compact surface, responsive fallback
 
 **Surface style**:
-The per-**User** visual framing choice for tablet and desktop screens — **Inset & Cards** (`inset`), **Inset & Flat** (`hybrid`), or **Flat Architectural** (`flat`) — set in **User Settings → Profile & Appearance**. Governs how App work areas, containers, section layouts, and overlays are framed across every signed-in screen in both light and dark modes; ignored on phones, which always use the single **Phone look** (see `docs/adr/0008-web-ui-shell-navigation-and-design-system.md`).
+The per-**User** visual framing choice for **web** desktop and tablet browsers — **Inset & Cards** (`inset`), **Inset & Flat** (`hybrid`), or **Flat Architectural** (`flat`) — set in **User Settings → Profile & Appearance**. Governs how App work areas, containers, section layouts, and overlays are framed across every signed-in web screen in both light and dark modes; native mobile apps on tablets lock exclusively to **Flat Architectural** without altering the User's saved web preference, and phones on both web and mobile always use the single **Phone look** (see `docs/adr/0008-web-ui-shell-navigation-and-design-system.md` and `docs/adr/0035-mobile-apps-use-react-native-with-expo.md`).
 _Avoid_: Chrome mode, theme layout, card style, layout theme, card mode, density
 
 **Workspace Header**:
@@ -151,8 +151,12 @@ The protected `Notes/` folder at the root of a Workspace’s active Storage Back
 A named field in a Note’s top-level YAML frontmatter. Notes search indexes property names, scalar values, and scalar list entries.
 _Avoid_: Vault, notebook
 
+**Recent Notes**:
+The top-level **Recent** view in the Notes **App Drawer** (directly under **All notes**) showing a paged, chronological list of live, non-trashed notes sorted strictly by newest modified first without pinned notes overriding order, mirroring Drive's **Recent** view.
+_Avoid_: Latest notes, modified notes, recent files
+
 **Pinned Notes**:
-The dedicated **Pinned** view in the Notes App Drawer (between **All notes** and **Scratchpad**) showing every live, non-trashed, non-hidden pinned Note across the Workspace's `Note Folder`s, paired with a live count badge. Pinning is stored in SQLite without modifying `.md` files, and pinned Notes also stay floated to the top of **All notes** and individual folder lists. Separate from **Pinned Message** in Mail.
+The dedicated **Pinned** view in the Notes **App Drawer** (below **All notes** and **Recent**, and above **Scratchpad**) showing every live, non-trashed, non-hidden pinned Note across the Workspace's `Note Folder`s, paired with a live count badge. Pinning is stored in SQLite without modifying `.md` files, and pinned Notes also stay floated to the top of **All notes** and individual folder lists. Separate from **Pinned Message** in Mail.
 _Avoid_: Starred notes, favorite notes, sticky notes
 
 **Item Link**:
@@ -162,6 +166,14 @@ _Avoid_: Smart link, mention link, cross-app wikilink
 **Calendar**:
 A collection of events inside a User's Workspace, either hosted locally by Outpost, synced from a Sync Connection, or subscribed via a read-only `.ics` feed URL.
 _Avoid_: Event store, schedule, feed
+
+**Event**:
+A solo entry on a **Calendar** with zero external guests (excluding the **User** themselves when stored by a synced provider). Editing, moving, or deleting an Event never prompts to notify attendees; adding one or more external guests promotes it into a **Sent Invitation**.
+_Avoid_: Solo meeting, personal invite, appointment
+
+**Invitation**:
+A **Calendar** entry involving external participants, taking one of two forms: a **Sent Invitation** organized by the **User** with one or more external guests (which reverts to a solo **Event** if all external guests are removed), or a **Received Invitation** organized by someone else with RSVP responses (**Accept**, **Tentative**, **Decline**).
+_Avoid_: Invite event, meeting request, shared event
 
 **Address Book**:
 A collection of contacts inside a User's Workspace, either hosted locally by Outpost or synced from a Sync Connection.

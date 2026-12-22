@@ -1,32 +1,54 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, FolderOpen, WifiOff } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { ShareLinkSheet, type ShareLinkTarget } from '@/shares';
+import {
+  ShareLinkSheet,
+  useShareLinksAvailable,
+  type ShareLinkTarget,
+  type TrashImpactWarning,
+} from '@/shares';
 import type { CacheStore } from '@/storage';
+import { ConfirmSheet, SwipeDismissSheetFlatList, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import { AddToTasksSheet, type AddToTasksTarget } from '../tasks/AddToTasksSheet';
 import { DriveDetailsSheet } from './DriveDetails';
 import { DriveItemIcon } from './DriveItemViews';
-import { describeDriveItem, sortDriveItems, type DriveItem, type DriveListing } from './drive-logic';
+import { DriveFolderPickerSheet, DriveNameSheet } from './DriveSheets';
+import { DriveOfflineConfirmHost } from './DriveTransfersSheet';
+import { DriveShareProgressSheet, useDriveFileShare } from './drive-file-share';
+import {
+  describeDriveItem,
+  selectionLabel,
+  sortDriveItems,
+  type DriveItem,
+  type DriveListing,
+} from './drive-logic';
 import {
   useAvailableOfflineMarks,
   useDefaultAvailableOfflineController,
 } from './drive-offline';
 import {
+  driveErrorMessage,
   driveQueryKeys,
   fetchDriveListing,
   flattenDrivePages,
   indexDriveItems,
   invalidateDriveQueries,
+  renameDriveItem,
   setDriveItemTags,
+  setDriveStars,
+  transferDriveItems,
 } from './drive-queries';
-import { DrivePreviewHost } from './preview-host';
+import { executeDriveMoveToTrash, useLiveDriveConnection } from './drive-trash-actions';
+import { DrivePreviewHost, type DrivePreviewItemActions } from './preview-host';
+
+const LIVE_SHARE_TARGET = {} as const;
 
 export interface DriveOverlayPreviewProps {
   readonly item: DriveItem;
@@ -138,6 +160,10 @@ export function DriveOverlayPreview({
     mobileRuntime?.storage?.durable ?? null,
   );
   const offlineMarks = useAvailableOfflineMarks(offlineController);
+  const queueEngine = mobileRuntime?.queueEngine ?? null;
+  const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
+  const fileShare = useDriveFileShare({ apiClient, isOffline });
+  const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
 
   const [activeFile, setActiveFile] = useState<DriveItem>(item);
   const [detailsItem, setDetailsItem] = useState<DriveItem | null>(null);
@@ -145,6 +171,51 @@ export function DriveOverlayPreview({
   const [tagDraft, setTagDraft] = useState<readonly string[]>([]);
   const [shareTarget, setShareTarget] = useState<ShareLinkTarget | null>(null);
   const [addToTasksTarget, setAddToTasksTarget] = useState<AddToTasksTarget | null>(null);
+  const [renameTarget, setRenameTarget] = useState<DriveItem | null>(null);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<{
+    readonly operation: 'move' | 'copy';
+    readonly item: DriveItem;
+  } | null>(null);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [mutationBusy, setMutationBusy] = useState(false);
+  const [pendingTrashConfirm, setPendingTrashConfirm] = useState<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
+
+  const confirmOverlayTrashImpact = useCallback(
+    (warning: TrashImpactWarning): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
+      }),
+    [],
+  );
+
+  const settleOverlayTrashConfirm = useCallback((accepted: boolean) => {
+    setPendingTrashConfirm((current) => {
+      current?.resolve(accepted);
+      return null;
+    });
+  }, []);
 
   // Keep local activeFile in sync when the resolved item prop changes.
   const [prevItemId, setPrevItemId] = useState(item.id);
@@ -273,6 +344,136 @@ export function DriveOverlayPreview({
     [apiClient, isOffline, queryClient, showHidden, tagDraft, tagTarget],
   );
 
+  const handleOverlayRename = useCallback(
+    async (nextName: string) => {
+      if (!renameTarget || !apiClient || isOffline) return;
+      setMutationBusy(true);
+      setRenameError(null);
+      try {
+        await renameDriveItem(apiClient, renameTarget.id, nextName);
+        setActiveFile((prev) => (prev.id === renameTarget.id ? { ...prev, name: nextName } : prev));
+        setRenameTarget(null);
+        void invalidateDriveQueries(queryClient);
+      } catch (err) {
+        setRenameError(driveErrorMessage(err, 'Could not save the name.'));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient, renameTarget],
+  );
+
+  const handleOverlayTransfer = useCallback(
+    async (destinationId: string | null) => {
+      if (!transfer || !apiClient || isOffline) return;
+      setMutationBusy(true);
+      setTransferError(null);
+      try {
+        await transferDriveItems(apiClient, transfer.operation, [transfer.item.id], destinationId);
+        showToast({
+          message: `${transfer.operation === 'move' ? 'Moved' : 'Copied'} ${selectionLabel([transfer.item])}`,
+        });
+        setTransfer(null);
+        void invalidateDriveQueries(queryClient);
+      } catch (err) {
+        setTransferError(driveErrorMessage(err, 'Could not finish. Try again.'));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient, transfer],
+  );
+
+  const handleOverlayTrash = useCallback(
+    (target: DriveItem): Promise<boolean> =>
+      executeDriveMoveToTrash([target], {
+        getLiveConnection,
+        queryClient,
+        queueEngine,
+        toastIdPrefix: 'drive-overlay-trash',
+        confirmTrashImpact: confirmOverlayTrashImpact,
+        onCommitted: () => {
+          onClose();
+        },
+      }),
+    [confirmOverlayTrashImpact, getLiveConnection, onClose, queryClient, queueEngine],
+  );
+
+  const handleToggleAvailableOffline = useCallback(
+    async (target: DriveItem) => {
+      try {
+        const next = await offlineMarks.toggle(target);
+        if (next === true) {
+          showToast({
+            id: `drive-offline-${target.id}`,
+            message: `“${target.name}” will be available offline.`,
+          });
+        } else if (next === false) {
+          showToast({
+            id: `drive-offline-${target.id}`,
+            message: `“${target.name}” is no longer available offline.`,
+          });
+        }
+      } catch (err) {
+        showToast({
+          message: driveErrorMessage(err, 'Could not change Available Offline.'),
+          tone: 'error',
+        });
+      }
+    },
+    [offlineMarks],
+  );
+
+  const overlayItemActions = useMemo<DrivePreviewItemActions>(
+    () => ({
+      onRename: (target) => {
+        setRenameError(null);
+        setRenameTarget(target);
+      },
+      onMove: (target) => {
+        setTransferError(null);
+        setTransfer({ operation: 'move', item: target });
+      },
+      onCopy: (target) => {
+        setTransferError(null);
+        setTransfer({ operation: 'copy', item: target });
+      },
+      onToggleStar: async (target) => {
+        if (!apiClient || isOffline) return;
+        const nextStarred = !target.starred;
+        try {
+          await setDriveStars(apiClient, [target.id], nextStarred, showHidden);
+          setActiveFile((prev) =>
+            prev.id === target.id ? { ...prev, starred: nextStarred } : prev,
+          );
+          void invalidateDriveQueries(queryClient);
+        } catch (err) {
+          showToast({
+            message: driveErrorMessage(err, nextStarred ? 'Could not star.' : 'Could not unstar.'),
+            tone: 'error',
+          });
+        }
+      },
+      onToggleAvailableOffline: handleToggleAvailableOffline,
+      onShareLink: (target) => setShareTarget({ id: target.id, name: target.name }),
+      onAddToTasks: (target) =>
+        setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name }),
+      onTrash: handleOverlayTrash,
+      sharingAvailable,
+      canTrashOffline: queueEngine !== null,
+    }),
+    [
+      apiClient,
+      handleOverlayTrash,
+      handleToggleAvailableOffline,
+      isOffline,
+      queryClient,
+      queueEngine,
+      sharingAvailable,
+      showHidden,
+    ],
+  );
+
   if (isFolder) {
     return (
       <View testID="drive-folder-overlay-preview" style={[styles.root, { backgroundColor: colors.bgCanvas }]}>
@@ -321,8 +522,9 @@ export function DriveOverlayPreview({
             </Text>
           </View>
         ) : (
-          <FlatList
+          <SwipeDismissSheetFlatList
             testID="drive-folder-overlay-list"
+            gestureTestID="drive-folder-overlay-list-native"
             removeClippedSubviews={false}
             data={folderItems}
             keyExtractor={(child) => child.id}
@@ -393,6 +595,7 @@ export function DriveOverlayPreview({
         apiClient={apiClient}
         isOffline={isOffline}
         isAvailableOffline={offlineMarks.markedIds.has(activeFile.id)}
+        itemActions={overlayItemActions}
         onClose={onClose}
         onOpenDetails={handleOpenDetails}
         onNavigate={setActiveFile}
@@ -412,18 +615,56 @@ export function DriveOverlayPreview({
           setDetailsItem(null);
           setShareTarget({ id: target.id, name: target.name });
         }}
+        onShareFile={(target) => {
+          setDetailsItem(null);
+          void fileShare.shareFile(target);
+        }}
+        shareFileBusy={fileShare.busy}
         onAddToTasks={(target) => {
           setDetailsItem(null);
           setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name });
         }}
         onToggleAvailableOffline={(target) => {
-          void offlineMarks.toggle(target).catch(() => undefined);
+          void handleToggleAvailableOffline(target);
         }}
         onTagPress={(tag) => {
           setDetailsItem(null);
           onPressTag?.(tag);
         }}
       />
+
+      <DriveNameSheet
+        visible={renameTarget !== null}
+        title="Rename"
+        confirmLabel="Rename"
+        initialName={renameTarget?.name ?? ''}
+        selectBaseName={renameTarget?.kind === 'file'}
+        busy={mutationBusy}
+        errorMessage={renameError}
+        onSubmit={(name) => void handleOverlayRename(name)}
+        onDismiss={() => setRenameTarget(null)}
+        testID="drive-overlay-name-sheet"
+      />
+
+      <DriveFolderPickerSheet
+        visible={transfer !== null}
+        title={
+          transfer
+            ? `${transfer.operation === 'move' ? 'Move' : 'Copy'} ${selectionLabel([transfer.item])}`
+            : ''
+        }
+        confirmLabel={transfer?.operation === 'copy' ? 'Copy' : 'Move'}
+        apiClient={apiClient}
+        showHidden={showHidden}
+        excludeIds={transfer?.operation === 'move' ? [transfer.item.id] : []}
+        busy={mutationBusy}
+        errorMessage={transferError}
+        onConfirm={(destinationId) => void handleOverlayTransfer(destinationId)}
+        onDismiss={() => setTransfer(null)}
+        testID="drive-overlay-folder-picker"
+      />
+
+      <DriveShareProgressSheet state={fileShare.progressState} onCancel={fileShare.cancel} />
 
       <TagPicker
         visible={tagTarget !== null}
@@ -453,6 +694,21 @@ export function DriveOverlayPreview({
         isOffline={isOffline}
         onClose={() => setAddToTasksTarget(null)}
       />
+
+      <ConfirmSheet
+        visible={pendingTrashConfirm !== null}
+        title={pendingTrashConfirm?.warning.title ?? ''}
+        message={pendingTrashConfirm?.warning.message ?? null}
+        confirmLabel={pendingTrashConfirm?.warning.confirmLabel ?? 'Move to Trash'}
+        cancelLabel={pendingTrashConfirm?.warning.cancelLabel ?? 'Cancel'}
+        tone="danger"
+        onConfirm={() => settleOverlayTrashConfirm(true)}
+        onCancel={() => settleOverlayTrashConfirm(false)}
+        onDismiss={() => settleOverlayTrashConfirm(false)}
+        testID="drive-overlay-confirm-sheet"
+      />
+
+      <DriveOfflineConfirmHost />
     </View>
   );
 }

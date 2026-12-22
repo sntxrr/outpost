@@ -8,6 +8,7 @@ import { useTheme } from '@/theme';
 
 import {
   PINNED_NOTES_SCOPE,
+  RECENT_NOTES_SCOPE,
   isFolderScope,
   noteFolderLabel,
   type NoteFolder,
@@ -33,7 +34,10 @@ export interface NotesListPaneProps {
   readonly onPressNote: (note: NoteListItem) => void;
   readonly onLongPressNote: (note: NoteListItem) => void;
   readonly onTogglePin: (note: NoteListItem) => void;
-  readonly onDelete: (note: NoteListItem) => void;
+  /** Return `false` (or resolve `false`) when delete is cancelled/failed so `SwipeableRow` restores cleanly. */
+  readonly onDelete: (note: NoteListItem) => void | boolean | Promise<void | boolean>;
+  /** Monotonic per-note reset counters bumped on Undo so kept-mounted rows reset from collapsed height. */
+  readonly rowResetVersions?: Readonly<Record<string, number>>;
   /** Bulk bar or other footer chrome pinned under the list. */
   readonly footer?: React.ReactNode;
 }
@@ -58,6 +62,9 @@ function formatUpdated(iso: string, now: Date = new Date()): string {
 function emptyCopy(scopeId: string, activeTags: readonly string[]): { title: string; hint: string } {
   if (activeTags.length > 0) {
     return { title: 'No notes with these tags', hint: 'Clear tags in the drawer to see more notes.' };
+  }
+  if (scopeId === RECENT_NOTES_SCOPE) {
+    return { title: 'No recent notes', hint: 'Notes you edit will show up here, newest first.' };
   }
   if (scopeId === PINNED_NOTES_SCOPE) {
     return { title: 'No pinned notes', hint: 'Swipe right on a note to pin it here.' };
@@ -90,6 +97,7 @@ export function NotesListPane({
   onLongPressNote,
   onTogglePin,
   onDelete,
+  rowResetVersions,
   footer,
 }: NotesListPaneProps) {
   const { theme } = useTheme();
@@ -103,6 +111,23 @@ export function NotesListPane({
     setOpenSwipe((prev) => (side ? { id, side } : prev?.id === id ? null : prev));
   }, []);
 
+  const handleScrollBeginDrag = useCallback(() => {
+    setOpenSwipe(null);
+  }, []);
+
+  const keyExtractor = useCallback((item: NoteListItem) => item.id, []);
+
+  const listExtraData = useMemo(
+    () => ({
+      layout,
+      selectedNoteId,
+      selectedIds,
+      openSwipe,
+      rowResetVersions,
+    }),
+    [layout, openSwipe, rowResetVersions, selectedIds, selectedNoteId],
+  );
+
   const renderItem = useCallback(
     ({ item, index }: { item: NoteListItem; index: number }) => (
       <NoteListRow
@@ -114,6 +139,7 @@ export function NotesListPane({
         multiSelected={selectedIds?.has(item.id) ?? false}
         isLast={index === notes.length - 1}
         openSide={openSwipe?.id === item.id ? openSwipe.side : null}
+        resetKey={`${item.id}:${rowResetVersions?.[item.id] ?? 0}`}
         onOpenSideChange={handleOpenSide}
         onPress={onPressNote}
         onLongPress={onLongPressNote}
@@ -131,6 +157,7 @@ export function NotesListPane({
       onPressNote,
       onTogglePin,
       openSwipe,
+      rowResetVersions,
       selectedIds,
       selectedNoteId,
     ],
@@ -190,15 +217,14 @@ export function NotesListPane({
       <FlatList
         testID="notes-flatlist"
         data={notes}
-        keyExtractor={(item) => item.id}
+        keyExtractor={keyExtractor}
         removeClippedSubviews={false}
         renderItem={renderItem}
-        // renderItem changes whenever any state a row draws changes.
-        extraData={renderItem}
+        extraData={listExtraData}
         refreshControl={refreshControl}
         onEndReached={hasNextPage ? onEndReached : undefined}
         onEndReachedThreshold={0.5}
-        onScrollBeginDrag={() => setOpenSwipe(null)}
+        onScrollBeginDrag={handleScrollBeginDrag}
         initialNumToRender={20}
         maxToRenderPerBatch={20}
         windowSize={11}
@@ -222,11 +248,12 @@ interface NoteListRowProps {
   readonly multiSelected: boolean;
   readonly isLast: boolean;
   readonly openSide: SwipeSide | null;
+  readonly resetKey: string;
   readonly onOpenSideChange: (id: string, side: SwipeSide | null) => void;
   readonly onPress: (note: NoteListItem) => void;
   readonly onLongPress: (note: NoteListItem) => void;
   readonly onTogglePin: (note: NoteListItem) => void;
-  readonly onDelete: (note: NoteListItem) => void;
+  readonly onDelete: (note: NoteListItem) => void | boolean | Promise<void | boolean>;
 }
 
 const NoteListRow = memo(function NoteListRow({
@@ -238,6 +265,7 @@ const NoteListRow = memo(function NoteListRow({
   multiSelected,
   isLast,
   openSide,
+  resetKey,
   onOpenSideChange,
   onPress,
   onLongPress,
@@ -251,12 +279,28 @@ const NoteListRow = memo(function NoteListRow({
   const title = note.title.trim() || 'Untitled Note';
   const highlighted = selected || multiSelected;
 
+  const handleRowOpenSideChange = useCallback(
+    (side: SwipeSide | null) => {
+      onOpenSideChange(note.id, side);
+    },
+    [note.id, onOpenSideChange],
+  );
+
+  const handleRowPress = useCallback(() => {
+    onPress(note);
+  }, [note, onPress]);
+
+  const handleRowLongPress = useCallback(() => {
+    onLongPress(note);
+  }, [note, onLongPress]);
+
   const rightActions = useMemo<readonly SwipeableRowAction[]>(
     () => [
       {
         key: 'pin',
         label: note.pinned ? 'Unpin' : 'Pin',
         tone: 'accent',
+        kind: 'in-place',
         testID: `note-swipe-pin-${note.id}`,
         commitTestID: `note-swipe-pin-commit-${note.id}`,
         accessibilityLabel: note.pinned ? `Unpin ${title}` : `Pin ${title}`,
@@ -278,7 +322,9 @@ const NoteListRow = memo(function NoteListRow({
         key: 'delete',
         label: 'Delete',
         tone: 'danger',
+        kind: 'removing',
         testID: `note-swipe-delete-${note.id}`,
+        commitTestID: `note-swipe-delete-commit-${note.id}`,
         accessibilityLabel: `Delete ${title}`,
         icon: (fg) => <Trash2 size={18} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(note),
@@ -287,13 +333,18 @@ const NoteListRow = memo(function NoteListRow({
     [note, onDelete, title],
   );
 
+  const foregroundStyle = useMemo(
+    () => ({ backgroundColor: isCard ? colors.bgElevated : colors.bgCanvas }),
+    [colors.bgCanvas, colors.bgElevated, isCard],
+  );
+
   const updated = formatUpdated(note.modifiedAt);
 
   const content = (
     <Pressable
       testID={`note-row-${note.id}`}
-      onPress={() => onPress(note)}
-      onLongPress={() => onLongPress(note)}
+      onPress={handleRowPress}
+      onLongPress={handleRowLongPress}
       delayLongPress={350}
       accessibilityRole="button"
       accessibilityLabel={`${note.pinned ? 'Pinned, ' : ''}${title}${folderLabel ? `, ${folderLabel}` : ''}${updated ? `, updated ${updated}` : ''}`}
@@ -389,7 +440,9 @@ const NoteListRow = memo(function NoteListRow({
       enableFullSwipeLeft
       enabled={!multiSelectActive}
       openSide={openSide}
-      onOpenSideChange={(side) => onOpenSideChange(note.id, side)}
+      resetKey={resetKey}
+      onOpenSideChange={handleRowOpenSideChange}
+      foregroundStyle={foregroundStyle}
       containerStyle={
         isCard
           ? {

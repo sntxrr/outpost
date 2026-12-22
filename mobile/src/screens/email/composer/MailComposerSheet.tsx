@@ -17,7 +17,7 @@ import {
   Type,
   X,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
   Pressable,
@@ -28,7 +28,17 @@ import {
   View,
   type ViewStyle,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  ReduceMotion,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import type { CalendarResource, MailDraftCalendarInvite } from '../../../calendar-primitives';
 import { useResponsiveLayout } from '../../../layout';
@@ -45,7 +55,14 @@ import {
   type ComposerToolbarState,
   type SelectedComposerImage,
 } from '../../../mail/composer-engine';
-import { shadowTokenToStyle } from '../../../surfaces';
+import {
+  SHEET_CLOSE_SPRING_CONFIG,
+  SHEET_OPEN_SPRING_CONFIG,
+  SHEET_SETTLE_SPRING_CONFIG,
+  clampSheetSettleVelocity,
+  computeSheetCloseVelocity,
+  shadowTokenToStyle,
+} from '../../../surfaces';
 import { useTheme } from '../../../theme';
 import { formatByteSize } from './attachment-manager';
 import {
@@ -67,9 +84,39 @@ import type {
   RecipientSuggestion,
 } from './types';
 
+const COMPOSER_MINIMIZE_DRAG_DISTANCE = 96;
+const COMPOSER_MINIMIZE_FLICK_VELOCITY = 750;
+const COMPOSER_MINIMIZE_FLICK_MIN_DISTANCE = 14;
+const COMPOSER_REVERSE_VELOCITY_BLOCK = 200;
+
+function writeSV<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
+}
+
+function shouldMinimizeComposerOnRelease(
+  translationY: number,
+  velocityY: number,
+): boolean {
+  'worklet';
+  if (translationY <= 0) {
+    return false;
+  }
+  if (velocityY <= -COMPOSER_REVERSE_VELOCITY_BLOCK) {
+    return false;
+  }
+  return (
+    translationY >= COMPOSER_MINIMIZE_DRAG_DISTANCE ||
+    (velocityY >= COMPOSER_MINIMIZE_FLICK_VELOCITY &&
+      translationY >= COMPOSER_MINIMIZE_FLICK_MIN_DISTANCE)
+  );
+}
+
 export interface MailComposerSheetProps {
   readonly presentation: ComposerPresentationState;
   readonly modalSubsheetOpen?: boolean;
+  /** Optional explicit Reduced Motion override; defaults to system Reduce Motion. */
+  readonly reduceMotion?: boolean;
   readonly draft: ComposerDraftState;
   readonly accounts: readonly MailAccountResource[];
   readonly identities: readonly MailIdentityResource[];
@@ -125,6 +172,7 @@ export interface MailComposerSheetProps {
 export function MailComposerSheet({
   presentation,
   modalSubsheetOpen = false,
+  reduceMotion,
   draft,
   accounts,
   identities,
@@ -178,7 +226,7 @@ export function MailComposerSheet({
 }: MailComposerSheetProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, shadows, typography } = theme;
 
   const [showCcBcc, setShowCcBcc] = useState(
@@ -192,6 +240,251 @@ export function MailComposerSheet({
 
   const isVisible = presentation === 'open';
   const isTabletSheet = layout.windowWidth >= 768 && !layout.isPhone;
+  const effectiveReduceMotion = Boolean(reduceMotion);
+  const reduceMotionMode = effectiveReduceMotion ? ReduceMotion.Always : ReduceMotion.System;
+  const dismissDistance = Math.max(360, layout.windowHeight);
+
+  const [isExiting, setIsExiting] = useState(false);
+  const [prevVisible, setPrevVisible] = useState(isVisible);
+  if (prevVisible !== isVisible) {
+    setPrevVisible(isVisible);
+    if (isVisible || effectiveReduceMotion) {
+      setIsExiting(false);
+    } else {
+      setIsExiting(true);
+    }
+  }
+  const translateY = useSharedValue(isVisible ? 0 : dismissDistance);
+  const backdropOpacity = useSharedValue(isVisible ? 1 : 0);
+  const dismissDistanceSV = useSharedValue(dismissDistance);
+  const animTokenSV = useSharedValue(0);
+  const panDismissedSV = useSharedValue(false);
+  const panExitDoneSV = useSharedValue(false);
+  const panDidCommitSV = useSharedValue(false);
+  const wasVisibleRef = useRef(isVisible);
+
+  useEffect(() => {
+    writeSV(dismissDistanceSV, dismissDistance);
+  }, [dismissDistance, dismissDistanceSV]);
+
+  const clearExitingState = useCallback(() => {
+    setIsExiting(false);
+  }, []);
+
+  const notifyPanMinimize = useCallback(() => {
+    Keyboard.dismiss();
+    onMinimize();
+  }, [onMinimize]);
+
+  useEffect(() => {
+    const prev = wasVisibleRef.current;
+    wasVisibleRef.current = isVisible;
+    if (prev === isVisible) {
+      return;
+    }
+
+    if (isVisible) {
+      writeSV(animTokenSV, animTokenSV.value + 1);
+      writeSV(panDismissedSV, false);
+      writeSV(panExitDoneSV, false);
+      if (effectiveReduceMotion) {
+        cancelAnimation(translateY);
+        cancelAnimation(backdropOpacity);
+        writeSV(translateY, 0);
+        writeSV(backdropOpacity, 1);
+      } else {
+        writeSV(translateY, dismissDistance);
+        writeSV(backdropOpacity, 0);
+        writeSV(
+          translateY,
+          withSpring(0, {
+            ...SHEET_OPEN_SPRING_CONFIG,
+            reduceMotion: reduceMotionMode,
+          }),
+        );
+        writeSV(
+          backdropOpacity,
+          withSpring(1, {
+            ...SHEET_OPEN_SPRING_CONFIG,
+            reduceMotion: reduceMotionMode,
+          }),
+        );
+      }
+      return;
+    }
+
+    // Transitioning open -> minimized / closed
+    editorRef.current?.blur();
+    if (panDismissedSV.value) {
+      writeSV(panDismissedSV, false);
+      if (panExitDoneSV.value) {
+        writeSV(panExitDoneSV, false);
+        queueMicrotask(() => {
+          clearExitingState();
+        });
+      }
+      return;
+    }
+
+    if (effectiveReduceMotion) {
+      writeSV(animTokenSV, animTokenSV.value + 1);
+      cancelAnimation(translateY);
+      cancelAnimation(backdropOpacity);
+      writeSV(translateY, dismissDistance);
+      writeSV(backdropOpacity, 0);
+      return;
+    }
+
+    const token = animTokenSV.value + 1;
+    writeSV(animTokenSV, token);
+    writeSV(
+      backdropOpacity,
+      withSpring(0, {
+        ...SHEET_CLOSE_SPRING_CONFIG,
+        reduceMotion: reduceMotionMode,
+      }),
+    );
+    writeSV(
+      translateY,
+      withSpring(
+        dismissDistance,
+        {
+          ...SHEET_CLOSE_SPRING_CONFIG,
+          reduceMotion: reduceMotionMode,
+        },
+        () => {
+          'worklet';
+          if (animTokenSV.value === token) {
+            scheduleOnRN(clearExitingState);
+          }
+        },
+      ),
+    );
+  }, [
+    animTokenSV,
+    backdropOpacity,
+    clearExitingState,
+    dismissDistance,
+    editorRef,
+    effectiveReduceMotion,
+    isVisible,
+    panDismissedSV,
+    panExitDoneSV,
+    reduceMotionMode,
+    translateY,
+  ]);
+
+  const headerPanGesture = Gesture.Pan()
+    .withTestId('composer-header-pan')
+    .enabled(isVisible && !modalSubsheetOpen)
+    .activeOffsetY(8)
+    .failOffsetX([-24, 24])
+    .onStart(() => {
+      'worklet';
+      writeSV(panDidCommitSV, false);
+      cancelAnimation(translateY);
+      cancelAnimation(backdropOpacity);
+    })
+    .onUpdate((event) => {
+      'worklet';
+      const clampedY = Math.max(0, event.translationY);
+      writeSV(translateY, clampedY);
+      const denom = Math.max(240, dismissDistanceSV.value);
+      writeSV(backdropOpacity, Math.max(0, Math.min(1, 1 - clampedY / denom)));
+    })
+    .onEnd((event) => {
+      'worklet';
+      if (shouldMinimizeComposerOnRelease(event.translationY, event.velocityY)) {
+        writeSV(panDidCommitSV, true);
+        writeSV(panDismissedSV, true);
+        writeSV(panExitDoneSV, false);
+        const token = animTokenSV.value + 1;
+        writeSV(animTokenSV, token);
+        const targetY = dismissDistanceSV.value;
+        if (effectiveReduceMotion) {
+          cancelAnimation(translateY);
+          cancelAnimation(backdropOpacity);
+          writeSV(translateY, targetY);
+          writeSV(backdropOpacity, 0);
+          writeSV(panExitDoneSV, true);
+          scheduleOnRN(notifyPanMinimize);
+          return;
+        }
+        const closeVelocity = computeSheetCloseVelocity(event.velocityY);
+        writeSV(
+          backdropOpacity,
+          withSpring(0, {
+            ...SHEET_CLOSE_SPRING_CONFIG,
+            reduceMotion: reduceMotionMode,
+          }),
+        );
+        writeSV(
+          translateY,
+          withSpring(
+            targetY,
+            {
+              ...SHEET_CLOSE_SPRING_CONFIG,
+              velocity: closeVelocity,
+              reduceMotion: reduceMotionMode,
+            },
+            () => {
+              'worklet';
+              if (animTokenSV.value === token) {
+                writeSV(panExitDoneSV, true);
+                scheduleOnRN(clearExitingState);
+              }
+            },
+          ),
+        );
+        scheduleOnRN(notifyPanMinimize);
+        return;
+      }
+      const settleVelocity = clampSheetSettleVelocity(event.velocityY);
+      writeSV(
+        translateY,
+        withSpring(0, {
+          ...SHEET_SETTLE_SPRING_CONFIG,
+          velocity: settleVelocity,
+          reduceMotion: reduceMotionMode,
+        }),
+      );
+      writeSV(
+        backdropOpacity,
+        withSpring(1, {
+          ...SHEET_SETTLE_SPRING_CONFIG,
+          reduceMotion: reduceMotionMode,
+        }),
+      );
+    })
+    .onFinalize((_event, success) => {
+      'worklet';
+      if (!success && !panDidCommitSV.value) {
+        writeSV(
+          translateY,
+          withSpring(0, {
+            ...SHEET_SETTLE_SPRING_CONFIG,
+            reduceMotion: reduceMotionMode,
+          }),
+        );
+        writeSV(
+          backdropOpacity,
+          withSpring(1, {
+            ...SHEET_SETTLE_SPRING_CONFIG,
+            reduceMotion: reduceMotionMode,
+          }),
+        );
+      }
+    });
+
+  const sheetAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: translateY.value }],
+  }));
+
+  const backdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: backdropOpacity.value,
+  }));
+
+  const isVisuallyMounted = isVisible || isExiting;
 
   const activeIdentity = useMemo(
     () =>
@@ -253,46 +546,38 @@ export function MailComposerSheet({
     [draft.signatureHtml],
   );
 
-  const tabletSurfaceStyle: ViewStyle =
-    surface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderRadius: radii.lg,
-          borderWidth: 1,
-          borderColor: colors.borderHairline,
-        }
-      : surface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.sheet,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-          }
-        : {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.none,
-            borderWidth: 1,
-            borderColor: colors.borderStrong,
-          };
+  const tabletSurfaceStyle: ViewStyle = {
+    backgroundColor: colors.bgCanvas,
+    borderRadius: radii.none,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  };
 
   const canSend = !sending && (draft.to.length > 0 || draft.cc.length > 0 || draft.bcc.length > 0);
   const ccBccVisible = showCcBcc || draft.cc.length > 0 || draft.bcc.length > 0;
 
   const sheetBody = (
     <View style={[styles.sheetColumn, { backgroundColor: colors.bgCanvas }]}>
-      {/* Top Composer Header Bar */}
-      <View
-        testID="composer-header"
-        style={[
-          styles.header,
-          {
-            backgroundColor: colors.bgChrome,
-            borderBottomColor: colors.borderHairline,
-            paddingTop: isTabletSheet ? 0 : insets.top,
-          },
-        ]}
-      >
-        <View style={styles.headerRow}>
+      {/* Top Composer Header Bar — downward pan collapses cleanly into ComposerMinimizeBar */}
+      <GestureDetector gesture={headerPanGesture}>
+        <View
+          testID="composer-header"
+          style={[
+            styles.header,
+            {
+              backgroundColor: colors.bgChrome,
+              borderBottomColor: colors.borderHairline,
+              paddingTop: isTabletSheet ? 0 : insets.top,
+            },
+          ]}
+        >
+          <View style={styles.grabHandleWrap} pointerEvents="none">
+            <View
+              testID="composer-header-grab-handle"
+              style={[styles.grabHandle, { backgroundColor: colors.borderStrong }]}
+            />
+          </View>
+          <View style={styles.headerRow}>
           <Pressable
             testID="composer-close-button"
             onPress={onClose}
@@ -389,7 +674,8 @@ export function MailComposerSheet({
             </Pressable>
           </View>
         </View>
-      </View>
+        </View>
+      </GestureDetector>
 
       {/* Scrollable Fields + Body Area */}
       <ScrollView
@@ -1064,31 +1350,35 @@ export function MailComposerSheet({
       accessibilityElementsHidden={!isVisible}
       accessibilityViewIsModal={isVisible && !modalSubsheetOpen}
       style={
-        !isVisible
+        !isVisuallyMounted
           ? styles.parkedOverlay
           : isTabletSheet
             ? styles.tabletOverlayRoot
-            : [
-                styles.phoneOverlayRoot,
-                {
-                  backgroundColor: colors.bgCanvas,
-                },
-              ]
+            : styles.phoneOverlayRoot
       }
     >
-      {isVisible && isTabletSheet ? (
-        <Pressable
-          testID="composer-tablet-backdrop"
-          onPress={onMinimize}
-          accessibilityRole="button"
-          accessibilityLabel="Minimize composer"
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
+      {isVisuallyMounted && isTabletSheet ? (
+        <Animated.View
+          pointerEvents={isVisible ? 'auto' : 'none'}
+          style={[
+            styles.backdrop,
+            { backgroundColor: colors.overlayScrim },
+            backdropAnimatedStyle,
+          ]}
+        >
+          <Pressable
+            testID="composer-tablet-backdrop"
+            onPress={onMinimize}
+            accessibilityRole="button"
+            accessibilityLabel="Minimize composer"
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
       ) : null}
-      <View
+      <Animated.View
         testID={isTabletSheet ? 'composer-tablet-sheet' : 'composer-phone-sheet'}
-        style={
-          !isVisible
+        style={[
+          !isVisuallyMounted
             ? styles.phoneSheet
             : isTabletSheet
               ? [
@@ -1096,12 +1386,13 @@ export function MailComposerSheet({
                   tabletSurfaceStyle,
                   shadowTokenToStyle(shadows.shadowOverlay),
                 ]
-              : styles.phoneSheet
-        }
+              : styles.phoneSheet,
+          isVisuallyMounted ? sheetAnimatedStyle : null,
+        ]}
       >
         <View
           style={
-            isVisible && isTabletSheet
+            isVisuallyMounted && isTabletSheet
               ? [
                   styles.tabletSheetInner,
                   tabletSurfaceStyle.borderRadius
@@ -1113,7 +1404,7 @@ export function MailComposerSheet({
         >
           {sheetBody}
         </View>
-      </View>
+      </Animated.View>
     </View>
   );
 }
@@ -1176,6 +1467,18 @@ const styles = StyleSheet.create({
   },
   header: {
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  grabHandleWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 6,
+    paddingBottom: 2,
+  },
+  grabHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    opacity: 0.55,
   },
   headerRow: {
     minHeight: 50,

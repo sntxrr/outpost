@@ -88,6 +88,31 @@ export {
   type EnqueueCalendarEventResponseInput,
 } from './calendar-replay-rules';
 export {
+  CONTACTS_PENDING_ACTIONS,
+  contactQueueKey,
+  enqueueContactDelete,
+  registerContactsReplayRules,
+  type ContactDeletePayload,
+  type ContactsPendingAction,
+  type EnqueueContactDeleteInput,
+} from './contacts-replay-rules';
+export {
+  DRIVE_PENDING_ACTIONS,
+  DRIVE_QUEUE_ERROR_CODES,
+  DRIVE_TRASH_JOB_POLL_MS,
+  DriveTrashShareWarningRequiredError,
+  confirmDriveTrashRevokesShares,
+  driveItemQueueKey,
+  driveTrashNeedsShareWarning,
+  enqueueDriveItemTrash,
+  isHeldDriveTrashShareItem,
+  registerDriveReplayRules,
+  type DriveItemTrashPayload,
+  type DrivePendingAction,
+  type DriveReplayRulesDeps,
+  type EnqueueDriveItemTrashInput,
+} from './drive-replay-rules';
+export {
   DEFAULT_QUEUE_INITIAL_BACKOFF_MS,
   DEFAULT_QUEUE_MAX_BACKOFF_MS,
   DEFAULT_QUEUE_MAX_CONCURRENCY,
@@ -272,6 +297,7 @@ export {
   type TaskWaitingOnListOps,
 } from './tasks-replay-rules';
 export type {
+  CancelPendingChangeResult,
   EnqueuePendingActionInput,
   PendingActionReplayRule,
   PendingChangesBackoffConfig,

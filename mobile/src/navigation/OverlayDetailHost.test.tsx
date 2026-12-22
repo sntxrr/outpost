@@ -9,8 +9,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import React from 'react';
 import { BackHandler, Dimensions, Pressable, StyleSheet, Text, View } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { BottomChromeInsetProvider, useRegisterBottomChromeInset } from '../layout';
 import { DriveOverlayPreview } from '../screens/drive/DriveOverlayPreview';
 import { CalendarScreen } from '../screens/calendar/CalendarScreen';
 import { TasksScreen } from '../screens/tasks/TasksScreen';
@@ -20,6 +22,7 @@ import {
   upsertTaskSearchItems,
 } from '../storage';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
+import { TOAST_BOTTOM_GAP, ToastHost, resetToastStore } from '../surfaces';
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '../theme';
 import {
   closeAllOverlayDetails,
@@ -37,7 +40,9 @@ import {
 } from './link-router';
 import {
   DeletedAppLinkChip,
+  OverlayDetailFlatList,
   OverlayDetailHost,
+  OverlayDetailScrollView,
   registerLazyWave2OverlayRenderers,
   registerLazyWave3OverlayRenderers,
   type DriveOverlayComponentProps,
@@ -70,6 +75,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
   afterEach(async () => {
     await cleanup();
     resetLinkRouter();
+    resetToastStore();
     jest.restoreAllMocks();
   });
 
@@ -98,7 +104,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <View style={{ flex: 1 }}>
             <UnderlyingScreen />
             <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
@@ -158,7 +164,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -179,21 +185,17 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     unsubscribe();
   });
 
-  it.each<{ surface: SurfaceStyle; mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders large centered tablet modal sheet with Close + "Open in <App>" honoring $surface surface in $mode mode',
-    async ({ surface, mode }) => {
+    'renders large centered Flat Architectural tablet modal sheet with Close + "Open in <App>" in $mode mode',
+    async ({ mode }) => {
       const initialMetrics = mockViewport(1024, 768);
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+          <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
             <OverlayDetailHost onNavigateToApp={jest.fn()} />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -212,13 +214,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       const sheetStyle = StyleSheet.flatten(sheet.props.style);
       expect(sheetStyle.borderWidth).toBe(1);
-      if (surface === 'inset') {
-        expect(sheetStyle.borderRadius).toBe(12);
-      } else if (surface === 'hybrid') {
-        expect(sheetStyle.borderRadius).toBe(10);
-      } else {
-        expect(sheetStyle.borderRadius).toBe(0);
-      }
+      expect(sheetStyle.borderRadius).toBe(0);
 
       // Close unwinds one sheet at a time on tablet too.
       await fireEvent.press(screen.getByTestId('overlay-detail-close-button'));
@@ -241,7 +237,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -266,7 +262,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <View>
             <DeletedAppLinkChip appId="calendar" label="Cancelled kickoff" />
             <DeletedAppLinkChip appId="notes" label="Deleted Note" />
@@ -310,7 +306,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const metrics = mockViewport(844, 390, { top: 0, right: 47, bottom: 21, left: 47 });
     await render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="dark">
           <LazyContactsTab />
           <OverlayDetailHost />
         </ThemeProvider>
@@ -361,7 +357,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -585,8 +581,9 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="hybrid">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
+              <ToastHost />
             </ThemeProvider>
           </SafeAreaProvider>
         </QueryClientProvider>,
@@ -611,8 +608,9 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       expect(screen.getByTestId('overlay-detail-status-moved')).toBeTruthy();
       // N5: Moved event shows the banner once without a duplicate toast banner.
       expect(screen.queryByTestId('overlay-detail-toast')).toBeNull();
+      expect(screen.queryByTestId('toast-item', { includeHiddenElements: true })).toBeNull();
 
-      // 2) In Trash Calendar event -> toast + distinct body guidance + "Open Calendar Trash" jump
+      // 2) In Trash Calendar event -> global ToastHost notice + distinct body guidance + "Open Calendar Trash" jump
       await act(async () => {
         closeAllOverlayDetails();
         openInAppLink('outpost-item://event/evt_in_trash', { label: 'Trashed Retro' });
@@ -620,10 +618,14 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await waitFor(() => {
         expect(screen.getByTestId('overlay-detail-open-trash-button')).toBeTruthy();
       });
-      expect(screen.getByTestId('overlay-detail-toast')).toBeTruthy();
-      expect(screen.getByText('This event is in Trash.')).toBeTruthy();
+      expect(screen.queryByTestId('overlay-detail-toast')).toBeNull();
+      expect(screen.getByTestId('toast-item', { includeHiddenElements: true })).toBeTruthy();
+      expect(
+        screen.getByTestId('toast-message', { includeHiddenElements: true }).props.children,
+      ).toBe('This event is in Trash.');
       expect(screen.getByText('Open Calendar Trash to view or restore it.')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('overlay-detail-open-trash-button'));
+      expect(screen.queryByTestId('toast-item', { includeHiddenElements: true })).toBeNull();
       expect(onNavigateToApp).toHaveBeenCalledWith('calendar');
       expect(promoted.at(-1)).toMatchObject({
         kind: 'calendar-event',
@@ -827,7 +829,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <View style={{ flex: 1 }}>
                 <CalendarScreen
                   apiClient={apiClient}
@@ -946,8 +948,9 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="dark">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
+              <ToastHost />
             </ThemeProvider>
           </SafeAreaProvider>
         </QueryClientProvider>,
@@ -960,11 +963,16 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await waitFor(() => {
         expect(screen.getByTestId('overlay-detail-open-trash-button')).toBeTruthy();
       });
-      expect(screen.getByTestId('overlay-detail-toast')).toBeTruthy();
+      expect(screen.queryByTestId('overlay-detail-toast')).toBeNull();
+      expect(screen.getByTestId('toast-item', { includeHiddenElements: true })).toBeTruthy();
+      expect(
+        screen.getByTestId('toast-message', { includeHiddenElements: true }).props.children,
+      ).toBe('This task is in Trash.');
       expect(screen.getByText('Open Tasks Trash')).toBeTruthy();
 
       await fireEvent.press(screen.getByTestId('overlay-detail-open-trash-button'));
       expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+      expect(screen.queryByTestId('toast-item', { includeHiddenElements: true })).toBeNull();
       expect(onNavigateToApp).toHaveBeenCalledWith('tasks');
       expect(promoted.at(-1)).toMatchObject({
         kind: 'task',
@@ -1026,7 +1034,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+          <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -1155,7 +1163,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <TasksScreen
                 apiClient={apiClient}
                 timezone="UTC"
@@ -1331,7 +1339,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const renderHost = () => (
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>
@@ -1615,7 +1623,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={tabletMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1786,7 +1794,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1870,7 +1878,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1949,7 +1957,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const phoneMetrics = mockViewport(390, 844);
     await render(
       <SafeAreaProvider initialMetrics={phoneMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -2002,6 +2010,490 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     await waitFor(() => {
       expect(getOverlayDetailStack()).toHaveLength(0);
     });
+  });
+
+  it('uses velocity-preserving critically damped springs (never withTiming) for open, settle, and close transitions and honors Reduced Motion', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    const withTimingMock = Reanimated.withTiming as unknown as jest.Mock;
+    const cancelAnimationMock = Reanimated.cancelAnimation as unknown as jest.Mock;
+    withSpringMock.mockClear();
+    withTimingMock.mockClear();
+    cancelAnimationMock.mockClear();
+
+    interface MockPanGesture {
+      readonly handlers: {
+        readonly onBegin?: (event: { translationY: number; velocityY: number }) => void;
+        readonly onStart?: (event: { translationY: number; velocityY: number }) => void;
+        readonly onUpdate?: (event: { translationY: number; velocityY: number }) => void;
+        readonly onEnd?: (event: { translationY: number; velocityY: number }, success?: boolean) => void;
+        readonly onFinalize?: (event: { translationY: number; velocityY: number }, success?: boolean) => void;
+      };
+    }
+    const getPan = (id: string) =>
+      (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (testId: string) => MockPanGesture | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+
+    const phoneMetrics = mockViewport(390, 844);
+    await render(
+      <SafeAreaProvider initialMetrics={phoneMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <OverlayDetailHost />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    // 1. Opening springs to 0 with overshootClamping: true and ReduceMotion.System.
+    await act(async () => {
+      openInAppLink('/tasks/T-501', { label: 'Fluid Task' });
+    });
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // 2. Dragging down far then flinging back up (reverse velocity <= -200) cancels dismissal and springs back.
+    withSpringMock.mockClear();
+    withTimingMock.mockClear();
+    await act(async () => {
+      const pan = getPan('overlay-detail-phone-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 160, velocityY: 0 });
+      pan.handlers.onEnd?.({ translationY: 160, velocityY: -450 }, true);
+      pan.handlers.onFinalize?.({ translationY: 160, velocityY: -450 }, true);
+    });
+    expect(getOverlayDetailStack()).toHaveLength(1);
+    expect(withTimingMock).not.toHaveBeenCalled();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: -450,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // 3. Downward flick carries release velocity into critically damped close spring (zero withTiming).
+    withSpringMock.mockClear();
+    withTimingMock.mockClear();
+    await act(async () => {
+      const pan = getPan('overlay-detail-phone-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 48, velocityY: 1150 });
+      pan.handlers.onEnd?.({ translationY: 48, velocityY: 1150 }, true);
+      pan.handlers.onFinalize?.({ translationY: 48, velocityY: 1150 }, true);
+    });
+    expect(getOverlayDetailStack()).toHaveLength(0);
+    expect(withTimingMock).not.toHaveBeenCalled();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 1150,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+      expect.any(Function),
+    );
+
+    // 4. Re-opening with reduceMotion override propagates ReduceMotion.Always on open and Back close.
+    await cleanup();
+    withSpringMock.mockClear();
+    await render(
+      <SafeAreaProvider initialMetrics={phoneMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <OverlayDetailHost reduceMotion />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    await act(async () => {
+      openInAppLink('/tasks/T-502', { label: 'Reduced Motion Task' });
+    });
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    withSpringMock.mockClear();
+    await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+    expect(getOverlayDetailStack()).toHaveLength(0);
+    expect(withTimingMock).not.toHaveBeenCalled();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it('supports scroll-at-top body swipe-down on phones (including continuous scroll-to-top drag) while keeping header swipe working when scrolled', async () => {
+    interface MockGesture {
+      readonly config: Record<string, unknown>;
+      readonly handlers: {
+        readonly onBegin?: (event: Record<string, unknown>) => void;
+        readonly onStart?: (event: Record<string, unknown>) => void;
+        readonly onUpdate?: (event: Record<string, unknown>) => void;
+        readonly onEnd?: (event: Record<string, unknown>, success?: boolean) => void;
+        readonly onFinalize?: (event: Record<string, unknown>, success?: boolean) => void;
+      };
+    }
+    const getGesture = (id: string) =>
+      (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (testId: string) => MockGesture | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+
+    registerOverlayDetailRenderer('task', ({ target }) => (
+      <OverlayDetailScrollView
+        testID={`overlay-scroll-${target.id}`}
+        gestureTestID={`overlay-scroll-native-${target.id}`}
+      >
+        <Text>{`Scrollable body ${target.id}`}</Text>
+      </OverlayDetailScrollView>
+    ));
+    registerOverlayDetailRenderer('drive-file', ({ target }) => (
+      <OverlayDetailFlatList
+        testID={`overlay-list-${target.id}`}
+        gestureTestID={`overlay-list-native-${target.id}`}
+        data={['Row A', 'Row B']}
+        keyExtractor={(item) => item}
+        renderItem={({ item }) => <Text>{item}</Text>}
+      />
+    ));
+
+    const phoneMetrics = mockViewport(390, 844);
+    await render(
+      <SafeAreaProvider initialMetrics={phoneMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <OverlayDetailHost />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await act(async () => {
+      openInAppLink('/tasks/T-601', { label: 'Base Scroll Task' });
+      openInAppLink('/drive/files/drv_602', { label: 'Top List File' });
+    });
+    expect(getOverlayDetailStack()).toHaveLength(2);
+
+    const listPan = getGesture('overlay-detail-phone-swipe-pan')!;
+    const listNative = getGesture('overlay-list-native-drv_602')!;
+    expect(listNative).toBeDefined();
+    expect(listPan.config.simultaneousWith).toContain(listNative);
+
+    // 1. Inner FlatList scrolled down (y=240): dragging inside body does NOT dismiss.
+    await fireEvent.scroll(screen.getByTestId('overlay-list-drv_602'), {
+      nativeEvent: { contentOffset: { x: 0, y: 240 } },
+    });
+    await act(async () => {
+      listPan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      listNative.handlers.onBegin?.({});
+      listPan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      listPan.handlers.onUpdate?.({ translationY: 160, velocityY: 200 });
+      listPan.handlers.onEnd?.({ translationY: 160, velocityY: 200 }, true);
+      listPan.handlers.onFinalize?.({ translationY: 160, velocityY: 200 }, true);
+      listNative.handlers.onFinalize?.({});
+    });
+    expect(getOverlayDetailStack()).toHaveLength(2);
+
+    // 2. Scrolled back to top (y=0): body swipe-down dismisses strictly ONE overlay!
+    await fireEvent.scroll(screen.getByTestId('overlay-list-drv_602'), {
+      nativeEvent: { contentOffset: { x: 0, y: 0 } },
+    });
+    await act(async () => {
+      const pan = getGesture('overlay-detail-phone-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      listNative.handlers.onBegin?.({});
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 140, velocityY: 250 });
+      pan.handlers.onEnd?.({ translationY: 140, velocityY: 250 }, true);
+      pan.handlers.onFinalize?.({ translationY: 140, velocityY: 250 }, true);
+      listNative.handlers.onFinalize?.({});
+    });
+    expect(getOverlayDetailStack()).toHaveLength(1);
+    expect(getOverlayDetailStack()[0]?.target.id).toBe('T-601');
+
+    // 3. On the remaining ScrollView overlay, continuous drag scrolling from y=200 -> y=0 then pulling down dismisses!
+    const scrollNative = getGesture('overlay-scroll-native-T-601')!;
+    expect(scrollNative).toBeDefined();
+    const scrollTo = (y: number) =>
+      screen
+        .getByTestId('overlay-scroll-T-601')
+        .props.onScroll({ nativeEvent: { contentOffset: { x: 0, y } } });
+
+    await act(async () => {
+      scrollTo(200);
+      const pan = getGesture('overlay-detail-phone-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      scrollNative.handlers.onBegin?.({});
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 100, velocityY: 0 });
+      // Reaches top mid-drag, then pulls another 130pt down.
+      scrollTo(0);
+      pan.handlers.onUpdate?.({ translationY: 230, velocityY: 300 });
+      pan.handlers.onEnd?.({ translationY: 230, velocityY: 300 }, true);
+      pan.handlers.onFinalize?.({ translationY: 230, velocityY: 300 }, true);
+      scrollNative.handlers.onFinalize?.({});
+    });
+    expect(getOverlayDetailStack()).toHaveLength(0);
+
+    // 4. Re-open scrolled down: swiping directly on the header (no native scroll onBegin) still dismisses!
+    await act(async () => {
+      openInAppLink('/tasks/T-603', { label: 'Header Swipe Task' });
+    });
+    await fireEvent.scroll(screen.getByTestId('overlay-scroll-T-603'), {
+      nativeEvent: { contentOffset: { x: 0, y: 300 } },
+    });
+    await act(async () => {
+      const pan = getGesture('overlay-detail-phone-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 130, velocityY: 300 });
+      pan.handlers.onEnd?.({ translationY: 130, velocityY: 300 }, true);
+      pan.handlers.onFinalize?.({ translationY: 130, velocityY: 300 }, true);
+    });
+    expect(getOverlayDetailStack()).toHaveLength(0);
+  });
+
+  it('supports swipe-to-dismiss with spring physics, scroll-at-top coordination, and beforeClose guard on tablet overlay sheets', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    const withTimingMock = Reanimated.withTiming as unknown as jest.Mock;
+    const cancelAnimationMock = Reanimated.cancelAnimation as unknown as jest.Mock;
+
+    interface MockGesture {
+      readonly config: Record<string, unknown>;
+      readonly handlers: {
+        readonly onBegin?: (event: Record<string, unknown>) => void;
+        readonly onStart?: (event: Record<string, unknown>) => void;
+        readonly onUpdate?: (event: Record<string, unknown>) => void;
+        readonly onEnd?: (event: Record<string, unknown>, success?: boolean) => void;
+        readonly onFinalize?: (event: Record<string, unknown>, success?: boolean) => void;
+      };
+    }
+    const getGesture = (id: string) =>
+      (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (testId: string) => MockGesture | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+
+    let allowClose = false;
+    function GuardedTabletScrollPane({
+      onRegisterBeforeClose,
+    }: {
+      readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+    }) {
+      React.useEffect(() => {
+        onRegisterBeforeClose?.(() => allowClose);
+        return () => onRegisterBeforeClose?.(null);
+      }, [onRegisterBeforeClose]);
+      return (
+        <OverlayDetailScrollView
+          testID="tablet-overlay-scroll"
+          gestureTestID="tablet-overlay-scroll-native"
+        >
+          <Text>Tablet sheet scrollable content</Text>
+        </OverlayDetailScrollView>
+      );
+    }
+
+    registerOverlayDetailRenderer('contact', ({ onRegisterBeforeClose }) => (
+      <GuardedTabletScrollPane onRegisterBeforeClose={onRegisterBeforeClose} />
+    ));
+
+    const tabletMetrics = mockViewport(1024, 768);
+    withSpringMock.mockClear();
+    withTimingMock.mockClear();
+
+    await render(
+      <SafeAreaProvider initialMetrics={tabletMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <OverlayDetailHost />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await act(async () => {
+      openInAppLink('/contacts/cnt_tab_1', { label: 'Tablet Contact' });
+    });
+    expect(screen.getByTestId('overlay-detail-tablet-sheet')).toBeTruthy();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    const tabletPan = getGesture('overlay-detail-tablet-swipe-pan');
+    const tabletScroll = getGesture('tablet-overlay-scroll-native');
+    expect(tabletPan).toBeDefined();
+    expect(tabletScroll).toBeDefined();
+    expect(tabletPan!.config.simultaneousWith).toContain(tabletScroll);
+
+    // 1. Scrolled down on tablet body -> does not dismiss.
+    await fireEvent.scroll(screen.getByTestId('tablet-overlay-scroll'), {
+      nativeEvent: { contentOffset: { x: 0, y: 180 } },
+    });
+    await act(async () => {
+      tabletPan!.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      tabletScroll!.handlers.onBegin?.({});
+      tabletPan!.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      tabletPan!.handlers.onUpdate?.({ translationY: 160, velocityY: 300 });
+      tabletPan!.handlers.onEnd?.({ translationY: 160, velocityY: 300 }, true);
+      tabletPan!.handlers.onFinalize?.({ translationY: 160, velocityY: 300 }, true);
+      tabletScroll!.handlers.onFinalize?.({});
+    });
+    expect(getOverlayDetailStack()).toHaveLength(1);
+
+    // 2. Scrolled to top + flick down while guard returns false -> stays open!
+    await fireEvent.scroll(screen.getByTestId('tablet-overlay-scroll'), {
+      nativeEvent: { contentOffset: { x: 0, y: 0 } },
+    });
+    await act(async () => {
+      const pan = getGesture('overlay-detail-tablet-swipe-pan')!;
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      tabletScroll!.handlers.onBegin?.({});
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: 130, velocityY: 950 });
+      pan.handlers.onEnd?.({ translationY: 130, velocityY: 950 }, true);
+      pan.handlers.onFinalize?.({ translationY: 130, velocityY: 950 }, true);
+      tabletScroll!.handlers.onFinalize?.({});
+    });
+    expect(getOverlayDetailStack()).toHaveLength(1);
+
+    // 3. Guard allows close + hold close spring in flight -> ignores mid-close grabs, then dismisses cleanly!
+    allowClose = true;
+    const originalSpring = withSpringMock.getMockImplementation();
+    const heldCallbacks: ((finished: boolean) => void)[] = [];
+    withSpringMock.mockImplementation(
+      (
+        toValue: number,
+        config?: { overshootClamping?: boolean },
+        callback?: (finished: boolean) => void,
+      ) => {
+        if (config?.overshootClamping && callback) {
+          heldCallbacks.push(callback);
+          return toValue;
+        }
+        callback?.(true);
+        return toValue;
+      },
+    );
+    try {
+      withTimingMock.mockClear();
+      await act(async () => {
+        const pan = getGesture('overlay-detail-tablet-swipe-pan')!;
+        pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+        pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+        pan.handlers.onUpdate?.({ translationY: 40, velocityY: 1050 });
+        pan.handlers.onEnd?.({ translationY: 40, velocityY: 1050 }, true);
+        pan.handlers.onFinalize?.({ translationY: 40, velocityY: 1050 }, true);
+      });
+      await waitFor(() => expect(heldCallbacks).toHaveLength(1));
+      expect(withTimingMock).not.toHaveBeenCalled();
+
+      // Mid-close grab does not cancel the in-flight close spring.
+      cancelAnimationMock.mockClear();
+      await act(async () => {
+        const pan = getGesture('overlay-detail-tablet-swipe-pan')!;
+        pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+        pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+        pan.handlers.onUpdate?.({ translationY: 60, velocityY: 100 });
+        pan.handlers.onEnd?.({ translationY: 60, velocityY: 100 }, true);
+      });
+      expect(cancelAnimationMock).not.toHaveBeenCalled();
+      expect(getOverlayDetailStack()).toHaveLength(1);
+
+      // Finish close spring -> tablet overlay sheet dismisses cleanly!
+      await act(async () => {
+        heldCallbacks[0]?.(true);
+      });
+      expect(getOverlayDetailStack()).toHaveLength(0);
+      expect(screen.queryByTestId('overlay-detail-tablet-sheet')).toBeNull();
+    } finally {
+      withSpringMock.mockImplementation(originalSpring);
+    }
+  });
+
+  it('routes overlay toast notices through global ToastHost while preserving phone isOverlayLayer bottom-chrome clearance', async () => {
+    const phoneMetrics = mockViewport(390, 844, { top: 47, right: 0, bottom: 34, left: 0 });
+
+    function UnderlyingTabBarMock() {
+      // Underlying shell tab bar registers 84pt (includes 34pt safe area).
+      useRegisterBottomChromeInset('tab-bar', 84, { consumesBottomSafeArea: true });
+      return null;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={phoneMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <BottomChromeInsetProvider>
+            <UnderlyingTabBarMock />
+            <OverlayDetailHost />
+            <ToastHost />
+          </BottomChromeInsetProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    let firstEntryId = '';
+    await act(async () => {
+      const opened = openInAppLink('/notes/nte_toast_1', { label: 'Trashed Note' });
+      if (opened.handled && opened.action === 'overlay') {
+        firstEntryId = opened.entry.entryId;
+      }
+      updateOverlayDetailStatus(firstEntryId, {
+        status: 'trashed',
+        trashView: 'notes',
+        toastMessage: 'This note is in Trash.',
+      });
+    });
+
+    // Rendered exclusively via global ToastHost (bespoke overlay-detail-toast is retired).
+    expect(screen.queryByTestId('overlay-detail-toast')).toBeNull();
+    expect(screen.getAllByTestId('toast-item', { includeHiddenElements: true })).toHaveLength(1);
+    expect(
+      screen.getByTestId('toast-message', { includeHiddenElements: true }).props.children,
+    ).toBe('This note is in Trash.');
+
+    // Phone OverlayDetailHost keeps isOverlayLayer intact: underlying 84pt tab-bar is suppressed,
+    // so ToastHost clears only insets.bottom (34) + TOAST_BOTTOM_GAP (12) = 46 (never 84 + 12 = 96).
+    expect(
+      StyleSheet.flatten(
+        screen.getByTestId('toast-host', { includeHiddenElements: true }).props.style,
+      ).bottom,
+    ).toBe(phoneMetrics.insets.bottom + TOAST_BOTTOM_GAP);
+
+    // Updating toastMessage on the same overlay updates in place without stacking duplicates.
+    await act(async () => {
+      updateOverlayDetailStatus(firstEntryId, {
+        status: 'trashed',
+        trashView: 'notes',
+        toastMessage: 'Note restored from Trash.',
+      });
+    });
+    expect(screen.getAllByTestId('toast-item', { includeHiddenElements: true })).toHaveLength(1);
+    expect(
+      screen.getByTestId('toast-message', { includeHiddenElements: true }).props.children,
+    ).toBe('Note restored from Trash.');
+
+    // Dismissing the overlay clears its overlay toast cleanly.
+    await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+    expect(getOverlayDetailStack()).toHaveLength(0);
+    expect(screen.queryByTestId('toast-item', { includeHiddenElements: true })).toBeNull();
   });
 
   it('keeps mobile/app/(tabs)/_layout.tsx cold startup transitively free of static Markdown parser / TaskDetailPane / CalendarEventDetailPane / NoteOverlayPane / DriveOverlayPreview imports (N9)', async () => {

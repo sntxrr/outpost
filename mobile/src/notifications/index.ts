@@ -13,11 +13,13 @@ export {
 } from './badge-sync';
 export {
   DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS,
-  DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS,
   ForegroundPushBanner,
   ForegroundPushBannerHost,
+  NOTIFICATION_TAP_TOAST_ID,
+  showNotificationTapToast,
   type ForegroundPushBannerHostProps,
   type ForegroundPushBannerProps,
+  type ShowNotificationTapToastOptions,
 } from './ForegroundPushBanner';
 export {
   createExpoLocalNotificationTapSource,

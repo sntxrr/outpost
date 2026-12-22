@@ -13,8 +13,9 @@ import type { DOMImperativeFactory } from 'expo/dom';
 import {
   resolveDomEditorThemeTokens,
   type DomEditorThemeTokens,
+  type WarmDomHostSlot,
 } from '@/editor-dom';
-import type { ResolvedTheme } from '@/theme';
+import type { MobileEffectiveSurface, ResolvedTheme } from '@/theme';
 
 export type {
   EditorMode,
@@ -29,16 +30,17 @@ export type {
 
 /**
  * Editor surface controlling the editor engine, toolbar controls and link capabilities:
- * - `'task'`: Task descriptions (no `@` Item Links, Attach, Table or divider; `@` stays Contacts-only).
+ * - `'task'`: Task descriptions (full formatting bar including Table and Horizontal Rule,
+ *   omitting `@` Item Links per ADR-0030 and paperclip Attach).
  * - `'note'` | `'drive'`: a Note or a Drive `.md` file, opened in the full Notes editor
  *   (YAML frontmatter hidden in Styled and shown as plain text in Raw, attachments, tables).
- * - `'scratchpad'`: the full-pane `Scratchpad`.
- * - `'workbench'`: the tablet `Workbench` `Scratchpad` shown over Notes in its own warm web view.
+ * - `'scratchpad'`: the full-pane `Scratchpad` (no paperclip Attach).
+ * - `'workbench'`: the tablet `Workbench` `Scratchpad` shown over Notes in its own warm web view (no paperclip Attach).
  */
 export type MarkdownEditorSurface = 'task' | 'note' | 'drive' | 'scratchpad' | 'workbench';
 
-/** Which warm web view a sheet uses. Tablet `Workbench` keeps a second one so both stay instant. */
-export type MarkdownWarmHostSlot = 'primary' | 'workbench';
+/** Which warm web view a sheet uses (`primary` active tab, `workbench`, or `overlay`). */
+export type MarkdownWarmHostSlot = WarmDomHostSlot;
 
 export type DomBridgeArg = Parameters<DOMImperativeFactory[string]>[number];
 
@@ -51,7 +53,6 @@ export interface MarkdownDomThemeTokens extends DomEditorThemeTokens {
   readonly bgActive: string;
   readonly accentHover: string;
   readonly accentSoft: string;
-  readonly accentFg: string;
   readonly selectionBorder: string;
   readonly statusOk: string;
   readonly statusWarn: string;
@@ -59,7 +60,7 @@ export interface MarkdownDomThemeTokens extends DomEditorThemeTokens {
   readonly overlayBorder: string;
   readonly overlayRadius: string;
   readonly radiusSm: string;
-  readonly surfaceStyle: 'inset' | 'hybrid' | 'flat' | 'phone';
+  readonly surfaceStyle: MobileEffectiveSurface;
 }
 
 export function resolveMarkdownDomThemeTokens(
@@ -67,16 +68,13 @@ export function resolveMarkdownDomThemeTokens(
   isPhone: boolean,
 ): MarkdownDomThemeTokens {
   const base = resolveDomEditorThemeTokens(theme);
-  const surfaceStyle: MarkdownDomThemeTokens['surfaceStyle'] = isPhone
-    ? 'phone'
-    : theme.savedSurface;
+  const surfaceStyle: MobileEffectiveSurface = isPhone ? 'phone' : 'flat';
 
   return {
     ...base,
     bgActive: theme.colors.bgActive,
     accentHover: theme.colors.accentHover,
     accentSoft: theme.colors.accentSoft,
-    accentFg: theme.colors.accentFg,
     selectionBorder: theme.colors.selectionBorder,
     statusOk: theme.colors.statusOk,
     statusWarn: theme.colors.statusWarn,
@@ -141,8 +139,12 @@ export interface MarkdownEditorDomRef extends DOMImperativeFactory {
   triggerAutocompleteProbe: (triggerText: DomBridgeArg, keyboardInsetPx?: DomBridgeArg) => void;
   /** Answers a host request the web view made (`{ ok, value }` JSON). */
   deliverHostResponse: (requestId: DomBridgeArg, responseJson: DomBridgeArg) => void;
-  /** Inserts Markdown for a pending attach request, or drops it when `source` is empty. */
-  completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => void;
+  /**
+   * Inserts Markdown for a pending attach request, or drops it when `source` is empty.
+   * Pass `fallbackOffset` (`>= 0` remembered offset, or `-1` for live caret / append)
+   * ONLY when the WebView reloaded since the request began and wiped its tracked range.
+   */
+  completeAttachment: (token: DomBridgeArg, source: DomBridgeArg, fallbackOffset?: DomBridgeArg) => void;
   /** Starts an attach request at the cursor (toolbar Attach button). */
   beginAttachmentAtCursor: () => void;
   /** Inserts a picked `@` Item Link candidate (JSON) at the cursor. */

@@ -2,6 +2,7 @@ import { AlertTriangle, RotateCcw, X } from 'lucide-react-native';
 import React from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { AnimatedProgressBar } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import type { TrackedDriveJob } from './drive-jobs';
@@ -86,12 +87,17 @@ export function DriveJobsBanner({ jobs, retryingId, retryError, isOffline, onRet
               <Text style={[typography.caption, { color: colors.textMuted }]}>{job.error}</Text>
             ) : null}
             {!failed && fraction !== null ? (
-              <View style={[styles.track, { backgroundColor: colors.bgSubtle, borderRadius: radii.pill }]}>
-                <View
-                  testID={`drive-job-${id}-progress`}
-                  style={[styles.fill, { width: `${Math.round(fraction * 100)}%`, backgroundColor: colors.accent, borderRadius: radii.pill }]}
-                />
-              </View>
+              <AnimatedProgressBar
+                testID={`drive-job-${id}-progress`}
+                progress={fraction}
+                progressKey={`drive-job:${id}`}
+                resetKey={job?.attempts ?? 0}
+                height={4}
+                trackColor={colors.bgSubtle}
+                fillColor={colors.accent}
+                borderRadius={radii.pill}
+                accessibilityLabel={label}
+              />
             ) : null}
           </View>
         );
@@ -126,12 +132,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-  },
-  track: {
-    height: 4,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: 4,
   },
 });

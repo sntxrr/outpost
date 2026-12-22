@@ -27,7 +27,6 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Trash2,
-  Undo2,
   X,
 } from 'lucide-react-native';
 import React, {
@@ -43,7 +42,6 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   SectionList,
   StyleSheet,
@@ -55,6 +53,15 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  ReduceMotion,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  type SharedValue,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import {
   addCivilMonths,
@@ -76,7 +83,6 @@ import {
   executeTaskShowNow,
   executeTaskSnooze,
   executeTaskUncomplete,
-  executeUndoOfflineTaskDelete,
   useLocalToday,
   useQuickAddContactsQuery,
   useTaskPreferencesQuery,
@@ -100,21 +106,32 @@ import {
   type TaskTagCountResource,
 } from '@/screens/tasks/types';
 import type { CacheStore, DurableNotesStagingStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces/modal-orientations';
 import { shadowTokenToStyle } from '@/surfaces/shadows';
 import { SwipeableRow, type SwipeableRowAction } from '@/surfaces/SwipeableRow';
+import { SwipeDismissSheet } from '@/surfaces/SwipeDismissSheet';
 import { TaskCheckMotion } from '@/surfaces/TaskCheckMotion';
 import type { SwipeSide } from '@/surfaces/swipeable-row-math';
+import { showToast } from '@/surfaces/toast-store';
+import { showOfflineDeleteToast, showTrashToast } from '@/surfaces/trash-toast';
 import { TagPicker } from '@/tags/TagPicker';
 import { TagPillList } from '@/tags/TagPillList';
-import {
-  overlayScrim,
-  surfaceMetrics as allSurfaceMetrics,
-  useTheme,
-  type SurfaceStyle,
-} from '@/theme';
+import { useTheme } from '@/theme';
 
 import type { ShellRouteId } from './apps';
+import {
+  DRAWER_CLOSE_SPRING_CONFIG,
+  DRAWER_DOCK_SPRING_CONFIG,
+  DRAWER_OPEN_SPRING_CONFIG,
+  DRAWER_SWIPE_ACTIVE_OFFSET_X,
+  DRAWER_SWIPE_FAIL_OFFSET_Y,
+  WORKBENCH_CLOSE_BEZEL_WIDTH,
+  WORKBENCH_FLOATING_MARGIN,
+  WORKBENCH_FLOATING_RADIUS,
+  computeDrawerDragProgress,
+  computeDrawerSpringVelocity,
+  computeDrawerTranslateX,
+  resolveDrawerSwipeCommit,
+} from './drawer-motion-math';
 import { openInAppLink } from './link-router';
 import {
   MAX_WORKBENCH_TASK_TAGS,
@@ -183,8 +200,6 @@ export {
 export const WORKBENCH_LONG_PRESS_LIFT_MS = 320;
 export const WORKBENCH_DRAG_ACTIVATION_DISTANCE = 10;
 
-const BANNER_AUTO_DISMISS_MS = 6000;
-
 /**
  * The Scratchpad editor (CodeMirror, Notes editor core) loads when Workbench first opens,
  * never at app start: the tab shell stays free of editor code for a fast cold launch.
@@ -249,6 +264,18 @@ export interface WorkbenchDrawerProps {
   readonly onScratchpadFocusHandled?: () => void;
   /** Optional explicit Notes staging store (the shared Scratchpad). */
   readonly notesStagingStore?: DurableNotesStagingStore | null;
+  /** Optional shared progress value from `AppShell` linking edge-open, pan-to-close, scrim, and docked width. */
+  readonly progressSV?: SharedValue<number>;
+  /** Optional shell callback when header or left-bezel pan commits close with release velocity. */
+  readonly onInteractiveCloseCommit?: (springVelocity: number) => void;
+  /** Optional explicit Reduced Motion override; defaults to `ReduceMotion.System`. */
+  readonly reduceMotion?: boolean;
+}
+
+/** Writes a shared value inside a worklet helper so React Compiler treats it as a call. */
+function writeWorkbenchSV<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -259,19 +286,20 @@ interface WorkbenchTaskRowProps {
   readonly task: TaskResource;
   readonly today: string;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly surface: SurfaceStyle;
   readonly isLast: boolean;
   readonly disabled: boolean;
   readonly dragEnabled: boolean;
   readonly lifted: boolean;
   readonly dropIndicator: 'before' | 'after' | null;
   readonly openSwipeSide: SwipeSide | null;
+  readonly completeRemovesRow: boolean;
+  readonly resetKey: string;
   readonly showNowAction?: boolean;
   readonly onOpenSwipeSideChange: (side: SwipeSide | null) => void;
   readonly onOpenTask: (task: TaskResource) => void;
-  readonly onToggleComplete: (task: TaskResource) => void;
+  readonly onToggleComplete: (task: TaskResource) => Promise<boolean>;
   readonly onSnooze: (task: TaskResource) => void;
-  readonly onDelete: (task: TaskResource) => void;
+  readonly onDelete: (task: TaskResource) => Promise<boolean>;
   readonly onShowNow?: (task: TaskResource) => void;
   readonly onDragLift: (task: TaskResource) => void;
   readonly onDragUpdate: (task: TaskResource, translationY: number) => void;
@@ -285,13 +313,14 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
   task,
   today,
   dateTimePrefs,
-  surface,
   isLast,
   disabled,
   dragEnabled,
   lifted,
   dropIndicator,
   openSwipeSide,
+  completeRemovesRow,
+  resetKey,
   showNowAction = false,
   onOpenSwipeSideChange,
   onOpenTask,
@@ -308,8 +337,6 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
 }: WorkbenchTaskRowProps) {
   const { theme } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
-  const metrics = allSurfaceMetrics[surface];
-  const isCardSurface = metrics.itemUsesCard;
 
   const [dragOffset, setDragOffset] = useState<{ readonly x: number; readonly y: number } | null>(
     null,
@@ -380,7 +407,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
   const dueLabel = formatTaskDueLabel(task.due_date, task.due_time, today, dateTimePrefs);
   const isOverdue = Boolean(!isDone && task.due_date && today && task.due_date < today);
   const isDueToday = Boolean(!isDone && task.due_date && task.due_date === today);
-  const pillRadius = surface === 'flat' ? radii.xs : radii.sm;
+  const pillRadius = radii.xs;
 
   const rightActions = useMemo<readonly SwipeableRowAction[]>(
     () => [
@@ -389,6 +416,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         label: isDone ? 'Reopen' : 'Complete',
         shortLabel: isDone ? 'Reopen' : 'Done',
         tone: 'accent',
+        kind: completeRemovesRow ? 'removing' : 'in-place',
         disabled,
         testID: `workbench-swipe-complete-${task.id}`,
         commitTestID: `workbench-swipe-complete-commit-${task.id}`,
@@ -404,7 +432,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         onPress: () => onToggleComplete(task),
       },
     ],
-    [disabled, isDone, onToggleComplete, task],
+    [completeRemovesRow, disabled, isDone, onToggleComplete, task],
   );
 
   const leftActions = useMemo<readonly SwipeableRowAction[]>(
@@ -414,6 +442,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         label: 'Snooze',
         shortLabel: 'Snooze',
         tone: 'warn',
+        kind: 'in-place',
         disabled,
         testID: `workbench-swipe-snooze-${task.id}`,
         accessibilityLabel: `Snooze ${task.title}`,
@@ -425,6 +454,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         label: 'Delete',
         shortLabel: 'Delete',
         tone: 'danger',
+        kind: 'removing',
         disabled,
         testID: `workbench-swipe-delete-${task.id}`,
         commitTestID: `workbench-swipe-delete-commit-${task.id}`,
@@ -436,11 +466,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
     [disabled, onDelete, onSnooze, task],
   );
 
-  const baseBackgroundColor = blocked
-    ? colors.waitingSurface
-    : isCardSurface
-      ? colors.bgElevated
-      : colors.bgCanvas;
+  const baseBackgroundColor = blocked ? colors.waitingSurface : colors.bgCanvas;
 
   const isVisuallyLifted = lifted || dragOffset !== null;
   const liftedShadow = isVisuallyLifted
@@ -457,14 +483,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       }
     : undefined;
 
-  const rowOuterStyle: ViewStyle | undefined = isCardSurface
-    ? {
-        marginHorizontal: spacing.sm,
-        marginBottom: isLast ? 0 : metrics.itemGap,
-        borderRadius: metrics.itemRadius,
-        overflow: 'hidden',
-      }
-    : undefined;
+  const rowOuterStyle: ViewStyle | undefined = undefined;
 
   const rowContent = (
     <View
@@ -487,25 +506,14 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         accessibilityLabel={`${task.title}, ${isDone ? 'Completed' : 'Open'}`}
         style={({ pressed }) => [
           styles.taskRowSurface,
-          isCardSurface
-            ? {
-                borderRadius: metrics.itemRadius,
-                borderWidth: 1,
-                borderColor: isVisuallyLifted
-                  ? colors.selectionBorder
-                  : colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-              }
-            : {
-                borderRadius: 0,
-                borderBottomWidth: isLast ? 0 : 1,
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-              },
+          {
+            borderRadius: 0,
+            borderBottomWidth: isLast ? 0 : 1,
+            borderBottomColor: colors.borderHairline,
+            backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
+            paddingHorizontal: spacing.md,
+            paddingVertical: spacing.sm + 2,
+          },
           isVisuallyLifted && styles.rowLifted,
           liftedTransformStyle,
           liftedShadow,
@@ -524,7 +532,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
                   () => undefined,
                 );
               }
-              onToggleComplete(task);
+              void onToggleComplete(task);
             }}
             hitSlop={10}
             accessibilityRole="checkbox"
@@ -545,7 +553,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
                 style={[
                   styles.circleCheck,
                   {
-                    borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                    borderRadius: radii.xs,
                     borderColor: isDone ? colors.accent : colors.borderStrong,
                     backgroundColor: isDone ? colors.accent : 'transparent',
                   },
@@ -725,10 +733,12 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       fullSwipeLeftTarget="outer-edge"
       enabled={!isVisuallyLifted && !disabled}
       dragLifted={isVisuallyLifted}
+      resetKey={resetKey}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={longPressDragGesture ?? undefined}
       containerStyle={rowOuterStyle}
+      foregroundStyle={{ backgroundColor: baseBackgroundColor }}
     >
       {rowContent}
     </SwipeableRow>
@@ -743,26 +753,6 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
 /* -------------------------------------------------------------------------- */
 /* Live Tablet Workbench Drawer                                               */
 /* -------------------------------------------------------------------------- */
-
-type WorkbenchBannerState =
-  | {
-      readonly kind: 'complete_undo';
-      readonly task: TaskResource;
-      readonly restoreSubtaskIds?: readonly string[];
-      readonly expectedCompletionCount?: number;
-      readonly queued: boolean;
-    }
-  | {
-      readonly kind: 'delete_undo';
-      readonly task: TaskResource;
-      readonly queued: boolean;
-      readonly queuedRecordId?: string;
-    }
-  | {
-      readonly kind: 'notice';
-      readonly message: string;
-      readonly isError?: boolean;
-    };
 
 function WorkbenchDrawerInner({
   onClose,
@@ -784,10 +774,16 @@ function WorkbenchDrawerInner({
   focusScratchpadRequest = 0,
   onScratchpadFocusHandled,
   notesStagingStore: explicitNotesStagingStore,
+  progressSV: externalProgressSV,
+  onInteractiveCloseCommit,
+  reduceMotion,
 }: WorkbenchDrawerProps) {
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, shadows, spacing, radii, typography } = theme;
-  const metrics = allSurfaceMetrics[surface];
+  const { theme } = useTheme();
+  const { colors, shadows, spacing, radii, typography } = theme;
+  const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
+  const fallbackProgressSV = useSharedValue(1);
+  const activeProgressSV = externalProgressSV ?? fallbackProgressSV;
+  const closeDraggingSV = useSharedValue(false);
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -862,16 +858,6 @@ function WorkbenchDrawerInner({
     explicitNotesStagingStore !== undefined
       ? explicitNotesStagingStore
       : (mobileRuntime?.notesStagingStore ?? null);
-  const [scratchpadNotice, setScratchpadNotice] = useState<{
-    readonly message: string;
-    readonly isError: boolean;
-    readonly action?: { readonly label: string; readonly onPress: () => void };
-  } | null>(null);
-  useEffect(() => {
-    if (!scratchpadNotice) return undefined;
-    const timer = setTimeout(() => setScratchpadNotice(null), BANNER_AUTO_DISMISS_MS);
-    return () => clearTimeout(timer);
-  }, [scratchpadNotice]);
   const handleOpenScratchpadNote = useCallback(
     (noteId: string) => {
       openInAppLink(`outpost-item://note/${noteId}`);
@@ -957,7 +943,9 @@ function WorkbenchDrawerInner({
     readonly side: SwipeSide;
   } | null>(null);
   const [snoozeTarget, setSnoozeTarget] = useState<TaskResource | null>(null);
-  const [banner, setBanner] = useState<WorkbenchBannerState | null>(null);
+  const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>(
+    () => ({}),
+  );
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -971,20 +959,30 @@ function WorkbenchDrawerInner({
   const headerHeightsRef = useRef<Map<string, number>>(new Map());
   const footerHeightsRef = useRef<Map<string, number>>(new Map());
 
-  useEffect(() => {
-    if (!banner) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setBanner(null);
-    }, BANNER_AUTO_DISMISS_MS);
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [banner]);
+  const bumpRowResetVersion = useCallback((taskId: string) => {
+    setRowResetVersions((prev) => ({
+      ...prev,
+      [taskId]: (prev[taskId] ?? 0) + 1,
+    }));
+  }, []);
+
+  const restoreTaskInQueryCache = useCallback(
+    (task: TaskResource) => {
+      queryClient.setQueriesData<readonly TaskResource[]>(
+        { queryKey: ['tasks', 'list'] },
+        (prev) => {
+          if (!prev) {
+            return prev;
+          }
+          if (prev.some((item) => item.id === task.id)) {
+            return prev;
+          }
+          return [task, ...prev];
+        },
+      );
+    },
+    [queryClient],
+  );
 
   // Live Tasks queries (disabled inside Tasks App to avoid duplicate fetches)
   const stagesQuery = useTaskStagesQuery(apiClient, timezone, showTasksPanel);
@@ -1165,7 +1163,7 @@ function WorkbenchDrawerInner({
       } else {
         unsavedFilterRef.current = {};
         setPendingFilterPatch({});
-        setBanner({ kind: 'notice', message: res.message, isError: true });
+        showToast({ message: res.message, tone: 'error' });
       }
     });
   }, [apiClient, isOffline, queryClient]);
@@ -1194,10 +1192,7 @@ function WorkbenchDrawerInner({
       setPendingFilterPatch({ ...unsavedFilterRef.current });
 
       if (isOffline) {
-        setBanner({
-          kind: 'notice',
-          message: 'Saved locally — will sync when online',
-        });
+        showToast({ message: 'Saved locally — will sync when online' });
         return;
       }
       if (!apiClient) {
@@ -1237,10 +1232,9 @@ function WorkbenchDrawerInner({
     (tagPath: string) => {
       const next = toggleWorkbenchTagFilter(filter.tags, tagPath);
       if (next === null) {
-        setBanner({
-          kind: 'notice',
+        showToast({
           message: `You can filter by up to ${MAX_WORKBENCH_TASK_TAGS} tags.`,
-          isError: true,
+          tone: 'error',
         });
         return;
       }
@@ -1337,9 +1331,9 @@ function WorkbenchDrawerInner({
   );
 
   const handleToggleComplete = useCallback(
-    async (task: TaskResource) => {
+    async (task: TaskResource): Promise<boolean> => {
       const done = isTaskEffectivelyDone(task, today);
-      await runWithTaskPending(task.id, async () => {
+      return runWithTaskPending(task.id, async () => {
         if (done) {
           const res = await executeTaskUncomplete({
             apiClient,
@@ -1351,11 +1345,11 @@ function WorkbenchDrawerInner({
             queryClient,
           });
           if (res.status === 'error') {
-            setBanner({ kind: 'notice', message: res.message, isError: true });
-          } else {
-            setBanner({ kind: 'notice', message: `Reopened · ${task.title}` });
+            showToast({ message: res.message, tone: 'error' });
+            return false;
           }
-          return;
+          showToast({ message: `Reopened · ${task.title}` });
+          return true;
         }
         const res = await executeTaskComplete({
           apiClient,
@@ -1368,26 +1362,69 @@ function WorkbenchDrawerInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({
-            kind: 'complete_undo',
-            task: res.data ?? task,
-            restoreSubtaskIds: res.data?.cascaded_subtask_ids ?? undefined,
-            queued: false,
+          const completedTask = res.data ?? task;
+          const restoreSubtaskIds = res.data?.cascaded_subtask_ids ?? undefined;
+          showToast({
+            id: `workbench-complete-${task.id}`,
+            message: `Completed · ${task.title}`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                bumpRowResetVersion(task.id);
+                const undoRes = await executeTaskUncomplete({
+                  apiClient,
+                  queueEngine,
+                  stagingStore,
+                  isOffline,
+                  task: completedTask,
+                  restoreSubtaskIds,
+                  timezone,
+                  queryClient,
+                });
+                if (undoRes.status === 'error') {
+                  showToast({ message: undoRes.message, tone: 'error' });
+                }
+              },
+            },
           });
-        } else if (res.status === 'queued') {
-          setBanner({
-            kind: 'complete_undo',
-            task,
-            expectedCompletionCount: (task.completion_count ?? 0) + 1,
-            queued: true,
-          });
-        } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          return true;
         }
+        if (res.status === 'queued') {
+          const expectedCompletionCount = (task.completion_count ?? 0) + 1;
+          showToast({
+            id: `workbench-complete-${task.id}`,
+            message: `Completed · ${task.title} · Offline`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                bumpRowResetVersion(task.id);
+                const undoRes = await executeTaskUncomplete({
+                  apiClient,
+                  queueEngine,
+                  stagingStore,
+                  isOffline,
+                  task,
+                  expectedCompletionCount,
+                  timezone,
+                  queryClient,
+                });
+                if (undoRes.status === 'error') {
+                  showToast({ message: undoRes.message, tone: 'error' });
+                }
+              },
+            },
+          });
+          return true;
+        }
+        showToast({ message: res.message, tone: 'error' });
+        return false;
       });
     },
     [
       apiClient,
+      bumpRowResetVersion,
       explicitNow,
       isOffline,
       queryClient,
@@ -1400,9 +1437,9 @@ function WorkbenchDrawerInner({
   );
 
   const handleDeleteTask = useCallback(
-    async (task: TaskResource) => {
+    async (task: TaskResource): Promise<boolean> => {
       setOpenSwipeRow(null);
-      await runWithTaskPending(task.id, async () => {
+      return runWithTaskPending(task.id, async () => {
         const res = await executeTaskDelete({
           apiClient,
           queueEngine,
@@ -1412,20 +1449,82 @@ function WorkbenchDrawerInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'delete_undo', task, queued: false });
-        } else if (res.status === 'queued') {
-          setBanner({
-            kind: 'delete_undo',
-            task,
-            queued: true,
-            queuedRecordId: res.record?.id,
+          showTrashToast({
+            id: `workbench-delete-${task.id}`,
+            title: task.title,
+            singularLabel: 'task',
+            onUndo: async () => {
+              bumpRowResetVersion(task.id);
+              const undoRes = await executeTaskRestore({
+                apiClient,
+                isOffline,
+                task,
+                skipIfMatch: true,
+                queryClient,
+              });
+              if (undoRes.status === 'error' || undoRes.status === 'offline_blocked') {
+                showToast({ message: undoRes.message, tone: 'error' });
+              }
+            },
           });
-        } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          return true;
         }
+        if (res.status === 'queued') {
+          if (queueEngine && res.record?.id) {
+            showOfflineDeleteToast({
+              id: `workbench-delete-${task.id}`,
+              title: task.title,
+              singularLabel: 'task',
+              queueEngine,
+              mutationIds: res.record.id,
+              onCancelled: () => {
+                bumpRowResetVersion(task.id);
+                restoreTaskInQueryCache(task);
+              },
+              onNeedsServerRestore: async () => {
+                bumpRowResetVersion(task.id);
+                const undoRes = await executeTaskRestore({
+                  apiClient,
+                  isOffline,
+                  task,
+                  skipIfMatch: true,
+                  queryClient,
+                });
+                if (undoRes.status === 'error' || undoRes.status === 'offline_blocked') {
+                  showToast({ message: undoRes.message, tone: 'error' });
+                }
+              },
+              onUndoError: (err) => {
+                showToast({
+                  message: err instanceof Error ? err.message : 'Could not undo delete.',
+                  tone: 'error',
+                });
+              },
+            });
+          } else {
+            showTrashToast({
+              id: `workbench-delete-${task.id}`,
+              title: task.title,
+              singularLabel: 'task',
+              offline: true,
+            });
+          }
+          return true;
+        }
+        showToast({ message: res.message, tone: 'error' });
+        return false;
       });
     },
-    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
+    [
+      apiClient,
+      bumpRowResetVersion,
+      isOffline,
+      queryClient,
+      queueEngine,
+      restoreTaskInQueryCache,
+      runWithTaskPending,
+      stagingStore,
+    ],
   );
 
   const handleApplySnooze = useCallback(
@@ -1449,12 +1548,11 @@ function WorkbenchDrawerInner({
           queryClient,
         });
         if (res.status === 'sent' || res.status === 'queued') {
-          setBanner({
-            kind: 'notice',
-            message: `${res.status === 'queued' ? 'Queued snooze' : 'Snoozed'} · ${target.title}`,
+          showToast({
+            message: `${res.status === 'queued' ? 'Snoozed' : 'Snoozed'} · ${target.title}${res.status === 'queued' ? ' · Offline' : ''}`,
           });
         } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          showToast({ message: res.message, tone: 'error' });
         }
       });
     },
@@ -1483,66 +1581,16 @@ function WorkbenchDrawerInner({
           queryClient,
         });
         if (res.status === 'sent' || res.status === 'queued') {
-          setBanner({
-            kind: 'notice',
-            message: `${res.status === 'queued' ? 'Queued show now' : 'Showing now'} · ${task.title}`,
+          showToast({
+            message: `Showing now · ${task.title}${res.status === 'queued' ? ' · Offline' : ''}`,
           });
         } else {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          showToast({ message: res.message, tone: 'error' });
         }
       });
     },
     [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
   );
-
-  const handleUndoBanner = useCallback(async () => {
-    if (!banner) {
-      return;
-    }
-    const current = banner;
-    setBanner(null);
-    if (current.kind === 'complete_undo') {
-      const res = await executeTaskUncomplete({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: current.task,
-        restoreSubtaskIds: current.restoreSubtaskIds,
-        expectedCompletionCount: current.expectedCompletionCount,
-        timezone,
-        queryClient,
-      });
-      if (res.status === 'error') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
-      }
-      return;
-    }
-    if (current.kind === 'delete_undo') {
-      if (current.queued && current.queuedRecordId) {
-        const res = await executeUndoOfflineTaskDelete({
-          queueEngine,
-          recordId: current.queuedRecordId,
-          task: current.task,
-          queryClient,
-        });
-        if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
-        }
-        return;
-      }
-      const res = await executeTaskRestore({
-        apiClient,
-        isOffline,
-        task: current.task,
-        skipIfMatch: true,
-        queryClient,
-      });
-      if (res.status === 'error' || res.status === 'offline_blocked') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
-      }
-    }
-  }, [apiClient, banner, isOffline, queryClient, queueEngine, stagingStore, timezone]);
 
   // Inline `+ Add task` per Stage (powered by `@outpost/tasks-quick-add` + `executeTaskCreate`)
   const quickAddContactsQuery = useQuickAddContactsQuery(
@@ -1632,15 +1680,13 @@ function WorkbenchDrawerInner({
             filter.tags.length > 0 &&
             !taskMatchesAnyWorkbenchTagFilter(createdTags, filter.tags);
           if (res.status === 'queued') {
-            setBanner({
-              kind: 'notice',
+            showToast({
               message: hiddenByTagFilter
-                ? `Queued offline · ${payload.title} · Hidden by active tag filter`
-                : `Queued offline · ${payload.title}`,
+                ? `Added · ${payload.title} · Hidden by active tag filter · Offline`
+                : `Added · ${payload.title} · Offline`,
             });
           } else if (hiddenByTagFilter) {
-            setBanner({
-              kind: 'notice',
+            showToast({
               message: `Added · ${payload.title} · Hidden by active tag filter`,
             });
           }
@@ -1705,7 +1751,7 @@ function WorkbenchDrawerInner({
     }
   }, []);
 
-  const dragRowGap = metrics.itemUsesCard ? metrics.itemGap : 0;
+  const dragRowGap = 0;
 
   const handleDragLift = useCallback((task: TaskResource) => {
     setOpenSwipeRow(null);
@@ -1782,7 +1828,7 @@ function WorkbenchDrawerInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          showToast({ message: res.message, tone: 'error' });
         }
       });
     },
@@ -1816,98 +1862,170 @@ function WorkbenchDrawerInner({
     [dateTimePrefs.dateFormat, dateTimePrefs.timeFormat, explicitNow, snoozeTarget, timezone, today],
   );
 
-  // Surface-distinct styles across all 3 tablet Surface styles (`inset`, `hybrid`, `flat`).
-  // Docked, it sits in the row beside the App: margins instead of offsets, and the same sheet
-  // elevation as the App's work surface instead of the floating overlay shadow.
+  // Pinned docked (`>=1024pt`): flush full-height Flat Architectural (0 margin, 0 radius, 1px left divider).
+  // Unpinned floating: intentional floating card with 12pt margins, 10pt radius, hairline border, drop shadow.
   const drawerSurfaceStyle = useMemo<ViewStyle>(() => {
     if (docked) {
-      if (surface === 'flat') {
-        return {
-          backgroundColor: colors.bgSidebar,
-          borderRadius: 0,
-          borderLeftWidth: 1,
-          borderLeftColor: colors.borderStrong,
-        };
-      }
       return {
-        backgroundColor: surface === 'inset' ? colors.bgSubtle : colors.bgCanvas,
-        marginTop: metrics.workSurfaceMargin,
-        marginRight: metrics.workSurfaceMargin,
-        marginBottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...(metrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null),
-      };
-    }
-    if (surface === 'inset') {
-      return {
-        backgroundColor: colors.bgSubtle,
-        top: metrics.workSurfaceMargin,
-        right: metrics.workSurfaceMargin,
-        bottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...shadowTokenToStyle(shadows.shadowOverlay),
-      };
-    }
-    if (surface === 'hybrid') {
-      return {
-        backgroundColor: colors.bgCanvas,
-        top: metrics.workSurfaceMargin,
-        right: metrics.workSurfaceMargin,
-        bottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...shadowTokenToStyle(shadows.shadowOverlay),
+        backgroundColor: colors.bgSidebar,
+        borderRadius: 0,
+        borderLeftWidth: 1,
+        borderLeftColor: colors.borderStrong,
       };
     }
     return {
+      ...shadowTokenToStyle(shadows.shadowOverlay),
       backgroundColor: colors.bgSidebar,
-      top: 0,
-      right: 0,
-      bottom: 0,
-      borderRadius: 0,
-      borderLeftWidth: 1,
-      borderLeftColor: colors.borderStrong,
+      top: WORKBENCH_FLOATING_MARGIN,
+      right: WORKBENCH_FLOATING_MARGIN,
+      bottom: WORKBENCH_FLOATING_MARGIN,
+      borderRadius: WORKBENCH_FLOATING_RADIUS,
+      borderWidth: 1,
+      borderColor: colors.borderHairline,
     };
-  }, [colors, docked, metrics, shadows.shadowOverlay, shadows.shadowSheet, surface]);
+  }, [colors, docked, shadows.shadowOverlay]);
 
-  const calendarSurfaceStyle = useMemo<ViewStyle>(() => {
-    if (surface === 'inset') {
-      return {
-        backgroundColor: colors.bgElevated,
-        marginHorizontal: spacing.sm,
-        marginTop: spacing.sm,
-        borderRadius: radii.md,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        paddingHorizontal: spacing.sm + 2,
-        paddingVertical: spacing.sm,
-      };
-    }
-    if (surface === 'hybrid') {
-      return {
-        backgroundColor: colors.bgCanvas,
-        borderBottomWidth: 1,
-        borderBottomColor: colors.borderHairline,
-        paddingHorizontal: spacing.md,
-        paddingVertical: spacing.sm + 2,
-      };
-    }
-    return {
+  const handleCloseGestureCommit = useCallback(
+    (springVel: number) => {
+      if (onInteractiveCloseCommit) {
+        onInteractiveCloseCommit(springVel);
+        return;
+      }
+      const cfg = docked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_CLOSE_SPRING_CONFIG;
+      writeWorkbenchSV(
+        activeProgressSV,
+        withSpring(0, {
+          ...cfg,
+          velocity: springVel,
+          reduceMotion: reduceMotionMode,
+        }),
+      );
+      onClose();
+    },
+    [activeProgressSV, docked, onClose, onInteractiveCloseCommit, reduceMotionMode],
+  );
+
+  const buildPanToCloseGesture = useCallback(
+    (testId: string, enabled: boolean, leftBezelOnly: boolean) => {
+      let pan = Gesture.Pan()
+        .withTestId(testId)
+        .enabled(enabled)
+        .activeOffsetX(DRAWER_SWIPE_ACTIVE_OFFSET_X)
+        .failOffsetY([-DRAWER_SWIPE_FAIL_OFFSET_Y, DRAWER_SWIPE_FAIL_OFFSET_Y]);
+      if (leftBezelOnly) {
+        pan = pan.hitSlop({ left: 0, width: WORKBENCH_CLOSE_BEZEL_WIDTH });
+      }
+      return pan
+        .onStart(() => {
+          'worklet';
+          writeWorkbenchSV(closeDraggingSV, true);
+          cancelAnimation(activeProgressSV);
+        })
+        .onUpdate((event) => {
+          'worklet';
+          if (!closeDraggingSV.value) {
+            return;
+          }
+          writeWorkbenchSV(
+            activeProgressSV,
+            computeDrawerDragProgress({
+              side: 'right',
+              startProgress: 1,
+              translationX: event.translationX,
+              drawerWidth: WORKBENCH_DRAWER_WIDTH,
+            }),
+          );
+        })
+        .onEnd((event) => {
+          'worklet';
+          if (!closeDraggingSV.value) {
+            return;
+          }
+          writeWorkbenchSV(closeDraggingSV, false);
+          const keepOpen = resolveDrawerSwipeCommit({
+            side: 'right',
+            startOpen: true,
+            translationX: event.translationX,
+            velocityX: event.velocityX,
+            drawerWidth: WORKBENCH_DRAWER_WIDTH,
+          });
+          const springVel = computeDrawerSpringVelocity(
+            event.velocityX,
+            WORKBENCH_DRAWER_WIDTH,
+            'right',
+          );
+          if (keepOpen) {
+            const cfg = docked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_OPEN_SPRING_CONFIG;
+            writeWorkbenchSV(
+              activeProgressSV,
+              withSpring(1, {
+                ...cfg,
+                velocity: springVel,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+          } else {
+            scheduleOnRN(handleCloseGestureCommit, springVel);
+          }
+        })
+        .onFinalize(() => {
+          'worklet';
+          if (closeDraggingSV.value) {
+            writeWorkbenchSV(closeDraggingSV, false);
+            const cfg = docked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_OPEN_SPRING_CONFIG;
+            writeWorkbenchSV(
+              activeProgressSV,
+              withSpring(1, {
+                ...cfg,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+          }
+        });
+    },
+    [activeProgressSV, closeDraggingSV, docked, handleCloseGestureCommit, reduceMotionMode],
+  );
+
+  const headerClosePan = useMemo(
+    () => buildPanToCloseGesture('workbench-header-pan', liftedTaskId === null, false),
+    [buildPanToCloseGesture, liftedTaskId],
+  );
+
+  const leftBezelClosePan = useMemo(
+    () =>
+      buildPanToCloseGesture(
+        'workbench-left-bezel-pan',
+        liftedTaskId === null && openSwipeRow === null,
+        true,
+      ),
+    [buildPanToCloseGesture, liftedTaskId, openSwipeRow],
+  );
+
+  const floatingAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateX: computeDrawerTranslateX(
+          activeProgressSV.value,
+          WORKBENCH_DRAWER_WIDTH,
+          'right',
+          WORKBENCH_FLOATING_MARGIN,
+        ),
+      },
+    ],
+  }));
+
+  const calendarSurfaceStyle = useMemo<ViewStyle>(
+    () => ({
       backgroundColor: colors.bgSidebar,
       borderBottomWidth: 1,
       borderBottomColor: colors.borderStrong,
       paddingHorizontal: spacing.md,
       paddingVertical: spacing.sm + 2,
-    };
-  }, [colors, radii.md, spacing, surface]);
+    }),
+    [colors, spacing],
+  );
 
-  const isFloatingSheet = surface === 'inset' || surface === 'hybrid';
-  const dayPillRadius = surface === 'flat' ? radii.xs : 12;
+  const dayPillRadius = radii.xs;
 
   const renderSectionHeader = useCallback(
     ({ section }: { readonly section: WorkbenchSection }) => {
@@ -1934,11 +2052,7 @@ function WorkbenchDrawerInner({
             {
               backgroundColor: isStageDropHighlight
                 ? colors.selectionBg
-                : surface === 'inset'
-                  ? colors.bgSubtle
-                  : surface === 'flat'
-                    ? colors.bgSidebar
-                    : colors.bgCanvas,
+                : colors.bgSidebar,
               borderBottomColor: isStageDropHighlight
                 ? colors.accent
                 : colors.borderHairline,
@@ -1975,7 +2089,7 @@ function WorkbenchDrawerInner({
               styles.countBadge,
               {
                 backgroundColor: colors.badgeBg,
-                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                borderRadius: radii.xs,
               },
             ]}
           >
@@ -2000,7 +2114,6 @@ function WorkbenchDrawerInner({
       liftedTaskId,
       radii,
       spacing.md,
-      surface,
       typography,
     ],
   );
@@ -2045,7 +2158,7 @@ function WorkbenchDrawerInner({
             styles.inlineAddBox,
             {
               paddingHorizontal: spacing.md,
-              backgroundColor: surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
+              backgroundColor: colors.bgSubtle,
               borderBottomColor: colors.borderHairline,
             },
           ]}
@@ -2073,7 +2186,7 @@ function WorkbenchDrawerInner({
                 color: colors.textPrimary,
                 backgroundColor: colors.bgCanvas,
                 borderColor: inlineAddError ? colors.statusErr : colors.borderStrong,
-                borderRadius: surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: radii.none,
               },
             ]}
           />
@@ -2095,7 +2208,7 @@ function WorkbenchDrawerInner({
                     {
                       backgroundColor: colors.selectionBg,
                       borderColor: colors.selectionBorder,
-                      borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                      borderRadius: radii.xs,
                     },
                   ]}
                 >
@@ -2140,7 +2253,7 @@ function WorkbenchDrawerInner({
                 styles.inlineSubmitBtn,
                 {
                   backgroundColor: colors.accent,
-                  borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                  borderRadius: radii.xs,
                   opacity: inlineAddSubmitting ? 0.6 : 1,
                 },
               ]}
@@ -2167,15 +2280,12 @@ function WorkbenchDrawerInner({
       parsedInlineAdd.chips,
       radii,
       spacing.md,
-      surface,
       typography,
     ],
   );
 
   const handleToggleCompleteAction = useCallback(
-    (task: TaskResource) => {
-      void handleToggleComplete(task);
-    },
+    (task: TaskResource): Promise<boolean> => handleToggleComplete(task),
     [handleToggleComplete],
   );
 
@@ -2184,9 +2294,7 @@ function WorkbenchDrawerInner({
   }, []);
 
   const handleDeleteAction = useCallback(
-    (task: TaskResource) => {
-      void handleDeleteTask(task);
-    },
+    (task: TaskResource): Promise<boolean> => handleDeleteTask(task),
     [handleDeleteTask],
   );
 
@@ -2210,13 +2318,18 @@ function WorkbenchDrawerInner({
         task={item}
         today={today}
         dateTimePrefs={dateTimePrefs}
-        surface={surface}
         isLast={index === section.data.length - 1}
         disabled={pendingTaskIds.has(item.id)}
         dragEnabled={filter.scope === 'columns' && activeStages.length > 0}
         lifted={liftedTaskId === item.id}
         dropIndicator={dropTarget?.taskId === item.id ? dropTarget.edge : null}
         openSwipeSide={openSwipeRow?.taskId === item.id ? openSwipeRow.side : null}
+        completeRemovesRow={
+          filter.scope === 'columns' &&
+          !item.has_recurrence &&
+          !isTaskEffectivelyDone(item, today)
+        }
+        resetKey={`${item.id}:${rowResetVersions[item.id] ?? 0}`}
         showNowAction={filter.scope === 'upcoming'}
         onOpenSwipeSideChange={(side) => {
           setOpenSwipeRow(side ? { taskId: item.id, side } : null);
@@ -2251,83 +2364,77 @@ function WorkbenchDrawerInner({
       liftedTaskId,
       openSwipeRow,
       pendingTaskIds,
-      surface,
+      rowResetVersions,
       today,
     ],
   );
 
   return (
-    <View
+    <Animated.View
       testID="workbench-drawer"
       accessibilityLabel={docked ? 'Workbench, docked' : 'Workbench'}
-      style={[docked ? styles.drawerDocked : styles.drawer, drawerSurfaceStyle]}
+      style={[
+        docked ? styles.drawerDocked : styles.drawer,
+        drawerSurfaceStyle,
+        !docked && floatingAnimatedStyle,
+      ]}
     >
-      <View
-        style={[
-          styles.drawerInner,
-          isFloatingSheet && {
-            borderRadius: metrics.workSurfaceRadius,
-            overflow: 'hidden',
-          },
-        ]}
-      >
-        {/* Header: title, Pin-to-Dock (wide tablets), Close */}
-        <View
-          style={[
-            styles.header,
-            {
-              backgroundColor:
-                surface === 'inset'
-                  ? colors.bgElevated
-                  : surface === 'flat'
-                    ? colors.bgSidebar
-                    : colors.bgCanvas,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-            },
-          ]}
-        >
-          <Text style={[typography.heading, styles.headerTitle, { color: colors.textPrimary }]}>
-            Workbench
-          </Text>
-          {onTogglePin ? (
-            <Pressable
-              testID="workbench-pin-button"
-              onPress={() => {
-                void Haptics.selectionAsync().catch(() => undefined);
-                onTogglePin();
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={pinned ? 'Unpin Workbench (float over page)' : 'Pin Workbench (dock beside page)'}
-              accessibilityState={{ selected: pinned }}
-              style={({ pressed }) => [
-                styles.iconButton,
-                { borderRadius: radii.sm },
-                pinned && { backgroundColor: colors.selectionBg },
-                pressed && { backgroundColor: colors.bgHover },
+      <GestureDetector gesture={leftBezelClosePan}>
+        <View style={[styles.drawerInner, !docked && styles.drawerInnerFloating]}>
+          {/* Header: title, Pin-to-Dock (wide tablets), Close (pan right to close) */}
+          <GestureDetector gesture={headerClosePan}>
+            <View
+              style={[
+                styles.header,
+                {
+                  backgroundColor: colors.bgSidebar,
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: spacing.md,
+                },
               ]}
             >
-              {pinned ? (
-                <PinOff size={16} color={colors.accentText} strokeWidth={1.9} />
-              ) : (
-                <Pin size={16} color={colors.textSecondary} strokeWidth={1.9} />
-              )}
-            </Pressable>
-          ) : null}
-          <Pressable
-            testID="workbench-close-button"
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Close Workbench"
-            style={({ pressed }) => [
-              styles.iconButton,
-              { borderRadius: radii.sm },
-              pressed && { backgroundColor: colors.bgHover },
-            ]}
-          >
-            <X size={17} color={colors.textSecondary} strokeWidth={1.9} />
-          </Pressable>
-        </View>
+              <Text style={[typography.heading, styles.headerTitle, { color: colors.textPrimary }]}>
+                Workbench
+              </Text>
+              {onTogglePin ? (
+                <Pressable
+                  testID="workbench-pin-button"
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => undefined);
+                    onTogglePin();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={pinned ? 'Unpin Workbench (float over page)' : 'Pin Workbench (dock beside page)'}
+                  accessibilityState={{ selected: pinned }}
+                  style={({ pressed }) => [
+                    styles.iconButton,
+                    { borderRadius: radii.sm },
+                    pinned && { backgroundColor: colors.selectionBg },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
+                >
+                  {pinned ? (
+                    <PinOff size={16} color={colors.accentText} strokeWidth={1.9} />
+                  ) : (
+                    <Pin size={16} color={colors.textSecondary} strokeWidth={1.9} />
+                  )}
+                </Pressable>
+              ) : null}
+              <Pressable
+                testID="workbench-close-button"
+                onPress={onClose}
+                accessibilityRole="button"
+                accessibilityLabel="Close Workbench"
+                style={({ pressed }) => [
+                  styles.iconButton,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <X size={17} color={colors.textSecondary} strokeWidth={1.9} />
+              </Pressable>
+            </View>
+          </GestureDetector>
 
         {/* Mini Calendar (ISO week numbers, today highlight, Today jump, prev/next, tap day -> Calendar, NO event dots) */}
         <View
@@ -2549,7 +2656,7 @@ function WorkbenchDrawerInner({
                 style={({ pressed }) => [
                   styles.filterTriggerBtn,
                   {
-                    borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                    borderRadius: radii.xs,
                     backgroundColor: filterPanelOpen
                       ? colors.selectionBg
                       : pressed
@@ -2579,8 +2686,7 @@ function WorkbenchDrawerInner({
                 style={[
                   styles.filterPanel,
                   {
-                    backgroundColor:
-                      surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
+                    backgroundColor: colors.bgSubtle,
                     borderBottomColor: colors.borderHairline,
                     paddingHorizontal: spacing.md,
                     paddingVertical: spacing.sm,
@@ -2632,7 +2738,7 @@ function WorkbenchDrawerInner({
                         style={[
                           styles.scopePill,
                           {
-                            borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                            borderRadius: radii.xs,
                             borderColor: active
                               ? colors.selectionBorder
                               : colors.borderHairline,
@@ -2680,7 +2786,7 @@ function WorkbenchDrawerInner({
                             style={[
                               styles.filterChip,
                               {
-                                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                                borderRadius: radii.xs,
                                 borderColor: checked
                                   ? colors.selectionBorder
                                   : colors.borderHairline,
@@ -2748,7 +2854,7 @@ function WorkbenchDrawerInner({
                             style={[
                               styles.filterChip,
                               {
-                                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                                borderRadius: radii.xs,
                                 borderColor: selected
                                   ? colors.selectionBorder
                                   : colors.borderHairline,
@@ -2797,7 +2903,7 @@ function WorkbenchDrawerInner({
                   liftedTaskId,
                   dropTarget,
                   openSwipeRow,
-                  surface,
+                  rowResetVersions,
                 }}
                 keyExtractor={(item) => item.id}
                 renderItem={renderTaskItem}
@@ -2824,75 +2930,6 @@ function WorkbenchDrawerInner({
                 }
               />
             )}
-
-            {/* Undo / status banner */}
-            {banner ? (
-              <View
-                testID="workbench-undo-banner"
-                style={[
-                  styles.undoBanner,
-                  {
-                    backgroundColor: colors.bgElevated,
-                    borderColor:
-                      banner.kind === 'notice' && banner.isError
-                        ? colors.statusErr
-                        : colors.borderStrong,
-                    borderRadius: surface === 'flat' ? radii.xs : radii.md,
-                    margin: spacing.sm,
-                  },
-                  shadowTokenToStyle(shadows.shadowOverlay),
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.caption,
-                    styles.undoBannerText,
-                    {
-                      color:
-                        banner.kind === 'notice' && banner.isError
-                          ? colors.statusErr
-                          : colors.textPrimary,
-                    },
-                  ]}
-                >
-                  {banner.kind === 'complete_undo'
-                    ? `${banner.queued ? 'Queued complete' : 'Completed'} · ${banner.task.title}`
-                    : banner.kind === 'delete_undo'
-                      ? `${banner.queued ? 'Queued delete' : 'Moved to Trash'} · ${banner.task.title}`
-                      : banner.message}
-                </Text>
-                {banner.kind === 'complete_undo' || banner.kind === 'delete_undo' ? (
-                  <Pressable
-                    testID="workbench-undo-button"
-                    onPress={() => void handleUndoBanner()}
-                    accessibilityRole="button"
-                    accessibilityLabel="Undo"
-                    style={({ pressed }) => [
-                      styles.undoBtn,
-                      {
-                        borderRadius: radii.xs,
-                        backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
-                      },
-                    ]}
-                  >
-                    <Undo2 size={12} color={colors.accentText} strokeWidth={2} />
-                    <Text style={[typography.micro, { color: colors.accentText, fontWeight: '600' }]}>
-                      Undo
-                    </Text>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  testID="workbench-undo-dismiss"
-                  onPress={() => setBanner(null)}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Dismiss"
-                >
-                  <X size={14} color={colors.textMuted} strokeWidth={1.8} />
-                </Pressable>
-              </View>
-            ) : null}
           </View>
         ) : null}
 
@@ -2927,54 +2964,20 @@ function WorkbenchDrawerInner({
               notesStagingStore={notesStagingStore}
               isOffline={isOffline}
               onOpenNote={handleOpenScratchpadNote}
-              notify={(message, isError, action) =>
-                setScratchpadNotice({ message, isError: Boolean(isError), action })
-              }
+              notify={(message, isError, action) => {
+                showToast({
+                  message,
+                  tone: isError ? 'error' : 'neutral',
+                  action: action
+                    ? { label: action.label, run: action.onPress }
+                    : undefined,
+                });
+              }}
             />
           </Suspense>
-          {scratchpadNotice ? (
-            <View
-              testID="workbench-scratchpad-notice"
-              accessibilityLiveRegion="polite"
-              style={[
-                styles.scratchpadNotice,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderTopColor: colors.borderHairline,
-                  paddingHorizontal: spacing.md,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={2}
-                style={[
-                  typography.caption,
-                  styles.scratchpadNoticeText,
-                  { color: scratchpadNotice.isError ? colors.statusErr : colors.textPrimary },
-                ]}
-              >
-                {scratchpadNotice.message}
-              </Text>
-              {scratchpadNotice.action ? (
-                <Pressable
-                  testID="workbench-scratchpad-notice-action"
-                  onPress={() => {
-                    const action = scratchpadNotice.action;
-                    setScratchpadNotice(null);
-                    action?.onPress();
-                  }}
-                  accessibilityRole="button"
-                  hitSlop={8}
-                >
-                  <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                    {scratchpadNotice.action.label}
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
         </View>
       </View>
+      </GestureDetector>
 
       {/* Shared #tag picker popover for Workbench tag filters */}
       <TagPicker
@@ -3000,96 +3003,75 @@ function WorkbenchDrawerInner({
         onClose={() => setTagPickerOpen(false)}
       />
 
-      {/* Snooze preset modal */}
-      <Modal
+      {/* Snooze preset sheet */}
+      <SwipeDismissSheet
         visible={snoozeTarget !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setSnoozeTarget(null)}
+        onDismiss={() => setSnoozeTarget(null)}
+        testID="workbench-snooze"
+        sheetTestID="workbench-snooze-sheet"
+        tabletMaxWidth={360}
+        reduceMotion={reduceMotion}
+        backdropAccessibilityLabel="Close Snooze"
       >
-        <Pressable
-          testID="workbench-snooze-backdrop"
-          onPress={() => setSnoozeTarget(null)}
+        <View
           style={[
-            styles.modalBackdrop,
-            { backgroundColor: overlayScrim[colorMode] },
+            styles.snoozeHeader,
+            { borderBottomColor: colors.borderHairline },
           ]}
         >
-          <Pressable
-            testID="workbench-snooze-sheet"
-            onPress={(e) => e.stopPropagation()}
+          <Clock size={15} color={colors.statusWarn} strokeWidth={2} />
+          <Text
+            numberOfLines={1}
             style={[
-              styles.snoozeSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: surface === 'flat' ? radii.xs : radii.sheet,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
+              typography.bodySemibold,
+              styles.snoozeHeaderTitle,
+              { color: colors.textPrimary },
             ]}
           >
-            <View
-              style={[
-                styles.snoozeHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Clock size={15} color={colors.statusWarn} strokeWidth={2} />
-              <Text
-                numberOfLines={1}
-                style={[
-                  typography.bodySemibold,
-                  styles.snoozeHeaderTitle,
-                  { color: colors.textPrimary },
-                ]}
-              >
-                {snoozeTarget ? `Snooze · ${snoozeTarget.title}` : 'Snooze'}
-              </Text>
-              <Pressable
-                testID="workbench-snooze-close"
-                onPress={() => setSnoozeTarget(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close Snooze"
-              >
-                <X size={16} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-
-            {snoozePresets.map((preset) => (
-              <Pressable
-                key={preset.id}
-                testID={`workbench-snooze-preset-${preset.id}`}
-                disabled={preset.disabled || !preset.dueDate}
-                onPress={() => {
-                  if (preset.dueDate) {
-                    void handleApplySnooze(preset.dueDate, preset.dueTime);
-                  }
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={`${preset.label}, ${preset.hint}`}
-                accessibilityState={{ disabled: Boolean(preset.disabled) }}
-                style={({ pressed }) => [
-                  styles.snoozeRow,
-                  {
-                    backgroundColor: pressed ? colors.bgHover : 'transparent',
-                    opacity: preset.disabled ? 0.45 : 1,
-                  },
-                ]}
-              >
-                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                  {preset.label}
-                </Text>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {preset.hint}
-                </Text>
-              </Pressable>
-            ))}
+            {snoozeTarget ? `Snooze · ${snoozeTarget.title}` : 'Snooze'}
+          </Text>
+          <Pressable
+            testID="workbench-snooze-close"
+            onPress={() => setSnoozeTarget(null)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Close Snooze"
+          >
+            <X size={16} color={colors.textMuted} strokeWidth={2} />
           </Pressable>
-        </Pressable>
-      </Modal>
-    </View>
+        </View>
+
+        {snoozePresets.map((preset) => (
+          <Pressable
+            key={preset.id}
+            testID={`workbench-snooze-preset-${preset.id}`}
+            disabled={preset.disabled || !preset.dueDate}
+            onPress={() => {
+              if (preset.dueDate) {
+                void handleApplySnooze(preset.dueDate, preset.dueTime);
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`${preset.label}, ${preset.hint}`}
+            accessibilityState={{ disabled: Boolean(preset.disabled) }}
+            style={({ pressed }) => [
+              styles.snoozeRow,
+              {
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+                opacity: preset.disabled ? 0.45 : 1,
+              },
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              {preset.label}
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {preset.hint}
+            </Text>
+          </Pressable>
+        ))}
+      </SwipeDismissSheet>
+    </Animated.View>
   );
 }
 
@@ -3159,19 +3141,13 @@ const styles = StyleSheet.create({
   scratchpadPaneDivider: {
     borderTopWidth: 1,
   },
-  scratchpadNotice: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    minHeight: 40,
-    borderTopWidth: 1,
-  },
-  scratchpadNoticeText: {
-    flex: 1,
-  },
   drawerInner: {
     flex: 1,
     minHeight: 0,
+  },
+  drawerInnerFloating: {
+    borderRadius: WORKBENCH_FLOATING_RADIUS,
+    overflow: 'hidden',
   },
   header: {
     height: 46,
@@ -3473,37 +3449,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  undoBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  undoBannerText: {
-    flex: 1,
-    minWidth: 0,
-  },
-  undoBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-  modalBackdrop: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  snoozeSheet: {
-    width: '100%',
-    maxWidth: 320,
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   snoozeHeader: {
     flexDirection: 'row',

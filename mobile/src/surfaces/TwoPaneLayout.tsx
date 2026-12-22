@@ -5,7 +5,6 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import { HairlineDivider } from './HairlineDivider';
-import { shadowTokenToStyle } from './shadows';
 import { WorkSurface } from './WorkSurface';
 
 export interface TwoPaneLayoutProps {
@@ -29,8 +28,6 @@ export interface TwoPaneLayoutProps {
 /**
  * Responsive master/detail container for tablets (`>= 800pt`, two panes) and
  * single-pane windows (phones and compact tablets):
- * - `inset` (2-pane): two separate elevated rounded sheets separated by a 12pt chrome gap
- * - `hybrid` (2-pane): one floating rounded work sheet divided internally by a 1px vertical hairline
  * - `flat` (2-pane): full-bleed 0pt margin panes separated by a sharp 1px vertical hairline
  * - 1-pane (`phone` or `< 800pt`): shows either the list pane or the detail pane with a back bar
  */
@@ -46,8 +43,8 @@ export function TwoPaneLayout({
   testID = 'two-pane-layout',
 }: TwoPaneLayoutProps) {
   const layout = useResponsiveLayout();
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, shadows, spacing, surfaceMetrics, chromeMetrics, typography } = theme;
+  const { theme } = useTheme();
+  const { colors, surfaceMetrics, chromeMetrics, typography } = theme;
 
   if (layout.paneCount === 2) {
     const resolvedListWidth = Math.max(
@@ -55,86 +52,6 @@ export function TwoPaneLayout({
       listPaneWidth ?? Math.min(360, Math.round(layout.windowWidth * 0.36)),
     );
     const activeDetail = hasSelection ? detailPane : (emptyDetail ?? detailPane);
-
-    // Inset & Cards: two distinct elevated sheets sitting on bgChrome.
-    if (effectiveSurface === 'inset') {
-      const sheetShadow = shadowTokenToStyle(shadows.shadowSheet);
-      return (
-        <View
-          testID={testID}
-          style={[
-            styles.insetRow,
-            {
-              backgroundColor: colors.bgChrome,
-              padding: surfaceMetrics.workSurfaceMargin,
-              gap: spacing.md,
-            },
-          ]}
-        >
-          <View
-            testID={`${testID}-list-pane`}
-            style={[
-              styles.paneBase,
-              {
-                width: resolvedListWidth,
-                flex: 0,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: surfaceMetrics.workSurfaceRadius,
-              },
-              sheetShadow,
-            ]}
-          >
-            <View
-              style={[
-                styles.paneBase,
-                { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
-              ]}
-            >
-              {listPane}
-            </View>
-          </View>
-          <View
-            testID={`${testID}-detail-pane`}
-            style={[
-              styles.paneBase,
-              {
-                flex: 1,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: surfaceMetrics.workSurfaceRadius,
-              },
-              sheetShadow,
-            ]}
-          >
-            <View
-              style={[
-                styles.paneBase,
-                { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
-              ]}
-            >
-              {activeDetail}
-            </View>
-          </View>
-        </View>
-      );
-    }
-
-    // Inset & Flat (`hybrid`): one floating rounded sheet with a crisp 1px internal divider.
-    if (effectiveSurface === 'hybrid') {
-      return (
-        <WorkSurface testID={testID} style={styles.splitRow}>
-          <View
-            testID={`${testID}-list-pane`}
-            style={[styles.paneBase, { width: resolvedListWidth, flex: 0 }]}
-          >
-            {listPane}
-          </View>
-          <HairlineDivider orientation="vertical" testID={`${testID}-divider`} />
-          <View testID={`${testID}-detail-pane`} style={[styles.paneBase, { flex: 1 }]}>
-            {activeDetail}
-          </View>
-        </WorkSurface>
-      );
-    }
 
     // Flat Architectural (`flat`): full-bleed panes separated by 1px architectural hairlines.
     return (
@@ -211,12 +128,6 @@ export function TwoPaneLayout({
 }
 
 const styles = StyleSheet.create({
-  insetRow: {
-    flex: 1,
-    flexDirection: 'row',
-    minHeight: 0,
-    minWidth: 0,
-  },
   splitRow: {
     flexDirection: 'row',
   },

@@ -26,7 +26,7 @@ async function renderToolbar(overrides: Partial<ComposerToolbarProps> = {}) {
 
   await render(
     <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <ComposerToolbar
           toolbarState={{
             ...INITIAL_COMPOSER_TOOLBAR_STATE,

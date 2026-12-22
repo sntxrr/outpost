@@ -2,10 +2,10 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
 import { Link2, Lock } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  Keyboard,
   Platform,
   Pressable,
   Share,
@@ -15,12 +15,14 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 import { CalendarDatePickerModal, CalendarTimePickerModal } from '@/calendar-primitives/DateTimePickerModal';
 import { getDeviceTimeZone, instantToWallClock } from '@/calendar-primitives/timezone';
 import { addCivilDays, formatWallDate, formatWallTime } from '@/calendar-primitives/wall-clock';
 import { useOptionalCoreRuntime } from '@/core';
 import { useMeCapabilitiesQuery } from '@/settings/me-capabilities';
+import { ConfirmSheet } from '@/surfaces/ConfirmSheet';
 import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces/SwipeDismissSheet';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
@@ -46,6 +48,8 @@ import {
   type UpdateShareLinkInput,
 } from './share-links';
 
+const ZERO_SAFE_AREA_INSETS = { top: 0, right: 0, bottom: 0, left: 0 } as const;
+
 /** The Drive file or folder (a Note is a Drive file) being shared. */
 export interface ShareLinkTarget {
   readonly id: string;
@@ -58,7 +62,8 @@ export interface ShareLinkTarget {
 export interface ShareLinkSheetActions {
   readonly copyText: (text: string) => Promise<void>;
   readonly shareUrl: (url: string, title: string) => Promise<void>;
-  readonly confirm: (options: {
+  /** Optional confirmation override for tests; defaults to in-sheet shared `ConfirmSheet`. */
+  readonly confirm?: (options: {
     readonly title: string;
     readonly message: string;
     readonly confirmLabel: string;
@@ -73,18 +78,6 @@ export const defaultShareLinkSheetActions: ShareLinkSheetActions = {
     // iOS shares a URL item; Android shares text.
     await Share.share(Platform.OS === 'ios' ? { url, title } : { message: url, title });
   },
-  confirm: ({ title, message, confirmLabel }) =>
-    new Promise((resolve) => {
-      Alert.alert(
-        title,
-        message,
-        [
-          { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
-          { text: confirmLabel, style: 'destructive', onPress: () => resolve(true) },
-        ],
-        { cancelable: true, onDismiss: () => resolve(false) },
-      );
-    }),
 };
 
 /**
@@ -168,7 +161,7 @@ function ShareLinkSheetBody({
   readonly maxHours: number;
   readonly testID: string;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface, isPhone } = useTheme();
   const { colors, spacing, typography } = theme;
   const queryClient = useQueryClient();
   const linksQuery = useShareLinksQuery({ itemId: target.id, apiClient });
@@ -177,7 +170,65 @@ function ShareLinkSheetBody({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
+  const pendingConfirmRef = useRef<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
   const horizontalPad = isPhone ? spacing.md : spacing.lg;
+
+  useEffect(() => {
+    pendingConfirmRef.current = pendingConfirm;
+  }, [pendingConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingConfirmRef.current?.resolve(false);
+      pendingConfirmRef.current = null;
+    };
+  }, []);
+
+  const confirmAction = useCallback(
+    (options: {
+      readonly title: string;
+      readonly message: string;
+      readonly confirmLabel: string;
+    }): Promise<boolean> => {
+      if (actions.confirm) {
+        return actions.confirm(options);
+      }
+      Keyboard.dismiss();
+      return new Promise<boolean>((resolve) => {
+        setPendingConfirm((prev) => {
+          prev?.resolve(false);
+          return { ...options, resolve };
+        });
+      });
+    },
+    [actions],
+  );
+
+  const settlePendingConfirm = useCallback((accepted: boolean) => {
+    setPendingConfirm((current) => {
+      current?.resolve(accepted);
+      return null;
+    });
+  }, []);
+
+  const handleSheetConfirmDismiss = useCallback(() => {
+    if (pendingConfirm) {
+      settlePendingConfirm(false);
+      return false;
+    }
+    return true;
+  }, [pendingConfirm, settlePendingConfirm]);
 
   /** Moves between views; a message from the last view never follows the User. */
   const goTo = useCallback((next: SheetView) => {
@@ -232,7 +283,7 @@ function ShareLinkSheetBody({
 
   const removePassword = (link: ShareLink) =>
     run(`unlock:${link.id}`, async () => {
-      const ok = await actions.confirm({
+      const ok = await confirmAction({
         title: 'Remove password?',
         message: `Anyone with the link to “${shareLinkDisplayName(link)}” will be able to open it without a password.`,
         confirmLabel: 'Remove password',
@@ -245,7 +296,7 @@ function ShareLinkSheetBody({
 
   const revoke = (link: ShareLink) =>
     run(`revoke:${link.id}`, async () => {
-      const ok = await actions.confirm({
+      const ok = await confirmAction({
         title: 'Revoke Share Link?',
         message: `“${shareLinkDisplayName(link)}” stops working right away for everyone who has it. This can’t be undone.`,
         confirmLabel: 'Revoke',
@@ -256,7 +307,7 @@ function ShareLinkSheetBody({
       setNotice(`Revoked “${shareLinkDisplayName(link)}”.`);
     });
 
-  const buttonRadius = !isPhone && surface === 'flat' ? theme.radii.none : theme.radii.sm;
+  const buttonRadius = effectiveSurface === 'flat' ? theme.radii.none : theme.radii.sm;
 
   const renderButton = (options: {
     readonly id: string;
@@ -560,12 +611,31 @@ function ShareLinkSheetBody({
     <SwipeDismissSheet
       visible
       onDismiss={onDismiss}
+      confirmDismiss={handleSheetConfirmDismiss}
+      swipeEnabled={pendingConfirm === null}
+      dismissOnBackdropPress={pendingConfirm === null}
+      detents={[480, 'max']}
       maxHeightRatio={0.88}
       tabletMaxWidth={560}
       backdropAccessibilityLabel="Close Share Links"
       testID={testID}
     >
       {body}
+      <SafeAreaInsetsContext.Provider value={ZERO_SAFE_AREA_INSETS}>
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel="Cancel"
+          tone="danger"
+          useModal={false}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID={`${testID}-confirm`}
+        />
+      </SafeAreaInsetsContext.Provider>
     </SwipeDismissSheet>
   );
 }
@@ -613,10 +683,10 @@ function ShareLinkForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (values: ShareLinkFormValues) => void;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, spacing, typography, radii } = theme;
   // Square corners on tablet Flat Architectural, like the sheet's buttons.
-  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const controlRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const [label, setLabel] = useState(editing?.label ?? '');
   const choices = useMemo(() => availableShareExpiryChoices(maxHours), [maxHours]);
   const [choice, setChoice] = useState<ShareExpiryChoice | 'keep'>(editing ? 'keep' : 'longest');
@@ -811,10 +881,10 @@ function PasswordForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (password: string) => void;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, spacing, typography, radii } = theme;
   // Square corners on tablet Flat Architectural, like the sheet's buttons.
-  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const controlRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const [password, setPassword] = useState('');
   return (
     <SwipeDismissSheetScrollView

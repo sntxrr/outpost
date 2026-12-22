@@ -961,6 +961,87 @@ export function normalizeSenderEmail(raw?: string | null): string {
   return (raw ?? '').trim().toLowerCase();
 }
 
+/**
+ * Builds the normalized set of the User's own email addresses (connected Mail
+ * Accounts plus optional User profile / Sending Identity emails) for resolving
+ * the external correspondent in grouped conversation rows.
+ */
+export function buildOwnMailAddressSet(
+  accounts: readonly Pick<MailAccountResource, 'email'>[],
+  extraOwnAddresses?: readonly (string | null | undefined)[],
+): ReadonlySet<string> {
+  const own = new Set<string>();
+  for (const account of accounts) {
+    const normalized = normalizeSenderEmail(account.email);
+    if (normalized) {
+      own.add(normalized);
+    }
+  }
+  if (extraOwnAddresses) {
+    for (const raw of extraOwnAddresses) {
+      const normalized = normalizeSenderEmail(raw);
+      if (normalized) {
+        own.add(normalized);
+      }
+    }
+  }
+  return own;
+}
+
+/**
+ * Resolves the primary avatar person for an Email list row.
+ *
+ * In grouped conversation rows where the User sent the latest message (`item.from`
+ * matches `ownAddresses`), selects the most recent external correspondent from
+ * `item.participants` (server-ordered oldest-first) so the row displays the
+ * correspondent's Contact photo / initials rather than the User's own address.
+ * Note: server conversation summaries expose up to 4 distinct senders in
+ * `participants`, so threads with >4 senders or user-initiated threads with no
+ * replies yet fall back cleanly to what `participants` provides.
+ * For flat rows, single-sender rows, or self-only threads, returns `item.from`
+ * (or the first participant when `item.from` is absent).
+ */
+export function resolveEmailRowCorrespondent(
+  item: Pick<EmailListItem, 'from'> & Partial<Pick<EmailListItem, 'mode' | 'participants'>>,
+  ownAddresses?: ReadonlySet<string> | null,
+): MailAddress | null {
+  const participants = item.participants ?? [];
+  const latest = item.from ?? participants[0] ?? null;
+  if (item.mode !== 'grouped' || !ownAddresses || ownAddresses.size === 0) {
+    return latest;
+  }
+  const latestEmail = normalizeSenderEmail(latest?.address);
+  if (latestEmail && !ownAddresses.has(latestEmail)) {
+    return latest;
+  }
+  for (let i = participants.length - 1; i >= 0; i -= 1) {
+    const candidate = participants[i];
+    const addr = normalizeSenderEmail(candidate?.address);
+    if (addr && !ownAddresses.has(addr)) {
+      return candidate!;
+    }
+  }
+  return latest;
+}
+
+export function buildSenderPhotoTargetsForMailItems(
+  items: readonly (Pick<EmailListItem, 'from' | 'latestMessageId'> &
+    Partial<Pick<EmailListItem, 'mode' | 'participants'>>)[],
+  ownAddresses?: ReadonlySet<string> | null,
+): SenderPhotoTarget[] {
+  return items.map((item) => {
+    const correspondent = resolveEmailRowCorrespondent(item, ownAddresses);
+    const correspondentEmail = normalizeSenderEmail(correspondent?.address);
+    const latestFromEmail = normalizeSenderEmail(item.from?.address);
+    const isLatestFromCorrespondent =
+      !correspondentEmail || !latestFromEmail || correspondentEmail === latestFromEmail;
+    return {
+      email: correspondent?.address,
+      messageId: isLatestFromCorrespondent ? item.latestMessageId : undefined,
+    };
+  });
+}
+
 export function senderInitials(addr?: MailAddress | null): string {
   const name = addr?.name?.trim();
   if (name) {
@@ -1884,6 +1965,19 @@ export async function applyMailViewManualOverride(
   }
 }
 
+function shouldRetrySenderPhotosAddressesOnly(
+  status: number,
+  batch: SenderPhotoBatch,
+): boolean {
+  if (batch.addresses.length === 0 || batch.messageIds.length === 0) {
+    return false;
+  }
+  // Retry addresses-only for client/missing-message errors (e.g. a deleted
+  // message_id caused 404/400) so Contact photos survive, but never retry
+  // transient auth/rate-limit/timeout/server failures.
+  return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+}
+
 export async function lookupSenderPhotosForTargets(
   apiClient: OutpostApiClient,
   targets: readonly SenderPhotoTarget[],
@@ -1905,9 +1999,7 @@ export async function lookupSenderPhotosForTargets(
       if (res.response.ok && res.data?.items) {
         return res.data.items;
       }
-      // If a combined batch fails (e.g. a deleted message_id caused 404/4xx),
-      // retry with addresses alone so Contact photos still survive.
-      if (batch.addresses.length > 0 && batch.messageIds.length > 0) {
+      if (shouldRetrySenderPhotosAddressesOnly(res.response.status, batch)) {
         const fallbackRes = await apiClient.POST('/api/v1/mail/sender-photos', {
           body: { addresses: [...batch.addresses] },
           signal,
@@ -1915,30 +2007,45 @@ export async function lookupSenderPhotosForTargets(
         if (fallbackRes.response.ok && fallbackRes.data?.items) {
           return fallbackRes.data.items;
         }
+        throw new Error(
+          `Sender photo lookup failed (${fallbackRes.response.status})`,
+        );
       }
-      return [];
+      throw new Error(`Sender photo lookup failed (${res.response.status})`);
     }),
   );
   const merged: SenderPhoto[] = [];
+  let firstError: unknown;
+  let hasFailure = false;
   for (const outcome of settled) {
     if (outcome.status === 'fulfilled') {
       merged.push(...outcome.value);
+    } else if (!hasFailure) {
+      hasFailure = true;
+      firstError = outcome.reason;
     }
+  }
+  // Never resolve a partial or empty map when ANY chunk failed transiently or
+  // offline, so TanStack Query does not cache/persist an incomplete result and
+  // leave senders in the failed chunk stuck as initials.
+  if (hasFailure) {
+    throw firstError instanceof Error
+      ? firstError
+      : new Error(String(firstError ?? 'Sender photo lookup failed'));
   }
   return indexSenderPhotos(merged);
 }
 
 export async function lookupMailSenderPhotosBatch(
   apiClient: OutpostApiClient,
-  items: readonly Pick<EmailListItem, 'from' | 'latestMessageId'>[],
+  items: readonly (Pick<EmailListItem, 'from' | 'latestMessageId'> &
+    Partial<Pick<EmailListItem, 'mode' | 'participants'>>)[],
   signal?: AbortSignal,
+  ownAddresses?: ReadonlySet<string> | null,
 ): Promise<SenderPhotoRecord> {
   return lookupSenderPhotosForTargets(
     apiClient,
-    items.map((item) => ({
-      email: item.from?.address,
-      messageId: item.latestMessageId,
-    })),
+    buildSenderPhotoTargetsForMailItems(items, ownAddresses),
     signal,
   );
 }
@@ -2114,4 +2221,117 @@ export function undoKindForMailAction(
     default:
       return null;
   }
+}
+
+/**
+ * Returns true strictly when executing `actionKind` removes the item from the
+ * currently displayed `selection` / `folderRole` (so `SwipeableRow` only uses
+ * `kind: 'removing'` and `EmailScreen` only hides rows that actually leave the view).
+ *
+ * For example:
+ * - Archiving in Inbox / All Inboxes removes the row.
+ * - Archiving or Move-to-Inbox in All Mail, Starred (`flagged`), or Mail Views keeps
+ *   the row in place (`false`).
+ */
+export function doesTriageActionRemoveFromSelection(
+  actionKind: MailTriageActionKind,
+  selection?: MailSelection | null,
+  folderRole?: string,
+): boolean {
+  if (actionKind === 'trash' || actionKind === 'delete' || actionKind === 'spam') {
+    return true;
+  }
+
+  if (selection) {
+    switch (selection.kind) {
+      case 'unified':
+        switch (selection.id) {
+          case 'all_inboxes':
+            return (
+              actionKind === 'archive' ||
+              actionKind === 'snooze' ||
+              actionKind === 'move'
+            );
+          case 'all_mail':
+            return false;
+          case 'flagged':
+            return actionKind === 'unstar';
+          case 'snoozed':
+            return (
+              actionKind === 'archive' ||
+              actionKind === 'move_to_inbox' ||
+              actionKind === 'move'
+            );
+          case 'sent':
+            return actionKind === 'move';
+          case 'drafts':
+            return false;
+        }
+        break;
+      case 'mail_view':
+        return actionKind === 'snooze';
+      case 'folder':
+        if (folderRole === 'trash') {
+          return actionKind === 'move_to_inbox' || actionKind === 'move';
+        }
+        if (folderRole === 'spam') {
+          return (
+            actionKind === 'not_spam' ||
+            actionKind === 'move_to_inbox' ||
+            actionKind === 'move'
+          );
+        }
+        if (folderRole === 'archive') {
+          return actionKind === 'move_to_inbox' || actionKind === 'move';
+        }
+        if (folderRole === 'sent') {
+          return actionKind === 'move';
+        }
+        if (folderRole === 'snoozed') {
+          return (
+            actionKind === 'archive' ||
+            actionKind === 'move_to_inbox' ||
+            actionKind === 'move'
+          );
+        }
+        // Inbox and custom folders
+        return (
+          actionKind === 'archive' ||
+          actionKind === 'move' ||
+          actionKind === 'snooze'
+        );
+      default:
+        return false;
+    }
+  }
+
+  // Fallback when standalone EmailRow is rendered with only `folderRole`.
+  if (folderRole === 'trash') {
+    return actionKind === 'move_to_inbox' || actionKind === 'move';
+  }
+  if (folderRole === 'spam') {
+    return (
+      actionKind === 'not_spam' ||
+      actionKind === 'move_to_inbox' ||
+      actionKind === 'move'
+    );
+  }
+  if (folderRole === 'archive') {
+    return actionKind === 'move_to_inbox' || actionKind === 'move';
+  }
+  if (folderRole === 'sent') {
+    return actionKind === 'move';
+  }
+  if (folderRole === 'snoozed') {
+    return (
+      actionKind === 'archive' ||
+      actionKind === 'move_to_inbox' ||
+      actionKind === 'move'
+    );
+  }
+  return (
+    actionKind === 'archive' ||
+    actionKind === 'move' ||
+    actionKind === 'snooze'
+  );
 }

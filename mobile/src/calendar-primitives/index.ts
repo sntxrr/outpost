@@ -1,4 +1,23 @@
 export {
+  ALARM_UNITS,
+  ALARM_UNIT_MAX,
+  ALARM_UNIT_MINUTES,
+  alarmDraftToMinutes,
+  alarmUnitWord,
+  changeAlarmUnit,
+  formatAlarmOffset,
+  minutesToAlarmValue,
+  serializeAlarmDrafts,
+  validateAlarmDraft,
+  validateAlarmDrafts,
+  type AlarmDraft,
+  type AlarmDraftLike,
+  type AlarmDraftValidationResult,
+  type AlarmUnit,
+  type SerializedAlarmOffset,
+} from './alarm-units';
+
+export {
   CALENDARS_QUERY_KEY,
   PREFERENCES_QUERY_KEY,
   calendarsQueryOptions,
@@ -122,8 +141,12 @@ export {
 
 export {
   WritableCalendarPicker,
+  WritableCalendarPickerSheet,
   safeSwatchColor,
+  type WritableCalendarAutomaticOption,
   type WritableCalendarPickerProps,
+  type WritableCalendarPickerSheetProps,
+  type WritableCalendarScope,
 } from './WritableCalendarPicker';
 
 export {
@@ -135,10 +158,14 @@ export {
   normalizeMapsQuery,
   openLocationInMaps,
   presentIosMapsChooser,
+  registerMapsChooserPresenter,
   useMapsHandoff,
   type MapsAppId,
   type MapsAppOption,
+  type MapsChooserPresenter,
   type MapsHandoffDeps,
   type MapsHandoffResult,
   type UseMapsHandoff,
 } from './maps-handoff';
+
+export { safeHttpsCalendarUrl } from './url';

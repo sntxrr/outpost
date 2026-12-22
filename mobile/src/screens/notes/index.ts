@@ -33,4 +33,5 @@ export { NotesListPane, type NotesListPaneProps } from './NotesListPane';
 export { NotesScreen, type NotesScreenProps } from './NotesScreen';
 export { NotesTrashView, type NotesTrashViewProps } from './NotesTrashView';
 export * from './notes-mutations';
+export * from './note-tags';
 export * from './notes-queries';

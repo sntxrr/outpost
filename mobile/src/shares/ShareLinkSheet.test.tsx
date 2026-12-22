@@ -2,6 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import { Alert, Keyboard } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider } from '@/theme';
@@ -117,7 +118,7 @@ function fakeActions(confirmAnswer = true) {
 
 async function renderSheet(
   server: FakeServer,
-  actions: ShareLinkSheetActions,
+  actions?: ShareLinkSheetActions,
   target: { id: string; name: string; inTrash?: boolean } = { id: 'itm_plan', name: 'Trip plan.md' },
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -262,11 +263,76 @@ describe('ShareLinkSheet', () => {
     await renderSheet(trashed, fakeActions().actions, { id: 'itm_plan', name: 'Trip plan.md', inTrash: true });
     expect(screen.queryByTestId('share-link-sheet')).toBeNull();
     expect(trashed.calls.some((c) => c.path === '/api/v1/shares')).toBe(false);
-    screen.unmount();
+    await screen.unmount();
 
     const disabled = fakeServer({ shareLinksEnabled: false });
     await renderSheet(disabled, fakeActions().actions);
     await waitFor(() => expect(disabled.calls.some((c) => c.path === '/api/v1/me/capabilities')).toBe(true));
     await waitFor(() => expect(screen.queryByTestId('share-link-sheet')).toBeNull());
+    await screen.unmount();
+  });
+
+  it('uses shared ConfirmSheet (never Alert.alert) for Remove password and Revoke, with explicit sheet height detents', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const keyboardDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => undefined);
+    try {
+      const server = fakeServer({ links: [shareLink()] });
+      // Omit `actions` so default behavior runs (in-sheet ConfirmSheet, never Alert.alert).
+      const view = await renderSheet(server);
+
+      await screen.findByTestId('share-link-sheet-row-shr_1');
+      // Sheet surface has explicit height driven by SwipeDismissSheet detents.
+      const sheetSurface = screen.getByTestId('share-link-sheet-sheet');
+      const flattened = Object.assign(
+        {},
+        ...(Array.isArray(sheetSurface.props.style)
+          ? sheetSurface.props.style.flat().filter(Boolean)
+          : [sheetSurface.props.style]),
+      ) as Record<string, unknown>;
+      expect(typeof flattened.height).toBe('number');
+      expect(Number(flattened.height)).toBeGreaterThan(0);
+
+      // Remove password -> dismisses keyboard, opens inline ConfirmSheet without double bottom safe-area inset, never Alert.alert.
+      await fireEvent.press(screen.getByTestId('share-link-sheet-remove-password-shr_1'));
+      expect(await screen.findByTestId('share-link-sheet-confirm')).toBeTruthy();
+      expect(keyboardDismissSpy).toHaveBeenCalledTimes(1);
+      const confirmSurface = screen.getByTestId('share-link-sheet-confirm-sheet');
+      const confirmStyle = Object.assign(
+        {},
+        ...(Array.isArray(confirmSurface.props.style)
+          ? confirmSurface.props.style.flat().filter(Boolean)
+          : [confirmSurface.props.style]),
+      ) as Record<string, unknown>;
+      // Outer ShareLinkSheet already applied METRICS.insets.bottom (34); inner ConfirmSheet must not double-pad it.
+      expect(Number(confirmStyle.paddingBottom)).toBeLessThan(METRICS.insets.bottom);
+      expect(screen.getByText('Remove password?')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByTestId('share-link-sheet-confirm-cancel'));
+      await waitFor(() => expect(screen.queryByTestId('share-link-sheet-confirm')).toBeNull());
+      expect(server.calls.some((c) => c.method === 'PATCH')).toBe(false);
+
+      // Remove password -> ConfirmSheet -> Confirm clears password.
+      await fireEvent.press(screen.getByTestId('share-link-sheet-remove-password-shr_1'));
+      await fireEvent.press(await screen.findByTestId('share-link-sheet-confirm-confirm'));
+      await waitFor(() =>
+        expect(server.calls.find((c) => c.method === 'PATCH')?.body).toEqual({ clear_password: true }),
+      );
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // Revoke -> ConfirmSheet -> Confirm deletes share link.
+      await fireEvent.press(await screen.findByTestId('share-link-sheet-revoke-shr_1'));
+      expect(await screen.findByTestId('share-link-sheet-confirm')).toBeTruthy();
+      expect(screen.getByText('Revoke Share Link?')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('share-link-sheet-confirm-confirm'));
+      await waitFor(() => expect(server.calls.some((c) => c.method === 'DELETE')).toBe(true));
+      await screen.findByTestId('share-link-sheet-empty');
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      keyboardDismissSpy.mockRestore();
+      alertSpy.mockRestore();
+    }
   });
 });

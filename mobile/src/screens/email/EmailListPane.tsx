@@ -15,7 +15,6 @@ import {
   Send,
   Trash2,
   UploadCloud,
-  X,
 } from 'lucide-react-native';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
@@ -33,11 +32,12 @@ import {
 } from 'react-native';
 
 import {
+  ActionSheet,
   HairlineDivider,
   SwipeableRow,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
-  shadowTokenToStyle,
+  type ActionSheetAction,
   type SwipeableRowAction,
 } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -50,6 +50,7 @@ import { EmailBulkBar } from './EmailBulkBar';
 import { EmailRow } from './EmailRow';
 import type { MailRowDensity } from './mail-preferences';
 import {
+  buildOwnMailAddressSet,
   buildSnoozePresets,
   canOverrideMailView,
   folderDisplayLabel,
@@ -57,6 +58,8 @@ import {
   groupEmailListItems,
   isMultiAccountSelection,
   isPinnedFirstSelection,
+  normalizeSenderEmail,
+  resolveEmailRowCorrespondent,
   resolveFolderRole,
   resolveRowAvatar,
   serializeMailSelection,
@@ -91,8 +94,11 @@ export interface EmailListPaneProps {
   readonly followUpsWaiting?: readonly MailFollowUpResource[];
   readonly waitingToSendItems?: readonly WaitingToSendItemSummary[];
   readonly senderPhotos?: SenderPhotoRecord;
+  readonly ownAddresses?: ReadonlySet<string>;
   readonly remoteImageAllowlist?: ReadonlySet<string>;
   readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
+  readonly fetchImpl?: typeof fetch;
   readonly selectedItemId: string | null;
   readonly selectedIds: ReadonlySet<string>;
   readonly sort?: MailListSort;
@@ -103,7 +109,10 @@ export interface EmailListPaneProps {
   readonly isOffline: boolean;
   readonly isLoading: boolean;
   readonly hasMore: boolean;
-  readonly statusBanner?: string | null;
+  /** Per-row reset counters passed to `SwipeableRow.resetKey` on Undo/failure. */
+  readonly rowResetVersions?: Readonly<Record<string, number>>;
+  /** Normalized Mail VIP sender email set for single-select bulk bar parity. */
+  readonly vipEmails?: ReadonlySet<string>;
   readonly refreshControl?: React.ReactElement;
   readonly now?: Date;
   readonly weekStart?: MailWeekStart;
@@ -115,16 +124,28 @@ export interface EmailListPaneProps {
   readonly onClearSelection: () => void;
   readonly onSelectAll: () => void;
   readonly onOpenDraft?: (draftId: string, accountId: string) => void;
-  readonly onDiscardDraftItem?: (item: MailDraftsViewItem) => void;
+  readonly onDiscardDraftItem?: (
+    item: MailDraftsViewItem,
+  ) => void | boolean | Promise<void | boolean>;
   readonly onOpenFollowUp?: (item: MailFollowUpResource) => void;
   readonly onOpenScheduled?: (item: MailOutboxResource) => void;
   readonly onOpenOutbox?: (item: MailOutboxResource) => void;
-  readonly onExecuteSwipeAction: (item: EmailListItem, action: ResolvedSwipeAction) => void;
+  readonly onExecuteSwipeAction: (
+    item: EmailListItem,
+    action: ResolvedSwipeAction,
+  ) => void | boolean | Promise<void | boolean>;
   readonly onBulkAction: (actionKind: MailTriageActionKind, extra?: {
     readonly destinationFolderId?: string;
     readonly wakeAt?: string;
     readonly targetItem?: EmailListItem;
   }) => void;
+  readonly onSingleReply?: (item: EmailListItem) => void;
+  readonly onSingleReplyAll?: (item: EmailListItem) => void;
+  readonly onSingleForward?: (item: EmailListItem) => void;
+  readonly onSingleAddToTasks?: (item: EmailListItem) => void;
+  readonly onSingleAddToCalendar?: (item: EmailListItem) => void;
+  readonly onSingleToggleVip?: (item: EmailListItem) => void;
+  readonly onSinglePrint?: (item: EmailListItem) => void;
   readonly onApplyViewOverride?: (
     viewId: string,
     action: 'manual_add' | 'manual_remove',
@@ -138,7 +159,6 @@ export interface EmailListPaneProps {
   readonly onCompleteFollowUp?: (followUpId: string) => void;
   readonly onCancelFollowUp?: (followUpId: string) => void;
   readonly onOpenWebReconnect?: (url: string) => void;
-  readonly onDismissStatusBanner?: () => void;
 }
 
 type FollowUpSection = {
@@ -154,6 +174,7 @@ function SwipeableDraftRow({
   isOffline,
   horizontalPadding,
   openSwipeSide,
+  resetKey,
   onOpenSwipeChange,
   now,
   onOpen,
@@ -165,10 +186,11 @@ function SwipeableDraftRow({
   readonly isOffline: boolean;
   readonly horizontalPadding: number;
   readonly openSwipeSide: 'left' | 'right' | null;
+  readonly resetKey?: string | number;
   readonly onOpenSwipeChange: (rowId: string, side: 'left' | 'right' | null) => void;
   readonly now?: Date;
   readonly onOpen: () => void;
-  readonly onDiscard?: () => void;
+  readonly onDiscard?: () => void | boolean | Promise<void | boolean>;
 }) {
   const { theme } = useTheme();
   const { colors, typography } = theme;
@@ -191,6 +213,7 @@ function SwipeableDraftRow({
         key: 'discard',
         label,
         tone: 'danger',
+        kind: isOffline ? 'in-place' : 'removing',
         disabled: isOffline,
         accessibilityLabel: item.kind === 'draft' ? 'Discard draft' : 'Move draft to Trash',
         testID: `email-draft-swipe-discard-${item.id}`,
@@ -212,6 +235,7 @@ function SwipeableDraftRow({
       openSide={openSwipeSide}
       onOpenSideChange={handleOpenSideChange}
       enabled={Boolean(onDiscard)}
+      resetKey={resetKey ?? rowKey}
       foregroundStyle={{ backgroundColor: colors.bgCanvas }}
     >
       <Pressable
@@ -281,7 +305,10 @@ export function EmailListPane({
   followUpsWaiting = [],
   waitingToSendItems = [],
   senderPhotos,
+  ownAddresses,
   instanceUrl,
+  getAccessToken,
+  fetchImpl,
   selectedItemId,
   selectedIds,
   sort = 'default',
@@ -292,7 +319,8 @@ export function EmailListPane({
   isOffline,
   isLoading,
   hasMore,
-  statusBanner,
+  rowResetVersions,
+  vipEmails,
   refreshControl,
   now,
   weekStart,
@@ -310,6 +338,13 @@ export function EmailListPane({
   onOpenOutbox,
   onExecuteSwipeAction,
   onBulkAction,
+  onSingleReply,
+  onSingleReplyAll,
+  onSingleForward,
+  onSingleAddToTasks,
+  onSingleAddToCalendar,
+  onSingleToggleVip,
+  onSinglePrint,
   onApplyViewOverride,
   onOpenWaitingToSend,
   onCancelWaitingToSend,
@@ -319,10 +354,9 @@ export function EmailListPane({
   onCompleteFollowUp,
   onCancelFollowUp,
   onOpenWebReconnect,
-  onDismissStatusBanner,
 }: EmailListPaneProps) {
   const { theme, colorScheme } = useTheme();
-  const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
+  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
   const isDark = colorScheme === 'dark';
 
   const [collapsedSections, setCollapsedSections] = useState<ReadonlySet<string>>(
@@ -474,7 +508,7 @@ export function EmailListPane({
         setMoveModalTarget({ kind: 'single', item });
         return;
       }
-      onExecuteSwipeAction(item, action);
+      return onExecuteSwipeAction(item, action);
     },
     [onExecuteSwipeAction],
   );
@@ -503,11 +537,21 @@ export function EmailListPane({
     [onOpenDraft],
   );
 
+  const resolvedOwnAddresses = useMemo(
+    () => ownAddresses ?? buildOwnMailAddressSet(accounts),
+    [accounts, ownAddresses],
+  );
+
   const renderStandardRow = useCallback(
     (item: EmailListItem, isLast: boolean) => {
+      const correspondent = resolveEmailRowCorrespondent(item, resolvedOwnAddresses);
+      const correspondentEmail = normalizeSenderEmail(correspondent?.address);
+      const latestFromEmail = normalizeSenderEmail(item.from?.address);
+      const isLatestFromCorrespondent =
+        !correspondentEmail || !latestFromEmail || correspondentEmail === latestFromEmail;
       const avatar = resolveRowAvatar({
-        sender: item.from,
-        messageId: item.latestMessageId,
+        sender: correspondent,
+        messageId: isLatestFromCorrespondent ? item.latestMessageId : null,
         photos: senderPhotos,
         dmarcPassed: item.dmarcPassed,
         instanceUrl,
@@ -523,13 +567,19 @@ export function EmailListPane({
           rowDensity={rowDensity}
           showAvatar={showAvatars}
           avatar={avatar}
+          avatarSender={correspondent}
+          instanceUrl={instanceUrl}
+          getAccessToken={getAccessToken}
+          fetchImpl={fetchImpl}
           showAccountColorBar={showAccountColorBar}
           accountColor={accountColorMap.get(item.accountId)}
+          selection={selection}
           folderRole={folderRole}
           swipeLeftConfig={swipeLeftConfig}
           swipeRightConfig={swipeRightConfig}
           isOffline={isOffline}
           openSwipeSide={openSwipe?.rowId === item.id ? openSwipe.side : null}
+          resetKey={`${item.id}:${rowResetVersions?.[item.id] ?? 0}`}
           onOpenSwipeChange={handleOpenSwipeChange}
           onPress={onSelectItem}
           onLongPress={onLongPressItem}
@@ -542,7 +592,9 @@ export function EmailListPane({
     },
     [
       accountColorMap,
+      fetchImpl,
       folderRole,
+      getAccessToken,
       handleOpenDraftFromRow,
       handleOpenSwipeChange,
       handleRowSwipeAction,
@@ -554,9 +606,12 @@ export function EmailListPane({
       onSelectItem,
       onToggleCheck,
       openSwipe,
+      resolvedOwnAddresses,
       rowDensity,
+      rowResetVersions,
       selectedIds,
       selectedItemId,
+      selection,
       senderPhotos,
       showAccountColorBar,
       showAvatars,
@@ -805,7 +860,10 @@ export function EmailListPane({
   // guarantees newly added/updated Contact photos backfill immediately across already-mounted rows.
   const listExtraData = useMemo(
     () => ({
+      selection,
       senderPhotos,
+      resolvedOwnAddresses,
+      instanceUrl,
       selectedItemId,
       selectedIds,
       openSwipe,
@@ -817,15 +875,20 @@ export function EmailListPane({
       swipeLeftConfig,
       swipeRightConfig,
       collapsedSections,
+      rowResetVersions,
     }),
     [
       collapsedSections,
+      instanceUrl,
       isDark,
       isOffline,
       openSwipe,
+      resolvedOwnAddresses,
       rowDensity,
+      rowResetVersions,
       selectedIds,
       selectedItemId,
+      selection,
       senderPhotos,
       showAccountColorBar,
       showAvatars,
@@ -839,8 +902,9 @@ export function EmailListPane({
       openSwipe,
       isOffline,
       showAccountColorBar,
+      rowResetVersions,
     }),
-    [isOffline, openSwipe, showAccountColorBar],
+    [isOffline, openSwipe, rowResetVersions, showAccountColorBar],
   );
 
   const renderActiveList = () => {
@@ -1243,6 +1307,7 @@ export function EmailListPane({
                 isOffline={isOffline}
                 horizontalPadding={surfaceMetrics.contentPaddingHorizontal}
                 openSwipeSide={openSwipe?.rowId === draftKey ? openSwipe.side : null}
+                resetKey={`${draftKey}:${rowResetVersions?.[draftKey] ?? 0}`}
                 onOpenSwipeChange={handleOpenSwipeChange}
                 now={now}
                 onOpen={() => onOpenDraft?.(item.id, item.account_id)}
@@ -1317,8 +1382,54 @@ export function EmailListPane({
     );
   };
 
+  const singleSelectedItem = selectedItems.length === 1 ? selectedItems[0]! : null;
+  const singleCorrespondent = useMemo(
+    () =>
+      singleSelectedItem
+        ? resolveEmailRowCorrespondent(singleSelectedItem, resolvedOwnAddresses) ??
+          singleSelectedItem.from
+        : null,
+    [resolvedOwnAddresses, singleSelectedItem],
+  );
+  const singleSenderEmail = normalizeSenderEmail(singleCorrespondent?.address);
+  const singleSenderIsVip = Boolean(
+    singleSenderEmail && vipEmails?.has(singleSenderEmail),
+  );
+
+  const snoozeSheetActions = useMemo<readonly ActionSheetAction[]>(
+    () =>
+      snoozePresets.map((preset) => ({
+        id: preset.id,
+        label: preset.label,
+        detail: preset.subtitle,
+        icon: Clock,
+        testID: `email-snooze-preset-${preset.id}`,
+        dismissOnPress: false,
+        onPress: () => {
+          const target = snoozeModalTarget;
+          setSnoozeModalTarget(null);
+          if (!target) {
+            return;
+          }
+          onBulkAction('snooze', {
+            wakeAt: preset.wakeAt,
+            ...(target.kind === 'single' ? { targetItem: target.item } : {}),
+          });
+        },
+      })),
+    [onBulkAction, snoozeModalTarget, snoozePresets],
+  );
+
   return (
     <View testID="email-list-pane" style={styles.root}>
+      <View
+        key={listContainerKey}
+        testID={`email-list-container-${listContainerKey}`}
+        style={styles.listBody}
+      >
+        {renderActiveList()}
+      </View>
+
       {selectedIds.size > 0 ? (
         <EmailBulkBar
           selectedCount={selectedIds.size}
@@ -1333,6 +1444,10 @@ export function EmailListPane({
           currentMailViewSupportsOverrides={
             currentMailView ? canOverrideMailView(currentMailView) : false
           }
+          conversationMode={(selectedItems[0] ?? items[0])?.mode === 'grouped'}
+          singleSubject={singleSelectedItem?.subject}
+          singleHasSender={Boolean(singleSenderEmail)}
+          singleSenderIsVip={singleSenderIsVip}
           onClearSelection={onClearSelection}
           onSelectAll={onSelectAll}
           onAction={handleBulkBarAction}
@@ -1343,97 +1458,55 @@ export function EmailListPane({
               onApplyViewOverride(currentMailView.id, 'manual_remove', ids);
             }
           }}
+          onSingleReply={
+            singleSelectedItem && onSingleReply
+              ? () => onSingleReply(singleSelectedItem)
+              : undefined
+          }
+          onSingleReplyAll={
+            singleSelectedItem && onSingleReplyAll
+              ? () => onSingleReplyAll(singleSelectedItem)
+              : undefined
+          }
+          onSingleForward={
+            singleSelectedItem && onSingleForward
+              ? () => onSingleForward(singleSelectedItem)
+              : undefined
+          }
+          onSingleAddToTasks={
+            singleSelectedItem && onSingleAddToTasks
+              ? () => onSingleAddToTasks(singleSelectedItem)
+              : undefined
+          }
+          onSingleAddToCalendar={
+            singleSelectedItem && onSingleAddToCalendar
+              ? () => onSingleAddToCalendar(singleSelectedItem)
+              : undefined
+          }
+          onSingleToggleVip={
+            singleSelectedItem && onSingleToggleVip
+              ? () => onSingleToggleVip(singleSelectedItem)
+              : undefined
+          }
+          onSinglePrint={
+            singleSelectedItem && onSinglePrint
+              ? () => onSinglePrint(singleSelectedItem)
+              : undefined
+          }
         />
       ) : null}
 
-      <View
-        key={listContainerKey}
-        testID={`email-list-container-${listContainerKey}`}
-        style={styles.listBody}
-      >
-        {renderActiveList()}
-      </View>
-
-      {statusBanner ? (
-        <View
-          testID="email-status-banner"
-          accessibilityRole="alert"
-          style={[
-            styles.statusToast,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
-              borderRadius: radii.sm,
-              margin: spacing.md,
-            },
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
-        >
-          <Text
-            numberOfLines={2}
-            style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}
-          >
-            {statusBanner}
-          </Text>
-          {onDismissStatusBanner ? (
-            <Pressable
-              testID="email-status-banner-dismiss"
-              onPress={onDismissStatusBanner}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss notice"
-            >
-              <X size={15} color={colors.textMuted} />
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
       {/* Snooze preset picker sheet */}
-      <SwipeDismissSheet
+      <ActionSheet
         visible={snoozeModalTarget !== null}
+        title="Snooze until"
+        actions={snoozeSheetActions}
         onDismiss={() => setSnoozeModalTarget(null)}
         testID="email-snooze"
         sheetTestID="email-snooze-modal"
         backdropAccessibilityLabel="Close snooze picker"
         tabletMaxWidth={360}
-      >
-        <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
-          Snooze until
-        </Text>
-        {snoozePresets.map((preset) => (
-          <Pressable
-            key={preset.id}
-            testID={`email-snooze-preset-${preset.id}`}
-            onPress={() => {
-              const target = snoozeModalTarget;
-              setSnoozeModalTarget(null);
-              if (!target) {
-                return;
-              }
-              onBulkAction('snooze', {
-                wakeAt: preset.wakeAt,
-                ...(target.kind === 'single' ? { targetItem: target.item } : {}),
-              });
-            }}
-            accessibilityRole="button"
-            style={({ pressed }) => [
-              styles.modalRow,
-              pressed && { backgroundColor: colors.bgHover },
-            ]}
-          >
-            <Clock size={16} color={colors.accentText} strokeWidth={1.85} />
-            <View style={styles.modalRowCopy}>
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                {preset.label}
-              </Text>
-              <Text style={[typography.micro, { color: colors.textMuted }]}>
-                {preset.subtitle}
-              </Text>
-            </View>
-          </Pressable>
-        ))}
-      </SwipeDismissSheet>
+      />
 
       {/* Move to folder picker sheet */}
       <SwipeDismissSheet
@@ -1653,18 +1726,6 @@ const styles = StyleSheet.create({
   },
   footerSpacer: {
     height: 24,
-  },
-  statusToast: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
   },
   modalTitle: {
     paddingHorizontal: 16,

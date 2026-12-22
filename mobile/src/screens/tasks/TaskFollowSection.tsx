@@ -10,7 +10,6 @@ import {
 import React, { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,22 +21,19 @@ import {
   addCivilDays,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import type { TaskFollowInputPayload } from '@/queue';
 import {
   useCalendarBirthdaysQuery,
   useCalendarOccurrencesQuery,
 } from '@/screens/calendar';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
-  shadowTokenToStyle,
+  ConfirmSheet,
   SingleLineSearchInput,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -71,107 +67,27 @@ export function FollowDetachConfirmModal({
   onProceed,
   testID = 'task-follow-detach-modal',
 }: FollowDetachConfirmModalProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-
   if (!follow) {
     return null;
   }
 
   const prompt = followDetachPrompt(follow);
   const targetWord = follow.kind === 'birthday' ? 'birthday' : 'event';
-  const radius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
-    <Modal
+    <ConfirmSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onCancel}
-    >
-      <Pressable
-        testID={`${testID}-backdrop`}
-        onPress={onCancel}
-        style={[
-          styles.confirmBackdrop,
-          { backgroundColor: overlayScrim[colorMode] },
-        ]}
-      >
-        <View
-          testID={testID}
-          onStartShouldSetResponder={() => true}
-          style={[
-            styles.confirmCard,
-            {
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-              borderColor:
-                effectiveSurface === 'flat'
-                  ? colors.borderStrong
-                  : colors.borderHairline,
-              borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-            },
-            modalShadow,
-          ]}
-        >
-          <Text
-            accessibilityRole="header"
-            style={[typography.bodySemibold, { color: colors.textPrimary }]}
-          >
-            {prompt}
-          </Text>
-          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-            This task will use your date and won’t move if the {targetWord} changes.
-            The {targetWord} itself won’t be changed.
-          </Text>
-          <View style={styles.confirmActions}>
-            <Pressable
-              testID="task-follow-detach-cancel"
-              onPress={onCancel}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel"
-              style={({ pressed }) => [
-                styles.confirmBtn,
-                {
-                  borderRadius: radius,
-                  borderColor: colors.borderStrong,
-                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                },
-              ]}
-            >
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Cancel
-              </Text>
-            </Pressable>
-            <Pressable
-              testID="task-follow-detach-proceed"
-              onPress={onProceed}
-              accessibilityRole="button"
-              accessibilityLabel="Stop following"
-              style={({ pressed }) => [
-                styles.confirmBtn,
-                {
-                  borderRadius: radius,
-                  borderColor: colors.accent,
-                  backgroundColor: pressed ? colors.accentHover : colors.accent,
-                },
-              ]}
-            >
-              <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                Proceed
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      </Pressable>
-    </Modal>
+      title={prompt}
+      message={`This task will use your date and won’t move if the ${targetWord} changes. The ${targetWord} itself won’t be changed.`}
+      confirmLabel="Proceed"
+      cancelLabel="Cancel"
+      onConfirm={onProceed}
+      onCancel={onCancel}
+      onDismiss={onCancel}
+      tabletMaxWidth={400}
+      backdropAccessibilityLabel="Cancel stop following"
+      testID={testID}
+    />
   );
 }
 
@@ -218,10 +134,8 @@ export function TaskFollowSection({
   showNowFooter,
   testID = 'task-follow-section',
 }: TaskFollowSectionProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
@@ -274,12 +188,7 @@ export function TaskFollowSection({
   }, [birthdaysQuery.data, searchText]);
 
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
   const isDeletedBannerVisible = Boolean(
     task.follow_event_deleted && !task.deleted_at && !task.archived_at,
   );
@@ -783,32 +692,6 @@ const styles = StyleSheet.create({
     minHeight: 36,
     borderWidth: 1,
     alignSelf: 'flex-start',
-  },
-  confirmBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  confirmCard: {
-    width: '100%',
-    maxWidth: 400,
-    borderWidth: 1,
-    padding: 16,
-    gap: 12,
-  },
-  confirmActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
-    marginTop: 4,
-  },
-  confirmBtn: {
-    minHeight: designChromeMetrics.touchTargetMin,
-    paddingHorizontal: 16,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   modalHeader: {
     flexDirection: 'row',

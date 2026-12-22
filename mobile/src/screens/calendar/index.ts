@@ -28,6 +28,11 @@ export {
 } from './CalendarEventDetailPane';
 
 export {
+  CalendarCreateEventSheet,
+  type CalendarCreateEventSheetProps,
+} from './CalendarCreateEventSheet';
+
+export {
   CalendarEventEditorSheet,
   buildCalendarEventPatchDelta,
   buildCalendarRecurrencePatchField,
@@ -39,11 +44,10 @@ export {
 } from './CalendarEventEditorSheet';
 
 export {
-  AllWritableCalendarPicker,
   CalendarQuickCreateSheet,
   resolveDefaultWritableCalendarId,
-  type AllWritableCalendarPickerProps,
   type CalendarLinkedEmailSeed,
+  type CalendarQuickCreateExtras,
   type CalendarQuickCreateSheetProps,
 } from './CalendarQuickCreateSheet';
 
@@ -94,8 +98,10 @@ export {
   formatMinutesHHMM,
   formatWallClockAtMinutes,
   isCalendarScrollDisabled,
+  normalizeMonthCreateRange,
   resolveAllDayTaskDropMinutes,
   resolveLongPressCreateSlot,
+  resolveMonthCreateDragRange,
   resolveMonthGridDropDate,
   resolveStackedWeekDropDay,
   resolveTimedEventDurationMinutes,
@@ -116,8 +122,10 @@ export {
   type EvaluateLongPressHoldInput,
   type EventGesturePatchResult,
   type LongPressHoldEvaluation,
+  type MonthCreateDateRange,
   type ResolveAllDayTaskDropMinutesInput,
   type ResolveLongPressCreateSlotInput,
+  type ResolveMonthCreateDragRangeInput,
   type ResolveMonthGridDropDateInput,
   type ResolveStackedWeekDropDayInput,
   type TaskSnoozeTarget,
@@ -164,6 +172,7 @@ export {
   buildAgendaSections,
   buildCalendarSyncSettingsUrl,
   buildMonthGridWeeks,
+  buildMonthWeekRows,
   calendarEventOverlapsRange,
   deriveCalendarSyncBanner,
   filterOccurrencesForRange,
@@ -173,6 +182,7 @@ export {
   formatDualHourRow,
   isAllDayStripItem,
   isCalendarViewMode,
+  layoutMonthSpanningLanes,
   layoutTimedGridItems,
   nextCalendarColor,
   projectScheduleItems,
@@ -201,7 +211,11 @@ export {
   type DualEventTimeInput,
   type DualEventTimeLabel,
   type DualTimeZoneContext,
+  type LayoutMonthSpanningLanesOptions,
   type MonthDayCell,
+  type MonthSpanningSegment,
+  type MonthWeekDayCell,
+  type MonthWeekRowLayout,
   type ProjectScheduleItemsInput,
   type ProjectedBirthdayItem,
   type ProjectedEventItem,
@@ -209,6 +223,27 @@ export {
   type ProjectedTaskItem,
   type TimedGridBlock,
 } from './calendar-projection';
+
+export {
+  attendeeKey,
+  canDeleteEventImmediately,
+  collectOwnCalendarEmails,
+  eventHasExternalGuests,
+  extractEmailGuestsRecipients,
+  extractExternalAttendeeEmails,
+  filterExternalAttendees,
+  isReceivedInvitation,
+  isSoloCalendarEvent,
+  mergeAttendeesForPatch,
+  resolveReadOnlyGuestList,
+  selfAttendeeKey,
+  selfEmailSet,
+  splitEditableAttendees,
+  type AttendeeStatusEntry,
+  type EmailGuestRecipient,
+  type EventGuestSummary,
+  type ReadOnlyGuestList,
+} from './calendar-event-guests';
 
 export {
   CALENDAR_QUERY_KEYS,
@@ -223,8 +258,10 @@ export {
   createLocalCalendar,
   deleteCalendarEvent,
   deleteCalendarTrashItem,
+  duplicateCalendarEvent,
   editCalendarEvent,
   emptyCalendarTrash,
+  exportCalendarEventIcs,
   fetchBirthdayOccurrencesRange,
   fetchCalendarAttendeePhotos,
   fetchCalendarEventDetail,

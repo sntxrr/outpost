@@ -2,7 +2,7 @@ import { createOutpostClient, type OutpostApiClient } from '@outpost/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Dimensions, StyleSheet, TextInput } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
@@ -27,6 +27,10 @@ const mockDom = {
   doc: '',
   reveals: [] as number[],
   modes: [] as string[],
+  focuses: [] as (string | undefined)[],
+  deferDomReady: false,
+  onFocusCall: null as ((position?: string) => void) | null,
+  triggerDomReady: () => undefined as void,
   type: (_doc: string) => undefined as void,
 };
 
@@ -44,18 +48,23 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     ref: React.Ref<unknown>,
   ) {
     const revRef = ReactMod.useRef(0);
+    const propsRef = ReactMod.useRef(props);
+    propsRef.current = props;
     mockDom.type = (doc: string) => {
       mockDom.doc = doc;
       revRef.current += 1;
-      props.onDocChange(doc, revRef.current);
+      propsRef.current.onDocChange(doc, revRef.current);
+    };
+    mockDom.triggerDomReady = () => {
+      propsRef.current.onDomReady();
     };
     const readyRef = ReactMod.useRef(false);
     ReactMod.useEffect(() => {
-      if (!readyRef.current) {
+      if (!readyRef.current && !mockDom.deferDomReady) {
         readyRef.current = true;
-        props.onDomReady();
+        propsRef.current.onDomReady();
       }
-    }, [props]);
+    }, []);
     ReactMod.useImperativeHandle(ref, () => ({
       loadDocument: (payloadJson: unknown) => {
         if (typeof payloadJson !== 'string') return;
@@ -63,7 +72,7 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
         if (typeof parsed.doc === 'string') mockDom.doc = parsed.doc;
       },
       requestSnapshot: (requestId: unknown) => {
-        if (typeof requestId === 'string') props.onSnapshot(requestId, mockDom.doc);
+        if (typeof requestId === 'string') propsRef.current.onSnapshot(requestId, mockDom.doc);
       },
       setMode: (mode: unknown) => {
         if (typeof mode === 'string') mockDom.modes.push(mode);
@@ -71,7 +80,11 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       revealSourceAt: (pos: unknown) => {
         if (typeof pos === 'number') mockDom.reveals.push(pos);
       },
-      focusEditor: () => undefined,
+      focusEditor: (pos?: unknown) => {
+        const position = typeof pos === 'string' ? pos : undefined;
+        mockDom.focuses.push(position);
+        mockDom.onFocusCall?.(position);
+      },
       blurEditor: () => undefined,
       insertText: () => undefined,
     }));
@@ -141,6 +154,39 @@ function createNoteServer(options: { readonly outgoing?: readonly unknown[] } = 
     if (method === 'GET' && url.pathname === '/api/v1/tasks/linked') {
       return json({ items: [] });
     }
+    if (method === 'GET' && url.pathname === '/api/v1/tags') {
+      return json({
+        items: [
+          { path: 'launch', count: 2, note_count: 2, drive_count: 0, task_count: 0 },
+          { path: 'work', count: 5, note_count: 5, drive_count: 0, task_count: 0 },
+        ],
+      });
+    }
+    if (method === 'PUT' && url.pathname === '/api/v1/notes/nte_plan') {
+      return json({ id: 'nte_plan', etag: '"v2"' });
+    }
+    if (method === 'POST' && url.pathname === '/api/v1/notes') {
+      const created = JSON.parse(text) as { name?: string; content?: string; parent_id?: string };
+      const title = (created.name ?? 'Launch plan copy.md').replace(/\.md$/i, '');
+      return json(
+        {
+          id: 'nte_plan_copy',
+          title,
+          name: `${title}.md`,
+          path: `Notes/Work/${title}.md`,
+          rel_path: `Work/${title}.md`,
+          parent_id: created.parent_id ?? 'itm_work',
+          note_folder_id: 'itm_root',
+          in_note_folder: true,
+          content: created.content ?? '',
+          etag: '"v1"',
+          modified_at: '2026-12-10T10:05:00Z',
+          size_bytes: (created.content ?? '').length,
+        },
+        201,
+        { ETag: '"v1"' },
+      );
+    }
     return json({ title: `Unhandled ${method} ${url.pathname}`, status: 404 }, 404);
   };
   const apiClient = createOutpostClient({
@@ -173,7 +219,6 @@ async function renderWithProviders(ui: React.ReactElement, viewport: Viewport, q
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={viewport.mode ?? 'light'}
-          initialSurface={viewport.surface ?? 'inset'}
         >
           {ui}
         </ThemeProvider>
@@ -242,6 +287,9 @@ beforeEach(() => {
   mockDom.doc = '';
   mockDom.reveals = [];
   mockDom.modes = [];
+  mockDom.focuses = [];
+  mockDom.deferDomReady = false;
+  mockDom.onFocusCall = null;
 });
 
 afterEach(() => {
@@ -255,6 +303,10 @@ describe('NoteEditorPane Info', () => {
 
     await fireEvent.press(screen.getByTestId('note-editor-info'));
     const sheet = await screen.findByTestId('note-info-sheet');
+    // Multi-detent sheet on phones (detents={[420, 'max']}).
+    expect(screen.getByTestId('note-info-sheet-grab-handle')).toBeTruthy();
+    const sheetSurface = screen.getByTestId('note-info-sheet-sheet');
+    expect(StyleSheet.flatten(sheetSurface.props.style).height).toBe(420);
     expect(testIdOrder(/^note-info-(outline|links|linked-tasks)$/)).toEqual([
       'note-info-outline',
       'note-info-links',
@@ -344,7 +396,9 @@ describe('NoteEditorPane ⋯ menu', () => {
       'note-actions-sheet-share',
       'note-actions-sheet-add-to-tasks',
       'note-actions-sheet-pin',
+      'note-actions-sheet-tag',
       'note-actions-sheet-move',
+      'note-actions-sheet-duplicate',
       'note-actions-sheet-show-in-drive',
       'note-actions-sheet-delete',
     ]);
@@ -386,6 +440,78 @@ describe('NoteEditorPane ⋯ menu', () => {
       'note-share-sheet-share-md',
     ]);
   });
+
+  it('supports Tag… and Duplicate directly from the Note ⋯ menu', async () => {
+    const server = createNoteServer();
+    const onOpenNote = jest.fn();
+    const onListsChanged = jest.fn();
+    const notify = jest.fn();
+    const props = editorProps(server.apiClient, {
+      target: {
+        kind: 'note',
+        noteId: 'nte_plan',
+        note: {
+          id: 'nte_plan',
+          title: 'Launch plan',
+          name: 'Launch plan.md',
+          path: 'Notes/Work/Launch plan.md',
+          relPath: 'Work/Launch plan.md',
+          parentId: 'itm_work',
+          noteFolderId: 'itm_root',
+          pinned: false,
+          modifiedAt: '2026-12-10T10:00:00Z',
+          preview: '',
+          tags: ['launch'],
+          sizeBytes: PLAN_CONTENT.length,
+        },
+      },
+      onOpenNote,
+      onListsChanged,
+      notify,
+    });
+    await openLoadedNote(props, { width: 390, height: 844 });
+
+    // Tag… opens TagPicker, removes a frontmatter tag (even when it is the last tag, never
+    // falling back to stale listItem.tags), and appends inline #work into the live note draft.
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
+    await fireEvent.press(await screen.findByTestId('note-editor-tag-picker-option-launch'));
+    await waitFor(() => expect(mockDom.doc).not.toContain('tags: [launch]'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-option-work'));
+    await waitFor(() => expect(mockDom.doc).toContain('#work'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
+
+    // Reopening Tag… after removing the last tag reflects 0 stale tags from listItem.
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
+    await fireEvent.press(await screen.findByTestId('note-editor-tag-picker-option-work'));
+    await waitFor(() => expect(mockDom.doc).not.toContain('#work'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
+    expect(
+      (await screen.findByTestId('note-editor-tag-picker-option-launch')).props.accessibilityState,
+    ).toEqual(expect.objectContaining({ checked: false }));
+    expect(
+      screen.getByTestId('note-editor-tag-picker-option-work').props.accessibilityState,
+    ).toEqual(expect.objectContaining({ checked: false }));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
+
+    // Duplicate flushes, copies the note with auto_number, refreshes lists, and opens the copy.
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-duplicate'));
+    await waitFor(() => expect(onOpenNote).toHaveBeenCalledWith('nte_plan_copy'));
+    const dupPost = server.requests.find((r) => r.method === 'POST' && r.path === '/api/v1/notes')!;
+    expect(dupPost.body).toEqual(
+      expect.objectContaining({
+        parent_id: 'itm_work',
+        name: 'Launch plan copy.md',
+        auto_number: true,
+      }),
+    );
+    expect(onListsChanged).toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith('Duplicated “Launch plan”');
+  });
 });
 
 describe('NoteEditorPane Styled / Raw', () => {
@@ -403,6 +529,80 @@ describe('NoteEditorPane Styled / Raw', () => {
 
     await openLoadedNote(props, { width: 390, height: 844 });
     expect(screen.getByTestId('note-editor-mode-toggle').props.accessibilityLabel).toBe('Switch to Styled');
+  });
+});
+
+describe('NoteEditorPane New Note title single-press Return focus', () => {
+  it('uses default returnKeyType and blurs the native title TextInput strictly before focusing the WebView body', async () => {
+    const server = createNoteServer();
+    const events: string[] = [];
+    const blurSpy = jest.spyOn(TextInput.prototype, 'blur').mockImplementation(() => {
+      events.push('title:blur');
+    });
+    mockDom.onFocusCall = (pos) => {
+      events.push(`dom:focus:${pos ?? ''}`);
+    };
+
+    try {
+      await renderWithProviders(
+        <NoteEditorPane
+          {...editorProps(server.apiClient, {
+            target: { kind: 'new', parent: FOLDERS[0]! },
+          })}
+        />,
+        { width: 390, height: 844 },
+      );
+
+      await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+      const titleInput = screen.getByTestId('note-title-input');
+      expect(titleInput.props.returnKeyType).toBe('default');
+      expect(titleInput.props.submitBehavior).toBe('blurAndSubmit');
+
+      await fireEvent(titleInput, 'submitEditing');
+      expect(events).toEqual(['title:blur', 'dom:focus:end']);
+    } finally {
+      blurSpy.mockRestore();
+    }
+  });
+
+  it('queues body focus when Return is pressed on a New Note before DOM_READY so a single press jumps into the body', async () => {
+    mockDom.deferDomReady = true;
+    const server = createNoteServer();
+    const events: string[] = [];
+    const blurSpy = jest.spyOn(TextInput.prototype, 'blur').mockImplementation(() => {
+      events.push('title:blur');
+    });
+    mockDom.onFocusCall = (pos) => {
+      events.push(`dom:focus:${pos ?? ''}`);
+    };
+
+    try {
+      await renderWithProviders(
+        <NoteEditorPane
+          {...editorProps(server.apiClient, {
+            target: { kind: 'new', parent: FOLDERS[0]! },
+          })}
+        />,
+        { width: 390, height: 844 },
+      );
+
+      await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+      const titleInput = screen.getByTestId('note-title-input');
+
+      // Single Return press before DOM_READY: blurs title immediately and queues WebView focus.
+      await fireEvent(titleInput, 'submitEditing');
+      expect(events).toEqual(['title:blur']);
+      expect(mockDom.focuses).toEqual([]);
+
+      // When WebView finishes booting and fires DOM_READY, queued focus jumps straight into the body.
+      await act(async () => {
+        mockDom.triggerDomReady();
+      });
+      expect(events).toEqual(['title:blur', 'dom:focus:end']);
+      expect(mockDom.focuses).toEqual(['end']);
+    } finally {
+      blurSpy.mockRestore();
+    }
   });
 });
 
@@ -425,11 +625,11 @@ describe('NoteConflictSheet', () => {
     );
     const versions = screen.getByTestId('note-conflict-sheet-versions');
     expect(StyleSheet.flatten(versions.props.style).flexDirection).toBe(direction);
-    expect(within(screen.getByTestId('note-conflict-sheet-latest')).getByText('Latest in storage')).toBeTruthy();
-    expect(within(screen.getByTestId('note-conflict-sheet-draft')).getByText('Your draft')).toBeTruthy();
+    expect(within(screen.getByTestId('note-conflict-sheet-remote')).getByText('Latest in storage')).toBeTruthy();
+    expect(within(screen.getByTestId('note-conflict-sheet-local')).getByText('Your draft')).toBeTruthy();
 
     await fireEvent.press(screen.getByTestId('note-conflict-sheet-overwrite'));
-    await fireEvent.press(screen.getByTestId('note-conflict-sheet-copy-text'));
+    await fireEvent.press(screen.getByTestId('note-conflict-sheet-copy-unsaved'));
     expect(handlers.onOverwrite).toHaveBeenCalled();
     expect(handlers.onCopyUnsaved).toHaveBeenCalled();
   });
@@ -449,7 +649,7 @@ describe('NoteConflictSheet', () => {
       />,
       { width: 390, height: 844 },
     );
-    expect(screen.getByTestId('note-conflict-sheet-latest-loading')).toBeTruthy();
+    expect(screen.getByTestId('note-conflict-sheet-remote-loading')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('note-conflict-sheet-overwrite'));
     expect(onOverwrite).not.toHaveBeenCalled();
   });
@@ -500,6 +700,12 @@ describe('ScratchpadView', () => {
     );
 
     await waitFor(() => expect(screen.getByTestId('scratchpad-save-as-note')).toBeEnabled());
+    // Unified formatting bar on Scratchpad includes @ Item Link, Table, HR, but omits Attach (non-file-backed).
+    expect(screen.getByTestId('md-tool-itemLink')).toBeTruthy();
+    expect(screen.getByTestId('md-tool-table')).toBeTruthy();
+    expect(screen.getByTestId('md-tool-horizontalRule')).toBeTruthy();
+    expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+
     await fireEvent.press(screen.getByTestId('scratchpad-save-as-note'));
     await waitFor(() => expect(notify).toHaveBeenCalled());
     const [message, isError, action] = notify.mock.calls.at(-1)! as [string, boolean, { label: string; onPress: () => void }];

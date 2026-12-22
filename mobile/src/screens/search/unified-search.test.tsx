@@ -777,7 +777,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <ShellHarness />
           </ThemeProvider>
         </SafeAreaProvider>
@@ -871,7 +871,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="all"
               apiClient={apiClient}
@@ -917,7 +917,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="all"
               apiClient={client}
@@ -1104,7 +1104,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="all"
               apiClient={client}
@@ -1145,7 +1145,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="calendar"
               apiClient={client}
@@ -1232,7 +1232,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="all"
               apiClient={client}
@@ -1365,7 +1365,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <UnifiedSearchScreen
               initialScope="all"
               apiClient={client}
@@ -1384,7 +1384,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId('unified-search-offline-banner')).toBeTruthy();
+    const offlineBanner = screen.getByTestId('unified-search-offline-banner');
+    expect(offlineBanner).toBeTruthy();
+    expect(offlineBanner.props.accessibilityLiveRegion).toBe('polite');
     expect(screen.getByText('Offline: results from this device')).toBeTruthy();
 
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'budget');
@@ -1412,8 +1414,12 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), '');
     await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
     await waitFor(() => {
+      expect(screen.getByTestId('unified-search-picker-modal-grab-handle')).toBeTruthy();
+      expect(screen.getByTestId('unified-search-calendar-picker')).toBeTruthy();
       expect(screen.getByTestId('unified-search-calendar-option-cal_personal')).toBeTruthy();
     });
+    // Header matches WritableCalendarPickerSheet/TagPicker (no redundant X close button).
+    expect(screen.queryByTestId('unified-search-picker-close')).toBeNull();
     await fireEvent.press(screen.getByTestId('unified-search-calendar-option-cal_personal'));
     await waitFor(() => {
       expect(screen.getByTestId('unified-search-calendar-hit-evt_off_2')).toBeTruthy();
@@ -1426,6 +1432,17 @@ describe('Wave 2 Unified Search (#1127)', () => {
       expect(screen.getByTestId('unified-search-calendar-hit-evt_off_1')).toBeTruthy();
       expect(screen.queryByTestId('unified-search-calendar-hit-evt_off_2')).toBeNull();
     });
+
+    // Opening and dismissing Contacts Address Book filter sheet keeps its own title/sheetTestID
+    // while closing (never flashing Calendar).
+    await fireEvent.press(screen.getByTestId('unified-search-scope-contacts'));
+    await fireEvent.press(screen.getByTestId('unified-search-filter-address-book'));
+    expect(screen.getByTestId('unified-search-book-picker')).toBeTruthy();
+    expect(screen.queryByTestId('unified-search-calendar-picker')).toBeNull();
+    expect(screen.queryByTestId('unified-search-picker-close')).toBeNull();
+    await fireEvent.press(screen.getByTestId('unified-search-picker-modal-backdrop'));
+    expect(screen.queryByTestId('unified-search-book-picker')).toBeNull();
+    expect(screen.queryByTestId('unified-search-calendar-picker')).toBeNull();
 
     // Offline chip-only filter search with EMPTY query text in Tasks scope (Archive chip + Blocked chip)
     await fireEvent.press(screen.getByTestId('unified-search-scope-tasks'));
@@ -1459,7 +1476,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <View style={{ flex: 1 }}>
               <UnifiedSearchScreen
                 initialScope="all"
@@ -1537,16 +1554,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
     });
   });
 
-  it.each<[SurfaceStyle, ResolvedColorMode]>([
-    ['inset', 'light'],
-    ['inset', 'dark'],
-    ['hybrid', 'light'],
-    ['hybrid', 'dark'],
-    ['flat', 'light'],
-    ['flat', 'dark'],
-  ])(
-    'renders tablet 2-pane Unified Search with concrete per-style visual diffs and lazy CalendarEventDetailPane / TaskDetailPane previews in %s surface (%s mode)',
-    async (surface, mode) => {
+  it.each<[ResolvedColorMode]>([['light'], ['dark']])(
+    'renders tablet 2-pane Unified Search in Flat Architectural with lazy CalendarEventDetailPane / TaskDetailPane previews (%s mode)',
+    async (mode) => {
       const initialMetrics = setViewport(1024, 768);
       const qc = createTestQueryClient();
       const { client } = createRichSearchApiClient();
@@ -1555,7 +1565,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
       await render(
         <QueryClientProvider client={qc}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <UnifiedSearchScreen
                 initialScope="all"
                 apiClient={client}
@@ -1586,27 +1596,10 @@ describe('Wave 2 Unified Search (#1127)', () => {
         screen.getByTestId('unified-search-two-pane-detail-pane').props.style,
       );
 
-      // Concrete per-style visual diffs across all 3 tablet Surface styles!
-      if (surface === 'inset') {
-        expect(twoPaneStyle.padding).toBe(12);
-        expect(twoPaneStyle.gap).toBe(12);
-        expect(listPaneStyle.borderRadius).toBe(10);
-        expect(detailPaneStyle.borderRadius).toBe(10);
-        expect(screen.queryByTestId('unified-search-two-pane-divider')).toBeNull();
-      } else if (surface === 'hybrid') {
-        expect(twoPaneStyle.padding).toBe(12);
-        expect(screen.getByTestId('unified-search-two-pane-divider')).toBeTruthy();
-        const hybridSheet = StyleSheet.flatten(
-          screen.getByTestId('unified-search-hybrid-sheet').props.style,
-        );
-        expect(hybridSheet.borderRadius).toBe(10);
-        expect(hybridSheet.borderWidth).toBe(1);
-      } else {
-        expect(twoPaneStyle.padding ?? 0).toBe(0);
-        expect(listPaneStyle.backgroundColor).toBe(expectedColors.bgSidebar);
-        expect(detailPaneStyle.backgroundColor).toBe(expectedColors.bgCanvas);
-        expect(screen.getByTestId('unified-search-two-pane-divider')).toBeTruthy();
-      }
+      expect(twoPaneStyle.padding ?? 0).toBe(0);
+      expect(listPaneStyle.backgroundColor).toBe(expectedColors.bgSidebar);
+      expect(detailPaneStyle.backgroundColor).toBe(expectedColors.bgCanvas);
+      expect(screen.getByTestId('unified-search-two-pane-divider')).toBeTruthy();
 
       // Search & verify lazy inline 2-pane previews for Email, Contacts, Calendar, and Tasks!
       await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'invoice');
@@ -1619,16 +1612,10 @@ describe('Wave 2 Unified Search (#1127)', () => {
         expect(screen.getByTestId('unified-search-task-hit-tsk_1')).toBeTruthy();
       });
 
-      // Row card styling distinguishes inset vs hybrid/flat
       const mailRowStyle = StyleSheet.flatten(
         screen.getByTestId('unified-search-mail-hit-msg_1').props.style,
       );
-      if (surface === 'inset') {
-        expect(mailRowStyle.borderWidth).toBe(1);
-        expect(mailRowStyle.borderRadius).toBe(8);
-      } else {
-        expect(mailRowStyle.borderWidth ?? 0).toBe(0);
-      }
+      expect(mailRowStyle.borderWidth ?? 0).toBe(0);
 
       // Calendar inline 2-pane preview (lazy-loaded CalendarEventDetailPane)
       await fireEvent.press(
@@ -1690,7 +1677,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
       await render(
         <QueryClientProvider client={qc}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <UnifiedSearchScreen
                 initialScope="all"
                 apiClient={client}
@@ -1762,7 +1749,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <Harness />
           </ThemeProvider>
         </SafeAreaProvider>

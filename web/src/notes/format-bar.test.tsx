@@ -1,4 +1,5 @@
 import type { EditorView } from '@codemirror/view';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Table2 } from 'lucide-react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,13 @@ import {
   type FormatBarInsertAction,
   type FormatBarSurface,
 } from './format-bar';
+import { MarkdownEditor } from './markdown-editor';
 import * as tableEditor from './table-editor';
+
+vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useSearch: () => undefined,
+}));
 
 const nullViewRef: { current: EditorView | null } = { current: null };
 
@@ -30,12 +37,12 @@ function renderBar(surface: FormatBarSurface, extraInsertActions?: readonly Form
 }
 
 describe('formatBarCapabilities', () => {
-  it('enables @ item link, Table, and Horizontal rule on Notes, Drive, Scratchpad, and Workbench while excluding Task descriptions', () => {
+  it('enables Table and Horizontal rule on Task descriptions (keeping @ item link off per ADR-0030) and all insert actions on Notes, Drive, Scratchpad, and Workbench', () => {
     expect(formatBarCapabilities('notes')).toEqual({ insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: false });
     expect(formatBarCapabilities('drive')).toEqual({ insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: false });
     expect(formatBarCapabilities('scratchpad')).toEqual({ insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: false });
     expect(formatBarCapabilities('workbench')).toEqual({ insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: true });
-    expect(formatBarCapabilities('task')).toEqual({ insertItemLink: false, insertTable: false, insertHorizontalRule: false, compactInsert: false });
+    expect(formatBarCapabilities('task')).toEqual({ insertItemLink: false, insertTable: true, insertHorizontalRule: true, compactInsert: false });
   });
 });
 
@@ -149,14 +156,28 @@ describe('FormatBar rendering by surface', () => {
     expect(html).not.toContain('data-insert-action="horizontal-rule"');
   });
 
-  it('keeps Task descriptions free of @ item link, Table, Horizontal rule, and Insert menu controls', () => {
+  it('renders Text style, inline formatting, emoji, Table, and Horizontal rule on Task descriptions while omitting @ item link and Attach', () => {
     const html = renderBar('task');
     expect(html).toContain('data-format-surface="task"');
     expect(html).toContain('data-overflow="expanded"');
+    expect(html).toContain('aria-label="Text style"');
+    expect(html).toContain('aria-label="Bold"');
+    expect(html).toContain('aria-label="Italic"');
+    expect(html).toContain('aria-label="Checklist"');
+    expect(html).toContain('aria-label="Link"');
+    expect(html).toContain('aria-label="Insert emoji"');
+    expect(html).toContain('aria-label="Table"');
+    expect(html).toContain('data-insert-action="table"');
+    expect(html).toContain('aria-label="Horizontal rule"');
+    expect(html).toContain('data-insert-action="horizontal-rule"');
     expect(html).not.toContain('Link Outpost item');
-    expect(html).not.toContain('data-insert-action="table"');
-    expect(html).not.toContain('Horizontal rule');
+    expect(html).not.toContain('data-insert-action="item-link"');
+    expect(html).not.toContain('Attach');
     expect(html).not.toContain('notes-format-insert-trigger');
+    const tableButton = /<button[^>]*data-insert-action="table"[^>]*>/.exec(html)?.[0] ?? '';
+    const hrButton = /<button[^>]*data-insert-action="horizontal-rule"[^>]*>/.exec(html)?.[0] ?? '';
+    expect(tableButton).not.toContain('aria-pressed');
+    expect(hrButton).not.toContain('aria-pressed');
   });
 
   it('integrates extraInsertActions alongside @, Table, and Horizontal rule in the same inline/compact Insert group', () => {
@@ -212,5 +233,51 @@ describe('FormatBar active Styled table cell state', () => {
     expect(buttonTag('Link Outpost item')).not.toContain('disabled=');
     expect(buttonTag('Table')).not.toContain('disabled=');
     expect(buttonTag('Horizontal rule')).not.toContain('disabled=');
+  });
+});
+
+describe('StandaloneMarkdownEditor inline showFormatBar', () => {
+  it('wraps the inline FormatBar in a standalone format slot when showFormatBar is true and omits it when false', () => {
+    const queryClient = new QueryClient();
+    const withBar = renderToStaticMarkup(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <MarkdownEditor
+            standalone
+            surface="task"
+            showFormatBar
+            docKey="tsk_1:0"
+            userID="usr_1"
+            initialContent=""
+            testID="task-dialog-description"
+            onChange={() => {}}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    expect(withBar).toContain('class="notes-format-slot notes-standalone-format-slot"');
+    expect(withBar).toContain('data-testid="notes-format-bar"');
+    expect(withBar).toContain('data-format-surface="task"');
+    expect(withBar).toContain('data-insert-action="table"');
+    expect(withBar).toContain('data-insert-action="horizontal-rule"');
+    expect(withBar).not.toContain('data-insert-action="item-link"');
+
+    const withoutBar = renderToStaticMarkup(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <MarkdownEditor
+            standalone
+            surface="task"
+            docKey="tsk_1:0"
+            userID="usr_1"
+            initialContent=""
+            testID="task-dialog-description"
+            onChange={() => {}}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    expect(withoutBar).not.toContain('notes-standalone-format-slot');
+    expect(withoutBar).not.toContain('data-testid="notes-format-bar"');
   });
 });

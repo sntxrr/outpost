@@ -1,11 +1,19 @@
 import { createOutpostClient, type components } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Dimensions, Platform, StyleSheet } from 'react-native';
+import * as KeyboardController from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import {
+  BottomChromeInsetOffset,
+  BottomChromeInsetProvider,
+  type BottomChromeInsetStore,
+} from '@/layout';
 import { closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
+import { resetToastStore } from '@/surfaces';
+import { getToastSnapshot } from '@/surfaces/toast-store';
 
 import {
   ThemeProvider,
@@ -22,7 +30,7 @@ import {
 import { Gate1MarkdownHarness } from './Gate1MarkdownHarness';
 import * as MarkdownEditorBarrel from './index';
 import { parseInlineMarkdown, parseNativeMarkdownBlocks, toggleChecklistAtLine } from './markdown-parser';
-import { MarkdownEditorSheet } from './MarkdownEditorSheet';
+import { IOS_MODAL_DISMISS_HANDOFF_MS, MarkdownEditorSheet } from './MarkdownEditorSheet';
 import { MarkdownFormattingBar } from './MarkdownFormattingBar';
 import { NativeMarkdownView } from './NativeMarkdownView';
 import {
@@ -41,26 +49,31 @@ interface MockDomCallLog {
   readonly setMode: string[];
   readonly setReadOnly: boolean[];
   readonly setKeyboardInset: number[];
+  readonly focusEditor: (string | undefined)[];
+  readonly blurEditor: number;
   readonly requestSnapshot: string[];
   readonly simulateComposition: { phase: string; text?: string }[];
   readonly hostResponses: { requestId: string; responseJson: string }[];
   readonly revealSourceAt: number[];
-  readonly completeAttachment: { token: string; source: string }[];
+  readonly completeAttachment: { token: string; source: string; fallbackOffset?: number }[];
   readonly insertItemLink: { candidate: unknown; siblings: unknown }[];
 }
 
 interface MockDomHarness {
   lastProps: Record<string, unknown> | null;
+  deferDomReady: boolean;
   calls: MockDomCallLog;
   triggerDomReady: () => void;
   triggerDocChange: (doc: string, localRevision: number) => void;
   triggerFormatState: (stateJson: string) => void;
   triggerModeChangeFromDom: (mode: EditorMode) => void;
+  triggerAttachmentCompleted: (token: string, applied: boolean) => void;
   currentDoc: string;
 }
 
 const mockDomHarness: MockDomHarness = {
   lastProps: null,
+  deferDomReady: false,
   calls: {
     loadDocument: [],
     execCommand: [],
@@ -68,6 +81,8 @@ const mockDomHarness: MockDomHarness = {
     setMode: [],
     setReadOnly: [],
     setKeyboardInset: [],
+    focusEditor: [],
+    blurEditor: 0,
     requestSnapshot: [],
     simulateComposition: [],
     hostResponses: [],
@@ -79,6 +94,7 @@ const mockDomHarness: MockDomHarness = {
   triggerDocChange: () => undefined,
   triggerFormatState: () => undefined,
   triggerModeChangeFromDom: () => undefined,
+  triggerAttachmentCompleted: () => undefined,
   currentDoc: '',
 };
 
@@ -99,6 +115,7 @@ jest.mock('./MarkdownEditorDom', () => {
       readonly onFormatStateChange: (stateJson: string) => void;
       readonly onModeChange?: (mode: EditorMode) => void;
       readonly onDocumentLoaded?: (docKey: string, revision: number, elapsedMs: number) => void;
+      readonly onAttachmentCompleted?: (token: string, applied: boolean) => void;
     }
   >(function MockMarkdownEditorDom(props, ref) {
     mockDomHarness.lastProps = props as unknown as Record<string, unknown>;
@@ -110,6 +127,9 @@ jest.mock('./MarkdownEditorDom', () => {
     mockDomHarness.triggerFormatState = props.onFormatStateChange;
     mockDomHarness.triggerModeChangeFromDom = (mode: EditorMode) => {
       props.onModeChange?.(mode);
+    };
+    mockDomHarness.triggerAttachmentCompleted = (token: string, applied: boolean) => {
+      props.onAttachmentCompleted?.(token, applied);
     };
 
     ReactMod.useImperativeHandle(ref, () => ({
@@ -159,8 +179,12 @@ jest.mock('./MarkdownEditorDom', () => {
           mockDomHarness.calls.setKeyboardInset.push(insetPx);
         }
       },
-      focusEditor: () => undefined,
-      blurEditor: () => undefined,
+      focusEditor: (position) => {
+        mockDomHarness.calls.focusEditor.push(typeof position === 'string' ? position : undefined);
+      },
+      blurEditor: () => {
+        (mockDomHarness.calls as { blurEditor: number }).blurEditor += 1;
+      },
       requestSnapshot: (requestId) => {
         if (typeof requestId === 'string') {
           mockDomHarness.calls.requestSnapshot.push(requestId);
@@ -182,9 +206,13 @@ jest.mock('./MarkdownEditorDom', () => {
           mockDomHarness.calls.hostResponses.push({ requestId, responseJson });
         }
       },
-      completeAttachment: (token, source) => {
+      completeAttachment: (token, source, fallbackOffset) => {
         if (typeof token === 'string' && typeof source === 'string') {
-          mockDomHarness.calls.completeAttachment.push({ token, source });
+          mockDomHarness.calls.completeAttachment.push({
+            token,
+            source,
+            ...(typeof fallbackOffset === 'number' ? { fallbackOffset } : {}),
+          });
         }
       },
       beginAttachmentAtCursor: () => undefined,
@@ -203,7 +231,9 @@ jest.mock('./MarkdownEditorDom', () => {
     }));
 
     ReactMod.useEffect(() => {
-      props.onDomReady();
+      if (!mockDomHarness.deferDomReady) {
+        props.onDomReady();
+      }
     }, []);
 
     return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
@@ -233,7 +263,7 @@ function TestProviders({
 }) {
   return (
     <SafeAreaProvider initialMetrics={metrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {children}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -364,6 +394,11 @@ describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => 
     // Toggle unchecked checklist item (line index 6) -> checked
     const uncheckedBox = screen.getByTestId('native-md-checkbox-6');
     expect(uncheckedBox.props.accessibilityState?.checked).toBe(false);
+    // ~22px visual checkbox inside a ~40x40px tap target (22 + 9*2 = 40)
+    const checkboxStyle = StyleSheet.flatten(uncheckedBox.props.style);
+    expect(checkboxStyle.width).toBe(22);
+    expect(checkboxStyle.height).toBe(22);
+    expect(uncheckedBox.props.hitSlop).toBe(9);
     await fireEvent.press(uncheckedBox);
     expect(onToggleCheckbox).toHaveBeenCalledWith(
       6,
@@ -474,8 +509,10 @@ describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => 
 });
 
 describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
-  it('exposes the exact surface="task" button set with no Undo, Redo or Emoji buttons', async () => {
+  it('exposes the unified formatting bar on surface="task" (including Table and HR, omitting only @ Item Link and Attach)', async () => {
     const onCommand = jest.fn();
+    const onAttach = jest.fn();
+    const onOpenItemLink = jest.fn();
     const onDismissKeyboard = jest.fn();
 
     await render(
@@ -490,29 +527,31 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
             canOutdent: true,
           }}
           onCommand={onCommand}
+          onOpenItemLink={onOpenItemLink}
+          onAttach={onAttach}
           onDismissKeyboard={onDismissKeyboard}
         />
       </TestProviders>,
     );
 
-    // Hidden on Task descriptions
+    // Hidden on Task descriptions: @ Item Link (Contacts-only per ADR-0030) and Attach (non-file-backed)
     expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
     expect(screen.queryByTestId('md-tool-attach')).toBeNull();
-    expect(screen.queryByTestId('md-tool-table')).toBeNull();
-    expect(screen.queryByTestId('md-tool-horizontalRule')).toBeNull();
     // Removed everywhere (`:emoji:` shortcodes still work in the editor itself)
     expect(screen.queryByTestId('md-tool-undo')).toBeNull();
     expect(screen.queryByTestId('md-tool-redo')).toBeNull();
     expect(screen.queryByTestId('md-tool-emoji')).toBeNull();
     expect(screen.queryByTestId('md-emoji-tray')).toBeNull();
 
-    // Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Dismiss
+    // Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Table, HR, Dismiss
     await fireEvent.press(screen.getByTestId('md-tool-bold'));
     await fireEvent.press(screen.getByTestId('md-tool-italic'));
     await fireEvent.press(screen.getByTestId('md-tool-checklist'));
     await fireEvent.press(screen.getByTestId('md-tool-indent'));
     await fireEvent.press(screen.getByTestId('md-tool-outdent'));
     await fireEvent.press(screen.getByTestId('md-tool-link'));
+    await fireEvent.press(screen.getByTestId('md-tool-table'));
+    await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
 
     // Text Style (Aa) opens style picker and dispatches block/inline style commands
     expect(screen.queryByTestId('md-text-style-tray')).toBeNull();
@@ -528,39 +567,384 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
       'indent',
       'outdent',
       'link',
+      'table',
+      'horizontalRule',
       'heading',
     ]);
 
     await fireEvent.press(screen.getByTestId('md-tool-dismiss-keyboard'));
     expect(onDismissKeyboard).toHaveBeenCalledTimes(1);
+    expect(onOpenItemLink).not.toHaveBeenCalled();
+    expect(onAttach).not.toHaveBeenCalled();
   });
 
-  it('reveals @ Item Link, Attach, Table, and Horizontal Rule when surface="note" for Wave 3 readiness', async () => {
-    const onCommand = jest.fn();
-    const onOpenItemLink = jest.fn();
-    const onAttach = jest.fn();
+  it.each([
+    { surface: 'note' as const, expectsItemLink: true, expectsAttach: true },
+    { surface: 'drive' as const, expectsItemLink: true, expectsAttach: true },
+    { surface: 'scratchpad' as const, expectsItemLink: true, expectsAttach: false },
+    { surface: 'workbench' as const, expectsItemLink: true, expectsAttach: false },
+    { surface: 'task' as const, expectsItemLink: false, expectsAttach: false },
+  ])(
+    'enforces formatting bar parity on surface="$surface" (Attach strictly file-backed)',
+    async ({ surface, expectsItemLink, expectsAttach }) => {
+      const onCommand = jest.fn();
+      const onOpenItemLink = jest.fn();
+      const onAttach = jest.fn();
 
-    await render(
-      <TestProviders>
-        <MarkdownFormattingBar
-          surface="note"
-          formatState={INITIAL_MARKDOWN_FORMAT_STATE}
-          onCommand={onCommand}
-          onOpenItemLink={onOpenItemLink}
-          onAttach={onAttach}
-          onDismissKeyboard={jest.fn()}
-        />
-      </TestProviders>,
-    );
+      await render(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface={surface}
+            formatState={{
+              ...INITIAL_MARKDOWN_FORMAT_STATE,
+              canIndent: true,
+              canOutdent: true,
+            }}
+            onCommand={onCommand}
+            onOpenItemLink={onOpenItemLink}
+            onAttach={onAttach}
+            onDismissKeyboard={jest.fn()}
+          />
+        </TestProviders>,
+      );
 
-    await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
-    await fireEvent.press(screen.getByTestId('md-tool-attach'));
-    await fireEvent.press(screen.getByTestId('md-tool-table'));
-    await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
+      // Shared core controls across all 5 surfaces
+      for (const id of [
+        'md-tool-textStyle',
+        'md-tool-bold',
+        'md-tool-italic',
+        'md-tool-checklist',
+        'md-tool-indent',
+        'md-tool-outdent',
+        'md-tool-link',
+        'md-tool-table',
+        'md-tool-horizontalRule',
+        'md-tool-dismiss-keyboard',
+      ]) {
+        expect(screen.getByTestId(id)).toBeTruthy();
+      }
 
-    expect(onOpenItemLink).toHaveBeenCalledTimes(1);
-    expect(onAttach).toHaveBeenCalledTimes(1);
-    expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
+      if (expectsItemLink) {
+        await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
+        expect(onOpenItemLink).toHaveBeenCalledTimes(1);
+      } else {
+        expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
+      }
+
+      if (expectsAttach) {
+        await fireEvent.press(screen.getByTestId('md-tool-attach'));
+        expect(onAttach).toHaveBeenCalledTimes(1);
+      } else {
+        expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+      }
+
+      await fireEvent.press(screen.getByTestId('md-tool-table'));
+      await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
+      expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
+    },
+  );
+
+  it('omits duplicate closed bottom safe-area padding when applyBottomSafeArea is false', async () => {
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) =>
+        selector
+          ? selector({
+              isVisible: false,
+              height: 0,
+              duration: 0,
+              timestamp: 0,
+              target: -1,
+              type: 'default',
+              appearance: 'dark',
+            })
+          : ({
+              isVisible: false,
+              height: 0,
+              duration: 0,
+              timestamp: 0,
+              target: -1,
+              type: 'default',
+              appearance: 'dark',
+            } as never),
+      );
+
+    try {
+      const { rerender } = await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <MarkdownFormattingBar
+              surface="note"
+              formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+              onCommand={jest.fn()}
+              onDismissKeyboard={jest.fn()}
+              applyBottomSafeArea={false}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const embeddedStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-bar').props.style,
+      );
+      expect(embeddedStyle.paddingBottom).toBe(0);
+
+      await rerender(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <MarkdownFormattingBar
+              surface="task"
+              formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+              onCommand={jest.fn()}
+              onDismissKeyboard={jest.fn()}
+              applyBottomSafeArea={true}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const modalStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-bar').props.style,
+      );
+      expect(modalStyle.paddingBottom).toBe(34);
+    } finally {
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('clamps openedOffset to short hardware keyboards and gates keyboardSkirt to iOS software keyboards', async () => {
+    const originalOs = Platform.OS;
+    let kbState = {
+      isVisible: true,
+      height: 336,
+      duration: 250,
+      timestamp: 1,
+      target: 1,
+      type: 'default',
+      appearance: 'dark',
+    };
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => (selector ? selector(kbState as never) : (kbState as never)));
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      const { rerender } = await render(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      expect(screen.getByTestId('markdown-formatting-keyboard-skirt')).toBeTruthy();
+
+      // Short hardware keyboard accessory bar (55pt < 85pt bottom chrome): clamp offset and hide skirt.
+      kbState = { ...kbState, height: 55 };
+      await rerender(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 55,
+      });
+      expect(screen.queryByTestId('markdown-formatting-keyboard-skirt')).toBeNull();
+
+      // Android renders a compact 8dp seam skirt behind the opaque software keyboard
+      // (vs 40pt on iOS for iOS 26's rounded corners) so sub-pixel text never peeks under the bar.
+      kbState = { ...kbState, height: 320 };
+      Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+      await rerender(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      const androidSkirtStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-keyboard-skirt').props.style,
+      );
+      expect(androidSkirtStyle.height).toBe(8);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('renders embedded tablet MarkdownEditorSheet frameless on one uniform canvas and composes BottomChromeInsetOffset', async () => {
+    const dimSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockReturnValue({ width: 1280, height: 800, scale: 2, fontScale: 1 });
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => {
+        const state = {
+          isVisible: true,
+          height: 360,
+          duration: 250,
+          timestamp: 1,
+          target: 1,
+          type: 'default',
+          appearance: 'dark',
+        };
+        return selector ? selector(state as never) : (state as never);
+      });
+
+    try {
+      await render(
+        <TestProviders>
+          <BottomChromeInsetProvider height={0} consumesBottomSafeArea={false}>
+            <BottomChromeInsetOffset amount={12}>
+              <MarkdownEditorSheet
+                visible
+                warmImmediately
+                docKey="nte_tablet"
+                initialMarkdown="Hello"
+                surface="note"
+                showHeader={false}
+                framed={false}
+                contentMaxWidth={760}
+                applyTopSafeArea={false}
+              />
+            </BottomChromeInsetOffset>
+          </BottomChromeInsetProvider>
+        </TestProviders>,
+      );
+
+      const frameStyle = StyleSheet.flatten(
+        screen.getByTestId('md-sheet-surface-flat').props.style,
+      );
+      expect(frameStyle.margin).toBe(0);
+      expect(frameStyle.borderRadius).toBe(0);
+      expect(frameStyle.borderWidth).toBe(0);
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 12,
+      });
+      expect(mockDomHarness.lastProps?.contentMaxWidth).toBe(760);
+    } finally {
+      dimSpy.mockRestore();
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('consumes BottomChromeInsetProvider in MarkdownEditorSheet for openedOffset, closed padding, and net DOM keyboard inset', async () => {
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => {
+        const state = {
+          isVisible: true,
+          height: 336,
+          duration: 250,
+          timestamp: 1,
+          target: 1,
+          type: 'default',
+          appearance: 'dark',
+        };
+        return selector ? selector(state as never) : (state as never);
+      });
+
+    let extraHeight = 0;
+    const listeners = new Set<() => void>();
+    const extraHeightStore: BottomChromeInsetStore = {
+      getHeight: () => extraHeight,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+
+    try {
+      await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <BottomChromeInsetProvider
+              height={85}
+              consumesBottomSafeArea
+              extraHeightStore={extraHeightStore}
+            >
+              <MarkdownEditorSheet
+                visible
+                warmImmediately
+                docKey="nte_inset"
+                initialMarkdown="Hello"
+                surface="note"
+                showHeader={false}
+                applyTopSafeArea={false}
+              />
+            </BottomChromeInsetProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      expect(mockDomHarness.calls.setKeyboardInset).toContain(251);
+
+      // Minimize bar appears dynamically: offset grows to 133 and net DOM inset shrinks to 203.
+      await act(async () => {
+        extraHeight = 48;
+        listeners.forEach((l) => l());
+      });
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 133,
+      });
+      expect(mockDomHarness.calls.setKeyboardInset).toContain(203);
+    } finally {
+      keyboardStateSpy.mockRestore();
+    }
   });
 });
 
@@ -577,12 +961,11 @@ describe('production barrel & flat resolved DOM palette tokens', () => {
         paletteId: 'graphite',
         mode,
         systemColorScheme: mode,
-        surface: 'inset',
         isPhone: false,
       });
       const tokens = resolveMarkdownDomThemeTokens(theme, false);
       expect(tokens.colorMode).toBe(mode);
-      expect(tokens.surfaceStyle).toBe('inset');
+      expect(tokens.surfaceStyle).toBe('flat');
       expect(tokens.bgCanvas).toBe(theme.colors.bgCanvas);
       expect(tokens.accentSoft).toBe(theme.colors.accentSoft);
       for (const value of Object.values(tokens)) {
@@ -595,12 +978,15 @@ describe('production barrel & flat resolved DOM palette tokens', () => {
 describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, renderer-kill recovery)', () => {
   beforeEach(() => {
     mockDomHarness.lastProps = null;
+    mockDomHarness.deferDomReady = false;
     mockDomHarness.calls.loadDocument.length = 0;
     mockDomHarness.calls.execCommand.length = 0;
     mockDomHarness.calls.insertText.length = 0;
     mockDomHarness.calls.setMode.length = 0;
     mockDomHarness.calls.setReadOnly.length = 0;
     mockDomHarness.calls.setKeyboardInset.length = 0;
+    mockDomHarness.calls.focusEditor.length = 0;
+    (mockDomHarness.calls as { blurEditor: number }).blurEditor = 0;
     mockDomHarness.calls.requestSnapshot.length = 0;
     mockDomHarness.calls.simulateComposition.length = 0;
     mockDomHarness.calls.hostResponses.length = 0;
@@ -1117,6 +1503,540 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     queryClient.clear();
   });
 
+  it('closes the shared ActionSheet before launching Photo Library on iOS (avoiding UIKit modal race), cancels on doc switch, and launches immediately on Android', async () => {
+    const originalOs = Platform.OS;
+    jest.useFakeTimers();
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === 'POST' && url.pathname === '/api/v1/drive/items/folders') {
+        return new Response(JSON.stringify({ id: 'fld_att', name: 'attachments', kind: 'folder' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/v1/drive/items/itm_lib') {
+        return new Response(
+          JSON.stringify({
+            id: 'itm_lib',
+            kind: 'file',
+            name: 'IMG_1.jpg',
+            path: 'Notes/attachments/IMG_1.jpg',
+            hidden: false,
+            starred: false,
+            size_bytes: 100,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+    const apiClient = createOutpostClient({ baseUrl: 'https://outpost.example.test', fetch: fakeFetch });
+    const pickLibrary = jest.fn(async () => [
+      { uri: 'file:///lib/IMG_1.jpg', name: 'IMG_1.jpg', mimeType: 'image/jpeg' },
+    ]);
+    const captureCamera = jest.fn(async () => []);
+    const upload = jest.fn(async () => ({ id: 'itm_lib' }));
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      const view = await render(
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="nte_ios_handoff"
+            initialMarkdown=""
+            surface="note"
+            apiClient={apiClient}
+            isOffline={false}
+            notePath="Notes/Plan.md"
+            attachmentSyntax="markdown"
+            attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+            attachDestination={{ location: 'note_folder' }}
+            deviceAttach={{ pickers: { pickLibrary, captureCamera }, upload }}
+          />
+        </TestProviders>,
+      );
+
+      const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttach('att_ios_1', '');
+      });
+      expect(screen.getByTestId('md-attach-menu')).toBeTruthy();
+      expect(screen.getByTestId('md-attach-menu-grab-handle')).toBeTruthy();
+
+      // Press Photo library: sheet unmounts immediately, picker waits for iOS modal dismiss handoff.
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:photo-library'));
+      expect(screen.queryByTestId('md-attach-menu')).toBeNull();
+      expect(pickLibrary).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(IOS_MODAL_DISMISS_HANDOFF_MS - 1);
+      });
+      expect(pickLibrary).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+        await Promise.resolve();
+      });
+      expect(pickLibrary).toHaveBeenCalledTimes(1);
+      await waitFor(() =>
+        expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+          token: 'att_ios_1',
+          source: '![](attachments/IMG_1.jpg)',
+        }),
+      );
+
+      // Switching documents before the iOS handoff fires cancels the pending Camera launch.
+      await act(async () => {
+        requestAttach('att_ios_cancel', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:camera'));
+      expect(captureCamera).not.toHaveBeenCalled();
+      await view.rerender(
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="nte_ios_other"
+            initialMarkdown=""
+            surface="note"
+            apiClient={apiClient}
+            isOffline={false}
+            notePath="Notes/Other.md"
+            attachmentSyntax="markdown"
+            attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+            attachDestination={{ location: 'note_folder' }}
+            deviceAttach={{ pickers: { pickLibrary, captureCamera }, upload }}
+          />
+        </TestProviders>,
+      );
+      await act(async () => {
+        jest.advanceTimersByTime(IOS_MODAL_DISMISS_HANDOFF_MS + 100);
+        await Promise.resolve();
+      });
+      expect(captureCamera).not.toHaveBeenCalled();
+
+      // On Android, modal closes first and picker launches immediately with no iOS delay.
+      Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+      pickLibrary.mockClear();
+      const requestAttachAndroid = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachAndroid('att_android_1', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:photo-library'));
+      expect(screen.queryByTestId('md-attach-menu')).toBeNull();
+      expect(pickLibrary).toHaveBeenCalledTimes(1);
+
+      await view.unmount();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+      jest.useRealTimers();
+    }
+  });
+
+  it('survives WebView eviction/reload during Camera HEIC capture both when reload precedes upload and when upload precedes reload', async () => {
+    const originalOs = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+
+    const uploadedItems: Record<string, { name: string; path: string }> = {
+      itm_77: { name: 'IMG_77.jpg', path: 'Notes/attachments/IMG_77.jpg' },
+      itm_88: { name: 'IMG_88.jpg', path: 'Notes/attachments/IMG_88.jpg' },
+      itm_99: { name: 'IMG_99.jpg', path: 'Notes/attachments/IMG_99.jpg' },
+    };
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === 'POST' && url.pathname === '/api/v1/drive/items/folders') {
+        return new Response(JSON.stringify({ id: 'fld_att', name: 'attachments', kind: 'folder' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const match = /^\/api\/v1\/drive\/items\/([^/]+)$/.exec(url.pathname);
+      if (req.method === 'GET' && match && uploadedItems[match[1]!]) {
+        const item = uploadedItems[match[1]!]!;
+        return new Response(
+          JSON.stringify({ id: match[1], kind: 'file', hidden: false, starred: false, size_bytes: 512, ...item }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+    const apiClient = createOutpostClient({ baseUrl: 'https://outpost.example.test', fetch: fakeFetch });
+
+    // --- Case A: WebView evicted & reloaded BEFORE Camera upload finishes ---
+    let resolveCameraA!: (value: readonly { uri: string; name: string; mimeType: string }[]) => void;
+    const captureCameraA = jest.fn(
+      () =>
+        new Promise<readonly { uri: string; name: string; mimeType: string }[]>((resolve) => {
+          resolveCameraA = resolve;
+        }),
+    );
+    const convertHeicToJpeg = jest.fn(async (uri: string) => ({ uri: `${uri}.tmp.jpg` }));
+    const deleteTempFile = jest.fn(async () => undefined);
+    const uploadA = jest.fn(async (asset: { uri: string; name: string; mimeType?: string | null }) => {
+      expect(asset).toEqual({
+        uri: 'file:///camera/IMG_77.HEIC.tmp.jpg',
+        name: 'IMG_77.jpg',
+        mimeType: 'image/jpeg',
+      });
+      return { id: 'itm_77' };
+    });
+    const onChangeA = jest.fn();
+    const initialDocA = '---\ntags: [field]\n---\nSite notes';
+
+    try {
+      const viewA = await render(
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="nte_cam_a"
+            initialMarkdown={initialDocA}
+            surface="note"
+            apiClient={apiClient}
+            isOffline={false}
+            notePath="Notes/Field.md"
+            attachmentSyntax="markdown"
+            attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+            attachDestination={{ location: 'note_folder' }}
+            deviceAttach={{
+              pickers: { captureCamera: captureCameraA },
+              upload: uploadA,
+              convertHeicToJpeg,
+              deleteTempFile,
+            }}
+            onChangeMarkdown={onChangeA}
+          />
+        </TestProviders>,
+      );
+
+      // Caret sits at the end of "Site notes".
+      await act(async () => {
+        mockDomHarness.triggerFormatState(
+          JSON.stringify({
+            ...INITIAL_MARKDOWN_FORMAT_STATE,
+            selection: { anchor: initialDocA.length, head: initialDocA.length },
+          }),
+        );
+      });
+
+      const requestAttachA = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachA('att_cam_a', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:camera'));
+      expect(captureCameraA).toHaveBeenCalledTimes(1);
+
+      // OS evicts & reloads the WebView while Camera is open.
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+      const loadCountAfterReload = mockDomHarness.calls.loadDocument.length;
+
+      // User accepts photo -> HEIC converts to JPEG -> uploads -> delegates to the LIVE
+      // recovered WebView via completeAttachment with fallbackOffset (never clobbering
+      // live typing with a wholesale loadDocument).
+      await act(async () => {
+        resolveCameraA([{ uri: 'file:///camera/IMG_77.HEIC', name: 'IMG_77.HEIC', mimeType: 'image/heic' }]);
+      });
+
+      await waitFor(() => {
+        expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+          token: 'att_cam_a',
+          source: '![](attachments/IMG_77.jpg)',
+          fallbackOffset: initialDocA.length,
+        });
+      });
+      expect(mockDomHarness.calls.loadDocument).toHaveLength(loadCountAfterReload);
+      expect(deleteTempFile).toHaveBeenCalledWith('file:///camera/IMG_77.HEIC.tmp.jpg');
+      await viewA.unmount();
+
+      // --- Case B: Upload finishes WHILE WebView is evicted (before second DOM_READY) ---
+      mockDomHarness.calls.loadDocument.length = 0;
+      mockDomHarness.calls.completeAttachment.length = 0;
+      const onChangeB = jest.fn();
+      const sheetRefB = React.createRef<MarkdownEditorSheetHandle>();
+      const viewB = await render(
+        <TestProviders>
+          <MarkdownEditorSheet
+            ref={sheetRefB}
+            visible
+            warmImmediately
+            docKey="nte_cam_b"
+            initialMarkdown="Morning log"
+            surface="note"
+            apiClient={apiClient}
+            isOffline={false}
+            notePath="Notes/Log.md"
+            attachmentSyntax="markdown"
+            attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+            attachDestination={{ location: 'note_folder' }}
+            deviceAttach={{
+              pickers: {
+                captureCamera: async () => [
+                  { uri: 'file:///camera/IMG_88.HEIC', name: 'IMG_88.HEIC', mimeType: 'image/heic' },
+                ],
+              },
+              upload: async () => ({ id: 'itm_88' }),
+              convertHeicToJpeg,
+              deleteTempFile,
+            }}
+            onChangeMarkdown={onChangeB}
+          />
+        </TestProviders>,
+      );
+
+      const requestAttachB = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachB('att_cam_b', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:camera'));
+      await waitFor(() =>
+        expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+          token: 'att_cam_b',
+          source: '![](attachments/IMG_88.jpg)',
+        }),
+      );
+
+      // Evicted WebView never acked onAttachmentCompleted; now reloaded WebView fires DOM_READY!
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+
+      expect(onChangeB).toHaveBeenCalledWith('Morning log\n![](attachments/IMG_88.jpg)');
+      const recoveredB = JSON.parse(mockDomHarness.calls.loadDocument.at(-1)!) as { doc: string };
+      expect(recoveredB.doc).toBe('Morning log\n![](attachments/IMG_88.jpg)');
+
+      // A subsequent reload does NOT duplicate the attachment.
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+      const reloadedAgainB = JSON.parse(mockDomHarness.calls.loadDocument.at(-1)!) as { doc: string };
+      expect(reloadedAgainB.doc).toBe('Morning log\n![](attachments/IMG_88.jpg)');
+      await viewB.unmount();
+
+      // --- Case C: Token-based ack avoids substring false positives when note already links the same file ---
+      mockDomHarness.calls.loadDocument.length = 0;
+      mockDomHarness.calls.completeAttachment.length = 0;
+      const viewC = await render(
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="nte_cam_c"
+            initialMarkdown={'Existing ![](attachments/IMG_99.jpg)'}
+            surface="note"
+            apiClient={apiClient}
+            isOffline={false}
+            notePath="Notes/Live.md"
+            attachmentSyntax="markdown"
+            attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+            attachDestination={{ location: 'note_folder' }}
+            deviceAttach={{
+              pickers: {
+                captureCamera: async () => [
+                  { uri: 'file:///camera/IMG_99.jpg', name: 'IMG_99.jpg', mimeType: 'image/jpeg' },
+                ],
+              },
+              upload: async () => ({ id: 'itm_99' }),
+            }}
+          />
+        </TestProviders>,
+      );
+
+      const requestAttachC = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachC('att_cam_c', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:camera'));
+      await waitFor(() =>
+        expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+          token: 'att_cam_c',
+          source: '![](attachments/IMG_99.jpg)',
+        }),
+      );
+      // Non-reloaded live attach does NOT pass fallbackOffset (honors core intentional false).
+      expect(mockDomHarness.calls.completeAttachment.at(-1)?.fallbackOffset).toBeUndefined();
+      // A doc change that merely already contains the same link does NOT falsely clear pending
+      // without `onAttachmentCompleted`; once `onAttachmentCompleted` acks, reload won't duplicate.
+      await act(async () => {
+        mockDomHarness.triggerDocChange('Existing ![](attachments/IMG_99.jpg)\n![](attachments/IMG_99.jpg)', 1);
+        mockDomHarness.triggerAttachmentCompleted('att_cam_c', true);
+      });
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+      const recoveredC = JSON.parse(mockDomHarness.calls.loadDocument.at(-1)!) as { doc: string };
+      expect(recoveredC.doc).toBe('Existing ![](attachments/IMG_99.jpg)\n![](attachments/IMG_99.jpg)');
+      await viewC.unmount();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+    }
+  });
+
+  it('surfaces Browse Files and Browse Drive upload errors via global error toast and a visible notice above the formatting bar (never hidden behind it)', async () => {
+    const originalOs = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    resetToastStore();
+
+    const driveRoot: components['schemas']['Item'][] = [
+      {
+        id: 'itm_pdf',
+        kind: 'file',
+        name: 'Report.pdf',
+        path: 'Report.pdf',
+        hidden: false,
+        starred: false,
+        size_bytes: 1200,
+      },
+    ];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === 'POST' && url.pathname === '/api/v1/drive/items/folders') {
+        return new Response(JSON.stringify({ id: 'fld_att', name: 'attachments', kind: 'folder' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/v1/drive/items') {
+        return new Response(
+          JSON.stringify({ items: driveRoot, has_more: false, next_cursor: null, breadcrumbs: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+    const apiClient = createOutpostClient({ baseUrl: 'https://outpost.example.test', fetch: fakeFetch });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    try {
+      const view = await render(
+        <QueryClientProvider client={queryClient}>
+          <TestProviders>
+            <MarkdownEditorSheet
+              visible
+              warmImmediately
+              docKey="nte_err_surface"
+              initialMarkdown="Draft"
+              surface="note"
+              apiClient={apiClient}
+              host={{
+                attachmentSourceForItem: async () => {
+                  throw new Error('Drive file is no longer accessible.');
+                },
+              }}
+              isOffline={false}
+              notePath="Notes/Draft.md"
+              attachmentSyntax="markdown"
+              attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+              attachDestination={{ location: 'note_folder' }}
+              deviceAttach={{
+                pickers: {
+                  pickDocuments: async () => [
+                    { uri: 'file:///docs/huge.pdf', name: 'huge.pdf', mimeType: 'application/pdf' },
+                  ],
+                },
+                upload: async () => {
+                  throw new Error('Storage quota exceeded.');
+                },
+              }}
+            />
+          </TestProviders>
+        </QueryClientProvider>,
+      );
+
+      const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttach('att_err_1', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:browse-files'));
+
+      // 1. With formatting bar visible: error renders cleanly inside KeyboardStickyView
+      // directly ABOVE the formatting bar (never obscured behind it, and without a duplicate toast).
+      const stickyView = screen.getByTestId('markdown-formatting-sticky-view');
+      const notice = await within(stickyView).findByTestId('md-link-notice');
+      expect(notice.props.accessibilityRole).toBe('alert');
+      expect(within(notice).getByText('Storage quota exceeded.')).toBeTruthy();
+      expect(getToastSnapshot()).toHaveLength(0);
+
+      // Dismissing the inline notice clears it cleanly.
+      await fireEvent.press(notice);
+      expect(screen.queryByTestId('md-link-notice')).toBeNull();
+
+      // 2. Browse Drive failure surfaces inline inside DriveFilePickerSheet without a duplicate toast.
+      await act(async () => {
+        requestAttach('att_err_drive', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
+      await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_pdf'));
+      await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
+
+      const pickerError = await screen.findByTestId('md-drive-file-picker-error');
+      expect(pickerError.props.children).toBe('Drive file is no longer accessible.');
+      expect(getToastSnapshot()).toHaveLength(0);
+
+      // 3. When the formatting bar is hidden, upload errors fall back to global showToast({ tone: 'error' }).
+      await view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <TestProviders>
+            <MarkdownEditorSheet
+              visible
+              warmImmediately
+              showFormattingBar={false}
+              docKey="nte_err_toast"
+              initialMarkdown="Draft"
+              surface="note"
+              apiClient={apiClient}
+              isOffline={false}
+              notePath="Notes/Draft.md"
+              attachmentSyntax="markdown"
+              attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+              attachDestination={{ location: 'note_folder' }}
+              deviceAttach={{
+                pickers: {
+                  pickDocuments: async () => [
+                    { uri: 'file:///docs/huge.pdf', name: 'huge.pdf', mimeType: 'application/pdf' },
+                  ],
+                },
+                upload: async () => {
+                  throw new Error('Storage quota exceeded.');
+                },
+              }}
+            />
+          </TestProviders>
+        </QueryClientProvider>,
+      );
+
+      const requestAttachToast = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachToast('att_err_toast', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:browse-files'));
+      await waitFor(() => {
+        expect(getToastSnapshot()).toContainEqual(
+          expect.objectContaining({
+            id: 'markdown-attach-error',
+            tone: 'error',
+            message: 'Storage quota exceeded.',
+          }),
+        );
+      });
+
+      await view.unmount();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+      await act(async () => {
+        resetToastStore();
+      });
+      queryClient.clear();
+    }
+  });
+
   it('a tapped Item Link is looked up first: deleted items explain themselves, trashed and moved ones open with their status', async () => {
     closeAllOverlayDetails();
     const resolveItemLink = jest.fn(async ({ targetID }: { targetID: string }) =>
@@ -1180,6 +2100,83 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     await waitFor(() => expect(mockDomHarness.calls.loadDocument).toHaveLength(1));
     const load = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as { docKey: string; autoFocus?: boolean };
     expect(load).toMatchObject({ docKey: 'nte_w', autoFocus: true });
+  });
+
+  it('queues imperative focus across pre-DOM_READY startup even across same-doc revision updates, and cancels if blurred or switched', async () => {
+    mockDomHarness.deferDomReady = true;
+    const sheetRef = React.createRef<MarkdownEditorSheetHandle>();
+    const view = await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={sheetRef}
+          visible
+          warmImmediately
+          docKey="note:new:1"
+          revision={1}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+
+    // WebView is not DOM_READY yet: imperative focus('end') is queued.
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+    sheetRef.current?.focus('end');
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+
+    // Same docKey receives a revision bump (e.g. title commit saving the new note) before DOM_READY:
+    // queued focus MUST survive!
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={sheetRef}
+          visible
+          warmImmediately
+          docKey="note:new:1"
+          revision={2}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+
+    // When DOM_READY finally fires, loadDocument loads without conflicting autoFocus and focusEditor('end') runs once.
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(1);
+    const loaded = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as { autoFocus?: boolean };
+    expect(loaded.autoFocus).toBe(false);
+    expect(mockDomHarness.calls.focusEditor).toEqual(['end']);
+    await view.unmount();
+
+    // Verify blur() before DOM_READY cancels queued focus cleanly.
+    mockDomHarness.calls.loadDocument.length = 0;
+    mockDomHarness.calls.focusEditor.length = 0;
+    const blurRef = React.createRef<MarkdownEditorSheetHandle>();
+    const blurView = await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={blurRef}
+          visible
+          warmImmediately
+          docKey="note:new:2"
+          revision={1}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+    blurRef.current?.focus('start');
+    blurRef.current?.blur();
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+    await blurView.unmount();
   });
 
   it('drops a late edit from the document the warm editor just left', async () => {
@@ -1382,7 +2379,7 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     expect(JSON.parse(mockDomHarness.calls.loadDocument[2]!).doc).toBe('');
   });
 
-  it('renders tablet surface styles (Inset & Cards, Inset & Flat, Flat Architectural) distinctly and uses single Phone look on phones', async () => {
+  it('renders Flat Architectural on tablets and single Phone look on phones across Light and Dark modes', async () => {
     const originalWindow = Dimensions.get('window');
     const originalScreen = Dimensions.get('screen');
     const tabletMetrics = {
@@ -1398,24 +2395,23 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
         });
       });
 
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
         const view = await render(
-          <TestProviders mode="light" surface={surface} metrics={tabletMetrics}>
+          <TestProviders mode={mode} metrics={tabletMetrics}>
             <MarkdownEditorSheet
               visible
               warmImmediately
-              docKey={`tablet-${surface}`}
+              docKey={`tablet-${mode}`}
               initialMarkdown="Surface check"
             />
           </TestProviders>,
         );
 
         expect(screen.getByTestId('md-editor-sheet')).toBeTruthy();
-        expect(screen.getByTestId(`md-sheet-surface-${surface}`)).toBeTruthy();
+        expect(screen.getByTestId('md-sheet-surface-flat')).toBeTruthy();
         await view.unmount();
       }
 
-      // Phone look ignores saved Surface style ('inset') and always renders 'phone'.
       await act(async () => {
         Dimensions.set({
           window: { width: 390, height: 844, scale: 3, fontScale: 1 },
@@ -1423,11 +2419,11 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
         });
       });
       const phoneView = await render(
-        <TestProviders mode="dark" surface="inset">
+        <TestProviders mode="dark">
           <MarkdownEditorSheet
             visible
             warmImmediately
-            docKey="phone-inset-ignored"
+            docKey="phone-surface-check"
             initialMarkdown="Phone look check"
           />
         </TestProviders>,

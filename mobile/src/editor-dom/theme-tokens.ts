@@ -20,6 +20,7 @@ export interface DomEditorThemeTokens {
   readonly borderHairline: string;
   readonly borderStrong: string;
   readonly accent: string;
+  readonly accentFg: string;
   readonly accentText: string;
   readonly selectionBg: string;
   readonly fontSans: string;
@@ -40,6 +41,7 @@ export function resolveDomEditorThemeTokens(theme: ResolvedTheme): DomEditorThem
     borderHairline: theme.colors.borderHairline,
     borderStrong: theme.colors.borderStrong,
     accent: theme.colors.accent,
+    accentFg: theme.colors.accentFg,
     accentText: theme.colors.accentText,
     selectionBg: theme.colors.selectionBg,
     fontSans:
@@ -62,6 +64,7 @@ export function domThemeTokensToCssVars(tokens: DomEditorThemeTokens): Record<st
     '--border-hairline': tokens.borderHairline,
     '--border-strong': tokens.borderStrong,
     '--accent': tokens.accent,
+    '--accent-fg': tokens.accentFg,
     '--accent-text': tokens.accentText,
     '--selection-bg': tokens.selectionBg,
     '--font-sans': tokens.fontSans,

@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
-import React, { useState } from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import React, { useEffect, useState } from 'react';
 import { Dimensions, StyleSheet, Text, View } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider } from '../theme';
@@ -13,6 +15,7 @@ import {
   shouldCommitAppDrawerSwipe,
   shouldStartAppDrawerEdgeSwipe,
 } from './AppDrawer';
+import { AppShell } from './AppShell';
 
 function mockViewport(width: number, height: number) {
   jest.spyOn(Dimensions, 'get').mockReturnValue({
@@ -177,7 +180,7 @@ describe('AppDrawer component responsive modes', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <ControlledDrawerHarness />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -240,7 +243,7 @@ describe('AppDrawer component responsive modes', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="dark">
           <WideTabletHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -293,7 +296,7 @@ describe('AppDrawer component responsive modes', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TitleTriggerHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -318,7 +321,7 @@ describe('AppDrawer component responsive modes', () => {
     const wideMetrics = mockViewport(1200, 800);
     const wideView = await render(
       <SafeAreaProvider initialMetrics={wideMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppDrawer drawerContent={<Text testID="uncontrolled-drawer">Sidebar</Text>}>
             <Text>Content</Text>
           </AppDrawer>
@@ -332,7 +335,7 @@ describe('AppDrawer component responsive modes', () => {
     const phoneMetrics = mockViewport(390, 844);
     await render(
       <SafeAreaProvider initialMetrics={phoneMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppDrawer drawerContent={<Text testID="uncontrolled-drawer">Sidebar</Text>}>
             <Text>Content</Text>
           </AppDrawer>
@@ -340,5 +343,233 @@ describe('AppDrawer component responsive modes', () => {
       </SafeAreaProvider>,
     );
     expect(screen.queryByTestId('uncontrolled-drawer')).toBeNull();
+  });
+
+  it('supports interactive RNGH left-edge open swipe, short-drag cancel, pan-to-close, and Reduce Motion', async () => {
+    const initialMetrics = mockViewport(390, 844);
+    const withSpringSpy = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringSpy.mockClear();
+
+    const gh = GestureHandler as unknown as {
+      __getMockGestureByTestId: (id: string) =>
+        | {
+            readonly config: Record<string, unknown>;
+            readonly handlers: Record<string, (...args: unknown[]) => void>;
+          }
+        | undefined;
+      __fireMockPanGesture: (
+        id: string,
+        steps: {
+          readonly beginX?: number;
+          readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
+          readonly end: { readonly translationX: number; readonly velocityX?: number };
+          readonly success?: boolean;
+        },
+      ) => void;
+    };
+
+    function FluidHarness({ reduceMotion = false }: { readonly reduceMotion?: boolean }) {
+      const [open, setOpen] = useState(false);
+      return (
+        <AppDrawer
+          open={open}
+          onOpenChange={setOpen}
+          reduceMotion={reduceMotion}
+          title="Mailboxes"
+          drawerContent={<Text testID="fluid-drawer-items">Inbox</Text>}
+        >
+          <Text testID="fluid-main">Messages</Text>
+        </AppDrawer>
+      );
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <FluidHarness reduceMotion />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const edgePan = gh.__getMockGestureByTestId('app-drawer-edge-pan');
+    expect(edgePan).toBeDefined();
+    expect(edgePan?.config.hitSlop).toEqual({ left: 0, width: APP_DRAWER_EDGE_SWIPE_WIDTH });
+    expect(edgePan?.config.enabled).toBe(true);
+
+    // 1. Short slow drag cancels cleanly and keeps drawer closed.
+    await act(async () => {
+      gh.__fireMockPanGesture('app-drawer-edge-pan', {
+        beginX: 8,
+        updates: [{ translationX: 18, velocityX: 60 }],
+        end: { translationX: 18, velocityX: 60 },
+      });
+    });
+    expect(screen.queryByTestId('app-drawer-panel')).toBeNull();
+
+    // 2. Deliberate left-edge drag opens the drawer with ReduceMotion.Always respected.
+    withSpringSpy.mockClear();
+    await act(async () => {
+      gh.__fireMockPanGesture('app-drawer-edge-pan', {
+        beginX: 6,
+        updates: [{ translationX: 90, velocityX: 400 }],
+        end: { translationX: 110, velocityX: 600 },
+      });
+    });
+    expect(screen.getByTestId('app-drawer-panel')).toBeTruthy();
+    expect(screen.getByTestId('app-drawer-backdrop')).toBeTruthy();
+    expect(withSpringSpy).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    // 3. Short pan-to-close snaps back open; deliberate leftward pan closes the drawer.
+    const closePan = gh.__getMockGestureByTestId('app-drawer-close-pan');
+    expect(closePan).toBeDefined();
+    expect(closePan?.config.enabled).toBe(true);
+
+    await act(async () => {
+      gh.__fireMockPanGesture('app-drawer-close-pan', {
+        beginX: 200,
+        updates: [{ translationX: -16, velocityX: -60 }],
+        end: { translationX: -16, velocityX: -60 },
+      });
+    });
+    expect(screen.getByTestId('app-drawer-panel')).toBeTruthy();
+
+    await act(async () => {
+      gh.__fireMockPanGesture('app-drawer-close-pan', {
+        beginX: 200,
+        updates: [{ translationX: -80, velocityX: -500 }],
+        end: { translationX: -100, velocityX: -700 },
+      });
+    });
+    expect(screen.queryByTestId('app-drawer-panel')).toBeNull();
+  });
+
+  it('animates docked sidebar width on >=1024pt tablets using critically damped spring', async () => {
+    const initialMetrics = mockViewport(1200, 800);
+    const withSpringSpy = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringSpy.mockClear();
+
+    function DockedHarness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <View style={{ flex: 1 }}>
+          <AppDrawerToggleButton
+            open={open}
+            onPress={() => setOpen((prev) => !prev)}
+            testID="docked-toggle"
+          />
+          <AppDrawer
+            open={open}
+            onOpenChange={setOpen}
+            title="Notes"
+            drawerContent={<Text testID="docked-content">All notes</Text>}
+          >
+            <Text>Editor</Text>
+          </AppDrawer>
+        </View>
+      );
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <DockedHarness />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const container = screen.getByTestId('app-drawer-docked-container');
+    expect(StyleSheet.flatten(container.props.style).width).toBe(272);
+
+    withSpringSpy.mockClear();
+    await fireEvent.press(screen.getByTestId('docked-toggle'));
+    expect(withSpringSpy).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({ overshootClamping: true }),
+      expect.any(Function),
+    );
+    expect(screen.queryByTestId('app-drawer-panel')).toBeNull();
+  });
+
+  it('preserves phone AppDrawer state and never unmounts screen content across phone orientation changes in AppShell', async () => {
+    const initialWindow = Dimensions.get('window');
+    let currentWindow = { width: 390, height: 844, scale: 2, fontScale: 1 };
+    const setViewport = async (width: number, height: number) => {
+      currentWindow = { width, height, scale: 2, fontScale: 1 };
+      await act(async () => {
+        Dimensions.set({ window: currentWindow, screen: currentWindow });
+      });
+    };
+    await setViewport(390, 844);
+
+    let mountCount = 0;
+    function PhoneScreenWithDrawer() {
+      const [open, setOpen] = useState(false);
+      useEffect(() => {
+        mountCount += 1;
+      }, []);
+      return (
+        <View style={{ flex: 1 }}>
+          <AppDrawerTitleTrigger
+            testID="phone-rotate-drawer-trigger"
+            title="All Notes"
+            open={open}
+            onPress={() => setOpen((prev) => !prev)}
+          />
+          <AppDrawer
+            open={open}
+            onOpenChange={setOpen}
+            title="Notes"
+            drawerContent={<Text testID="phone-rotate-drawer-body">Recent</Text>}
+          >
+            <Text testID="phone-rotate-main">Note list</Text>
+          </AppDrawer>
+        </View>
+      );
+    }
+
+    const renderTree = () => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: currentWindow.width, height: currentWindow.height },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <AppShell activeRoute="notes" onNavigate={jest.fn()}>
+            <PhoneScreenWithDrawer />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    try {
+      const view = await render(renderTree());
+      expect(mountCount).toBe(1);
+
+      // Open drawer in upright portrait phone mode.
+      await fireEvent.press(screen.getByTestId('phone-rotate-drawer-trigger'));
+      expect(screen.getByTestId('phone-rotate-drawer-body')).toBeTruthy();
+
+      // Rotate phone to sideways landscape (844x390 -> sideways-strip) and back to portrait.
+      await setViewport(844, 390);
+      await view.rerender(renderTree());
+      expect(mountCount).toBe(1);
+      expect(screen.getByTestId('phone-rotate-drawer-body')).toBeTruthy();
+
+      await setViewport(390, 844);
+      await view.rerender(renderTree());
+      expect(mountCount).toBe(1);
+      expect(screen.getByTestId('phone-rotate-drawer-body')).toBeTruthy();
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: initialWindow, screen: initialWindow });
+      });
+    }
   });
 });

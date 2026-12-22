@@ -4,6 +4,7 @@ import {
   QueryClientContext,
   QueryClientProvider,
 } from '@tanstack/react-query';
+import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import {
   AlertCircle,
@@ -12,9 +13,17 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderInput,
   Lock,
+  Mail,
   MapPin,
+  Pencil,
   Repeat,
+  Trash2,
+  User,
   X,
 } from 'lucide-react-native';
 import React, {
@@ -29,7 +38,6 @@ import {
   AppState,
   BackHandler,
   Linking,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -44,10 +52,12 @@ import type { CapabilitySource } from '@/auth/capabilities';
 import {
   addCivilDays,
   calendarDateTimePrefsFromServer,
+  filterWritableCalendars,
   formatWallDate,
   formatWallTime,
   instantToWallClock,
   isValidCivilDate,
+  safeSwatchColor,
   type CalendarDateTimePreferences,
   type CalendarResource,
 } from '@/calendar-primitives';
@@ -63,6 +73,7 @@ import {
   AppDrawerTitleTrigger,
   OutpostMark,
   ShellHeaderNewButton,
+  openComposer,
   openInAppLink,
   useAppCreateRequest,
   resolveAppDrawerMode,
@@ -74,6 +85,7 @@ import {
   type WorkspaceLinkTarget,
 } from '@/navigation';
 import {
+  enqueueCalendarEventDelete,
   enqueueCalendarEventPatch,
   enqueueTaskComplete,
   enqueueTaskSnooze,
@@ -84,15 +96,21 @@ import {
 import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
+  removeScopedCacheFile,
+  writeScopedCacheFile,
+} from '@/storage/scoped-cache-file';
+import {
+  ActionSheet,
   SwipeDismissSheet,
   TaskCheckMotion,
-  confirmDiscardChanges,
   shadowTokenToStyle,
+  showOfflineDeleteToast,
+  showToast,
+  showTrashToast,
+  type ActionSheetAction,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -100,15 +118,11 @@ import {
   CalendarAgendaView,
   type AgendaScrollRequest,
 } from './CalendarAgendaView';
+import { CalendarCreateEventSheet } from './CalendarCreateEventSheet';
 import { CalendarDrawerContent } from './CalendarDrawerContent';
 import { CalendarEventDetailPane } from './CalendarEventDetailPane';
-import {
-  CalendarEventEditorSheet,
-  type CalendarEditorFormState,
-  type CalendarEventEditorDraft,
-} from './CalendarEventEditorSheet';
+import { CalendarEventEditorSheet } from './CalendarEventEditorSheet';
 import { CalendarMonthView } from './CalendarMonthView';
-import { CalendarQuickCreateSheet } from './CalendarQuickCreateSheet';
 import {
   CalendarTimeGrid,
   type TimeGridDragPreview,
@@ -126,12 +140,21 @@ import {
   computeTaskSnoozeTarget,
   formatMinutesHHMM,
   formatWallClockAtMinutes,
+  type MonthCreateDateRange,
 } from './CalendarTouchGestures';
 import {
   CalendarSyncConflictBanner,
   CalendarTrashView,
 } from './CalendarTrashView';
 import { CalendarWeekStackedView } from './CalendarWeekStackedView';
+import {
+  canDeleteEventImmediately,
+  collectOwnCalendarEmails,
+  eventHasExternalGuests,
+  extractEmailGuestsRecipients,
+  extractExternalAttendeeEmails,
+  isReceivedInvitation,
+} from './calendar-event-guests';
 import {
   useCalendarNavigationListener,
   type CalendarNavigationRequest,
@@ -164,9 +187,12 @@ import {
 import {
   CALENDAR_QUERY_KEYS,
   createLocalCalendar,
+  deleteCalendarEvent,
   deleteCalendarTrashItem,
+  duplicateCalendarEvent,
   editCalendarEvent,
   emptyCalendarTrash,
+  exportCalendarEventIcs,
   fetchCalendarEventDetail,
   filterSendingIdentitiesForOrganizer,
   patchCalendarBuiltInVisibility,
@@ -183,9 +209,11 @@ import {
   useCalendarTasksQuery,
   useCalendarTrashQuery,
   useCalendarViewPreference,
+  useLiveCalendarConnection,
   type CalendarEditEventBody,
   type CalendarEventDocument,
   type CalendarEventEditScope,
+  type CalendarFollowingTasksDeleteAction,
   type CalendarSendingIdentity,
   type CalendarViewPreferencesStore,
 } from './calendar-queries';
@@ -197,7 +225,6 @@ const SWIPE_COMMIT_DISTANCE_PT = 48;
 const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const TABLET_CALENDAR_MIN_WIDTH = 768;
-const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_OCCURRENCES: readonly CalendarEventResource[] = [];
@@ -244,9 +271,50 @@ interface PendingRecurringScopePrompt {
   readonly seriesDocument?: CalendarEventDocument | null;
 }
 
-interface CalendarUndoState {
-  readonly message: string;
-  readonly undo: () => Promise<void>;
+function sanitizeIcsFilename(summary: string, eventId: string): string {
+  const slug = summary
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${slug || eventId}.ics`;
+}
+
+interface OptimisticEventHide {
+  readonly key: string;
+  readonly eventId: string;
+  readonly scope?: CalendarEventEditScope;
+  readonly recurrenceId?: string | null;
+  readonly occurrenceStart?: string | null;
+  readonly createdOffline: boolean;
+  readonly dataUpdatedAtSnapshot: number;
+}
+
+function matchesOptimisticEventHide(
+  item: CalendarEventResource,
+  hide: OptimisticEventHide,
+): boolean {
+  if (item.id !== hide.eventId) {
+    return false;
+  }
+  if (hide.scope === 'occurrence') {
+    if (hide.recurrenceId) {
+      return item.recurrence_id === hide.recurrenceId;
+    }
+    if (hide.occurrenceStart) {
+      return item.start === hide.occurrenceStart;
+    }
+    return false;
+  }
+  if (hide.scope === 'following') {
+    if (hide.recurrenceId && item.recurrence_id) {
+      return item.recurrence_id >= hide.recurrenceId;
+    }
+    if (hide.occurrenceStart) {
+      return item.start >= hide.occurrenceStart;
+    }
+    return false;
+  }
+  return true;
 }
 
 function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
@@ -615,7 +683,7 @@ function CalendarScreenInner({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, chromeMetrics, radii, shadows, spacing, typography } = theme;
 
   const apiClient =
@@ -647,8 +715,7 @@ function CalendarScreenInner({
   // >= 768pt width AND shortSide >= 600pt (`!layout.isPhone`). Narrowing < 768pt
   // switches cleanly to the phone view set.
   const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
+  const surfaceMetrics = theme.surfaceMetrics;
   const isRouteActive = useIsShellRouteActive('calendar');
   const canOpenSyncSettings = Boolean(buildCalendarSyncSettingsUrl(instanceUrl));
 
@@ -677,49 +744,27 @@ function CalendarScreenInner({
     readonly eventId: string;
     readonly recurrenceId: string | null;
   } | null>(null);
-  const [createSheetState, setCreateSheetState] = useState<{
-    readonly stage: 'quick' | 'full';
-    readonly slot: {
-      readonly date: string;
-      readonly startTime: string;
-      readonly endTime: string;
-    } | null;
-    readonly draft: CalendarEventEditorDraft | null;
-    readonly quickSeedDraft: CalendarEventEditorDraft | null;
-    readonly fullSeedDraft: CalendarEventEditorDraft | null;
-    readonly extras: Partial<CalendarEditorFormState> | null;
-    readonly quickDirty: boolean;
-    readonly fullDirty: boolean;
+  const [createSheetSlot, setCreateSheetSlot] = useState<{
+    readonly date?: string;
+    readonly endDate?: string;
+    readonly allDay?: boolean;
+    readonly startTime?: string;
+    readonly endTime?: string;
   } | null>(null);
-  const [undoToast, setUndoToast] = useState<CalendarUndoState | null>(null);
-  const [undoBusy, setUndoBusy] = useState(false);
   const [gestureBusy, setGestureBusy] = useState(false);
   const gestureBusyRef = useRef(false);
   const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringScopePrompt | null>(null);
   const [guestConfirmPlan, setGuestConfirmPlan] = useState<GestureEventEditPlan | null>(null);
   const [selectedGestureSenderId, setSelectedGestureSenderId] = useState<string | null>(null);
+  const [optimisticEventHides, setOptimisticEventHides] = useState<
+    readonly OptimisticEventHide[]
+  >([]);
+  const [pendingDetailAutoDeleteKey, setPendingDetailAutoDeleteKey] = useState<string | null>(null);
+  const [agendaLongPressItem, setAgendaLongPressItem] = useState<ProjectedScheduleItem | null>(
+    null,
+  );
+  const [agendaMoveEvent, setAgendaMoveEvent] = useState<ProjectedEventItem | null>(null);
   const activeGestureLockRef = useRef(false);
-
-  // N10: Auto-dismiss Undo toast after 6s with .unref() + cleanup (0 open handles in Jest).
-  useEffect(() => {
-    if (!undoToast) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setUndoToast((current) => (current === undoToast ? null : current));
-    }, UNDO_TOAST_AUTO_DISMISS_MS);
-    if (
-      typeof timer === 'object' &&
-      timer &&
-      'unref' in timer &&
-      typeof timer.unref === 'function'
-    ) {
-      timer.unref();
-    }
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [undoToast]);
   const [editEventState, setEditEventState] = useState<{
     readonly eventDocument: CalendarEventDocument;
     readonly recurrenceId?: string | null;
@@ -991,7 +1036,7 @@ function CalendarScreenInner({
     setSelectedItemKey(null);
     setPhoneDetailEvent(null);
     setPhoneDetailBirthday(null);
-    setCreateSheetState(null);
+    setCreateSheetSlot(null);
     setEditEventState(null);
     setRecurringPrompt(null);
     setGuestConfirmPlan(null);
@@ -1152,11 +1197,12 @@ function CalendarScreenInner({
     >
   >({});
 
-  // Clear local offline task overrides and refresh Calendar queries when reconnecting so fresh server state takes over.
+  // Clear local offline overrides and refresh Calendar queries when reconnecting so fresh server state takes over.
   const prevIsOfflineRef = useRef(isOffline);
   useEffect(() => {
     if (prevIsOfflineRef.current && !isOffline) {
       setOptimisticTaskOverrides({});
+      setOptimisticEventHides([]);
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.birthdaysRoot });
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
@@ -1182,7 +1228,26 @@ function CalendarScreenInner({
     });
   }, [optimisticTaskOverrides, tasksQuery.data]);
 
-  const occurrenceItems = occurrencesQuery.data?.items ?? EMPTY_OCCURRENCES;
+  const rawOccurrenceItems = occurrencesQuery.data?.items ?? EMPTY_OCCURRENCES;
+  const activeOptimisticEventHides = useMemo(
+    () =>
+      optimisticEventHides.filter(
+        (hide) =>
+          hide.createdOffline ||
+          isOffline ||
+          occurrencesQuery.dataUpdatedAt <= hide.dataUpdatedAtSnapshot,
+      ),
+    [isOffline, occurrencesQuery.dataUpdatedAt, optimisticEventHides],
+  );
+  const occurrenceItems = useMemo(
+    () =>
+      activeOptimisticEventHides.length === 0
+        ? rawOccurrenceItems
+        : rawOccurrenceItems.filter(
+            (item) => !activeOptimisticEventHides.some((hide) => matchesOptimisticEventHide(item, hide)),
+          ),
+    [activeOptimisticEventHides, rawOccurrenceItems],
+  );
   const allowOfflineCalendarFallback = isOffline || calendarsQuery.isError || !apiClient;
   const projectionCalendars = useMemo(
     () =>
@@ -1309,7 +1374,7 @@ function CalendarScreenInner({
   }
 
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+  const getLiveConnection = useLiveCalendarConnection(apiClient, isOffline);
 
   const handleToggleTaskInternal = useMemo(() => {
     if (onToggleTask) {
@@ -1371,7 +1436,7 @@ function CalendarScreenInner({
 
       if (isOffline) {
         if (!queueEngine || !wave2StagingStore) {
-          setInlineNotice('Pending Changes unavailable.');
+          showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
           finish();
           return;
         }
@@ -1398,15 +1463,15 @@ function CalendarScreenInner({
 
         void op
           .then(() => {
-            setInlineNotice(
-              nextDone
+            showToast({
+              message: nextDone
                 ? 'Task completion queued in Pending Changes.'
                 : 'Task reopen queued in Pending Changes.',
-            );
+            });
           })
           .catch(() => {
             clearOptimisticCompletionIfCurrent();
-            setInlineNotice('Could not queue task update right now.');
+            showToast({ message: 'Could not queue task update right now.', tone: 'error' });
           })
           .finally(finish);
         return;
@@ -1427,13 +1492,15 @@ function CalendarScreenInner({
         timezone: dualTimeZone.deviceZone,
       })
         .then(async () => {
-          setInlineNotice(null);
           await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
           clearOptimisticCompletionIfCurrent();
         })
         .catch(() => {
           clearOptimisticCompletionIfCurrent();
-          setInlineNotice('Could not update task right now. Please try again.');
+          showToast({
+            message: 'Could not update task right now. Please try again.',
+            tone: 'error',
+          });
         })
         .finally(finish);
     };
@@ -1468,7 +1535,6 @@ function CalendarScreenInner({
       (showTasks && tasksQuery.isError));
 
   const handleRetryFailedQueries = useCallback(() => {
-    setInlineNotice(null);
     if (calendarsQuery.isError) void calendarsQuery.refetch();
     if (occurrencesQuery.isError) void occurrencesQuery.refetch();
     if (showBirthdays && birthdaysQuery.isError) void birthdaysQuery.refetch();
@@ -1502,16 +1568,7 @@ function CalendarScreenInner({
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
-    setCreateSheetState({
-      stage: 'quick',
-      slot: null,
-      draft: null,
-      quickSeedDraft: null,
-      fullSeedDraft: null,
-      extras: null,
-      quickDirty: false,
-      fullDirty: false,
-    });
+    setCreateSheetSlot({});
   }, [activeView, anchorDate, onPressNewEvent]);
 
   const handleLongPressSlotInternal = useCallback(
@@ -1520,23 +1577,32 @@ function CalendarScreenInner({
         onLongPressSlot(slot);
         return;
       }
-      setCreateSheetState({
-        stage: 'quick',
-        slot: {
-          date: slot.date,
-          startTime: formatMinutesHHMM(slot.startMinutes),
-          endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
-        },
-        draft: null,
-        quickSeedDraft: null,
-        fullSeedDraft: null,
-        extras: null,
-        quickDirty: false,
-        fullDirty: false,
+      setCreateSheetSlot({
+        date: slot.date,
+        startTime: formatMinutesHHMM(slot.startMinutes),
+        endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
       });
     },
     [onLongPressSlot],
   );
+
+  const handleLongPressMonthCreate = useCallback((range: MonthCreateDateRange) => {
+    if (range.isMultiDay) {
+      setCreateSheetSlot({
+        date: range.startDate,
+        endDate: range.endDate,
+        allDay: true,
+      });
+      return;
+    }
+    setCreateSheetSlot({
+      date: range.startDate,
+    });
+  }, []);
+
+  const handleLongPressStackedDay = useCallback((date: string) => {
+    setCreateSheetSlot({ date });
+  }, []);
 
   const handleDragActiveChange = useCallback((active: boolean) => {
     activeGestureLockRef.current = active;
@@ -1554,6 +1620,11 @@ function CalendarScreenInner({
     sendingIdentitiesQuery.data ??
     (cachedSendingIdentities.length > 0 ? cachedSendingIdentities : EMPTY_SENDING_IDENTITIES);
 
+  const ownCalendarEmails = useMemo(
+    () => collectOwnCalendarEmails(rawSendingIdentities, syncConnections),
+    [rawSendingIdentities, syncConnections],
+  );
+
   const commitEventGestureEdit = useCallback(
     async (
       plan: GestureEventEditPlan,
@@ -1561,14 +1632,13 @@ function CalendarScreenInner({
     ) => {
       gestureBusyRef.current = true;
       setGestureBusy(true);
-      setInlineNotice(null);
       try {
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
-          await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+          const queuedRecord = await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
             serverEventId: plan.item.event.id,
             ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
             patch: plan.patch,
@@ -1582,29 +1652,45 @@ function CalendarScreenInner({
             displayLabel: plan.summaryLabel,
           });
           setGuestConfirmPlan(null);
-          setUndoToast({
-            message: `${plan.summaryLabel} (queued)`,
-            undo: async () => {
-              await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
-                serverEventId: plan.item.event.id,
-                ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
-                patch: plan.previousPatch,
-                isRecurring: false,
-                isSyncedCalendar: plan.isSyncedCalendar,
-                hasExternalAttendees: plan.hasExternalAttendees,
-                notifyAttendees: options.notifyAttendees,
-                sendInvitationsFrom: options.notifyAttendees ? options.sendFrom : undefined,
-                sendInvitationsTo:
-                  options.notifyAttendees && plan.attendees.length > 0 ? plan.attendees : undefined,
-                displayLabel: `Undo ${plan.summaryLabel}`,
-              });
+          showToast({
+            id: `calendar-gesture-${plan.item.event.id}`,
+            message: `${plan.summaryLabel} · Offline`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                if (queuedRecord?.id) {
+                  const cancelRes = await queueEngine.cancelItem(queuedRecord.id);
+                  if (cancelRes.status === 'cancelled') {
+                    return;
+                  }
+                }
+                await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+                  serverEventId: plan.item.event.id,
+                  ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
+                  patch: plan.previousPatch,
+                  isRecurring: false,
+                  isSyncedCalendar: plan.isSyncedCalendar,
+                  hasExternalAttendees: plan.hasExternalAttendees,
+                  notifyAttendees: options.notifyAttendees,
+                  sendInvitationsFrom: options.notifyAttendees ? options.sendFrom : undefined,
+                  sendInvitationsTo:
+                    options.notifyAttendees && plan.attendees.length > 0 ? plan.attendees : undefined,
+                  displayLabel: `Undo ${plan.summaryLabel}`,
+                });
+              },
+              onError: (err) =>
+                showToast({
+                  message: getErrorMessage(err, 'Could not undo last change.'),
+                  tone: 'error',
+                }),
             },
           });
           return;
         }
 
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         const effectiveScope = plan.item.recurring ? plan.scope : undefined;
@@ -1635,30 +1721,40 @@ function CalendarScreenInner({
         );
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
         setGuestConfirmPlan(null);
-        setUndoToast({
+        showToast({
+          id: `calendar-gesture-${plan.item.event.id}`,
           message: plan.summaryLabel,
-          undo: async () => {
-            const reverted = await editCalendarEvent(
-              apiClient,
-              plan.item.event.id,
-              plan.previousPatch as CalendarEditEventBody,
-              {
-                ifMatch: updated.etag,
-                scope: effectiveScope,
-                recurrenceId: effectiveRecurrenceId,
-                sendInvitationsFrom: sendFrom,
-                sendInvitationsTo: sendTo,
-              },
-            );
-            queryClient.setQueryData(
-              CALENDAR_QUERY_KEYS.eventDetail(plan.item.event.id, effectiveRecurrenceId),
-              reverted,
-            );
-            await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+          action: {
+            label: 'Undo',
+            undo: true,
+            run: async () => {
+              const reverted = await editCalendarEvent(
+                apiClient,
+                plan.item.event.id,
+                plan.previousPatch as CalendarEditEventBody,
+                {
+                  ifMatch: updated.etag,
+                  scope: effectiveScope,
+                  recurrenceId: effectiveRecurrenceId,
+                  sendInvitationsFrom: sendFrom,
+                  sendInvitationsTo: sendTo,
+                },
+              );
+              queryClient.setQueryData(
+                CALENDAR_QUERY_KEYS.eventDetail(plan.item.event.id, effectiveRecurrenceId),
+                reverted,
+              );
+              await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+            },
+            onError: (err) =>
+              showToast({
+                message: getErrorMessage(err, 'Could not undo last change.'),
+                tone: 'error',
+              }),
           },
         });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not update event.'));
+        showToast({ message: getErrorMessage(err, 'Could not update event.'), tone: 'error' });
       } finally {
         gestureBusyRef.current = false;
         setGestureBusy(false);
@@ -1672,7 +1768,7 @@ function CalendarScreenInner({
       req: PendingRecurringScopePrompt,
       chosenScope?: CalendarEventEditScope,
     ) => {
-      if (gestureBusyRef.current || undoBusy) {
+      if (gestureBusyRef.current) {
         return;
       }
       const { item } = req;
@@ -1681,7 +1777,7 @@ function CalendarScreenInner({
       }
 
       if (item.recurring && isOffline) {
-        setInlineNotice('Connect to move or resize repeating events.');
+        showToast({ message: 'Connect to move or resize repeating events.' });
         return;
       }
 
@@ -1689,7 +1785,7 @@ function CalendarScreenInner({
       // so we know whether `"All events"` is valid (structured rule & no fixed-weekday day move).
       if (item.recurring && !chosenScope) {
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         gestureBusyRef.current = true;
@@ -1701,7 +1797,10 @@ function CalendarScreenInner({
           });
           queryClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(item.event.id, null), seriesDoc);
         } catch (err) {
-          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          showToast({
+            message: getErrorMessage(err, 'Could not load event details before updating.'),
+            tone: 'error',
+          });
           gestureBusyRef.current = false;
           setGestureBusy(false);
           return;
@@ -1738,7 +1837,7 @@ function CalendarScreenInner({
         doc = req.seriesDocument;
       } else {
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         gestureBusyRef.current = true;
@@ -1752,7 +1851,10 @@ function CalendarScreenInner({
             doc,
           );
         } catch (err) {
-          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          showToast({
+            message: getErrorMessage(err, 'Could not load event details before updating.'),
+            tone: 'error',
+          });
           gestureBusyRef.current = false;
           setGestureBusy(false);
           return;
@@ -1791,10 +1893,28 @@ function CalendarScreenInner({
         summaryLabel = `Moved "${item.title}" to ${formatWallTime(deviceStartWall, dateTimePrefs)}`;
       }
 
-      const attendees = doc?.attendees ?? [];
+      const docHasExternalGuests = doc ? eventHasExternalGuests(doc) : false;
+      const docIsReceived = doc ? isReceivedInvitation(doc, ownCalendarEmails) : false;
+      const externalAttendees = doc ? extractExternalAttendeeEmails(doc, ownCalendarEmails) : [];
+      // When offline without a cached full document:
+      // - `has_guests: false` + `participation: 'accepted'` can be a synced solo Event
+      //   (Google lists the organizer as an accepted attendee), so do not prompt.
+      // - `has_guests: false` + `participation: 'needs_action' | 'tentative' | 'declined'`
+      //   is unambiguously a 1-on-1 Received Invitation (an organizer's own line never has
+      //   those statuses), so treat as having external attendees on a synced Calendar.
+      const uncachedParticipation = item.event.participation;
+      const isUncachedReceivedInvitation =
+        uncachedParticipation === 'needs_action' ||
+        uncachedParticipation === 'tentative' ||
+        uncachedParticipation === 'declined';
       const hasExternalAttendees = isOffline
-        ? attendees.length > 0 || Boolean(item.participation) || (!doc && isSyncedCalendar)
-        : attendees.length > 0;
+        ? doc
+          ? docHasExternalGuests || (isSyncedCalendar && docIsReceived)
+          : item.event.has_guests === true ||
+            (item.event.has_guests === false
+              ? isSyncedCalendar && isUncachedReceivedInvitation
+              : Boolean(uncachedParticipation) || isSyncedCalendar)
+        : docHasExternalGuests || (isSyncedCalendar && docIsReceived);
 
       const plan: GestureEventEditPlan = {
         kind: req.kind,
@@ -1807,7 +1927,7 @@ function CalendarScreenInner({
         document: doc,
         isSyncedCalendar,
         hasExternalAttendees,
-        attendees,
+        attendees: externalAttendees,
       };
 
       // S6: Apply organizer-matched check BOTH online AND offline (when sending identities are cached)
@@ -1817,42 +1937,46 @@ function CalendarScreenInner({
             setGuestConfirmPlan(plan);
             return;
           }
-          const organizer = doc?.organizer?.trim();
-          const matchingIdentities = filterSendingIdentitiesForOrganizer(
-            rawSendingIdentities,
-            organizer,
-          );
-          const knownNonOrganizer =
-            Boolean(organizer) &&
-            rawSendingIdentities.length > 0 &&
-            matchingIdentities.length === 0;
-          if (!knownNonOrganizer) {
-            setSelectedGestureSenderId(null);
-            setGuestConfirmPlan(plan);
-            return;
+          if (!docIsReceived) {
+            const organizer = doc?.organizer?.trim();
+            const matchingIdentities = filterSendingIdentitiesForOrganizer(
+              rawSendingIdentities,
+              organizer,
+            );
+            const knownNonOrganizer =
+              Boolean(organizer) &&
+              rawSendingIdentities.length > 0 &&
+              matchingIdentities.length === 0;
+            if (!knownNonOrganizer) {
+              setSelectedGestureSenderId(null);
+              setGuestConfirmPlan(plan);
+              return;
+            }
           }
         }
         await commitEventGestureEdit(plan, { notifyAttendees: false });
         return;
       }
 
-      // Online external-guest check matching #1120 organizer-matched & synced-calendar rules
-      if (attendees.length > 0) {
+      // Online external-guest check matching Event <-> Invitation & organizer-matched rules
+      if (hasExternalAttendees) {
         if (isSyncedCalendar) {
           setGuestConfirmPlan(plan);
           return;
         }
-        const organizer = doc?.organizer?.trim();
-        const matchingIdentities = filterSendingIdentitiesForOrganizer(
-          rawSendingIdentities,
-          organizer,
-        );
-        const userOrganizesLocalEvent =
-          !organizer || sendingIdentitiesQuery.isLoading || matchingIdentities.length > 0;
-        if (userOrganizesLocalEvent) {
-          setSelectedGestureSenderId(null);
-          setGuestConfirmPlan(plan);
-          return;
+        if (!docIsReceived) {
+          const organizer = doc?.organizer?.trim();
+          const matchingIdentities = filterSendingIdentitiesForOrganizer(
+            rawSendingIdentities,
+            organizer,
+          );
+          const userOrganizesLocalEvent =
+            !organizer || sendingIdentitiesQuery.isLoading || matchingIdentities.length > 0;
+          if (userOrganizesLocalEvent) {
+            setSelectedGestureSenderId(null);
+            setGuestConfirmPlan(plan);
+            return;
+          }
         }
       }
 
@@ -1864,10 +1988,10 @@ function CalendarScreenInner({
       dateTimePrefs,
       dualTimeZone.deviceZone,
       isOffline,
+      ownCalendarEmails,
       queryClient,
       rawSendingIdentities,
       sendingIdentitiesQuery.isLoading,
-      undoBusy,
     ],
   );
 
@@ -1918,7 +2042,7 @@ function CalendarScreenInner({
       targetDate: string,
       options: { readonly startMinutes?: number | null; readonly clearDueTime?: boolean } = {},
     ) => {
-      if (gestureBusyRef.current || undoBusy || !canDragScheduleItem(item)) {
+      if (gestureBusyRef.current || !canDragScheduleItem(item)) {
         return;
       }
       const target = computeTaskSnoozeTarget({
@@ -1938,11 +2062,10 @@ function CalendarScreenInner({
 
       gestureBusyRef.current = true;
       setGestureBusy(true);
-      setInlineNotice(null);
       try {
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
           await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
@@ -1963,32 +2086,42 @@ function CalendarScreenInner({
                 : {}),
             },
           }));
-          setUndoToast({
-            message: `${summaryLabel} (queued)`,
-            undo: async () => {
-              await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
-                serverTaskId: item.task.id,
-                ifMatch: item.task.etag ?? null,
-                dueDate: undoTarget.dueDate,
-                dueTime: undoTarget.dueTime,
-                timezone: dualTimeZone.deviceZone,
-                displayLabel: `Undo snooze "${item.title}"`,
-              });
-              setOptimisticTaskOverrides((prev) => ({
-                ...prev,
-                [item.task.id]: {
-                  ...(prev[item.task.id] ?? {}),
-                  due_date: undoTarget.dueDate,
-                  due_time: undoTarget.dueTime || undefined,
-                },
-              }));
+          showToast({
+            id: `calendar-snooze-${item.task.id}`,
+            message: `${summaryLabel} · Offline`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
+                  serverTaskId: item.task.id,
+                  ifMatch: item.task.etag ?? null,
+                  dueDate: undoTarget.dueDate,
+                  dueTime: undoTarget.dueTime,
+                  timezone: dualTimeZone.deviceZone,
+                  displayLabel: `Undo snooze "${item.title}"`,
+                });
+                setOptimisticTaskOverrides((prev) => ({
+                  ...prev,
+                  [item.task.id]: {
+                    ...(prev[item.task.id] ?? {}),
+                    due_date: undoTarget.dueDate,
+                    due_time: undoTarget.dueTime || undefined,
+                  },
+                }));
+              },
+              onError: (err) =>
+                showToast({
+                  message: getErrorMessage(err, 'Could not undo last change.'),
+                  tone: 'error',
+                }),
             },
           });
           return;
         }
 
         if (!apiClient) {
-          setInlineNotice('Tasks service unavailable.');
+          showToast({ message: 'Tasks service unavailable.', tone: 'error' });
           return;
         }
         const updated = await snoozeCalendarTask(apiClient, {
@@ -1998,20 +2131,33 @@ function CalendarScreenInner({
           timezone: dualTimeZone.deviceZone,
         });
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
-        setUndoToast({
+        showToast({
+          id: `calendar-snooze-${item.task.id}`,
           message: summaryLabel,
-          undo: async () => {
-            await snoozeCalendarTask(apiClient, {
-              task: { id: item.task.id, etag: updated.etag },
-              dueDate: undoTarget.dueDate,
-              dueTime: undoTarget.dueTime,
-              timezone: dualTimeZone.deviceZone,
-            });
-            await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+          action: {
+            label: 'Undo',
+            undo: true,
+            run: async () => {
+              await snoozeCalendarTask(apiClient, {
+                task: { id: item.task.id, etag: updated.etag },
+                dueDate: undoTarget.dueDate,
+                dueTime: undoTarget.dueTime,
+                timezone: dualTimeZone.deviceZone,
+              });
+              await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+            },
+            onError: (err) =>
+              showToast({
+                message: getErrorMessage(err, 'Could not undo last change.'),
+                tone: 'error',
+              }),
           },
         });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not snooze task right now.'));
+        showToast({
+          message: getErrorMessage(err, 'Could not snooze task right now.'),
+          tone: 'error',
+        });
       } finally {
         gestureBusyRef.current = false;
         setGestureBusy(false);
@@ -2024,7 +2170,6 @@ function CalendarScreenInner({
       isOffline,
       queryClient,
       queueEngine,
-      undoBusy,
       wave2StagingStore,
     ],
   );
@@ -2045,22 +2190,6 @@ function CalendarScreenInner({
     },
     [commitTaskSnoozeGesture],
   );
-
-  const handlePressUndoToast = useCallback(async () => {
-    if (!undoToast || undoBusy) {
-      return;
-    }
-    const current = undoToast;
-    setUndoBusy(true);
-    try {
-      await current.undo();
-      setUndoToast(null);
-    } catch (err) {
-      setInlineNotice(getErrorMessage(err, 'Could not undo last change.'));
-    } finally {
-      setUndoBusy(false);
-    }
-  }, [undoBusy, undoToast]);
 
   const gestureMatchingSenders = useMemo(
     () =>
@@ -2101,103 +2230,540 @@ function CalendarScreenInner({
     });
   }, []);
 
-  const handleEventDeleted = useCallback(
-    (info: {
-      readonly eventId: string;
-      readonly queuedOffline: boolean;
-      readonly movedToTrash?: boolean;
-    }) => {
-      setSelectedItemKey(null);
-      setPhoneDetailEvent(null);
-      if (info.queuedOffline) {
-        setInlineNotice('Event delete queued in Pending Changes.');
-        return;
-      }
-      if (info.movedToTrash && apiClient) {
-        setUndoToast({
-          message: 'Moved to Trash',
-          undo: async () => {
-            await restoreCalendarTrashItem(apiClient, info.eventId);
-            await Promise.all([
-              queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
-              queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
-            ]);
-          },
-        });
-      }
-    },
-    [apiClient, queryClient],
-  );
-
-  const handleQuickCreateMoreOptions = useCallback((draft: CalendarEventEditorDraft) => {
-    setCreateSheetState((prev) =>
-      prev
-        ? { ...prev, stage: 'full', draft, fullSeedDraft: draft }
-        : {
-            stage: 'full',
-            slot: null,
-            draft,
-            quickSeedDraft: draft,
-            fullSeedDraft: draft,
-            extras: null,
-            quickDirty: false,
-            fullDirty: false,
-          },
+  const restoreOptimisticallyDeletedEvent = useCallback((eventId: string) => {
+    setOptimisticEventHides((prev) =>
+      prev.some((entry) => entry.eventId === eventId)
+        ? prev.filter((entry) => entry.eventId !== eventId)
+        : prev,
     );
   }, []);
 
-  const handleQuickCreateDraftChange = useCallback(
-    (draft: CalendarEventEditorDraft, dirty: boolean) => {
-      setCreateSheetState((prev) =>
-        prev ? { ...prev, draft, quickDirty: dirty } : prev,
-      );
+  const handleEventDeleted = useCallback(
+    (info: {
+      readonly eventId: string;
+      readonly title?: string;
+      readonly series?: boolean;
+      readonly scope?: CalendarEventEditScope;
+      readonly recurrenceId?: string | null;
+      readonly occurrenceStart?: string | null;
+      readonly queuedOffline: boolean;
+      readonly mutationId?: string | null;
+      readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
+      readonly movedToTrash?: boolean;
+      readonly notifyAttendees?: boolean;
+    }) => {
+      // Close open detail sheet / panel immediately so the Undo toast is clearly visible.
+      setPendingDetailAutoDeleteKey(null);
+      setSelectedItemKey(null);
+      setPhoneDetailEvent(null);
+      const hideEntry: OptimisticEventHide = {
+        key: `${info.eventId}:${info.scope ?? 'all'}:${info.recurrenceId ?? info.occurrenceStart ?? ''}`,
+        eventId: info.eventId,
+        scope: info.scope,
+        recurrenceId: info.recurrenceId ?? null,
+        occurrenceStart: info.occurrenceStart ?? null,
+        createdOffline: info.queuedOffline,
+        dataUpdatedAtSnapshot: occurrencesQuery.dataUpdatedAt,
+      };
+      setOptimisticEventHides((prev) => [
+        ...prev.filter((entry) => entry.key !== hideEntry.key),
+        hideEntry,
+      ]);
+
+      const restoreOnServer = async () => {
+        restoreOptimisticallyDeletedEvent(info.eventId);
+        const live = getLiveConnection();
+        if (!live.apiClient || live.isOffline) return;
+        await restoreCalendarTrashItem(live.apiClient, info.eventId);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+        ]);
+      };
+
+      if (info.queuedOffline) {
+        if (info.mutationId && queueEngine) {
+          showOfflineDeleteToast({
+            id: `calendar-delete-${info.eventId}`,
+            title: info.title,
+            series: info.series,
+            singularLabel: 'event',
+            queueEngine,
+            mutationIds: info.mutationId,
+            onCancelled: () => {
+              restoreOptimisticallyDeletedEvent(info.eventId);
+            },
+            onNeedsServerRestore: restoreOnServer,
+            onUndoError: (err) => {
+              showToast({
+                message: getErrorMessage(err, 'Could not undo event delete.'),
+                tone: 'error',
+              });
+            },
+          });
+          return;
+        }
+        showTrashToast({
+          id: `calendar-delete-${info.eventId}`,
+          title: info.title,
+          series: info.series,
+          singularLabel: 'event',
+          offline: true,
+        });
+        return;
+      }
+
+      if (info.movedToTrash) {
+        if (info.notifyAttendees) {
+          // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
+          showTrashToast({
+            id: `calendar-delete-${info.eventId}`,
+            title: info.title,
+            series: info.series,
+            singularLabel: 'event',
+          });
+        } else if (getLiveConnection().apiClient) {
+          showTrashToast({
+            id: `calendar-delete-${info.eventId}`,
+            title: info.title,
+            series: info.series,
+            singularLabel: 'event',
+            detail:
+              info.followingTasksAction === 'delete'
+                ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
+                : undefined,
+            onUndo: restoreOnServer,
+            onUndoError: (err) => {
+              showToast({
+                message: getErrorMessage(err, 'Could not restore event.'),
+                tone: 'error',
+              });
+            },
+          });
+        }
+      }
     },
-    [],
+    [
+      getLiveConnection,
+      occurrencesQuery.dataUpdatedAt,
+      queryClient,
+      queueEngine,
+      restoreOptimisticallyDeletedEvent,
+    ],
   );
 
-  const handleFullCreateFormChange = useCallback(
-    (form: CalendarEditorFormState, dirty: boolean) => {
-      setCreateSheetState((prev) => {
-        if (!prev) return prev;
-        const nextDraft: CalendarEventEditorDraft = {
-          summary: form.summary,
-          calendarId: form.calendarId,
-          allDay: form.allDay,
-          startDate: form.startDate,
-          startTime: form.startTime,
-          endDate: form.endDate,
-          endTime: form.endTime,
-          timezone: form.timezone,
-          ...(form.location ? { location: form.location } : {}),
-          ...(form.url ? { url: form.url } : {}),
-          ...(prev.draft?.linkedEmail && !form.unlinkEmail
-            ? { linkedEmail: prev.draft.linkedEmail }
-            : {}),
-        };
-        const extras: Partial<CalendarEditorFormState> = {
-          recurrence: form.recurrence,
-          conferenceUrl: form.conferenceUrl,
-          availability: form.availability,
-          attendees: form.attendees,
-          reminders: form.reminders,
-          description: form.description,
-          unlinkEmail: form.unlinkEmail,
-        };
-        return {
-          ...prev,
-          draft: nextDraft,
-          extras,
-          fullDirty: dirty,
-        };
-      });
-    },
-    [],
+  const writableCalendars = useMemo(
+    () => filterWritableCalendars(effectiveCalendars),
+    [effectiveCalendars],
   );
+  const automaticFileCache = mobileRuntime?.automaticFileCache ?? null;
+  const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir ?? null;
+
+  const resolveEventDocumentForAction = useCallback(
+    async (item: ProjectedEventItem): Promise<CalendarEventDocument | null> => {
+      const cached = queryClient.getQueryData<CalendarEventDocument>(
+        CALENDAR_QUERY_KEYS.eventDetail(item.event.id, item.event.recurrence_id),
+      );
+      if (cached) return cached;
+      if (!apiClient || isOffline) return null;
+      const doc = await fetchCalendarEventDetail(apiClient, item.event.id, {
+        recurrenceId: item.event.recurrence_id,
+      });
+      queryClient.setQueryData(
+        CALENDAR_QUERY_KEYS.eventDetail(item.event.id, item.event.recurrence_id),
+        doc,
+      );
+      return doc;
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleAgendaDuplicateEvent = useCallback(
+    async (item: ProjectedEventItem) => {
+      const targetCal = !item.readOnly
+        ? item.calendar
+        : (writableCalendars.find((c) => !c.hidden) ?? writableCalendars[0] ?? null);
+      if (!targetCal || !apiClient || isOffline) {
+        showToast({ message: 'Connect to duplicate this event.' });
+        return;
+      }
+      try {
+        await duplicateCalendarEvent(apiClient, item.event.id, targetCal.id, {
+          ifMatch: item.event.etag,
+        });
+        showToast({ message: `Duplicated "${item.title}"` });
+        void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      } catch (err) {
+        showToast({ message: getErrorMessage(err, 'Could not duplicate event.'), tone: 'error' });
+      }
+    },
+    [apiClient, isOffline, queryClient, writableCalendars],
+  );
+
+  const handleAgendaMoveEvent = useCallback(
+    async (item: ProjectedEventItem, targetCal: CalendarResource) => {
+      if (item.readOnly || targetCal.id === item.calendar.id) return;
+      try {
+        if (isOffline) {
+          if (item.recurring) {
+            showToast({ message: 'Connect to move repeating events.' });
+            return;
+          }
+          if (!queueEngine || !wave2StagingStore) {
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
+            return;
+          }
+          await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+            serverEventId: item.event.id,
+            ifMatch: item.event.etag,
+            patch: { calendar_id: targetCal.id },
+            isRecurring: false,
+            isSyncedCalendar: Boolean(
+              item.calendar.sync_connection_id || targetCal.sync_connection_id,
+            ),
+            hasExternalAttendees: eventHasExternalGuests(item.event),
+            notifyAttendees: false,
+            displayLabel: `Move "${item.title}" to ${targetCal.name}`,
+          });
+          showToast({ message: `Moved to ${targetCal.name} · Offline` });
+          return;
+        }
+        if (!apiClient) {
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
+          return;
+        }
+        await editCalendarEvent(
+          apiClient,
+          item.event.id,
+          { calendar_id: targetCal.id },
+          {
+            ifMatch: item.event.etag,
+            scope: item.recurring ? 'series' : undefined,
+          },
+        );
+        showToast({ message: `Moved to ${targetCal.name}` });
+        void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      } catch (err) {
+        showToast({ message: getErrorMessage(err, 'Could not move event.'), tone: 'error' });
+      }
+    },
+    [apiClient, isOffline, queryClient, queueEngine, wave2StagingStore],
+  );
+
+  const handleAgendaEmailGuests = useCallback(
+    async (item: ProjectedEventItem) => {
+      try {
+        const doc = await resolveEventDocumentForAction(item);
+        const recipients = extractEmailGuestsRecipients(doc, ownCalendarEmails);
+        if (recipients.length === 0) return;
+        openComposer({
+          mode: 'new',
+          to: recipients,
+          subject: item.title || undefined,
+          source: 'other',
+        });
+      } catch (err) {
+        showToast({ message: getErrorMessage(err, 'Could not load guests.'), tone: 'error' });
+      }
+    },
+    [ownCalendarEmails, resolveEventDocumentForAction],
+  );
+
+  const handleAgendaExportIcs = useCallback(
+    async (item: ProjectedEventItem) => {
+      let tempFilename: string | null = null;
+      let tempFile: Awaited<ReturnType<typeof writeScopedCacheFile>>['file'] = null;
+      try {
+        const cachedDoc = queryClient.getQueryData<CalendarEventDocument>(
+          CALENDAR_QUERY_KEYS.eventDetail(item.event.id, item.event.recurrence_id),
+        );
+        let icsText = cachedDoc?.icalendar?.trim() ? cachedDoc.icalendar : '';
+        if (!icsText) {
+          if (!apiClient || isOffline) {
+            showToast({ message: 'Connect to export this event.' });
+            return;
+          }
+          icsText = await exportCalendarEventIcs(apiClient, item.event.id);
+        }
+        tempFilename = sanitizeIcsFilename(item.title, item.event.id);
+        const written = await writeScopedCacheFile({
+          automaticCache: automaticFileCache,
+          automaticCacheDir,
+          subDir: 'exports',
+          filename: tempFilename,
+          bytes: new TextEncoder().encode(icsText),
+          mimeType: 'text/calendar',
+        });
+        tempFile = written.file;
+        const available = await Sharing.isAvailableAsync();
+        if (available) {
+          await Sharing.shareAsync(written.uri, {
+            mimeType: 'text/calendar',
+            UTI: 'public.calendar-event',
+            dialogTitle: `Export ${item.title}`,
+          });
+        }
+      } catch (err) {
+        showToast({
+          message: getErrorMessage(err, 'Could not export .ics file.'),
+          tone: 'error',
+        });
+      } finally {
+        if (tempFilename) {
+          await removeScopedCacheFile({
+            automaticCache: automaticFileCache,
+            subDir: 'exports',
+            filename: tempFilename,
+            file: tempFile,
+          }).catch(() => undefined);
+        }
+      }
+    },
+    [apiClient, automaticCacheDir, automaticFileCache, isOffline, queryClient],
+  );
+
+  const handleAgendaDeleteEvent = useCallback(
+    async (item: ProjectedEventItem) => {
+      if (item.readOnly) return;
+      try {
+        const doc = await resolveEventDocumentForAction(item);
+        if (!doc || !canDeleteEventImmediately(doc, ownCalendarEmails)) {
+          setPendingDetailAutoDeleteKey(item.key);
+          handleSelectEventInternal(item);
+          return;
+        }
+        if (isOffline) {
+          if (!queueEngine || !wave2StagingStore) {
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
+            return;
+          }
+          const queuedRecord = await enqueueCalendarEventDelete(queueEngine, wave2StagingStore, {
+            serverEventId: doc.id,
+            ifMatch: doc.etag,
+            isRecurring: false,
+            isSyncedCalendar: Boolean(item.calendar.sync_connection_id),
+            hasExternalAttendees: false,
+            notifyAttendees: false,
+            displayLabel: `Delete "${doc.summary || item.title}"`,
+          });
+          handleEventDeleted({
+            eventId: doc.id,
+            title: doc.summary || item.title,
+            queuedOffline: true,
+            mutationId: queuedRecord?.id ?? null,
+          });
+          return;
+        }
+        if (!apiClient) {
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
+          return;
+        }
+        await deleteCalendarEvent(apiClient, doc.id, { ifMatch: doc.etag });
+        queryClient.removeQueries({ queryKey: ['calendar', 'event', doc.id] });
+        handleEventDeleted({
+          eventId: doc.id,
+          title: doc.summary || item.title,
+          queuedOffline: false,
+          movedToTrash: true,
+        });
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+        ]);
+      } catch (err) {
+        showToast({ message: getErrorMessage(err, 'Could not delete event.'), tone: 'error' });
+      }
+    },
+    [
+      apiClient,
+      handleEventDeleted,
+      handleSelectEventInternal,
+      isOffline,
+      ownCalendarEmails,
+      queryClient,
+      queueEngine,
+      resolveEventDocumentForAction,
+      wave2StagingStore,
+    ],
+  );
+
+  const agendaLongPressActions = useMemo<readonly ActionSheetAction[]>(() => {
+    if (!agendaLongPressItem) return [];
+    if (agendaLongPressItem.kind === 'birthday') {
+      const bday = agendaLongPressItem;
+      const contactName = (bday.birthday.summary || bday.title).replace(/'s birthday$/i, '').trim();
+      return [
+        {
+          id: 'open',
+          label: 'Open',
+          icon: ExternalLink,
+          onPress: () => handleSelectBirthdayInternal(bday),
+        },
+        {
+          id: 'open-contact',
+          label: 'Open Contact',
+          icon: User,
+          onPress: () =>
+            openInAppLink(`outpost-item://contact/${encodeURIComponent(bday.contactId)}`, {
+              label: contactName || bday.title,
+            }),
+        },
+      ];
+    }
+    if (agendaLongPressItem.kind === 'task') {
+      const taskItem = agendaLongPressItem;
+      return [
+        {
+          id: 'open',
+          label: 'Open',
+          icon: ExternalLink,
+          onPress: () => handleSelectTaskInternal(taskItem),
+        },
+        ...(handleToggleTaskInternal
+          ? [
+              {
+                id: 'toggle-complete',
+                label: taskItem.isCompletedToday ? 'Reopen task' : 'Mark complete',
+                icon: Check,
+                disabled: pendingTaskIds.has(taskItem.task.id),
+                onPress: () => handleToggleTaskInternal(taskItem, !taskItem.isCompletedToday),
+              },
+            ]
+          : []),
+      ];
+    }
+
+    const ev = agendaLongPressItem;
+    const cachedDoc = queryClient.getQueryData<CalendarEventDocument>(
+      CALENDAR_QUERY_KEYS.eventDetail(ev.event.id, ev.event.recurrence_id),
+    );
+    const hasEmailableGuests = cachedDoc
+      ? extractEmailGuestsRecipients(cachedDoc, ownCalendarEmails).length > 0
+      : eventHasExternalGuests(ev.event) || isReceivedInvitation(ev.event, ownCalendarEmails);
+    const moveTargets = writableCalendars.filter((c) => c.id !== ev.calendar.id);
+    const actions: ActionSheetAction[] = [
+      {
+        id: 'open',
+        label: 'Open',
+        icon: ExternalLink,
+        onPress: () => handleSelectEventInternal(ev),
+      },
+    ];
+    if (!ev.readOnly) {
+      actions.push({
+        id: 'edit',
+        label: 'Edit',
+        detail: isOffline && !cachedDoc ? 'Needs connection' : undefined,
+        icon: Pencil,
+        disabled: isOffline && !cachedDoc,
+        onPress: () => {
+          void resolveEventDocumentForAction(ev)
+            .then((doc) => {
+              if (doc) handleOpenEditEvent(doc);
+            })
+            .catch((err) =>
+              showToast({ message: getErrorMessage(err, 'Could not load event.'), tone: 'error' }),
+            );
+        },
+      });
+    }
+    if (writableCalendars.length > 0) {
+      actions.push({
+        id: 'duplicate',
+        label: ev.readOnly
+          ? ev.recurring
+            ? 'Copy series to Calendar'
+            : 'Copy to Calendar'
+          : ev.recurring
+            ? 'Duplicate series'
+            : 'Duplicate',
+        detail: isOffline ? 'Needs connection' : undefined,
+        icon: Copy,
+        disabled: isOffline,
+        onPress: () => void handleAgendaDuplicateEvent(ev),
+      });
+    }
+    if (!ev.readOnly && moveTargets.length > 0) {
+      actions.push({
+        id: 'move-calendar',
+        label: 'Move calendar',
+        detail: isOffline && ev.recurring ? 'Needs connection' : undefined,
+        icon: FolderInput,
+        disabled: isOffline && ev.recurring,
+        onPress: () => setAgendaMoveEvent(ev),
+      });
+    }
+    if (hasEmailableGuests) {
+      actions.push({
+        id: 'email-guests',
+        label: 'Email guests',
+        detail: isOffline && !cachedDoc ? 'Needs connection' : undefined,
+        icon: Mail,
+        disabled: isOffline && !cachedDoc,
+        onPress: () => void handleAgendaEmailGuests(ev),
+      });
+    }
+    actions.push({
+      id: 'export-ics',
+      label: 'Export .ics',
+      detail: isOffline && !cachedDoc?.icalendar?.trim() ? 'Needs connection' : undefined,
+      icon: Download,
+      disabled: isOffline && !cachedDoc?.icalendar?.trim(),
+      onPress: () => void handleAgendaExportIcs(ev),
+    });
+    if (!ev.readOnly) {
+      actions.push({
+        id: 'delete',
+        label: 'Delete',
+        icon: Trash2,
+        tone: 'danger',
+        onPress: () => void handleAgendaDeleteEvent(ev),
+      });
+    }
+    return actions;
+  }, [
+    agendaLongPressItem,
+    handleAgendaDeleteEvent,
+    handleAgendaDuplicateEvent,
+    handleAgendaEmailGuests,
+    handleAgendaExportIcs,
+    handleOpenEditEvent,
+    handleSelectBirthdayInternal,
+    handleSelectEventInternal,
+    handleSelectTaskInternal,
+    handleToggleTaskInternal,
+    isOffline,
+    ownCalendarEmails,
+    pendingTaskIds,
+    queryClient,
+    resolveEventDocumentForAction,
+    writableCalendars,
+  ]);
+
+  const agendaMoveCalendarActions = useMemo<readonly ActionSheetAction[]>(() => {
+    if (!agendaMoveEvent) return [];
+    return writableCalendars
+      .filter((c) => c.id !== agendaMoveEvent.calendar.id)
+      .map((cal) => ({
+        id: cal.id,
+        label: cal.name,
+        detail: cal.sync_connection_id ? 'Synced calendar' : undefined,
+        renderIcon: () => (
+          <View
+            style={[
+              styles.detailColorDot,
+              { backgroundColor: safeSwatchColor(cal.color) },
+            ]}
+          />
+        ),
+        onPress: () => void handleAgendaMoveEvent(agendaMoveEvent, cal),
+      }));
+  }, [agendaMoveEvent, handleAgendaMoveEvent, writableCalendars]);
 
   const handleEditorOrQuickSaved = useCallback(
     (info: { readonly queuedOffline: boolean }) => {
       if (info.queuedOffline) {
-        setInlineNotice('Event saved to Pending Changes.');
+        showToast({ message: 'Event saved to Pending Changes.' });
       }
     },
     [],
@@ -2534,6 +3100,7 @@ function CalendarScreenInner({
       setTrashError(null);
       try {
         await restoreCalendarTrashItem(apiClient, item.id);
+        restoreOptimisticallyDeletedEvent(item.id);
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       } catch (error) {
         setTrashError(getErrorMessage(error, 'Could not restore event.'));
@@ -2541,7 +3108,7 @@ function CalendarScreenInner({
         setTrashBusy(false);
       }
     },
-    [apiClient, isOffline, queryClient],
+    [apiClient, isOffline, queryClient, restoreOptimisticallyDeletedEvent],
   );
 
   const handleDeleteTrashItem = useCallback(
@@ -2742,6 +3309,9 @@ function CalendarScreenInner({
           onSelectEvent={handleSelectEventInternal}
           onSelectTask={handleSelectTaskInternal}
           onSelectBirthday={handleSelectBirthdayInternal}
+          onLongPressEvent={(item) => setAgendaLongPressItem(item)}
+          onLongPressTask={(item) => setAgendaLongPressItem(item)}
+          onLongPressBirthday={(item) => setAgendaLongPressItem(item)}
           onToggleTask={handleToggleTaskInternal}
         />
       );
@@ -2765,6 +3335,7 @@ function CalendarScreenInner({
           onToggleTask={handleToggleTaskInternal}
           onDropEventDay={handleDropDayToDayEvent}
           onDropTaskDay={handleDropDayToDayTask}
+          onLongPressCreate={handleLongPressMonthCreate}
           onDragActiveChange={handleDragActiveChange}
         />
       );
@@ -2820,6 +3391,7 @@ function CalendarScreenInner({
           refreshControl={refreshControl}
           dragTargetDay={dragTargetDay}
           onOpenDay={(date) => handleJumpDate(date, 'day')}
+          onLongPressDay={handleLongPressStackedDay}
           onSelectEvent={handleSelectEventInternal}
           onSelectTask={handleSelectTaskInternal}
           onSelectBirthday={handleSelectBirthdayInternal}
@@ -2889,12 +3461,20 @@ function CalendarScreenInner({
               capabilities={explicitCapabilities}
               isOffline={isOffline}
               instanceUrl={instanceUrl}
+              ownEmails={ownCalendarEmails}
+              initialAction={
+                pendingDetailAutoDeleteKey === detailPanelContext.item.key ? 'delete' : null
+              }
+              suppressDeleteToast
               openWebBrowser={openWebBrowser}
               linkedTasksSlot={renderEventLinkedTasks?.(detailPanelContext.item)}
               presentation="panel"
               onEdit={handleOpenEditEvent}
               onDeleted={handleEventDeleted}
-              onClose={detailPanelContext.onClose}
+              onClose={() => {
+                setPendingDetailAutoDeleteKey(null);
+                detailPanelContext.onClose();
+              }}
               closeButtonTestID="calendar-detail-panel-close"
             />
           )
@@ -2919,8 +3499,6 @@ function CalendarScreenInner({
             )
           : <CalendarDetailPanelFrame {...detailPanelContext} />
     : null;
-
-  const isInsetSeparateDetail = showTabletDetailPanel && effectiveSurface === 'inset';
 
   const swipeViewport = (
     <View
@@ -3147,128 +3725,54 @@ function CalendarScreenInner({
             </View>
           ) : null}
 
-          {inlineNotice ? (
+          {/* Work surface + optional tablet right-hand detail panel (Flat Architectural on tablets) */}
+          <View
+            testID="calendar-work-surface"
+            style={[
+              styles.workSurfaceOuter,
+              {
+                backgroundColor: colors.bgCanvas,
+                margin: surfaceMetrics.workSurfaceMargin,
+                borderRadius: surfaceMetrics.workSurfaceRadius,
+              },
+              workSurfaceShadow,
+            ]}
+          >
             <View
-              testID="calendar-inline-notice"
-              accessibilityRole="alert"
               style={[
-                styles.errorBanner,
-                {
-                  backgroundColor: colors.bgSubtle,
-                  borderBottomColor: colors.borderHairline,
-                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={2}
-                style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
-              >
-                {inlineNotice}
-              </Text>
-              <Pressable
-                testID="calendar-inline-notice-dismiss"
-                onPress={() => setInlineNotice(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss notice"
-                hitSlop={8}
-              >
-                <X size={15} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-          ) : null}
-
-          {/* Work surface + optional tablet right-hand detail panel frame across all 3 Surface styles */}
-          {isInsetSeparateDetail ? (
-            <View style={[styles.insetSplitRow, { gap: spacing.md }]}>
-              <View
-                testID="calendar-work-surface"
-                style={[
-                  styles.workSurfaceOuter,
-                  {
-                    backgroundColor: colors.bgCanvas,
-                    margin: surfaceMetrics.workSurfaceMargin,
-                    marginRight: 0,
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                  },
-                  workSurfaceShadow,
-                ]}
-              >
-                {swipeViewport}
-              </View>
-              <View
-                testID="calendar-detail-panel"
-                style={[
-                  styles.insetDetailSheet,
-                  {
-                    width: detailPanelWidth,
-                    backgroundColor: colors.bgCanvas,
-                    margin: surfaceMetrics.workSurfaceMargin,
-                    marginLeft: 0,
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                  },
-                  workSurfaceShadow,
-                ]}
-              >
-                <View
-                  style={[
-                    styles.workSurfaceInner,
-                    { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
-                  ]}
-                >
-                  {detailPanelBody}
-                </View>
-              </View>
-            </View>
-          ) : (
-            <View
-              testID="calendar-work-surface"
-              style={[
-                styles.workSurfaceOuter,
-                {
-                  backgroundColor: colors.bgCanvas,
-                  margin: surfaceMetrics.workSurfaceMargin,
+                styles.workSurfaceSplitBody,
+                hasSurfaceRadius && {
                   borderRadius: surfaceMetrics.workSurfaceRadius,
+                  overflow: 'hidden',
                 },
-                workSurfaceShadow,
               ]}
             >
-              <View
-                style={[
-                  styles.workSurfaceSplitBody,
-                  hasSurfaceRadius && {
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                    overflow: 'hidden',
-                  },
-                ]}
-              >
-                {swipeViewport}
-                {showTabletDetailPanel ? (
-                  <>
-                    <View
-                      testID="calendar-detail-divider"
-                      style={[
-                        styles.detailDivider,
-                        { backgroundColor: colors.borderHairline },
-                      ]}
-                    />
-                    <View
-                      testID="calendar-detail-panel"
-                      style={[
-                        styles.inlineDetailPane,
-                        {
-                          width: detailPanelWidth,
-                          backgroundColor: colors.bgCanvas,
-                        },
-                      ]}
-                    >
-                      {detailPanelBody}
-                    </View>
-                  </>
-                ) : null}
-              </View>
+              {swipeViewport}
+              {showTabletDetailPanel ? (
+                <>
+                  <View
+                    testID="calendar-detail-divider"
+                    style={[
+                      styles.detailDivider,
+                      { backgroundColor: colors.borderHairline },
+                    ]}
+                  />
+                  <View
+                    testID="calendar-detail-panel"
+                    style={[
+                      styles.inlineDetailPane,
+                      {
+                        width: detailPanelWidth,
+                        backgroundColor: colors.bgCanvas,
+                      },
+                    ]}
+                  >
+                    {detailPanelBody}
+                  </View>
+                </>
+              ) : null}
             </View>
-          )}
+          </View>
         </View>
       </AppDrawer>
 
@@ -3280,6 +3784,7 @@ function CalendarScreenInner({
         detents={['max']}
         maxHeightRatio={0.76}
         onDismiss={() => {
+          setPendingDetailAutoDeleteKey(null);
           setPhoneDetailEvent(null);
           setPhoneDetailBirthday(null);
         }}
@@ -3299,12 +3804,20 @@ function CalendarScreenInner({
             capabilities={explicitCapabilities}
             isOffline={isOffline}
             instanceUrl={instanceUrl}
+            ownEmails={ownCalendarEmails}
+            initialAction={
+              pendingDetailAutoDeleteKey === phoneDetailEvent.key ? 'delete' : null
+            }
+            suppressDeleteToast
             openWebBrowser={openWebBrowser}
             linkedTasksSlot={renderEventLinkedTasks?.(phoneDetailEvent)}
             presentation="sheet"
             onEdit={handleOpenEditEvent}
             onDeleted={handleEventDeleted}
-            onClose={() => setPhoneDetailEvent(null)}
+            onClose={() => {
+              setPendingDetailAutoDeleteKey(null);
+              setPhoneDetailEvent(null);
+            }}
             closeButtonTestID="calendar-event-detail-modal-close"
           />
         ) : phoneDetailBirthday ? (
@@ -3327,444 +3840,265 @@ function CalendarScreenInner({
         ) : null}
       </SwipeDismissSheet>
 
-      {/* Hierarchical Quick Create <-> Full Event Editor <-> Dismiss sheet (#1148) */}
-      <SwipeDismissSheet
-        visible={createSheetState !== null}
-        detents={[460, 'max']}
-        detentIndex={createSheetState?.stage === 'full' ? 1 : 0}
-        onDetentIndexChange={(nextIdx) =>
-          setCreateSheetState((prev) => {
-            if (!prev) return prev;
-            const nextStage = nextIdx === 1 ? 'full' : 'quick';
-            if (nextStage === prev.stage) return prev;
-            return {
-              ...prev,
-              stage: nextStage,
-              ...(nextStage === 'full'
-                ? { fullSeedDraft: prev.draft }
-                : { quickSeedDraft: prev.draft }),
-            };
-          })
-        }
-        confirmDismiss={
-          createSheetState && (createSheetState.quickDirty || createSheetState.fullDirty)
-            ? () => confirmDiscardChanges()
-            : undefined
-        }
-        onDismiss={() => setCreateSheetState(null)}
-        maxHeightRatio={0.92}
-        tabletMaxWidth={560}
-        backdropAccessibilityLabel="Close new event"
-        testID="calendar-create-sheet"
-        sheetTestID={
-          createSheetState?.stage === 'full'
-            ? 'calendar-event-editor-sheet'
-            : 'calendar-quick-create-sheet'
-        }
-        sheetStyle={
-          !layout.isPhone
-            ? {
-                backgroundColor:
-                  effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                borderRadius:
-                  effectiveSurface === 'inset'
-                    ? radii.lg
-                    : effectiveSurface === 'hybrid'
-                      ? radii.md
-                      : radii.none,
-              }
-            : undefined
-        }
-      >
-        {createSheetState?.stage === 'full' ? (
-          <CalendarEventEditorSheet
-            visible
-            embeddedInSheet
-            mode="create"
-            initialDraft={
-              createSheetState.fullSeedDraft ?? {
-                summary: '',
-                calendarId: serverPrefs?.calendar_default_id ?? '',
-                allDay: false,
-                startDate: createSheetState.slot?.date ?? anchorDate,
-                startTime: createSheetState.slot?.startTime ?? '09:00',
-                endDate: createSheetState.slot?.date ?? anchorDate,
-                endTime: createSheetState.slot?.endTime ?? '10:00',
-                timezone: dualTimeZone.deviceZone,
-              }
-            }
-            initialFormExtras={createSheetState.extras}
-            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
-            onFormChange={handleFullCreateFormChange}
-            calendars={effectiveCalendars}
-            defaultCalendarId={serverPrefs?.calendar_default_id}
-            dateTimePrefs={dateTimePrefs}
-            deviceTimeZone={dualTimeZone.deviceZone}
-            apiClient={apiClient}
-            cacheStore={cacheStore}
-            instanceUrl={instanceUrl}
-            queueEngine={explicitQueueEngine}
-            wave2StagingStore={explicitStagingStore}
-            isOffline={isOffline}
-            onSaved={handleEditorOrQuickSaved}
-            onClose={() => setCreateSheetState(null)}
-          />
-        ) : createSheetState ? (
-          <CalendarQuickCreateSheet
-            visible
-            embeddedInSheet
-            initialDate={createSheetState.slot?.date ?? anchorDate}
-            initialStartTime={createSheetState.slot?.startTime}
-            initialEndTime={createSheetState.slot?.endTime}
-            initialDraftOverride={createSheetState.quickSeedDraft}
-            fullExtras={createSheetState.extras}
-            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
-            onDraftChange={handleQuickCreateDraftChange}
-            defaultCalendarId={serverPrefs?.calendar_default_id}
-            calendars={effectiveCalendars}
-            dateTimePrefs={dateTimePrefs}
-            deviceTimeZone={dualTimeZone.deviceZone}
-            now={referenceInstant}
-            apiClient={apiClient}
-            queueEngine={explicitQueueEngine}
-            wave2StagingStore={explicitStagingStore}
-            isOffline={isOffline}
-            onMoreOptions={handleQuickCreateMoreOptions}
-            onSaved={handleEditorOrQuickSaved}
-            onClose={() => setCreateSheetState(null)}
-          />
-        ) : null}
-      </SwipeDismissSheet>
+      {/* Unified multi-detent Quick Create <-> Full Event Editor sheet (#1148, #1216) */}
+      <CalendarCreateEventSheet
+        visible={createSheetSlot !== null}
+        initialAllDay={createSheetSlot?.allDay}
+        initialDate={createSheetSlot?.date ?? anchorDate}
+        initialEndDate={createSheetSlot?.endDate}
+        initialStartTime={createSheetSlot?.startTime}
+        initialEndTime={createSheetSlot?.endTime}
+        defaultCalendarId={serverPrefs?.calendar_default_id}
+        calendars={effectiveCalendars}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={dualTimeZone.deviceZone}
+        now={referenceInstant}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
+        queueEngine={explicitQueueEngine}
+        wave2StagingStore={explicitStagingStore}
+        isOffline={isOffline}
+        ownEmails={ownCalendarEmails}
+        onSaved={handleEditorOrQuickSaved}
+        onClose={() => setCreateSheetSlot(null)}
+      />
 
-      {/* Undo toast on Calendar drag / resize / Task Snooze (#1122) */}
-      {undoToast ? (
-        <View
-          testID="calendar-undo-toast"
-          accessibilityLiveRegion="polite"
-          style={[
-            styles.undoToast,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
-              borderRadius: radii.md,
-              bottom: Math.max(insets.bottom, spacing.md) + 12,
-            },
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
-        >
-          <Text
-            numberOfLines={2}
-            style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
-          >
-            {undoToast.message}
-          </Text>
-          <Pressable
-            testID="calendar-undo-button"
-            disabled={undoBusy}
-            onPress={() => void handlePressUndoToast()}
-            accessibilityRole="button"
-            accessibilityLabel="Undo"
-            style={({ pressed }) => [
-              styles.undoActionBtn,
+      {/* Online-only "This event / All events" prompt for repeating event drags & resizes via ActionSheet */}
+      <ActionSheet
+        visible={recurringPrompt !== null}
+        title={
+          recurringPrompt?.kind === 'resize'
+            ? 'Resize repeating event'
+            : 'Move repeating event'
+        }
+        subtitle={
+          recurringPrompt?.canApplyToSeries !== false
+            ? 'Apply this change to only this occurrence or every event in the series?'
+            : 'Only this event can be moved here because the repeat rule fixes specific days or uses a custom rule.'
+        }
+        showCancel
+        onDismiss={() => setRecurringPrompt(null)}
+        testID="calendar-recurring-scope"
+        sheetTestID="calendar-recurring-scope-modal"
+        actions={
+          recurringPrompt
+            ? [
+                {
+                  id: 'occurrence',
+                  testID: 'calendar-recurring-scope-occurrence',
+                  label: 'This event',
+                  disabled: gestureBusy,
+                  onPress: () => {
+                    const pending = recurringPrompt;
+                    void prepareAndApplyEventGesture(pending, 'occurrence');
+                  },
+                },
+                ...(recurringPrompt.canApplyToSeries !== false
+                  ? [
+                      {
+                        id: 'series',
+                        testID: 'calendar-recurring-scope-series',
+                        label: 'All events',
+                        disabled: gestureBusy,
+                        onPress: () => {
+                          const pending = recurringPrompt;
+                          void prepareAndApplyEventGesture(pending, 'series');
+                        },
+                      },
+                    ]
+                  : []),
+              ]
+            : []
+        }
+      />
+
+      {/* Guest-email confirmation sheet for touch drags & resizes via SwipeDismissSheet */}
+      <SwipeDismissSheet
+        visible={guestConfirmPlan !== null}
+        onDismiss={() => setGuestConfirmPlan(null)}
+        tabletMaxWidth={420}
+        backdropAccessibilityLabel="Close guest notification confirmation"
+        testID="calendar-gesture-guest-confirm"
+        sheetTestID="calendar-gesture-guest-confirm-modal"
+      >
+        {guestConfirmPlan ? (
+          <View
+            style={[
+              styles.confirmCard,
               {
-                borderRadius: radii.sm,
-                backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
-                opacity: undoBusy ? 0.5 : 1,
+                paddingHorizontal: spacing.lg,
+                paddingTop: spacing.xs,
+                paddingBottom: spacing.md,
+                gap: spacing.md,
               },
             ]}
           >
-            <Text style={[typography.caption, styles.undoActionLabel, { color: colors.accentText }]}>
-              Undo
+            <Text style={[typography.heading, { color: colors.textPrimary }]}>
+              {isOffline
+                ? 'Confirm offline guest notification'
+                : 'Email guests about this change?'}
             </Text>
-          </Pressable>
-          <Pressable
-            testID="calendar-undo-dismiss"
-            onPress={() => setUndoToast(null)}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss undo"
-            hitSlop={8}
-          >
-            <X size={15} color={colors.textMuted} strokeWidth={2} />
-          </Pressable>
-        </View>
-      ) : null}
+            <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+              {isOffline
+                ? 'Changes that email external guests are held in Pending Changes until you confirm them in the foreground when back online.'
+                : guestConfirmPlan.isSyncedCalendar
+                  ? 'Saving to your synced calendar will email updates to the attendees.'
+                  : 'Outpost can email attendees so their calendars stay up to date.'}
+            </Text>
 
-      {/* Online-only "This event / All events" prompt for repeating event drags & resizes (#1122) */}
-      <Modal
-        visible={recurringPrompt !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setRecurringPrompt(null)}
-      >
-        <View testID="calendar-recurring-scope-modal" style={styles.confirmBackdrop}>
-          <Pressable
-            onPress={() => setRecurringPrompt(null)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          {recurringPrompt ? (
-            <View
-              style={[
-                styles.confirmCard,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: radii.md,
-                  padding: spacing.lg,
-                  gap: spacing.md,
-                },
-                shadowTokenToStyle(shadows.shadowOverlay),
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                {recurringPrompt.kind === 'resize'
-                  ? 'Resize repeating event'
-                  : 'Move repeating event'}
+            {guestConfirmPlan.attendees.length > 0 ? (
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                Update: {guestConfirmPlan.attendees.join(', ')}
               </Text>
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                {recurringPrompt.canApplyToSeries !== false
-                  ? 'Apply this change to only this occurrence or every event in the series?'
-                  : 'Only this event can be moved here because the repeat rule fixes specific days or uses a custom rule.'}
-              </Text>
-              <View style={styles.confirmActions}>
-                <Pressable
-                  testID="calendar-recurring-scope-occurrence"
-                  disabled={gestureBusy}
-                  onPress={() => {
-                    const pending = recurringPrompt;
-                    setRecurringPrompt(null);
-                    void prepareAndApplyEventGesture(pending, 'occurrence');
-                  }}
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: colors.accent,
-                      borderColor: colors.accent,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                    This event
-                  </Text>
-                </Pressable>
-                {recurringPrompt.canApplyToSeries !== false ? (
-                  <Pressable
-                    testID="calendar-recurring-scope-series"
-                    disabled={gestureBusy}
-                    onPress={() => {
-                      const pending = recurringPrompt;
-                      setRecurringPrompt(null);
-                      void prepareAndApplyEventGesture(pending, 'series');
-                    }}
-                    style={[
-                      styles.confirmBtn,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      All events
-                    </Text>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  testID="calendar-recurring-scope-cancel"
-                  onPress={() => setRecurringPrompt(null)}
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: 'transparent',
-                      borderColor: colors.borderHairline,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                    Cancel
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-        </View>
-      </Modal>
+            ) : null}
 
-      {/* Guest-email confirmation modal for touch drags & resizes (matches #1120 & #1113 rules) */}
-      <Modal
-        visible={guestConfirmPlan !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setGuestConfirmPlan(null)}
-      >
-        <View testID="calendar-gesture-guest-confirm-modal" style={styles.confirmBackdrop}>
-          <Pressable
-            onPress={() => setGuestConfirmPlan(null)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          {guestConfirmPlan ? (
-            <View
-              style={[
-                styles.confirmCard,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: radii.md,
-                  padding: spacing.lg,
-                  gap: spacing.md,
-                },
-                shadowTokenToStyle(shadows.shadowOverlay),
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                {isOffline
-                  ? 'Confirm offline guest notification'
-                  : 'Email guests about this change?'}
-              </Text>
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                {isOffline
-                  ? 'Changes that email external guests are held in Pending Changes until you confirm them in the foreground when back online.'
-                  : guestConfirmPlan.isSyncedCalendar
-                    ? 'Saving to your synced calendar will email updates to the attendees.'
-                    : 'Outpost can email attendees so their calendars stay up to date.'}
-              </Text>
-
-              {guestConfirmPlan.attendees.length > 0 ? (
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                  Update: {guestConfirmPlan.attendees.join(', ')}
+            {!guestConfirmPlan.isSyncedCalendar && gestureMatchingSenders.length > 1 ? (
+              <View style={styles.senderGroup}>
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  Send from
                 </Text>
-              ) : null}
+                {gestureMatchingSenders.map((sender) => {
+                  const active = sender.id === effectiveGestureSenderId;
+                  return (
+                    <Pressable
+                      key={sender.id}
+                      testID={`calendar-gesture-guest-sender-${sender.id}`}
+                      onPress={() => setSelectedGestureSenderId(sender.id)}
+                      style={[
+                        styles.senderRow,
+                        {
+                          borderColor: active ? colors.accent : colors.borderHairline,
+                          backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
+                          borderRadius: radii.sm,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                        {sender.displayName ? `${sender.displayName} <${sender.email}>` : sender.email}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
 
-              {!guestConfirmPlan.isSyncedCalendar && gestureMatchingSenders.length > 1 ? (
-                <View style={styles.senderGroup}>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    Send from
-                  </Text>
-                  {gestureMatchingSenders.map((sender) => {
-                    const active = sender.id === effectiveGestureSenderId;
-                    return (
-                      <Pressable
-                        key={sender.id}
-                        testID={`calendar-gesture-guest-sender-${sender.id}`}
-                        onPress={() => setSelectedGestureSenderId(sender.id)}
-                        style={[
-                          styles.senderRow,
-                          {
-                            borderColor: active ? colors.accent : colors.borderHairline,
-                            backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
-                            borderRadius: radii.sm,
-                          },
-                        ]}
-                      >
-                        <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                          {sender.displayName ? `${sender.displayName} <${sender.email}>` : sender.email}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {isOffline &&
+            {isOffline &&
+            !guestConfirmPlan.isSyncedCalendar &&
+            gestureMatchingSenders.length === 0 ? (
+              <Text
+                testID="calendar-gesture-guest-offline-no-sender"
+                style={[typography.caption, { color: colors.textMuted }]}
+              >
+                No sending address is cached offline. Queue to hold in Pending Changes and choose a sender when back online, or queue without emailing.
+              </Text>
+            ) : !isOffline &&
+              !guestConfirmPlan.isSyncedCalendar &&
+              sendingIdentitiesQuery.isLoading ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Loading your sending addresses…
+              </Text>
+            ) : !isOffline &&
               !guestConfirmPlan.isSyncedCalendar &&
               gestureMatchingSenders.length === 0 ? (
-                <Text
-                  testID="calendar-gesture-guest-offline-no-sender"
-                  style={[typography.caption, { color: colors.textMuted }]}
-                >
-                  No sending address is cached offline. Queue to hold in Pending Changes and choose a sender when back online, or queue without emailing.
-                </Text>
-              ) : !isOffline &&
-                !guestConfirmPlan.isSyncedCalendar &&
-                sendingIdentitiesQuery.isLoading ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Loading your sending addresses…
-                </Text>
-              ) : !isOffline &&
-                !guestConfirmPlan.isSyncedCalendar &&
-                gestureMatchingSenders.length === 0 ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  No Mail Account can send mail, so save without emailing guests or add a Mail Account in Settings.
-                </Text>
-              ) : null}
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                No Mail Account can send mail, so save without emailing guests or add a Mail Account in Settings.
+              </Text>
+            ) : null}
 
-              <View style={styles.confirmActions}>
+            <View style={styles.confirmActions}>
+              <Pressable
+                testID="calendar-gesture-guest-confirm-send"
+                disabled={gestureBusy || gestureLocalSendBlocked}
+                accessibilityState={{ disabled: gestureBusy || gestureLocalSendBlocked }}
+                onPress={() =>
+                  void commitEventGestureEdit(guestConfirmPlan, {
+                    notifyAttendees: true,
+                    sendFrom: effectiveGestureSenderId ?? undefined,
+                  })
+                }
+                style={[
+                  styles.confirmBtn,
+                  {
+                    backgroundColor: colors.accent,
+                    borderColor: colors.accent,
+                    borderRadius: radii.sm,
+                    opacity: gestureBusy || gestureLocalSendBlocked ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                  {isOffline
+                    ? 'Queue & confirm when online'
+                    : guestConfirmPlan.isSyncedCalendar
+                      ? 'Save & notify guests'
+                      : 'Send emails & save'}
+                </Text>
+              </Pressable>
+
+              {!guestConfirmPlan.isSyncedCalendar ? (
                 <Pressable
-                  testID="calendar-gesture-guest-confirm-send"
-                  disabled={gestureBusy || gestureLocalSendBlocked}
-                  accessibilityState={{ disabled: gestureBusy || gestureLocalSendBlocked }}
+                  testID="calendar-gesture-guest-confirm-no-email"
+                  disabled={gestureBusy}
                   onPress={() =>
-                    void commitEventGestureEdit(guestConfirmPlan, {
-                      notifyAttendees: true,
-                      sendFrom: effectiveGestureSenderId ?? undefined,
-                    })
+                    void commitEventGestureEdit(guestConfirmPlan, { notifyAttendees: false })
                   }
                   style={[
                     styles.confirmBtn,
                     {
-                      backgroundColor: colors.accent,
-                      borderColor: colors.accent,
-                      borderRadius: radii.sm,
-                      opacity: gestureBusy || gestureLocalSendBlocked ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                    {isOffline
-                      ? 'Queue & confirm when online'
-                      : guestConfirmPlan.isSyncedCalendar
-                        ? 'Save & notify guests'
-                        : 'Send emails & save'}
-                  </Text>
-                </Pressable>
-
-                {!guestConfirmPlan.isSyncedCalendar ? (
-                  <Pressable
-                    testID="calendar-gesture-guest-confirm-no-email"
-                    disabled={gestureBusy}
-                    onPress={() =>
-                      void commitEventGestureEdit(guestConfirmPlan, { notifyAttendees: false })
-                    }
-                    style={[
-                      styles.confirmBtn,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {isOffline ? 'Queue without emailing' : 'Save without emailing'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                <Pressable
-                  testID="calendar-gesture-guest-confirm-cancel"
-                  onPress={() => setGuestConfirmPlan(null)}
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: 'transparent',
-                      borderColor: colors.borderHairline,
+                      backgroundColor: colors.bgCanvas,
+                      borderColor: colors.borderStrong,
                       borderRadius: radii.sm,
                     },
                   ]}
                 >
-                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                    Cancel
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    {isOffline ? 'Queue without emailing' : 'Save without emailing'}
                   </Text>
                 </Pressable>
-              </View>
+              ) : null}
+
+              <Pressable
+                testID="calendar-gesture-guest-confirm-cancel"
+                onPress={() => setGuestConfirmPlan(null)}
+                style={[
+                  styles.confirmBtn,
+                  {
+                    backgroundColor: 'transparent',
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
+                  Cancel
+                </Text>
+              </Pressable>
             </View>
-          ) : null}
-        </View>
-      </Modal>
+          </View>
+        ) : null}
+      </SwipeDismissSheet>
+
+      {/* Agenda row long-press quick action sheet */}
+      <ActionSheet
+        visible={agendaLongPressItem !== null}
+        title={agendaLongPressItem?.title ?? 'Actions'}
+        subtitle={agendaLongPressItem?.calendarName}
+        actions={agendaLongPressActions}
+        showCancel
+        onDismiss={() => setAgendaLongPressItem(null)}
+        testID="calendar-agenda-action-sheet"
+      />
+
+      {/* Agenda Move calendar destination sheet */}
+      <ActionSheet
+        visible={agendaMoveEvent !== null}
+        title="Move to calendar"
+        actions={agendaMoveCalendarActions}
+        showCancel
+        onDismiss={() => setAgendaMoveEvent(null)}
+        testID="calendar-agenda-move-calendar-sheet"
+      />
 
       {/* Full web-parity Event Editor sheet (edit mode, #1120 + #1148) */}
       <CalendarEventEditorSheet
@@ -3782,6 +4116,7 @@ function CalendarScreenInner({
         queueEngine={explicitQueueEngine}
         wave2StagingStore={explicitStagingStore}
         isOffline={isOffline}
+        ownEmails={ownCalendarEmails}
         linkedItemsSlot={
           editEventState?.eventDocument.id ? (
             <LinkedTasksSection
@@ -4016,37 +4351,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  undoToast: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderWidth: 1,
-    zIndex: 50,
-  },
-  undoActionBtn: {
-    minHeight: 32,
-    paddingHorizontal: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  undoActionLabel: {
-    fontWeight: '700',
-  },
-  confirmBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
   confirmCard: {
     width: '100%',
-    maxWidth: 420,
-    borderWidth: 1,
   },
   confirmActions: {
     gap: 8,

@@ -155,74 +155,6 @@ export function isScheduledEvent(item: ScheduleItem): item is ScheduledEvent {
 export const birthdaysCalendar = { name: 'Birthdays', color: '#a855f7' };
 export const tasksCalendar = { name: 'Tasks', color: '#0891b2' };
 
-function isTaskDoneOn(task: CalendarTask, today: string): boolean {
-  if (!task.completed_at) return false;
-  if (task.return_date && today && task.return_date <= today) return false;
-  return true;
-}
-
-function completedDayInZone(completedAt: string | undefined, project: (value: string) => string): string {
-  if (!completedAt) return '';
-  const parsed = new Date(completedAt);
-  if (Number.isNaN(parsed.getTime())) return '';
-  return project(parsed.toISOString()).slice(0, 10);
-}
-
-export function scheduleEvents(
-  events: CalendarEvent[], calendars: CalendarResource[], project: (value: string) => string,
-  birthdays: BirthdayOccurrence[] = [], tasks: CalendarTask[] = [], today = '',
-) {
-  const visible = new Map(calendars.filter((calendar) => !calendar.hidden).map((calendar) => [calendar.id, calendar]));
-  const scheduled = events.flatMap((event): ScheduleItem[] => {
-    const calendar = visible.get(event.calendar_id);
-    if (!calendar) return [];
-    const start = project(event.start);
-    const end = project(event.end || event.start);
-    const firstDay = start.slice(0, 10);
-    const allDay = event.start.length === 10;
-    const endDay = end.slice(0, 10);
-    // Midnight and all-day bounds are exclusive. A point event still
-    // occupies its start day, including when it starts at midnight.
-    const endsAtDayBoundary = allDay || end.slice(11) === '00:00:00';
-    const lastDay = endDay > firstDay && endsAtDayBoundary ? addDays(endDay, -1) : endDay;
-    return [{ event, calendar, start, end, firstDay, lastDay: lastDay < firstDay ? firstDay : lastDay, allDay }];
-  });
-  for (const { contact_id: contactID, summary, date: start } of birthdays) {
-    scheduled.push({
-      contactID, event: { id: contactID, summary, start }, calendar: birthdaysCalendar,
-      start, end: addDays(start, 1), firstDay: start, lastDay: start, allDay: true,
-    });
-  }
-  for (const task of tasks) {
-    if (!task.due_date || task.archived_at || task.deleted_at) continue;
-    // A finished repeating task waiting for its next occurrence does not appear until return_date arrives.
-    if (task.completed_at && task.return_date && today && task.return_date > today) continue;
-    const done = isTaskDoneOn(task, today);
-    if (done) {
-      if (!today || completedDayInZone(task.completed_at, project) !== today) continue;
-    }
-    const dueTime = task.due_time?.trim() || '';
-    const allDay = dueTime === '';
-    const start = allDay ? task.due_date : `${task.due_date}T${dueTime}:00`;
-    const end = allDay ? addDays(task.due_date, 1) : start;
-    const overdue = !done && today !== '' && task.due_date < today;
-    scheduled.push({
-      kind: 'task',
-      task,
-      event: { id: task.id, summary: task.title, start },
-      calendar: tasksCalendar,
-      start,
-      end,
-      firstDay: task.due_date,
-      lastDay: task.due_date,
-      allDay,
-      done,
-      overdue,
-    });
-  }
-  return scheduled.sort((a, b) => a.start.localeCompare(b.start) || a.event.start.localeCompare(b.event.start));
-}
-
 export function eventTimeLabel(item: ScheduleItem, format: TimeFormat) {
   if (item.allDay) return 'All day';
   const start = formatMinutes(wallMinutes(item.start), format);
@@ -266,51 +198,6 @@ export function eventDayLabel(item: ScheduleItem) {
   const options = { month: 'short', day: 'numeric' } as const;
   const first = formatDate(item.firstDay, options);
   return item.firstDay === item.lastDay ? first : first + ' – ' + formatDate(item.lastDay, options);
-}
-
-// Events that start within this many minutes of each other sit side by side.
-// A later event nests over the earlier one instead, so both titles stay readable.
-const sideBySideMinutes = 30;
-
-export function layoutTimedEvents<T extends ScheduleItem>(events: T[]) {
-  type Group = { columns: number };
-  const blocks = events.map((item) => {
-    const start = wallMinutes(item.start);
-    const end = item.firstDay === item.end.slice(0, 10) ? wallMinutes(item.end) : minutesPerDay;
-    // A minimum card height keeps short and zero-duration events legible.
-    return { item, start, end: Math.min(minutesPerDay, Math.max(start + 30, end)), column: 0, columns: 1, indent: 0, group: { columns: 1 } as Group };
-  });
-  for (const [index, block] of blocks.entries()) {
-    const active = blocks.slice(0, index).filter((prior) => prior.end > block.start);
-    const close = active.filter((prior) => block.start - prior.start < sideBySideMinutes);
-    if (close.length) {
-      const { group, indent } = close[0]!;
-      const taken = new Set(active.filter((prior) => prior.group === group).map(({ column }) => column));
-      let column = 0;
-      while (taken.has(column)) column++;
-      block.group = group;
-      block.indent = indent;
-      block.column = column;
-      group.columns = Math.max(group.columns, column + 1);
-    } else if (active.length) {
-      block.indent = Math.max(...active.map(({ indent }) => indent)) + 1;
-    }
-  }
-  return blocks.map(({ group, ...block }) => ({ ...block, columns: group.columns }));
-}
-
-export function layoutDayStrips(events: ScheduleItem[], days: string[]) {
-  const rowEnds: number[] = [];
-  return events.filter((item) => item.allDay || item.firstDay !== item.lastDay).flatMap((item) => {
-    const start = days.findIndex((day) => day >= item.firstDay);
-    const after = days.findIndex((day) => day > item.lastDay);
-    const end = (after === -1 ? days.length : after) - 1;
-    if (start === -1 || end < start) return [];
-    const available = rowEnds.findIndex((last) => last < start);
-    const row = available === -1 ? rowEnds.length : available;
-    rowEnds[row] = end;
-    return [{ item, start, end, row }];
-  });
 }
 
 function wallDate(wall: string) {

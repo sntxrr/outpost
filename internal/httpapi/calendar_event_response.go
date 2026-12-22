@@ -18,12 +18,14 @@ import (
 
 func calendarEventResponseOutput(detail calendar.EventDetail) *calendarEventOutput {
 	out := eventJSON(detail.Row)
+	out.Body.HasGuests = detail.HasGuests
 	out.Body.SyncState = detail.SyncState
 	out.Body.SyncDetail = detail.SyncDetail
 	out.Body.Participation = detail.Participation
 	out.Body.AttendeeStatuses = detail.AttendeeStatuses
 	out.Body.CanCounter = detail.CanCounter
 	out.Body.CounterBlockedReason = detail.CounterBlockedReason
+	out.Body.FollowingTaskCount = detail.FollowingTaskCount
 	out.Body.LinkedEmail = detail.LinkedEmail
 	return out
 }
@@ -209,14 +211,6 @@ func registerCalendarEventResponse(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		out := eventJSON(detail.Row)
-		out.Body.SyncState = detail.SyncState
-		out.Body.SyncDetail = detail.SyncDetail
-		out.Body.Participation = detail.Participation
-		out.Body.AttendeeStatuses = detail.AttendeeStatuses
-		out.Body.CanCounter = detail.CanCounter
-		out.Body.CounterBlockedReason = detail.CounterBlockedReason
-		out.Body.LinkedEmail = detail.LinkedEmail
-		return out, nil
+		return calendarEventResponseOutput(detail), nil
 	})
 }

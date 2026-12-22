@@ -14,7 +14,7 @@ const initialMetrics = {
 function renderWithTheme(node: React.ReactElement) {
   return render(
     <SafeAreaProvider initialMetrics={initialMetrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         {node}
       </ThemeProvider>
     </SafeAreaProvider>,

@@ -1,11 +1,9 @@
-import { Undo2, X } from 'lucide-react-native';
-import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useEffect, useRef } from 'react';
 
-import { shadowTokenToStyle } from '../../../surfaces';
-import { useTheme } from '../../../theme';
+import { closeToast, showToast } from '../../../surfaces';
 import type { UndoSendToastState } from './types';
+
+export const UNDO_SEND_TOAST_ID = 'mail-composer-undo-send';
 
 export interface UndoSendToastProps {
   readonly toast: UndoSendToastState | null;
@@ -14,109 +12,73 @@ export interface UndoSendToastProps {
 }
 
 /**
- * Bottom-center Undo Send toast surfaced immediately after an online send when
- * `mail_undo_send_seconds > 0` (5 / 10 / 30 s).
+ * Bridge driving the global `ToastHost` (`showToast()` / `closeToast()`) for
+ * Undo Send immediately after an online send when `mail_undo_send_seconds > 0`.
+ * Updates the 1-second countdown in place via stable `id` without stacking or
+ * rendering a separate floating toast overlay.
  */
 export function UndoSendToast({ toast, onUndo, onDismiss }: UndoSendToastProps) {
-  const { theme } = useTheme();
-  const insets = useSafeAreaInsets();
-  const { colors, radii, shadows, typography } = theme;
+  const onUndoRef = useRef(onUndo);
+  const onDismissRef = useRef(onDismiss);
+  const activeToastIdRef = useRef<string | null>(null);
 
-  if (!toast) return null;
+  useEffect(() => {
+    onUndoRef.current = onUndo;
+  }, [onUndo]);
 
-  return (
-    <View
-      pointerEvents="box-none"
-      style={[styles.host, { bottom: Math.max(20, insets.bottom + 64) }]}
-    >
-      <View
-        testID="composer-undo-send-toast"
-        accessibilityRole="alert"
-        style={[
-          styles.toast,
-          {
-            backgroundColor: colors.bgElevated,
-            borderColor: colors.borderStrong,
-            borderRadius: radii.pill,
-          },
-          shadowTokenToStyle(shadows.shadowOverlay),
-        ]}
-      >
-        <Text
-          numberOfLines={1}
-          style={[typography.secondary, styles.label, { color: colors.textPrimary }]}
-        >
-          {toast.scheduledDeliverAt
-            ? `Scheduled (${toast.secondsRemaining}s)`
-            : `Message sent · ${toast.secondsRemaining}s`}
-        </Text>
+  useEffect(() => {
+    onDismissRef.current = onDismiss;
+  }, [onDismiss]);
 
-        <Pressable
-          testID="composer-undo-send-button"
-          onPress={onUndo}
-          accessibilityRole="button"
-          accessibilityLabel="Undo send"
-          style={({ pressed }) => [
-            styles.undoBtn,
-            {
-              backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
-              borderRadius: radii.pill,
-            },
-          ]}
-        >
-          <Undo2 size={14} color={colors.accentText} strokeWidth={2.2} />
-          <Text style={[typography.caption, { color: colors.accentText, fontWeight: '700' }]}>
-            Undo
-          </Text>
-        </Pressable>
+  const outboxId = toast?.outboxId ?? null;
+  const secondsRemaining = toast?.secondsRemaining ?? null;
+  const scheduledDeliverAt = toast?.scheduledDeliverAt ?? null;
 
-        <Pressable
-          testID="composer-undo-send-dismiss"
-          onPress={onDismiss}
-          accessibilityRole="button"
-          accessibilityLabel="Dismiss toast"
-          hitSlop={8}
-          style={styles.dismissBtn}
-        >
-          <X size={14} color={colors.textMuted} strokeWidth={2} />
-        </Pressable>
-      </View>
-    </View>
-  );
+  useEffect(() => {
+    if (!outboxId || secondsRemaining === null) {
+      if (activeToastIdRef.current) {
+        const prevId = activeToastIdRef.current;
+        activeToastIdRef.current = null;
+        closeToast(prevId);
+      }
+      return;
+    }
+
+    const toastId = `${UNDO_SEND_TOAST_ID}:${outboxId}`;
+    activeToastIdRef.current = toastId;
+    const message = scheduledDeliverAt
+      ? `Scheduled (${secondsRemaining}s)`
+      : `Message sent · ${secondsRemaining}s`;
+
+    showToast({
+      id: toastId,
+      message,
+      duration: 0,
+      action: {
+        label: 'Undo',
+        undo: true,
+        run: () => onUndoRef.current(),
+      },
+      onClose: ({ acted }) => {
+        if (activeToastIdRef.current === toastId) {
+          activeToastIdRef.current = null;
+        }
+        if (!acted) {
+          onDismissRef.current();
+        }
+      },
+    });
+  }, [outboxId, scheduledDeliverAt, secondsRemaining]);
+
+  useEffect(() => {
+    return () => {
+      if (activeToastIdRef.current) {
+        const prevId = activeToastIdRef.current;
+        activeToastIdRef.current = null;
+        closeToast(prevId);
+      }
+    };
+  }, []);
+
+  return null;
 }
-
-const styles = StyleSheet.create({
-  host: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    alignItems: 'center',
-    zIndex: 60,
-  },
-  toast: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    maxWidth: 420,
-    paddingLeft: 16,
-    paddingRight: 8,
-    paddingVertical: 8,
-    borderWidth: 1,
-    gap: 10,
-  },
-  label: {
-    flexShrink: 1,
-  },
-  undoBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    gap: 4,
-  },
-  dismissBtn: {
-    minWidth: 28,
-    minHeight: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-});

@@ -1,5 +1,5 @@
 import { useMutation } from '@tanstack/react-query';
-import { FolderPlus, Notebook, NotebookPen, Pin, Trash2 } from 'lucide-react';
+import { Clock, FolderPlus, Notebook, NotebookPen, Pin, Trash2 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
@@ -7,18 +7,20 @@ import type { NoteFolder } from './api';
 import { NoteFolderTree, type FolderNavigation } from './navigation';
 
 /**
- * The folders pane: All notes, Pinned, Scratchpad, the folder tree with note counts,
+ * The folders pane: All notes, Recent, Pinned, Scratchpad, the folder tree with note counts,
  * an inline New folder row, Tags, then Recently deleted. On narrow screens the same pane
  * opens from the folder picker at the top of the note list.
  */
 export function NotesFolderPane({
-  folders, nav, allSelected, totalCount, onAll, pinnedSelected, pinnedCount, onPinned, scratchpadSelected, onScratchpad, deletedSelected, onDeleted, newFolderParent, onFolderCreated, tags, status,
+  folders, nav, allSelected, totalCount, onAll, recentSelected, onRecent, pinnedSelected, pinnedCount, onPinned, scratchpadSelected, onScratchpad, deletedSelected, onDeleted, newFolderParent, onFolderCreated, tags, status,
 }: {
   folders: readonly NoteFolder[];
   nav: FolderNavigation;
   allSelected: boolean;
   totalCount: number;
   onAll: () => void;
+  recentSelected: boolean;
+  onRecent: () => void;
   pinnedSelected: boolean;
   pinnedCount: number;
   onPinned: () => void;
@@ -43,6 +45,19 @@ export function NotesFolderPane({
               <button type="button" className="notes-folder-button notes-folder-top" aria-current={allSelected || undefined} onClick={onAll}>
                 <Notebook size={16} strokeWidth={1.5} aria-hidden="true" /><span>All notes</span>
                 {totalCount > 0 && <span className="notes-count" aria-hidden="true">{totalCount}</span>}
+              </button>
+            </div>
+          </li>
+          <li>
+            <div className="notes-tree-row" aria-current={recentSelected || undefined}>
+              <button
+                type="button"
+                className="notes-folder-button notes-folder-top"
+                data-testid="notes-nav-recent"
+                aria-current={recentSelected || undefined}
+                onClick={onRecent}
+              >
+                <Clock size={16} strokeWidth={1.5} aria-hidden="true" /><span>Recent</span>
               </button>
             </div>
           </li>

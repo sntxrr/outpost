@@ -1,41 +1,45 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
-import { QueryClientContext } from '@tanstack/react-query';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
+import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import {
   Bell,
   Cake,
   CalendarClock,
   Check,
+  ChevronRight,
   Clock,
+  Copy,
+  Download,
   ExternalLink,
   FileText,
+  FolderInput,
   Globe,
   Link2,
   ListPlus,
   Lock,
   Mail,
   MapPin,
+  MoreHorizontal,
   Pencil,
   Repeat,
   Trash2,
+  User,
   Users,
   Video,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useContext, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -50,6 +54,8 @@ import {
   allDayExclusiveEndToInclusive,
   allDayInclusiveEndToExclusive,
   combineWallDateTime,
+  filterWritableCalendars,
+  formatAlarmOffset,
   formatRecurrenceSummary,
   formatWallDate,
   formatWallTime,
@@ -59,6 +65,8 @@ import {
   normalizeMapsQuery,
   normalizeTimeZone,
   parseApiRecurrenceRule,
+  safeHttpsCalendarUrl,
+  safeSwatchColor,
   splitWallDateTime,
   useMapsHandoff,
   zoneCity,
@@ -72,35 +80,56 @@ import {
   useOptionalMobileRuntime,
 } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import { useOptionalShell } from '@/navigation';
+import { openComposer, openInAppLink, useOptionalShell } from '@/navigation';
 import {
   enqueueCalendarEventDelete,
+  enqueueCalendarEventPatch,
   enqueueCalendarEventResponse,
   type CalendarEventResponseStatus,
   type PendingChangesEngine,
 } from '@/queue';
 import {
+  MAIL_QUERY_KEYS,
+  PersonActionSheet,
   getSenderPhotoEntry,
   senderPhotoEmailKey,
+  type MailAddress,
   type SenderPhoto,
   type SenderPhotoRecord,
 } from '@/screens/email';
 import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { DurableWave2StagingStore } from '@/storage';
 import {
+  removeScopedCacheFile,
+  writeScopedCacheFile,
+} from '@/storage/scoped-cache-file';
+import {
+  ActionSheet,
+  ConfirmSheet,
   HairlineDivider,
-  MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
+  SwipeDismissSheet,
   SwipeDismissSheetScrollView,
-  shadowTokenToStyle,
+  showOfflineDeleteToast,
+  showToast,
+  showTrashToast,
   useSwipeDismissSheet,
+  type ActionSheetAction,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
+import {
+  canDeleteEventImmediately,
+  eventHasExternalGuests,
+  extractEmailGuestsRecipients,
+  extractExternalAttendeeEmails,
+  isReceivedInvitation,
+  resolveReadOnlyGuestList,
+  selfAttendeeKey,
+} from './calendar-event-guests';
 import {
   DEFAULT_CALENDAR_COLOR,
   formatDualEventTime,
@@ -114,11 +143,16 @@ import {
   CALENDAR_QUERY_KEYS,
   counterCalendarEvent,
   deleteCalendarEvent,
+  duplicateCalendarEvent,
+  editCalendarEvent,
+  exportCalendarEventIcs,
   filterSendingIdentitiesForOrganizer,
   respondToCalendarEvent,
+  restoreCalendarTrashItem,
   useCalendarAttendeePhotosQuery,
   useCalendarEventDetailQuery,
   useCalendarSendingIdentitiesQuery,
+  useLiveCalendarConnection,
   type CalendarAttendeeStatus,
   type CalendarEventDocument,
   type CalendarEventEditScope,
@@ -132,27 +166,7 @@ const EMPTY_SENDING_IDENTITIES: readonly CalendarSendingIdentity[] = [];
 const HTTPS_URL_CANDIDATE_RE = /https:\/\/[^\s<>"'`]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?'"’”»›。，；：！？]/;
 
-/**
- * Strictly validates that a Calendar conference, event, or location URL uses HTTPS
- * with no control characters, whitespace, or embedded credentials.
- */
-export function safeHttpsCalendarUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
-  if (!/^https:\/\/[^/\\]/i.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:') return null;
-    if (parsed.username || parsed.password) return null;
-    if (!parsed.hostname || parsed.hostname === '.' || parsed.hostname === '..') {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
+export { safeHttpsCalendarUrl };
 
 export type LocationTextSegment =
   | { readonly kind: 'text'; readonly text: string }
@@ -220,17 +234,7 @@ function attendeeStatusLabel(status: CalendarAttendeeStatus['status']): string {
 }
 
 function formatReminderMinutes(minutes: number): string {
-  if (minutes <= 0) return 'At time of event';
-  if (minutes < 60) return `${minutes} min before`;
-  if (minutes % 1440 === 0) {
-    const days = minutes / 1440;
-    return days === 1 ? '1 day before' : `${days} days before`;
-  }
-  if (minutes % 60 === 0) {
-    const hours = minutes / 60;
-    return hours === 1 ? '1 hour before' : `${hours} hours before`;
-  }
-  return `${minutes} min before`;
+  return formatAlarmOffset(minutes);
 }
 
 async function defaultOpenWebBrowser(url: string): Promise<void> {
@@ -246,6 +250,28 @@ function getErrorMessage(error: unknown, fallback: string): string {
     return error.message.trim();
   }
   return fallback;
+}
+
+function sanitizeIcsFilename(summary: string, eventId: string): string {
+  const slug = summary
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${slug || eventId}.ics`;
+}
+
+function buildLinkedEmailItemUri(
+  linked: NonNullable<CalendarEventDocument['linked_email']>,
+): string {
+  const params: string[] = [];
+  if (linked.message_id_header?.trim()) {
+    params.push(`mid=${encodeURIComponent(linked.message_id_header.trim())}`);
+  }
+  if (linked.account_id?.trim()) {
+    params.push(`account_id=${encodeURIComponent(linked.account_id.trim())}`);
+  }
+  const suffix = params.length > 0 ? `?${params.join('&')}` : '';
+  return `outpost-item://email/${encodeURIComponent(linked.message_id)}${suffix}`;
 }
 
 export interface CalendarEventDetailPaneProps {
@@ -285,16 +311,43 @@ export interface CalendarEventDetailPaneProps {
   readonly mapsHandoffDeps?: MapsHandoffDeps;
   /** Clean slot ready for `#1126` inline-checkbox linked Tasks list & Add to Tasks actions. */
   readonly linkedTasksSlot?: React.ReactNode;
+  /** Optional known own email addresses (Sending Identities + synced calendar accounts) for Event <-> Invitation classification. */
+  readonly ownEmails?: readonly string[];
+  /** Injectable `.ics` exporter (defaults to event iCalendar / server export + `expo-sharing`). */
+  readonly exportIcs?: (eventId: string, summary: string) => Promise<void> | void;
+  /** Optional handler when tapping the private Linked Email chip (defaults to `openInAppLink`). */
+  readonly onOpenLinkedEmail?: (
+    linked: NonNullable<CalendarEventDocument['linked_email']>,
+  ) => void;
+  /** Optional handler when tapping `'Open Contact'` on Birthday detail (defaults to `openInAppLink`). */
+  readonly onOpenContact?: (contactId: string, name?: string) => void;
+  /** Invoked after duplicating an event from the `⋯` menu. */
+  readonly onDuplicated?: (doc: CalendarEventDocument) => void;
+  /** Invoked after moving an event to another calendar from the `⋯` menu. */
+  readonly onMovedCalendar?: (doc: CalendarEventDocument) => void;
+  /** Optional initial action triggered automatically once full event details are ready (e.g. from Agenda long-press Delete). */
+  readonly initialAction?: 'delete' | null;
+  /** Suppresses the pane's built-in Trash/Offline Undo toast when the host manages toast emission itself. */
+  readonly suppressDeleteToast?: boolean;
+  /** Invoked when a delete Undo restores the event (online or cancelled offline). */
+  readonly onRestored?: (eventId: string) => void;
   /** Presentation framing (`panel` in tablet right pane, `sheet` in phone full-screen modal, `overlay` in #1125 host). */
   readonly presentation?: 'panel' | 'sheet' | 'overlay';
   /** Invoked when the user taps Edit. */
   readonly onEdit?: (doc: CalendarEventDocument, calendar?: CalendarResource | null) => void;
-  /** Invoked after the event is deleted (online or queued offline). */
+  /** Invoked immediately after the event is deleted (online or queued offline). */
   readonly onDeleted?: (info: {
     readonly eventId: string;
+    readonly title?: string;
+    readonly series?: boolean;
+    readonly scope?: CalendarEventEditScope;
+    readonly recurrenceId?: string | null;
+    readonly occurrenceStart?: string | null;
     readonly queuedOffline: boolean;
+    readonly mutationId?: string | null;
     readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
     readonly movedToTrash?: boolean;
+    readonly notifyAttendees?: boolean;
   }) => void;
   /** Invoked after RSVP or counter-proposal succeeds or queues offline. */
   readonly onResponded?: (info: {
@@ -379,6 +432,15 @@ export function CalendarEventDetailPane({
   openWebBrowser = defaultOpenWebBrowser,
   mapsHandoffDeps,
   linkedTasksSlot,
+  ownEmails: explicitOwnEmails,
+  exportIcs,
+  onOpenLinkedEmail,
+  onOpenContact,
+  onDuplicated,
+  onMovedCalendar,
+  initialAction = null,
+  suppressDeleteToast = false,
+  onRestored,
   presentation = 'panel',
   onEdit,
   onDeleted,
@@ -394,7 +456,7 @@ export function CalendarEventDetailPane({
   const insets = useSafeAreaInsets();
   const inAppShell = useOptionalShell() !== null;
   const hostSheet = useSwipeDismissSheet();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const handleCloseAction = useCallback(() => {
     if (hostSheet) {
       hostSheet.dismiss();
@@ -402,7 +464,7 @@ export function CalendarEventDetailPane({
     }
     onClose?.();
   }, [hostSheet, onClose]);
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -424,6 +486,7 @@ export function CalendarEventDetailPane({
     explicitIsOffline !== undefined
       ? explicitIsOffline
       : coreRuntime?.reachability.status === 'offline';
+  const getLiveConnection = useLiveCalendarConnection(apiClient, isOffline);
   const sessionInstanceUrl =
     coreRuntime?.authSession.state.status === 'signed_in' ||
     coreRuntime?.authSession.state.status === 'app_too_old'
@@ -435,18 +498,30 @@ export function CalendarEventDetailPane({
   const resolvedEventId = explicitEventId ?? providedDocument?.id ?? item?.event.id ?? null;
   const resolvedRecurrenceId =
     explicitRecurrenceId ?? providedDocument?.recurrence_id ?? item?.event.recurrence_id ?? null;
+  const docScopeKey = `${resolvedEventId ?? ''}:${resolvedRecurrenceId ?? ''}`;
+  const [deletedDocScopeKey, setDeletedDocScopeKey] = useState<string | null>(null);
+  const isDeletedScope = deletedDocScopeKey === docScopeKey;
 
   const detailQuery = useCalendarEventDetailQuery(apiClient, resolvedEventId, {
     recurrenceId: resolvedRecurrenceId,
-    enabled: Boolean(apiClient && resolvedEventId && !providedDocument && !isOffline),
+    enabled: Boolean(
+      apiClient && resolvedEventId && !providedDocument && !isOffline && !isDeletedScope,
+    ),
   });
+
+  useEffect(() => {
+    if (!isDeletedScope || !resolvedEventId || !queryClient) return;
+    queryClient.removeQueries({
+      queryKey: ['calendar', 'event', resolvedEventId],
+      type: 'inactive',
+    });
+  }, [isDeletedScope, queryClient, resolvedEventId]);
 
   const [updatedDocOverride, setUpdatedDocOverride] = useState<{
     readonly key: string;
     readonly dataUpdatedAt: number;
     readonly doc: CalendarEventDocument;
   } | null>(null);
-  const docScopeKey = `${resolvedEventId ?? ''}:${resolvedRecurrenceId ?? ''}`;
 
   // S4: Only prefer optimistic override while it is at least as fresh as detailQuery.data;
   // when a subsequent edit invalidates/refetches detailQuery, fresh server data wins immediately.
@@ -494,21 +569,69 @@ export function CalendarEventDetailPane({
     [dateTimePrefs.timezone, providedDualTz],
   );
 
-  // Build effective attendee list (prefer structured `attendee_statuses`, fallback to `attendees`).
+  const sendingIdentitiesQuery = useCalendarSendingIdentitiesQuery(
+    apiClient,
+    Boolean(apiClient && !isOffline && hasFullEventDocument),
+  );
+  const rawSendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const ownEmails = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (email?: string | null) => {
+      const trimmed = email?.trim() ?? '';
+      if (!trimmed) return;
+      const key = selfAttendeeKey(trimmed);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(trimmed);
+    };
+    for (const email of explicitOwnEmails ?? []) add(email);
+    for (const identity of rawSendingIdentities) add(identity.email);
+    return out;
+  }, [explicitOwnEmails, rawSendingIdentities]);
+
+  const isReceived = useMemo(
+    () => (activeDoc ? isReceivedInvitation(activeDoc, ownEmails) : false),
+    [activeDoc, ownEmails],
+  );
+  const hasExternalGuests = useMemo(
+    () => (activeDoc ? eventHasExternalGuests(activeDoc) : false),
+    [activeDoc],
+  );
+  const externalGuestEmails = useMemo(
+    () => extractExternalAttendeeEmails(activeDoc, ownEmails),
+    [activeDoc, ownEmails],
+  );
+
+  // Build read-only guest list using Event <-> Invitation rules:
+  // - Solo Events hide self completely.
+  // - Sent Invitations hide self and show only external guests.
+  // - Received Invitations keep all attendees including self so the User's RSVP stays visible.
+  const guestList = useMemo(
+    () => resolveReadOnlyGuestList(activeDoc, activeDoc?.attendees, ownEmails),
+    [activeDoc, ownEmails],
+  );
   const attendeeRows = useMemo<readonly CalendarAttendeeStatus[]>(() => {
-    if (activeDoc?.attendee_statuses && activeDoc.attendee_statuses.length > 0) {
-      return activeDoc.attendee_statuses;
+    if (guestList.kind === 'statuses') {
+      return guestList.items;
     }
-    if (activeDoc?.attendees && activeDoc.attendees.length > 0) {
-      return activeDoc.attendees.map((email) => ({
+    if (guestList.kind === 'addresses') {
+      return guestList.items.map((email) => ({
         email,
         status: 'needs_action' as const,
       }));
     }
     return [];
-  }, [activeDoc?.attendee_statuses, activeDoc?.attendees]);
+  }, [guestList]);
+  const showAttendeesSection = attendeeRows.length > 0 || (isReceived && Boolean(activeDoc?.organizer));
+
+  const externalGuestRecipients = useMemo(
+    () => extractEmailGuestsRecipients(activeDoc, ownEmails),
+    [activeDoc, ownEmails],
+  );
 
   const photoLookupAddresses = useMemo(() => {
+    if (!showAttendeesSection) return [];
     const addrs: string[] = [];
     if (activeDoc?.organizer?.trim()) {
       addrs.push(activeDoc.organizer.trim());
@@ -517,7 +640,7 @@ export function CalendarEventDetailPane({
       if (att.email.trim()) addrs.push(att.email.trim());
     }
     return addrs;
-  }, [activeDoc?.organizer, attendeeRows]);
+  }, [activeDoc?.organizer, attendeeRows, showAttendeesSection]);
 
   const attendeePhotosQuery = useCalendarAttendeePhotosQuery(
     apiClient,
@@ -621,7 +744,11 @@ export function CalendarEventDetailPane({
     () => splitHttpsLocationSegments(activeDoc?.location ?? ''),
     [activeDoc?.location],
   );
-  const { enabled: mapsEnabled, openLocation: openLocationInMaps } = useMapsHandoff(
+  const {
+    enabled: mapsEnabled,
+    openLocation: openLocationInMaps,
+    chooserElement: mapsChooser,
+  } = useMapsHandoff(
     mapsHandoffDeps,
     { apiClient, capabilities },
   );
@@ -655,7 +782,7 @@ export function CalendarEventDetailPane({
     MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY,
   );
   const isRecurring = Boolean(activeDoc?.recurring);
-  const hasInvitationControls = Boolean(activeDoc?.participation);
+  const hasInvitationControls = isReceived;
   const [queuedRsvp, setQueuedRsvp] = useState<{
     readonly key: string;
     readonly status: CalendarEventResponseStatus;
@@ -669,8 +796,15 @@ export function CalendarEventDetailPane({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [selectedPerson, setSelectedPerson] = useState<{
+    readonly person: MailAddress;
+    readonly photoUrl?: string | null;
+    readonly photoSource?: 'contact' | 'bimi';
+  } | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [moveCalendarOpen, setMoveCalendarOpen] = useState(false);
 
-  // Counter-proposal modal state
+  // Counter-proposal sheet state
   const [counterOpen, setCounterOpen] = useState(false);
   const [counterAllDay, setCounterAllDay] = useState(false);
   const [counterStartDate, setCounterStartDate] = useState('');
@@ -696,27 +830,15 @@ export function CalendarEventDetailPane({
   >(undefined);
   const [selectedSenderId, setSelectedSenderId] = useState<string | null>(null);
 
-  const hasExternalAttendees = attendeeRows.length > 0;
-  const sendingIdentitiesQuery = useCalendarSendingIdentitiesQuery(
-    apiClient,
-    Boolean(
-      apiClient &&
-        !isOffline &&
-        !isSyncedCalendar &&
-        hasFullEventDocument &&
-        hasExternalAttendees,
-    ),
-  );
-  const rawSendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
   const sendingIdentities = useMemo(
     () => filterSendingIdentitiesForOrganizer(rawSendingIdentities, activeDoc?.organizer),
     [activeDoc?.organizer, rawSendingIdentities],
   );
   // S1: Match web (`event-dialog.tsx`): on a local calendar, only the organizer emails
-  // attendees; if an event names an organizer and none of the user's sendable identities
-  // match that organizer (after identities load), skip the guest-email prompt.
+  // attendees; if an event is a received invitation or names another organizer
+  // (after identities load), skip the guest-email prompt.
   const userOrganizesLocalEvent = useMemo(() => {
-    if (isSyncedCalendar) return false;
+    if (isSyncedCalendar || isReceived) return false;
     if (!activeDoc?.organizer?.trim()) return true;
     if (isOffline || !apiClient || sendingIdentitiesQuery.isLoading) {
       return true;
@@ -726,12 +848,13 @@ export function CalendarEventDetailPane({
     activeDoc?.organizer,
     apiClient,
     isOffline,
+    isReceived,
     isSyncedCalendar,
     sendingIdentities.length,
     sendingIdentitiesQuery.isLoading,
   ]);
   const shouldPromptGuestCancel =
-    hasExternalAttendees && (isSyncedCalendar || userOrganizesLocalEvent);
+    hasExternalGuests && (isSyncedCalendar || userOrganizesLocalEvent);
   const effectiveSenderId = useMemo(() => {
     if (selectedSenderId && sendingIdentities.some((s) => s.id === selectedSenderId)) {
       return selectedSenderId;
@@ -741,13 +864,29 @@ export function CalendarEventDetailPane({
   const localDeleteSendBlocked =
     !isOffline && !isSyncedCalendar && (sendingIdentitiesQuery.isLoading || !effectiveSenderId);
 
-  const invalidateCalendar = useCallback(async () => {
-    if (!queryClient) return;
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
-      queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
-    ]);
-  }, [queryClient]);
+  const invalidateCalendar = useCallback(
+    async (excludeDeletedEventId?: string) => {
+      if (!queryClient) return;
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: CALENDAR_QUERY_KEYS.root,
+          ...(excludeDeletedEventId
+            ? {
+                predicate: (query) =>
+                  !(
+                    Array.isArray(query.queryKey) &&
+                    query.queryKey[0] === 'calendar' &&
+                    query.queryKey[1] === 'event' &&
+                    query.queryKey[2] === excludeDeletedEventId
+                  ),
+              }
+            : {}),
+        }),
+        queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+      ]);
+    },
+    [queryClient],
+  );
 
   const executeRsvp = useCallback(
     async (status: CalendarEventResponseStatus, scope?: CalendarEventResponseScope) => {
@@ -1000,30 +1139,61 @@ export function CalendarEventDetailPane({
             setErrorMessage('Pending Changes unavailable.');
             return;
           }
-          await enqueueCalendarEventDelete(queueEngine, wave2StagingStore, {
+          const queuedRecord = await enqueueCalendarEventDelete(queueEngine, wave2StagingStore, {
             serverEventId: activeDoc.id,
             ifMatch: activeDoc.etag,
             followingTasksAction: options.followingTasksAction,
             isRecurring: false,
             isSyncedCalendar,
-            hasExternalAttendees,
+            hasExternalAttendees: hasExternalGuests,
             notifyAttendees: options.notifyAttendees,
             sendInvitationsFrom: options.sendInvitationsFrom,
             sendInvitationsTo:
-              options.notifyAttendees && hasExternalAttendees
-                ? attendeeRows.map((a) => a.email)
+              options.notifyAttendees && externalGuestEmails.length > 0
+                ? externalGuestEmails
                 : undefined,
             displayLabel: `Delete "${activeDoc.summary || 'event'}"`,
           });
           setDeletePromptMode(null);
-          setStatusMessage(
-            hasExternalAttendees && options.notifyAttendees !== false
-              ? 'Delete queued — confirm guest cancellation when online.'
-              : 'Delete queued — will sync when online.',
-          );
+          if (!suppressDeleteToast) {
+            if (queuedRecord?.id) {
+              showOfflineDeleteToast({
+                id: `calendar-delete-${activeDoc.id}`,
+                title: activeDoc.summary,
+                singularLabel: 'event',
+                queueEngine,
+                mutationIds: queuedRecord.id,
+                onCancelled: () => {
+                  onRestored?.(activeDoc.id);
+                },
+                onNeedsServerRestore: async () => {
+                  const live = getLiveConnection();
+                  if (!live.apiClient || live.isOffline) return;
+                  await restoreCalendarTrashItem(live.apiClient, activeDoc.id);
+                  onRestored?.(activeDoc.id);
+                  await invalidateCalendar();
+                },
+                onUndoError: (err) => {
+                  showToast({
+                    message: getErrorMessage(err, 'Could not undo event delete.'),
+                    tone: 'error',
+                  });
+                },
+              });
+            } else {
+              showTrashToast({
+                id: `calendar-delete-${activeDoc.id}`,
+                title: activeDoc.summary,
+                singularLabel: 'event',
+                offline: true,
+              });
+            }
+          }
           onDeleted?.({
             eventId: activeDoc.id,
+            title: activeDoc.summary,
             queuedOffline: true,
+            mutationId: queuedRecord?.id ?? null,
             followingTasksAction: options.followingTasksAction,
           });
           return;
@@ -1043,22 +1213,68 @@ export function CalendarEventDetailPane({
           followingTasksAction: options.followingTasksAction,
           sendInvitationsFrom: options.sendInvitationsFrom,
           sendInvitationsTo:
-            options.sendInvitationsFrom && hasExternalAttendees
-              ? attendeeRows.map((a) => a.email)
+            options.sendInvitationsFrom && externalGuestEmails.length > 0
+              ? externalGuestEmails
               : undefined,
         });
+        setDeletedDocScopeKey(docScopeKey);
         setDeletePromptMode(null);
-        await invalidateCalendar();
-        const movedToTrash =
-          !options.notifyAttendees &&
-          (!resolvedDeleteScope || resolvedDeleteScope === 'series') &&
-          options.followingTasksAction !== 'delete';
+        // Cancel any in-flight detail fetch and exclude the deleted event detail from
+        // invalidation so closing animations never trigger a stale GET 404.
+        void queryClient?.cancelQueries({
+          queryKey: ['calendar', 'event', activeDoc.id],
+        });
+        const movedToTrash = !resolvedDeleteScope || resolvedDeleteScope === 'series';
+        const isSeriesDelete = Boolean(isRecurring && resolvedDeleteScope === 'series');
+        const notifyAttendees = Boolean(options.notifyAttendees);
+        const deletedLinkedTasks = options.followingTasksAction === 'delete';
+        if (!suppressDeleteToast && movedToTrash) {
+          if (notifyAttendees) {
+            // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
+            showTrashToast({
+              id: `calendar-delete-${activeDoc.id}`,
+              title: activeDoc.summary,
+              series: isSeriesDelete,
+              singularLabel: 'event',
+            });
+          } else {
+            showTrashToast({
+              id: `calendar-delete-${activeDoc.id}`,
+              title: activeDoc.summary,
+              series: isSeriesDelete,
+              singularLabel: 'event',
+              detail: deletedLinkedTasks
+                ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
+                : undefined,
+              onUndo: async () => {
+                const live = getLiveConnection();
+                if (!live.apiClient) return;
+                await restoreCalendarTrashItem(live.apiClient, activeDoc.id);
+                onRestored?.(activeDoc.id);
+                await invalidateCalendar();
+              },
+              onUndoError: (err) => {
+                showToast({
+                  message: getErrorMessage(err, 'Could not restore event.'),
+                  tone: 'error',
+                });
+              },
+            });
+          }
+        }
         onDeleted?.({
           eventId: activeDoc.id,
+          title: activeDoc.summary,
+          series: isSeriesDelete,
+          scope: resolvedDeleteScope,
+          recurrenceId: resolvedRecurrenceId,
+          occurrenceStart: activeDoc.start,
           queuedOffline: false,
           followingTasksAction: options.followingTasksAction,
           ...(movedToTrash ? { movedToTrash: true } : {}),
+          ...(notifyAttendees ? { notifyAttendees: true } : {}),
         });
+        void invalidateCalendar(activeDoc.id);
       } catch (err) {
         setErrorMessage(getErrorMessage(err, 'Could not delete event.'));
       } finally {
@@ -1068,16 +1284,21 @@ export function CalendarEventDetailPane({
     [
       activeDoc,
       apiClient,
-      attendeeRows,
       busyAction,
-      hasExternalAttendees,
+      docScopeKey,
+      externalGuestEmails,
+      getLiveConnection,
+      hasExternalGuests,
       invalidateCalendar,
       isOffline,
       isRecurring,
       isSyncedCalendar,
       onDeleted,
+      onRestored,
+      queryClient,
       queueEngine,
       resolvedRecurrenceId,
+      suppressDeleteToast,
       wave2StagingStore,
     ],
   );
@@ -1126,8 +1347,9 @@ export function CalendarEventDetailPane({
       setDeletePromptMode('guest_cancel');
       return;
     }
-    // Plain single-event online delete moves directly to Calendar Trash with an Undo toast (#1148).
-    if (!isOffline && !isRecurring) {
+    // Solo non-recurring Events (0 external guests, not a received invitation, 0 following tasks)
+    // move straight to Calendar Trash with an Undo toast (online or offline).
+    if (canDeleteEventImmediately(activeDoc, ownEmails)) {
       void performDelete({ scope: undefined });
       return;
     }
@@ -1141,29 +1363,403 @@ export function CalendarEventDetailPane({
     isOffline,
     isReadOnly,
     isRecurring,
+    ownEmails,
     performDelete,
     resolvedRecurrenceId,
     shouldPromptGuestCancel,
   ]);
 
-  // Surface-style framing tokens (3 distinct tablet Surface styles + single Phone look)
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
-  const isInsetCardSurface = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybridSurface = !layout.isPhone && effectiveSurface === 'hybrid';
-  const sectionRadius = isInsetCardSurface
-    ? radii.md
-    : isHybridSurface
-      ? radii.sm
-      : radii.none;
-  const sectionBg = isInsetCardSurface
-    ? colors.bgElevated
-    : isHybridSurface
-      ? colors.bgSubtle
-      : colors.bgCanvas;
-  const sectionShadow = isInsetCardSurface
-    ? shadowTokenToStyle(shadows.shadowSheet)
-    : undefined;
+  const autoActionHandledKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (initialAction !== 'delete') {
+      autoActionHandledKeyRef.current = null;
+      return;
+    }
+    if (!hasFullEventDocument || !activeDoc || isReadOnly || busyAction) {
+      return;
+    }
+    const triggerKey = `${docScopeKey}:delete`;
+    if (autoActionHandledKeyRef.current === triggerKey) {
+      return;
+    }
+    autoActionHandledKeyRef.current = triggerKey;
+    handleRequestDelete();
+  }, [
+    activeDoc,
+    busyAction,
+    docScopeKey,
+    handleRequestDelete,
+    hasFullEventDocument,
+    initialAction,
+    isReadOnly,
+  ]);
+
+  const mailVipsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.vips,
+    enabled: Boolean(queryClient && apiClient && !isOffline && selectedPerson !== null),
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { items: [], resolved_emails: [] };
+      }
+      const res = await apiClient.GET('/api/v1/mail/vips', { signal });
+      return res.response.ok && res.data ? res.data : { items: [], resolved_emails: [] };
+    },
+  });
+
+  const selectedPersonVipState = useMemo(() => {
+    const rawAddr = selectedPerson?.person.address;
+    if (!rawAddr) {
+      return { isVip: false, vipId: null as string | null };
+    }
+    const key = selfAttendeeKey(rawAddr);
+    const data =
+      mailVipsQuery.data ??
+      queryClient?.getQueryData<{
+        readonly items?: readonly {
+          readonly id: string;
+          readonly email_address?: string;
+          readonly emails?: readonly string[];
+        }[];
+        readonly resolved_emails?: readonly string[];
+      }>(MAIL_QUERY_KEYS.vips);
+    if (!data) {
+      return { isVip: false, vipId: null as string | null };
+    }
+    const matchedItem = (data.items ?? []).find(
+      (vip) =>
+        (vip.email_address && selfAttendeeKey(vip.email_address) === key) ||
+        (vip.emails ?? []).some((e) => selfAttendeeKey(e) === key),
+    );
+    const inResolved = (data.resolved_emails ?? []).some((e) => selfAttendeeKey(e) === key);
+    return {
+      isVip: Boolean(matchedItem || inResolved),
+      vipId: matchedItem?.id ?? null,
+    };
+  }, [mailVipsQuery.data, queryClient, selectedPerson?.person.address]);
+
+  const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
+  const moveCalendarTargets = useMemo(
+    () =>
+      activeDoc
+        ? writableCalendars.filter((cal) => cal.id !== activeDoc.calendar_id)
+        : [],
+    [activeDoc, writableCalendars],
+  );
+  const duplicateTargetCalendar = useMemo(() => {
+    if (!activeDoc) return null;
+    if (!isReadOnly && calendar) return calendar;
+    return writableCalendars.find((cal) => !cal.hidden) ?? writableCalendars[0] ?? null;
+  }, [activeDoc, calendar, isReadOnly, writableCalendars]);
+
+  const handleDuplicateEvent = useCallback(async () => {
+    if (!activeDoc || !duplicateTargetCalendar || busyAction) return;
+    if (isOffline || !apiClient) {
+      setErrorMessage('Connect to duplicate this event.');
+      return;
+    }
+    setBusyAction('duplicate');
+    setErrorMessage(null);
+    try {
+      const created = await duplicateCalendarEvent(
+        apiClient,
+        activeDoc.id,
+        duplicateTargetCalendar.id,
+        { ifMatch: activeDoc.etag },
+      );
+      showToast({
+        message: `Duplicated "${activeDoc.summary || 'event'}"`,
+      });
+      onDuplicated?.(created);
+      void invalidateCalendar();
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Could not duplicate event.'));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [
+    activeDoc,
+    apiClient,
+    busyAction,
+    duplicateTargetCalendar,
+    invalidateCalendar,
+    isOffline,
+    onDuplicated,
+  ]);
+
+  const handleMoveToCalendar = useCallback(
+    async (targetCalendar: CalendarResource) => {
+      if (!activeDoc || busyAction || isReadOnly) return;
+      if (targetCalendar.id === activeDoc.calendar_id) return;
+      setBusyAction('move');
+      setErrorMessage(null);
+      try {
+        if (isOffline) {
+          if (isRecurring) {
+            setErrorMessage('Connect to move repeating events.');
+            return;
+          }
+          if (!queueEngine || !wave2StagingStore) {
+            setErrorMessage('Pending Changes unavailable.');
+            return;
+          }
+          await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+            serverEventId: activeDoc.id,
+            ifMatch: activeDoc.etag,
+            patch: { calendar_id: targetCalendar.id },
+            isRecurring: false,
+            isSyncedCalendar: Boolean(isSyncedCalendar || targetCalendar.sync_connection_id),
+            hasExternalAttendees: hasExternalGuests,
+            notifyAttendees: false,
+            displayLabel: `Move "${activeDoc.summary || 'event'}" to ${targetCalendar.name}`,
+          });
+          showToast({
+            message: `Moved to ${targetCalendar.name} · Offline`,
+          });
+          return;
+        }
+        if (!apiClient) {
+          setErrorMessage('Calendar service unavailable.');
+          return;
+        }
+        const updated = await editCalendarEvent(
+          apiClient,
+          activeDoc.id,
+          { calendar_id: targetCalendar.id },
+          {
+            ifMatch: activeDoc.etag,
+            scope: isRecurring ? 'series' : undefined,
+          },
+        );
+        if (queryClient) {
+          queryClient.setQueryData(
+            CALENDAR_QUERY_KEYS.eventDetail(activeDoc.id, resolvedRecurrenceId),
+            updated,
+          );
+        }
+        setUpdatedDocOverride({
+          key: docScopeKey,
+          dataUpdatedAt: detailQuery.dataUpdatedAt,
+          doc: updated,
+        });
+        showToast({ message: `Moved to ${targetCalendar.name}` });
+        onMovedCalendar?.(updated);
+        void invalidateCalendar();
+      } catch (err) {
+        setErrorMessage(getErrorMessage(err, 'Could not move event.'));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [
+      activeDoc,
+      apiClient,
+      busyAction,
+      detailQuery.dataUpdatedAt,
+      docScopeKey,
+      hasExternalGuests,
+      invalidateCalendar,
+      isOffline,
+      isReadOnly,
+      isRecurring,
+      isSyncedCalendar,
+      onMovedCalendar,
+      queryClient,
+      queueEngine,
+      resolvedRecurrenceId,
+      wave2StagingStore,
+    ],
+  );
+
+  const handleEmailGuests = useCallback(() => {
+    if (!activeDoc || externalGuestRecipients.length === 0) return;
+    openComposer({
+      mode: 'new',
+      to: externalGuestRecipients,
+      subject: activeDoc.summary?.trim() || undefined,
+      source: 'other',
+    });
+  }, [activeDoc, externalGuestRecipients]);
+
+  const automaticFileCache = mobileRuntime?.automaticFileCache ?? null;
+  const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir ?? null;
+
+  const handleExportIcs = useCallback(async () => {
+    if (!activeDoc || busyAction) return;
+    setBusyAction('export');
+    setErrorMessage(null);
+    let tempFilename: string | null = null;
+    let tempFile: Awaited<ReturnType<typeof writeScopedCacheFile>>['file'] = null;
+    try {
+      if (exportIcs) {
+        await exportIcs(activeDoc.id, activeDoc.summary || 'event');
+        return;
+      }
+      let icsText = activeDoc.icalendar?.trim() ? activeDoc.icalendar : '';
+      if (!icsText) {
+        if (!apiClient || isOffline) {
+          setErrorMessage('Connect to export this event.');
+          return;
+        }
+        icsText = await exportCalendarEventIcs(apiClient, activeDoc.id);
+      }
+      tempFilename = sanitizeIcsFilename(activeDoc.summary || '', activeDoc.id);
+      const written = await writeScopedCacheFile({
+        automaticCache: automaticFileCache,
+        automaticCacheDir,
+        subDir: 'exports',
+        filename: tempFilename,
+        bytes: new TextEncoder().encode(icsText),
+        mimeType: 'text/calendar',
+      });
+      tempFile = written.file;
+      const available = await Sharing.isAvailableAsync();
+      if (available) {
+        await Sharing.shareAsync(written.uri, {
+          mimeType: 'text/calendar',
+          UTI: 'public.calendar-event',
+          dialogTitle: `Export ${activeDoc.summary || 'event'}`,
+        });
+      }
+    } catch (err) {
+      setErrorMessage(getErrorMessage(err, 'Could not export .ics file.'));
+    } finally {
+      if (tempFilename) {
+        await removeScopedCacheFile({
+          automaticCache: automaticFileCache,
+          subDir: 'exports',
+          filename: tempFilename,
+          file: tempFile,
+        }).catch(() => undefined);
+      }
+      setBusyAction(null);
+    }
+  }, [
+    activeDoc,
+    apiClient,
+    automaticCacheDir,
+    automaticFileCache,
+    busyAction,
+    exportIcs,
+    isOffline,
+  ]);
+
+  const detailMenuActions = useMemo<readonly ActionSheetAction[]>(() => {
+    if (!activeDoc) return [];
+    const actions: ActionSheetAction[] = [];
+    if (duplicateTargetCalendar) {
+      actions.push({
+        id: 'duplicate',
+        label: isReadOnly
+          ? isRecurring
+            ? 'Copy series to Calendar'
+            : 'Copy to Calendar'
+          : isRecurring
+            ? 'Duplicate series'
+            : 'Duplicate',
+        detail: isOffline ? 'Needs connection' : undefined,
+        icon: Copy,
+        disabled: isOffline || Boolean(busyAction),
+        onPress: () => void handleDuplicateEvent(),
+      });
+    }
+    if (!isReadOnly && moveCalendarTargets.length > 0) {
+      actions.push({
+        id: 'move-calendar',
+        label: 'Move calendar',
+        detail: isOffline && isRecurring ? 'Needs connection' : undefined,
+        icon: FolderInput,
+        disabled: (isOffline && isRecurring) || Boolean(busyAction),
+        onPress: () => setMoveCalendarOpen(true),
+      });
+    }
+    if (externalGuestRecipients.length > 0) {
+      actions.push({
+        id: 'email-guests',
+        label: 'Email guests',
+        icon: Mail,
+        onPress: handleEmailGuests,
+      });
+    }
+    actions.push({
+      id: 'export-ics',
+      label: 'Export .ics',
+      detail:
+        !exportIcs && !activeDoc.icalendar?.trim() && isOffline
+          ? 'Needs connection'
+          : undefined,
+      icon: Download,
+      disabled:
+        Boolean(busyAction) ||
+        (!exportIcs && !activeDoc.icalendar?.trim() && isOffline),
+      onPress: () => void handleExportIcs(),
+    });
+    return actions;
+  }, [
+    activeDoc,
+    busyAction,
+    duplicateTargetCalendar,
+    exportIcs,
+    externalGuestRecipients.length,
+    handleDuplicateEvent,
+    handleEmailGuests,
+    handleExportIcs,
+    isOffline,
+    isReadOnly,
+    isRecurring,
+    moveCalendarTargets.length,
+  ]);
+
+  const moveCalendarActions = useMemo<readonly ActionSheetAction[]>(
+    () =>
+      moveCalendarTargets.map((cal) => ({
+        id: cal.id,
+        label: cal.name,
+        detail: cal.sync_connection_id ? 'Synced calendar' : undefined,
+        renderIcon: () => (
+          <View
+            style={[
+              styles.colorDot,
+              { backgroundColor: safeSwatchColor(cal.color) },
+            ]}
+          />
+        ),
+        onPress: () => void handleMoveToCalendar(cal),
+      })),
+    [handleMoveToCalendar, moveCalendarTargets],
+  );
+
+  const handlePressLinkedEmail = useCallback(() => {
+    const linked = activeDoc?.linked_email;
+    if (!linked || linked.status === 'deleted' || !linked.message_id?.trim()) return;
+    if (onOpenLinkedEmail) {
+      onOpenLinkedEmail(linked);
+      return;
+    }
+    openInAppLink(buildLinkedEmailItemUri(linked), {
+      label: linked.sender?.trim() || 'Linked email',
+    });
+  }, [activeDoc?.linked_email, onOpenLinkedEmail]);
+
+  const handleOpenPersonSheet = useCallback(
+    (email: string, name?: string) => {
+      const trimmed = email.trim();
+      if (!trimmed) return;
+      const photo = getPhotoForEmail(trimmed);
+      setSelectedPerson({
+        person: name?.trim() ? { address: trimmed, name: name.trim() } : { address: trimmed },
+        photoUrl: photo?.photo_url ?? null,
+        photoSource: photo?.source === 'bimi' ? 'bimi' : 'contact',
+      });
+    },
+    [getPhotoForEmail],
+  );
+
+  // Native mobile framing: single Phone look on phones, Flat Architectural on tablets.
+  const metrics = theme.surfaceMetrics;
+  const sectionRadius = radii.none;
+  const sectionBg = colors.bgCanvas;
+  const sectionShadow = undefined;
 
   // When presented as an in-shell phone detail view inside AppShell or inside SwipeDismissSheet,
   // avoid double-padding top/bottom insets that the host already accounts for.
@@ -1264,7 +1860,7 @@ export function CalendarEventDetailPane({
             {
               paddingHorizontal: metrics.contentPaddingHorizontal,
               paddingVertical: spacing.md,
-              gap: isInsetCardSurface ? spacing.md : spacing.sm,
+              gap: spacing.sm,
             },
           ]}
         >
@@ -1275,8 +1871,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1294,6 +1890,41 @@ export function CalendarEventDetailPane({
               </Text>
               <Lock size={14} color={colors.textMuted} strokeWidth={1.85} />
             </View>
+            {birthday.contactId ? (
+              <Pressable
+                testID="calendar-birthday-open-contact"
+                accessibilityRole="button"
+                accessibilityLabel={`Open Contact ${birthdayContactName || birthday.title}`}
+                onPress={() => {
+                  if (onOpenContact) {
+                    onOpenContact(birthday.contactId, birthdayContactName);
+                    return;
+                  }
+                  openInAppLink(
+                    `outpost-item://contact/${encodeURIComponent(birthday.contactId)}`,
+                    { label: birthdayContactName || birthday.title },
+                  );
+                }}
+                style={({ pressed }) => [
+                  styles.conferenceButton,
+                  {
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    borderColor: colors.borderStrong,
+                    borderRadius: radii.sm,
+                    marginTop: 4,
+                  },
+                ]}
+              >
+                <User size={15} color={colors.accentText} strokeWidth={1.9} />
+                <Text
+                  numberOfLines={1}
+                  style={[typography.bodyMedium, { color: colors.accentText, flex: 1 }]}
+                >
+                  Open Contact
+                </Text>
+                <ChevronRight size={15} color={colors.textMuted} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
           </View>
 
           {linkedTasksSlot !== undefined ? (
@@ -1306,8 +1937,8 @@ export function CalendarEventDetailPane({
                     backgroundColor: sectionBg,
                     borderRadius: sectionRadius,
                     borderColor: colors.borderHairline,
-                    borderWidth: isInsetCardSurface ? 1 : 0,
-                    padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                    borderWidth: 0,
+                    padding: spacing.xs,
                   },
                   sectionShadow,
                 ]}
@@ -1479,6 +2110,27 @@ export function CalendarEventDetailPane({
               <Trash2 size={16} color={colors.statusErr} strokeWidth={1.9} />
             </Pressable>
           ) : null}
+          {detailMenuActions.length > 0 ? (
+            <Pressable
+              testID="calendar-detail-more-button"
+              disabled={!hasFullEventDocument || Boolean(busyAction)}
+              onPress={() => setMoreMenuOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel="More event actions"
+              accessibilityState={{ disabled: !hasFullEventDocument || Boolean(busyAction) }}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.iconButton,
+                {
+                  borderRadius: radii.sm,
+                  opacity: !hasFullEventDocument || Boolean(busyAction) ? 0.4 : 1,
+                },
+                pressed && hasFullEventDocument && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <MoreHorizontal size={17} color={colors.textSecondary} strokeWidth={2} />
+            </Pressable>
+          ) : null}
           {onClose ? (
             <Pressable
               testID={closeButtonTestID}
@@ -1507,7 +2159,7 @@ export function CalendarEventDetailPane({
           {
             paddingHorizontal: metrics.contentPaddingHorizontal,
             paddingVertical: spacing.md,
-            gap: isInsetCardSurface ? spacing.md : spacing.sm,
+            gap: spacing.sm,
           },
         ]}
       >
@@ -1540,8 +2192,8 @@ export function CalendarEventDetailPane({
               backgroundColor: sectionBg,
               borderRadius: sectionRadius,
               borderColor: colors.borderHairline,
-              borderWidth: isInsetCardSurface ? 1 : 0,
-              padding: isInsetCardSurface ? spacing.md : spacing.xs,
+              borderWidth: 0,
+              padding: spacing.xs,
             },
             sectionShadow,
           ]}
@@ -1613,7 +2265,7 @@ export function CalendarEventDetailPane({
           ) : null}
         </View>
 
-        {!isInsetCardSurface ? <HairlineDivider /> : null}
+        <HairlineDivider />
 
         {/* Conference, Location & Event URL links (strictly HTTPS-validated) */}
         {(safeConferenceUrl || activeDoc.location || safeEventUrl) ? (
@@ -1625,8 +2277,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1749,8 +2401,8 @@ export function CalendarEventDetailPane({
           </View>
         ) : null}
 
-        {/* Attendees & Organizer with Contact photos via PersonAvatar */}
-        {(activeDoc.organizer || attendeeRows.length > 0) ? (
+        {/* Attendees & Organizer with Contact photos via PersonAvatar (tappable -> PersonActionSheet) */}
+        {showAttendeesSection ? (
           <View
             testID="calendar-detail-attendees-section"
             style={[
@@ -1759,8 +2411,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1774,11 +2426,18 @@ export function CalendarEventDetailPane({
 
             {activeDoc.organizer &&
             !attendeeRows.some(
-              (a) => a.email.trim().toLowerCase() === activeDoc.organizer!.trim().toLowerCase(),
+              (a) => selfAttendeeKey(a.email) === selfAttendeeKey(activeDoc.organizer!),
             ) ? (
-              <View
+              <Pressable
                 testID={`calendar-detail-organizer-${activeDoc.organizer}`}
-                style={styles.attendeeRow}
+                accessibilityRole="button"
+                accessibilityLabel={`Organizer ${activeDoc.organizer}`}
+                onPress={() => handleOpenPersonSheet(activeDoc.organizer!)}
+                style={({ pressed }) => [
+                  styles.attendeeRow,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
               >
                 <PersonAvatar
                   email={activeDoc.organizer}
@@ -1799,19 +2458,27 @@ export function CalendarEventDetailPane({
                   </Text>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>Organizer</Text>
                 </View>
-              </View>
+                <ChevronRight size={14} color={colors.textMuted} strokeWidth={1.85} />
+              </Pressable>
             ) : null}
 
             {attendeeRows.map((att) => {
               const photo = getPhotoForEmail(att.email);
               const isOrganizer =
                 Boolean(activeDoc.organizer) &&
-                activeDoc.organizer!.trim().toLowerCase() === att.email.trim().toLowerCase();
+                selfAttendeeKey(activeDoc.organizer!) === selfAttendeeKey(att.email);
               return (
-                <View
+                <Pressable
                   key={att.email}
                   testID={`calendar-detail-attendee-${att.email}`}
-                  style={styles.attendeeRow}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${att.name || att.email}, ${isOrganizer ? 'Organizer' : attendeeStatusLabel(att.status)}`}
+                  onPress={() => handleOpenPersonSheet(att.email, att.name)}
+                  style={({ pressed }) => [
+                    styles.attendeeRow,
+                    { borderRadius: radii.sm },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
                 >
                   <PersonAvatar
                     name={att.name}
@@ -1853,7 +2520,7 @@ export function CalendarEventDetailPane({
                       {isOrganizer ? 'Organizer' : attendeeStatusLabel(att.status)}
                     </Text>
                   </View>
-                </View>
+                </Pressable>
               );
             })}
           </View>
@@ -1869,8 +2536,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1901,8 +2568,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1916,34 +2583,73 @@ export function CalendarEventDetailPane({
           </View>
         ) : null}
 
-        {/* Private Linked Email chip (when present) */}
+        {/* Private Linked Email chip (tappable -> opens linked email) */}
         {activeDoc.linked_email ? (
-          <View
+          <Pressable
             testID="calendar-detail-linked-email"
-            style={[
+            disabled={activeDoc.linked_email.status === 'deleted'}
+            accessibilityRole="button"
+            accessibilityLabel={`Open linked email ${activeDoc.linked_email.sender || activeDoc.linked_email.message_id}`}
+            accessibilityState={{ disabled: activeDoc.linked_email.status === 'deleted' }}
+            onPress={handlePressLinkedEmail}
+            style={({ pressed }) => [
               styles.sectionBox,
               {
-                backgroundColor: sectionBg,
-                borderRadius: sectionRadius,
+                backgroundColor:
+                  pressed && activeDoc.linked_email?.status !== 'deleted'
+                    ? colors.bgHover
+                    : sectionBg,
+                borderRadius: radii.sm,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
+                opacity: activeDoc.linked_email?.status === 'deleted' ? 0.6 : 1,
               },
               sectionShadow,
             ]}
           >
             <View style={styles.metaRow}>
-              <Mail size={15} color={colors.textSecondary} strokeWidth={1.9} style={styles.metaIcon} />
+              <Mail
+                size={15}
+                color={
+                  activeDoc.linked_email.status === 'deleted'
+                    ? colors.textMuted
+                    : colors.accentText
+                }
+                strokeWidth={1.9}
+                style={styles.metaIcon}
+              />
               <View style={styles.metaContent}>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Linked email (private)
+                  {activeDoc.linked_email.status === 'deleted'
+                    ? 'Linked email (deleted)'
+                    : 'Linked email (private)'}
                 </Text>
-                <Text style={[typography.secondary, { color: colors.textPrimary }]}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    typography.secondary,
+                    {
+                      color:
+                        activeDoc.linked_email.status === 'deleted'
+                          ? colors.textMuted
+                          : colors.accentText,
+                    },
+                  ]}
+                >
                   {activeDoc.linked_email.sender || activeDoc.linked_email.message_id}
                 </Text>
               </View>
+              {activeDoc.linked_email.status !== 'deleted' ? (
+                <ChevronRight
+                  size={15}
+                  color={colors.textMuted}
+                  strokeWidth={1.9}
+                  style={styles.metaIcon}
+                />
+              ) : null}
             </View>
-          </View>
+          </Pressable>
         ) : null}
 
         {/* Linked Tasks slot (#1126 seam — defaults to live inline-checkbox LinkedTasksSection) */}
@@ -1957,8 +2663,8 @@ export function CalendarEventDetailPane({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInsetCardSurface ? 1 : 0,
-                  padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -2177,242 +2883,222 @@ export function CalendarEventDetailPane({
         </View>
       ) : null}
 
-      {/* Counter-proposal modal reusing Wave 1 Calendar primitives */}
-      <Modal
+      {/* Counter-proposal sheet reusing Wave 1 Calendar primitives on SwipeDismissSheet */}
+      <SwipeDismissSheet
         visible={counterOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setCounterOpen(false)}
+        onDismiss={() => setCounterOpen(false)}
+        maxHeightRatio={0.9}
+        tabletMaxWidth={480}
+        backdropAccessibilityLabel="Close proposal form"
+        testID="calendar-counter-sheet"
+        sheetTestID="calendar-counter-modal"
       >
-        <KeyboardAvoidingView
-          testID="calendar-counter-modal"
-          behavior="padding"
-          style={styles.modalBackdrop}
-        >
+        <View style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}>
+          <Text style={[typography.heading, { color: colors.textPrimary }]}>
+            Propose new time
+          </Text>
           <Pressable
+            testID="calendar-counter-close"
             onPress={() => setCounterOpen(false)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Close proposal form"
+            style={styles.iconButton}
           >
-            <View style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}>
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Propose new time
+            <X size={18} color={colors.textSecondary} />
+          </Pressable>
+        </View>
+
+        <SwipeDismissSheetScrollView contentContainerStyle={styles.modalBody}>
+          <View style={styles.switchRow}>
+            <Text style={[typography.body, { color: colors.textPrimary }]}>All day</Text>
+            <Switch
+              testID="calendar-counter-all-day"
+              value={counterAllDay}
+              onValueChange={setCounterAllDay}
+            />
+          </View>
+
+          <View style={styles.pickerRow}>
+            <Pressable
+              testID="calendar-counter-start-date"
+              onPress={() => setCounterPicker('startDate')}
+              style={[
+                styles.pickerChip,
+                {
+                  borderColor: colors.borderStrong,
+                  backgroundColor: colors.bgCanvas,
+                  borderRadius: radii.sm,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted }]}>Start date</Text>
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                {formatWallDate(counterStartDate, dateTimePrefs, 'medium') || counterStartDate}
               </Text>
+            </Pressable>
+            {!counterAllDay ? (
               <Pressable
-                testID="calendar-counter-close"
-                onPress={() => setCounterOpen(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close proposal form"
-                style={styles.iconButton}
-              >
-                <X size={18} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-
-            <ScrollView contentContainerStyle={styles.modalBody}>
-              <View style={styles.switchRow}>
-                <Text style={[typography.body, { color: colors.textPrimary }]}>All day</Text>
-                <Switch
-                  testID="calendar-counter-all-day"
-                  value={counterAllDay}
-                  onValueChange={setCounterAllDay}
-                />
-              </View>
-
-              <View style={styles.pickerRow}>
-                <Pressable
-                  testID="calendar-counter-start-date"
-                  onPress={() => setCounterPicker('startDate')}
-                  style={[
-                    styles.pickerChip,
-                    {
-                      borderColor: colors.borderStrong,
-                      backgroundColor: colors.bgCanvas,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>Start date</Text>
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    {formatWallDate(counterStartDate, dateTimePrefs, 'medium') || counterStartDate}
-                  </Text>
-                </Pressable>
-                {!counterAllDay ? (
-                  <Pressable
-                    testID="calendar-counter-start-time"
-                    onPress={() => setCounterPicker('startTime')}
-                    style={[
-                      styles.pickerChip,
-                      {
-                        borderColor: colors.borderStrong,
-                        backgroundColor: colors.bgCanvas,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>Start time</Text>
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {formatWallTime(
-                        combineWallDateTime(counterStartDate, counterStartTime),
-                        dateTimePrefs,
-                      )}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-
-              <View style={styles.pickerRow}>
-                <Pressable
-                  testID="calendar-counter-end-date"
-                  onPress={() => setCounterPicker('endDate')}
-                  style={[
-                    styles.pickerChip,
-                    {
-                      borderColor: colors.borderStrong,
-                      backgroundColor: colors.bgCanvas,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>End date</Text>
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    {formatWallDate(counterEndDate, dateTimePrefs, 'medium') || counterEndDate}
-                  </Text>
-                </Pressable>
-                {!counterAllDay ? (
-                  <Pressable
-                    testID="calendar-counter-end-time"
-                    onPress={() => setCounterPicker('endTime')}
-                    style={[
-                      styles.pickerChip,
-                      {
-                        borderColor: colors.borderStrong,
-                        backgroundColor: colors.bgCanvas,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>End time</Text>
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {formatWallTime(
-                        combineWallDateTime(counterEndDate, counterEndTime),
-                        dateTimePrefs,
-                      )}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {!counterAllDay ? (
-                <TimeZonePicker
-                  testID="calendar-counter-timezone"
-                  value={counterTimezone}
-                  onChange={setCounterTimezone}
-                  deviceTimezone={dualTimeZone.deviceZone}
-                />
-              ) : null}
-
-              <View style={styles.rsvpRow}>
-                {(
-                  [
-                    { id: 'tentative', label: 'Maybe (original time)' },
-                    { id: 'declined', label: 'No (original time)' },
-                  ] as const
-                ).map((opt) => {
-                  const selected = counterAvailability === opt.id;
-                  return (
-                    <Pressable
-                      key={opt.id}
-                      testID={`calendar-counter-status-${opt.id}`}
-                      onPress={() => setCounterAvailability(opt.id)}
-                      style={[
-                        styles.rsvpButton,
-                        {
-                          borderRadius: radii.sm,
-                          borderColor: selected ? colors.accent : colors.borderStrong,
-                          backgroundColor: selected ? colors.selectionBg : colors.bgCanvas,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: selected ? colors.accentText : colors.textPrimary },
-                        ]}
-                      >
-                        {opt.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              <TextInput
-                testID="calendar-counter-comment"
-                value={counterComment}
-                onChangeText={setCounterComment}
-                placeholder="Optional note to organizer"
-                placeholderTextColor={colors.textMuted}
-                multiline
+                testID="calendar-counter-start-time"
+                onPress={() => setCounterPicker('startTime')}
                 style={[
-                  typography.body,
-                  styles.noteInput,
+                  styles.pickerChip,
                   {
-                    color: colors.textPrimary,
-                    backgroundColor: colors.bgCanvas,
                     borderColor: colors.borderStrong,
+                    backgroundColor: colors.bgCanvas,
                     borderRadius: radii.sm,
                   },
                 ]}
-              />
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Start time</Text>
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {formatWallTime(
+                    combineWallDateTime(counterStartDate, counterStartTime),
+                    dateTimePrefs,
+                  )}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
 
-              <View style={styles.modalActions}>
+          <View style={styles.pickerRow}>
+            <Pressable
+              testID="calendar-counter-end-date"
+              onPress={() => setCounterPicker('endDate')}
+              style={[
+                styles.pickerChip,
+                {
+                  borderColor: colors.borderStrong,
+                  backgroundColor: colors.bgCanvas,
+                  borderRadius: radii.sm,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted }]}>End date</Text>
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                {formatWallDate(counterEndDate, dateTimePrefs, 'medium') || counterEndDate}
+              </Text>
+            </Pressable>
+            {!counterAllDay ? (
+              <Pressable
+                testID="calendar-counter-end-time"
+                onPress={() => setCounterPicker('endTime')}
+                style={[
+                  styles.pickerChip,
+                  {
+                    borderColor: colors.borderStrong,
+                    backgroundColor: colors.bgCanvas,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>End time</Text>
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {formatWallTime(
+                    combineWallDateTime(counterEndDate, counterEndTime),
+                    dateTimePrefs,
+                  )}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {!counterAllDay ? (
+            <TimeZonePicker
+              testID="calendar-counter-timezone"
+              value={counterTimezone}
+              onChange={setCounterTimezone}
+              deviceTimezone={dualTimeZone.deviceZone}
+            />
+          ) : null}
+
+          <View style={styles.rsvpRow}>
+            {(
+              [
+                { id: 'tentative', label: 'Maybe (original time)' },
+                { id: 'declined', label: 'No (original time)' },
+              ] as const
+            ).map((opt) => {
+              const selected = counterAvailability === opt.id;
+              return (
                 <Pressable
-                  onPress={() => setCounterOpen(false)}
+                  key={opt.id}
+                  testID={`calendar-counter-status-${opt.id}`}
+                  onPress={() => setCounterAvailability(opt.id)}
                   style={[
-                    styles.actionPill,
+                    styles.rsvpButton,
                     {
-                      borderColor: colors.borderStrong,
-                      backgroundColor: colors.bgCanvas,
                       borderRadius: radii.sm,
+                      borderColor: selected ? colors.accent : colors.borderStrong,
+                      backgroundColor: selected ? colors.selectionBg : colors.bgCanvas,
                     },
                   ]}
                 >
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  testID="calendar-counter-submit"
-                  disabled={busyAction === 'counter'}
-                  onPress={() => void handleSubmitCounter()}
-                  style={[
-                    styles.actionPill,
-                    {
-                      borderColor: colors.accent,
-                      backgroundColor: colors.accent,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                    Send proposal
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: selected ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    {opt.label}
                   </Text>
                 </Pressable>
-              </View>
-            </ScrollView>
+              );
+            })}
           </View>
-        </KeyboardAvoidingView>
-      </Modal>
+
+          <TextInput
+            testID="calendar-counter-comment"
+            value={counterComment}
+            onChangeText={setCounterComment}
+            placeholder="Optional note to organizer"
+            placeholderTextColor={colors.textMuted}
+            multiline
+            style={[
+              typography.body,
+              styles.noteInput,
+              {
+                color: colors.textPrimary,
+                backgroundColor: colors.bgCanvas,
+                borderColor: colors.borderStrong,
+                borderRadius: radii.sm,
+              },
+            ]}
+          />
+
+          <View style={styles.modalActions}>
+            <Pressable
+              onPress={() => setCounterOpen(false)}
+              style={[
+                styles.actionPill,
+                {
+                  borderColor: colors.borderStrong,
+                  backgroundColor: colors.bgCanvas,
+                  borderRadius: radii.sm,
+                },
+              ]}
+            >
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Cancel</Text>
+            </Pressable>
+            <Pressable
+              testID="calendar-counter-submit"
+              disabled={busyAction === 'counter'}
+              onPress={() => void handleSubmitCounter()}
+              style={[
+                styles.actionPill,
+                {
+                  borderColor: colors.accent,
+                  backgroundColor: colors.accent,
+                  borderRadius: radii.sm,
+                },
+              ]}
+            >
+              <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                Send proposal
+              </Text>
+            </Pressable>
+          </View>
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
 
       <CalendarDatePickerModal
         visible={counterPicker === 'startDate'}
@@ -2450,301 +3136,285 @@ export function CalendarEventDetailPane({
         onClose={() => setCounterPicker(null)}
       />
 
-      {/* Delete confirmation / 3-way event-following / guest cancellation modal */}
-      <Modal
-        visible={deletePromptMode !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setDeletePromptMode(null)}
+      {/* Delete confirmation via ConfirmSheet */}
+      <ConfirmSheet
+        visible={deletePromptMode === 'confirm'}
+        destructive
+        title="Delete event?"
+        message={`“${activeDoc.summary || '(Untitled event)'}” will be moved to Calendar Trash.`}
+        confirmLabel="Delete"
+        busy={busyAction === 'delete'}
+        onConfirm={() => void performDelete({ scope: pendingDeleteScope })}
+        onDismiss={() => setDeletePromptMode(null)}
+        testID="calendar-delete"
+        sheetTestID="calendar-delete-modal"
+      />
+
+      {/* Recurring delete scope via ActionSheet */}
+      <ActionSheet
+        visible={deletePromptMode === 'recurring_scope'}
+        title="Delete repeating event"
+        showCancel
+        testID="calendar-delete"
+        sheetTestID="calendar-delete-modal"
+        onDismiss={() => setDeletePromptMode(null)}
+        actions={[
+          {
+            id: 'occurrence',
+            testID: 'calendar-delete-scope-occurrence',
+            label: 'This event only',
+            dismissOnPress: false,
+            onPress: () => advanceDeleteFlow('occurrence'),
+          },
+          {
+            id: 'following',
+            testID: 'calendar-delete-scope-following',
+            label: 'This and following events',
+            dismissOnPress: false,
+            onPress: () => advanceDeleteFlow('following'),
+          },
+          {
+            id: 'series',
+            testID: 'calendar-delete-scope-series',
+            label: 'All events',
+            dismissOnPress: false,
+            onPress: () => advanceDeleteFlow('series'),
+          },
+        ]}
+      />
+
+      {/* 3-way event-following & guest cancellation prompts via SwipeDismissSheet */}
+      <SwipeDismissSheet
+        visible={deletePromptMode === 'following_tasks' || deletePromptMode === 'guest_cancel'}
+        onDismiss={() => setDeletePromptMode(null)}
+        tabletMaxWidth={420}
+        backdropAccessibilityLabel="Close delete confirmation"
+        testID="calendar-delete-sheet"
+        sheetTestID="calendar-delete-modal"
       >
-        <View testID="calendar-delete-modal" style={styles.modalBackdrop}>
-          <Pressable
-            onPress={() => setDeletePromptMode(null)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                padding: spacing.lg,
-                gap: spacing.md,
-              },
-            ]}
-          >
-            {deletePromptMode === 'following_tasks' ? (
-              <>
-                <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                  Delete event with following {followingTaskCount === 1 ? 'task' : 'tasks'}?
-                </Text>
-                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  {followingTaskCount === 1
-                    ? '1 task follows this event. Choose whether to keep it detached or move it to Trash as well.'
-                    : `${followingTaskCount} tasks follow this event. Choose whether to keep them detached or move them to Trash as well.`}
-                </Text>
-                <View style={styles.deleteVerticalActions}>
-                  <Pressable
-                    testID="calendar-delete-event-and-tasks"
-                    disabled={busyAction === 'delete'}
-                    accessibilityRole="button"
-                    onPress={() => advanceDeleteFlow(pendingDeleteScope, 'delete')}
-                    style={[
-                      styles.deleteActionBtn,
-                      {
-                        backgroundColor: colors.statusErr,
-                        borderColor: colors.statusErr,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodySemibold, { color: '#FFFFFF' }]}>
-                      {deleteEventWithFollowingTasksLabel(followingTaskCount)}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    testID="calendar-delete-event-only"
-                    disabled={busyAction === 'delete'}
-                    accessibilityRole="button"
-                    onPress={() => advanceDeleteFlow(pendingDeleteScope, 'keep')}
-                    style={[
-                      styles.deleteActionBtn,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      Delete event only
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    testID="calendar-delete-cancel"
-                    accessibilityRole="button"
-                    onPress={() => setDeletePromptMode(null)}
-                    style={[
-                      styles.deleteActionBtn,
-                      {
-                        backgroundColor: 'transparent',
-                        borderColor: colors.borderHairline,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                      Cancel
-                    </Text>
-                  </Pressable>
+        <View
+          style={{
+            paddingHorizontal: spacing.lg,
+            paddingTop: spacing.xs,
+            paddingBottom: spacing.md,
+            gap: spacing.md,
+          }}
+        >
+          {deletePromptMode === 'following_tasks' ? (
+            <>
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                Delete event with following {followingTaskCount === 1 ? 'task' : 'tasks'}?
+              </Text>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {followingTaskCount === 1
+                  ? '1 task follows this event. Choose whether to keep it detached or move it to Trash as well.'
+                  : `${followingTaskCount} tasks follow this event. Choose whether to keep them detached or move them to Trash as well.`}
+              </Text>
+              <View style={styles.deleteVerticalActions}>
+                <Pressable
+                  testID="calendar-delete-event-and-tasks"
+                  disabled={busyAction === 'delete'}
+                  accessibilityRole="button"
+                  onPress={() => advanceDeleteFlow(pendingDeleteScope, 'delete')}
+                  style={[
+                    styles.deleteActionBtn,
+                    {
+                      backgroundColor: colors.statusErr,
+                      borderColor: colors.statusErr,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodySemibold, { color: '#FFFFFF' }]}>
+                    {deleteEventWithFollowingTasksLabel(followingTaskCount)}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="calendar-delete-event-only"
+                  disabled={busyAction === 'delete'}
+                  accessibilityRole="button"
+                  onPress={() => advanceDeleteFlow(pendingDeleteScope, 'keep')}
+                  style={[
+                    styles.deleteActionBtn,
+                    {
+                      backgroundColor: colors.bgCanvas,
+                      borderColor: colors.borderStrong,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    Delete event only
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="calendar-delete-cancel"
+                  accessibilityRole="button"
+                  onPress={() => setDeletePromptMode(null)}
+                  style={[
+                    styles.deleteActionBtn,
+                    {
+                      backgroundColor: 'transparent',
+                      borderColor: colors.borderHairline,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          ) : deletePromptMode === 'guest_cancel' ? (
+            <>
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                Notify guests about cancellation?
+              </Text>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {isOffline
+                  ? 'You are offline. Deleting this event will be held in Pending Changes until you confirm emailing guests in the foreground when online.'
+                  : isSyncedCalendar
+                    ? 'Your synced calendar provider will email cancellation notices to attendees.'
+                    : `Send a cancellation email to ${externalGuestEmails.join(', ')}?`}
+              </Text>
+              {!isOffline && !isSyncedCalendar && sendingIdentities.length > 1 ? (
+                <View style={styles.senderList}>
+                  {sendingIdentities.map((sender) => {
+                    const active = sender.id === effectiveSenderId;
+                    return (
+                      <Pressable
+                        key={sender.id}
+                        onPress={() => setSelectedSenderId(sender.id)}
+                        style={[
+                          styles.senderOption,
+                          {
+                            borderColor: active ? colors.accent : colors.borderHairline,
+                            backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
+                            borderRadius: radii.sm,
+                          },
+                        ]}
+                      >
+                        <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                          {sender.email}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
-              </>
-            ) : deletePromptMode === 'recurring_scope' ? (
-              <>
-                <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                  Delete repeating event
-                </Text>
-                <View style={styles.deleteVerticalActions}>
-                  {(
-                    [
-                      { scope: 'occurrence', label: 'This event only' },
-                      { scope: 'following', label: 'This and following events' },
-                      { scope: 'series', label: 'All events' },
-                    ] as const
-                  ).map((opt) => (
-                    <Pressable
-                      key={opt.scope}
-                      testID={`calendar-delete-scope-${opt.scope}`}
-                      onPress={() => advanceDeleteFlow(opt.scope)}
-                      style={[
-                        styles.deleteActionBtn,
-                        {
-                          backgroundColor: colors.bgCanvas,
-                          borderColor: colors.borderStrong,
-                          borderRadius: radii.sm,
-                        },
-                      ]}
-                    >
-                      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                        {opt.label}
-                      </Text>
-                    </Pressable>
-                  ))}
+              ) : null}
+              <View style={styles.deleteVerticalActions}>
+                <Pressable
+                  testID="calendar-delete-notify-guests"
+                  disabled={busyAction === 'delete' || localDeleteSendBlocked}
+                  accessibilityState={{
+                    disabled: busyAction === 'delete' || localDeleteSendBlocked,
+                  }}
+                  onPress={() =>
+                    void performDelete({
+                      scope: pendingDeleteScope,
+                      followingTasksAction: pendingFollowingAction,
+                      notifyAttendees: true,
+                      sendInvitationsFrom: effectiveSenderId ?? undefined,
+                    })
+                  }
+                  style={[
+                    styles.deleteActionBtn,
+                    {
+                      backgroundColor: colors.statusErr,
+                      borderColor: colors.statusErr,
+                      borderRadius: radii.sm,
+                      opacity: busyAction === 'delete' || localDeleteSendBlocked ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodySemibold, { color: '#FFFFFF' }]}>
+                    {isOffline ? 'Queue & confirm when online' : 'Delete & email guests'}
+                  </Text>
+                </Pressable>
+                {!isSyncedCalendar ? (
                   <Pressable
-                    testID="calendar-delete-cancel"
-                    onPress={() => setDeletePromptMode(null)}
-                    style={[
-                      styles.deleteActionBtn,
-                      {
-                        backgroundColor: 'transparent',
-                        borderColor: colors.borderHairline,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                      Cancel
-                    </Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : deletePromptMode === 'guest_cancel' ? (
-              <>
-                <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                  Notify guests about cancellation?
-                </Text>
-                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  {isOffline
-                    ? 'You are offline. Deleting this event will be held in Pending Changes until you confirm emailing guests in the foreground when online.'
-                    : isSyncedCalendar
-                      ? 'Your synced calendar provider will email cancellation notices to attendees.'
-                      : `Send a cancellation email to ${attendeeRows.map((a) => a.email).join(', ')}?`}
-                </Text>
-                {!isOffline && !isSyncedCalendar && sendingIdentities.length > 1 ? (
-                  <View style={styles.senderList}>
-                    {sendingIdentities.map((sender) => {
-                      const active = sender.id === effectiveSenderId;
-                      return (
-                        <Pressable
-                          key={sender.id}
-                          onPress={() => setSelectedSenderId(sender.id)}
-                          style={[
-                            styles.senderOption,
-                            {
-                              borderColor: active ? colors.accent : colors.borderHairline,
-                              backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
-                              borderRadius: radii.sm,
-                            },
-                          ]}
-                        >
-                          <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                            {sender.email}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                ) : null}
-                <View style={styles.deleteVerticalActions}>
-                  <Pressable
-                    testID="calendar-delete-notify-guests"
-                    disabled={busyAction === 'delete' || localDeleteSendBlocked}
-                    accessibilityState={{
-                      disabled: busyAction === 'delete' || localDeleteSendBlocked,
-                    }}
+                    testID="calendar-delete-without-email"
+                    disabled={busyAction === 'delete'}
                     onPress={() =>
                       void performDelete({
                         scope: pendingDeleteScope,
                         followingTasksAction: pendingFollowingAction,
-                        notifyAttendees: true,
-                        sendInvitationsFrom: effectiveSenderId ?? undefined,
+                        notifyAttendees: false,
                       })
                     }
                     style={[
                       styles.deleteActionBtn,
                       {
-                        backgroundColor: colors.statusErr,
-                        borderColor: colors.statusErr,
-                        borderRadius: radii.sm,
-                        opacity: busyAction === 'delete' || localDeleteSendBlocked ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodySemibold, { color: '#FFFFFF' }]}>
-                      {isOffline ? 'Queue & confirm when online' : 'Delete & email guests'}
-                    </Text>
-                  </Pressable>
-                  {!isSyncedCalendar ? (
-                    <Pressable
-                      testID="calendar-delete-without-email"
-                      disabled={busyAction === 'delete'}
-                      onPress={() =>
-                        void performDelete({
-                          scope: pendingDeleteScope,
-                          followingTasksAction: pendingFollowingAction,
-                          notifyAttendees: false,
-                        })
-                      }
-                      style={[
-                        styles.deleteActionBtn,
-                        {
-                          backgroundColor: colors.bgCanvas,
-                          borderColor: colors.borderStrong,
-                          borderRadius: radii.sm,
-                        },
-                      ]}
-                    >
-                      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                        Delete without emailing
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  <Pressable
-                    testID="calendar-delete-cancel"
-                    onPress={() => setDeletePromptMode(null)}
-                    style={[
-                      styles.deleteActionBtn,
-                      {
-                        backgroundColor: 'transparent',
-                        borderColor: colors.borderHairline,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                      Cancel
-                    </Text>
-                  </Pressable>
-                </View>
-              </>
-            ) : (
-              <>
-                <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                  Delete event?
-                </Text>
-                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  “{activeDoc.summary || '(Untitled event)'}” will be moved to Calendar Trash.
-                </Text>
-                <View style={styles.modalActions}>
-                  <Pressable
-                    testID="calendar-delete-cancel"
-                    onPress={() => setDeletePromptMode(null)}
-                    style={[
-                      styles.actionPill,
-                      {
-                        borderColor: colors.borderStrong,
                         backgroundColor: colors.bgCanvas,
+                        borderColor: colors.borderStrong,
                         borderRadius: radii.sm,
                       },
                     ]}
                   >
                     <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      Cancel
+                      Delete without emailing
                     </Text>
                   </Pressable>
-                  <Pressable
-                    testID="calendar-delete-confirm"
-                    disabled={busyAction === 'delete'}
-                    onPress={() => void performDelete({ scope: pendingDeleteScope })}
-                    style={[
-                      styles.actionPill,
-                      {
-                        borderColor: colors.statusErr,
-                        backgroundColor: colors.statusErr,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodySemibold, { color: '#FFFFFF' }]}>Delete</Text>
-                  </Pressable>
-                </View>
-              </>
-            )}
-          </View>
+                ) : null}
+                <Pressable
+                  testID="calendar-delete-cancel"
+                  onPress={() => setDeletePromptMode(null)}
+                  style={[
+                    styles.deleteActionBtn,
+                    {
+                      backgroundColor: 'transparent',
+                      borderColor: colors.borderHairline,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          ) : null}
         </View>
-      </Modal>
+      </SwipeDismissSheet>
+
+      {/* Event detail ⋯ menu via ActionSheet */}
+      <ActionSheet
+        visible={moreMenuOpen}
+        title={activeDoc.summary || 'Event actions'}
+        actions={detailMenuActions}
+        showCancel
+        onDismiss={() => setMoreMenuOpen(false)}
+        testID="calendar-detail-actions-sheet"
+      />
+
+      {/* Move calendar destination picker via ActionSheet */}
+      <ActionSheet
+        visible={moveCalendarOpen}
+        title="Move to calendar"
+        actions={moveCalendarActions}
+        showCancel
+        onDismiss={() => setMoveCalendarOpen(false)}
+        testID="calendar-detail-move-calendar-sheet"
+      />
+
+      {/* Attendee / Organizer PersonActionSheet */}
+      <PersonActionSheet
+        visible={selectedPerson !== null}
+        person={selectedPerson?.person ?? null}
+        photoUrl={selectedPerson?.photoUrl}
+        photoSource={selectedPerson?.photoSource}
+        instanceUrl={instanceUrl}
+        isVip={selectedPersonVipState.isVip}
+        vipId={selectedPersonVipState.vipId}
+        isOffline={isOffline}
+        apiClient={apiClient}
+        onVipChanged={() => {
+          void queryClient?.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+        }}
+        onClose={() => setSelectedPerson(null)}
+      />
 
       {queryClient ? (
         <AddToTasksSheet
@@ -2766,6 +3436,8 @@ export function CalendarEventDetailPane({
           }}
         />
       ) : null}
+
+      {mapsChooser}
     </View>
   );
 }
@@ -2932,17 +3604,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 18,
-    paddingVertical: 24,
-  },
-  modalSheet: {
-    borderWidth: 1,
-    maxHeight: '88%',
-    overflow: 'hidden',
   },
   modalHeader: {
     minHeight: 48,

@@ -897,6 +897,8 @@ export async function invalidateContactsQueries(queryClient: QueryClient): Promi
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: contactsQueryKeys.all }),
     queryClient.invalidateQueries({ queryKey: ['mail', 'sender-photos'] }),
+    queryClient.invalidateQueries({ queryKey: ['unified-search', 'sender-photos'] }),
+    queryClient.invalidateQueries({ queryKey: ['calendar', 'attendee-photos'] }),
   ]);
 }
 
@@ -1646,6 +1648,28 @@ export async function exportContactVCard(
 ): Promise<string> {
   const res = await apiClient.GET('/api/v1/contacts/{id}/export', {
     params: { path: { id: contactId } },
+    parseAs: 'text',
+  });
+  checkResponse(res);
+  if (typeof res.data === 'string' && res.data.trim().length > 0) {
+    return res.data;
+  }
+  return res.response.text();
+}
+
+export async function exportContactsVCard(
+  apiClient: OutpostApiClient,
+  contactIds: readonly string[],
+): Promise<string> {
+  const uniqueIds = [...new Set(contactIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    throw new Error('Select at least one contact to export.');
+  }
+  if (uniqueIds.length === 1) {
+    return exportContactVCard(apiClient, uniqueIds[0]!);
+  }
+  const res = await apiClient.POST('/api/v1/contacts/export', {
+    body: { contact_ids: uniqueIds },
     parseAs: 'text',
   });
   checkResponse(res);

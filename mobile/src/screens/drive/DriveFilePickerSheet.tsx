@@ -2,11 +2,11 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useQuery } from '@tanstack/react-query';
 import { Check, ChevronLeft, ChevronRight, Search, X } from 'lucide-react-native';
 import React, { useMemo, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { searchDriveOffline, type CacheStore } from '@/storage';
-import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
+import { SingleLineSearchInput, SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import { DriveItemIcon } from './DriveItemViews';
@@ -260,7 +260,7 @@ function DriveFilePickerBody({
 
       <View style={[styles.searchRow, { paddingHorizontal: spacing.md, paddingVertical: spacing.xs, borderBottomColor: colors.borderHairline }]}>
         <Search size={15} color={colors.textMuted} />
-        <TextInput
+        <SingleLineSearchInput
           testID={`${testID}-search`}
           value={searchText}
           onChangeText={setSearchText}
@@ -268,7 +268,9 @@ function DriveFilePickerBody({
           placeholderTextColor={colors.textMuted}
           autoCapitalize="none"
           autoCorrect={false}
-          style={[typography.secondary, styles.searchInput, { color: colors.textPrimary }]}
+          returnKeyType="search"
+          accessibilityLabel="Filter files"
+          style={[typography.secondary, { color: colors.textPrimary }]}
         />
         {searchText.length > 0 ? (
           <Pressable
@@ -423,11 +425,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  searchInput: {
-    flex: 1,
-    minHeight: 36,
-    paddingVertical: 4,
   },
   row: {
     minHeight: chromeMetrics.touchTargetMin + 6,

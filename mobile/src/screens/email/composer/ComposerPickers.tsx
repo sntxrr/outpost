@@ -8,7 +8,7 @@ import {
   Paperclip,
   X,
 } from 'lucide-react-native';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Platform,
   Pressable,
@@ -25,7 +25,12 @@ import {
   wallClockToInstant,
   weekdayOfCivilDate,
 } from '../../../calendar-primitives';
-import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../../../surfaces';
+import {
+  ActionSheet,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  type ActionSheetAction,
+} from '../../../surfaces';
 import { useTheme } from '../../../theme';
 import type {
   MailAccountResource,
@@ -54,6 +59,7 @@ function PickerSheetFrame({
     <SwipeDismissSheet
       visible={visible}
       onDismiss={onClose}
+      avoidKeyboard
       backdropAccessibilityLabel={`Close ${title}`}
       tabletMaxWidth={440}
       testID={testID}
@@ -104,62 +110,49 @@ export function IdentityPickerModal({
   onClose,
 }: IdentityPickerModalProps) {
   const { theme } = useTheme();
-  const { colors, typography } = theme;
-  const accountsById = new Map(accounts.map((a) => [a.id, a]));
+  const { colors } = theme;
+
+  const actions = useMemo<readonly ActionSheetAction[]>(() => {
+    const accountsById = new Map(accounts.map((a) => [a.id, a]));
+    return identities.map((identity) => {
+      const account = accountsById.get(identity.account_id);
+      const isSelected =
+        identity.id === selectedIdentityId ||
+        (!selectedIdentityId && identity.account_id === selectedAccountId && identity.is_primary);
+      const isCrossAccount = identity.account_id !== selectedAccountId;
+      return {
+        id: identity.id,
+        label: identity.display_name
+          ? `${identity.display_name} <${identity.email}>`
+          : identity.email,
+        detail: `${account?.name || account?.email || identity.account_id}${
+          isCrossAccount ? ' · Moves draft to this account' : ''
+        }`,
+        selected: isSelected,
+        renderIcon: () => (
+          <View
+            style={[
+              styles.accountDot,
+              { backgroundColor: account?.color || colors.accent },
+            ]}
+          />
+        ),
+        testID: `composer-identity-option-${identity.id}`,
+        onPress: () => onSelect(identity),
+      };
+    });
+  }, [accounts, colors.accent, identities, onSelect, selectedAccountId, selectedIdentityId]);
 
   return (
-    <PickerSheetFrame
+    <ActionSheet
       visible={visible}
       title="Sending Identity"
-      onClose={onClose}
+      actions={actions}
+      onDismiss={onClose}
+      tabletMaxWidth={440}
+      backdropAccessibilityLabel="Close Sending Identity"
       testID="composer-identity-picker"
-    >
-      {identities.map((identity) => {
-        const account = accountsById.get(identity.account_id);
-        const isSelected =
-          identity.id === selectedIdentityId ||
-          (!selectedIdentityId && identity.account_id === selectedAccountId && identity.is_primary);
-        const isCrossAccount = identity.account_id !== selectedAccountId;
-        return (
-          <Pressable
-            key={identity.id}
-            testID={`composer-identity-option-${identity.id}`}
-            onPress={() => {
-              onSelect(identity);
-              onClose();
-            }}
-            accessibilityRole="button"
-            accessibilityState={{ selected: isSelected }}
-            style={({ pressed }) => [
-              styles.optionRow,
-              {
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.accountDot,
-                { backgroundColor: account?.color || colors.accent },
-              ]}
-            />
-            <View style={styles.optionTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                {identity.display_name
-                  ? `${identity.display_name} <${identity.email}>`
-                  : identity.email}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {account?.name || account?.email || identity.account_id}
-                {isCrossAccount ? ' · Moves draft to this account' : ''}
-              </Text>
-            </View>
-            {isSelected ? <Check size={18} color={colors.accent} strokeWidth={2.2} /> : null}
-          </Pressable>
-        );
-      })}
-    </PickerSheetFrame>
+    />
   );
 }
 
@@ -182,74 +175,40 @@ export function SignaturePickerModal({
   onSelect,
   onClose,
 }: SignaturePickerModalProps) {
-  const { theme } = useTheme();
-  const { colors, typography } = theme;
+  const actions = useMemo<readonly ActionSheetAction[]>(() => {
+    const list: ActionSheetAction[] = [
+      {
+        id: 'none',
+        label: 'No signature',
+        detail: 'Remove signature from this message',
+        selected: selectedSignatureId === '',
+        testID: 'composer-signature-option-none',
+        onPress: () => onSelect(null),
+      },
+    ];
+    for (const sig of signatures) {
+      list.push({
+        id: sig.id,
+        label: sig.name,
+        detail: sig.body_text || 'HTML signature',
+        selected: selectedSignatureId === sig.id,
+        testID: `composer-signature-option-${sig.id}`,
+        onPress: () => onSelect(sig),
+      });
+    }
+    return list;
+  }, [onSelect, selectedSignatureId, signatures]);
 
   return (
-    <PickerSheetFrame
+    <ActionSheet
       visible={visible}
       title="Insert signature"
-      onClose={onClose}
+      actions={actions}
+      onDismiss={onClose}
+      tabletMaxWidth={440}
+      backdropAccessibilityLabel="Close Insert signature"
       testID="composer-signature-picker"
-    >
-      <Pressable
-        testID="composer-signature-option-none"
-        onPress={() => {
-          onSelect(null);
-          onClose();
-        }}
-        accessibilityRole="button"
-        accessibilityState={{ selected: selectedSignatureId === '' }}
-        style={({ pressed }) => [
-          styles.optionRow,
-          {
-            borderBottomColor: colors.borderHairline,
-            backgroundColor: pressed ? colors.bgHover : 'transparent',
-          },
-        ]}
-      >
-        <View style={styles.optionTextCol}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>No signature</Text>
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            Remove signature from this message
-          </Text>
-        </View>
-        {selectedSignatureId === '' ? (
-          <Check size={18} color={colors.accent} strokeWidth={2.2} />
-        ) : null}
-      </Pressable>
-
-      {signatures.map((sig) => {
-        const selected = selectedSignatureId === sig.id;
-        return (
-          <Pressable
-            key={sig.id}
-            testID={`composer-signature-option-${sig.id}`}
-            onPress={() => {
-              onSelect(sig);
-              onClose();
-            }}
-            accessibilityRole="button"
-            accessibilityState={{ selected }}
-            style={({ pressed }) => [
-              styles.optionRow,
-              {
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-              },
-            ]}
-          >
-            <View style={styles.optionTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{sig.name}</Text>
-              <Text numberOfLines={2} style={[typography.caption, { color: colors.textMuted }]}>
-                {sig.body_text || 'HTML signature'}
-              </Text>
-            </View>
-            {selected ? <Check size={18} color={colors.accent} strokeWidth={2.2} /> : null}
-          </Pressable>
-        );
-      })}
-    </PickerSheetFrame>
+    />
   );
 }
 
@@ -608,7 +567,7 @@ export function AttachmentSourceModal({
   onClose,
 }: AttachmentSourceModalProps) {
   const { theme } = useTheme();
-  const { colors, typography } = theme;
+  const { colors } = theme;
   const pendingActionRef = useRef<(() => void) | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -652,134 +611,76 @@ export function AttachmentSourceModal({
     }, 340);
   };
 
+  const actions: readonly ActionSheetAction[] = [
+    ...(!plainText
+      ? [
+          {
+            id: 'camera-inline',
+            label: 'Take photo (inline)',
+            detail: 'Converts HEIC to JPEG automatically',
+            icon: Camera,
+            dismissOnPress: false,
+            testID: 'composer-attach-camera-inline',
+            onPress: () => runAfterModalCloses(onPickCameraInline),
+          },
+          {
+            id: 'library-inline',
+            label: 'Insert inline photo',
+            detail: 'Shows inside message body with resize presets',
+            icon: ImageIcon,
+            dismissOnPress: false,
+            testID: 'composer-attach-library-inline',
+            onPress: () => runAfterModalCloses(onPickLibraryInline),
+          },
+        ]
+      : []),
+    {
+      id: 'photo-file',
+      label: 'Attach photo as file',
+      icon: Paperclip,
+      dismissOnPress: false,
+      testID: 'composer-attach-photo-file',
+      onPress: () => runAfterModalCloses(onPickLibraryAttachment),
+    },
+    ...(onPickDrive
+      ? [
+          {
+            id: 'drive',
+            label: 'Attach from Drive',
+            detail: isOffline
+              ? 'Offline — connect to attach from Drive'
+              : 'Copy files from your Outpost Drive',
+            disabled: isOffline,
+            dismissOnPress: false,
+            accessibilityLabel: 'Attach from Drive',
+            renderIcon: ({ size }: { readonly size: number }) => (
+              <HardDrive size={size} color={colors.accentText} strokeWidth={1.9} />
+            ),
+            testID: 'composer-attach-drive',
+            onPress: () => runAfterModalCloses(onPickDrive),
+          },
+        ]
+      : []),
+    {
+      id: 'document',
+      label: 'Choose file',
+      icon: FileText,
+      dismissOnPress: false,
+      testID: 'composer-attach-document',
+      onPress: () => runAfterModalCloses(onPickDocument),
+    },
+  ];
+
   return (
-    <PickerSheetFrame
+    <ActionSheet
       visible={visible}
       title="Attach or insert photo"
-      onClose={onClose}
+      actions={actions}
+      onDismiss={onClose}
+      tabletMaxWidth={440}
+      backdropAccessibilityLabel="Close Attach or insert photo"
       testID="composer-attach-picker"
-    >
-      {!plainText ? (
-        <>
-          <Pressable
-            testID="composer-attach-camera-inline"
-            onPress={() => runAfterModalCloses(onPickCameraInline)}
-            accessibilityRole="button"
-            style={({ pressed }) => [
-              styles.optionRow,
-              {
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-              },
-            ]}
-          >
-            <Camera size={18} color={colors.textPrimary} strokeWidth={1.9} />
-            <View style={styles.optionTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Take photo (inline)
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Converts HEIC to JPEG automatically
-              </Text>
-            </View>
-          </Pressable>
-
-          <Pressable
-            testID="composer-attach-library-inline"
-            onPress={() => runAfterModalCloses(onPickLibraryInline)}
-            accessibilityRole="button"
-            style={({ pressed }) => [
-              styles.optionRow,
-              {
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-              },
-            ]}
-          >
-            <ImageIcon size={18} color={colors.textPrimary} strokeWidth={1.9} />
-            <View style={styles.optionTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Insert inline photo
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Shows inside message body with resize presets
-              </Text>
-            </View>
-          </Pressable>
-        </>
-      ) : null}
-
-      <Pressable
-        testID="composer-attach-photo-file"
-        onPress={() => runAfterModalCloses(onPickLibraryAttachment)}
-        accessibilityRole="button"
-        style={({ pressed }) => [
-          styles.optionRow,
-          {
-            borderBottomColor: colors.borderHairline,
-            backgroundColor: pressed ? colors.bgHover : 'transparent',
-          },
-        ]}
-      >
-        <Paperclip size={18} color={colors.textPrimary} strokeWidth={1.9} />
-        <View style={styles.optionTextCol}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            Attach photo as file
-          </Text>
-        </View>
-      </Pressable>
-
-      {onPickDrive ? (
-        <Pressable
-          testID="composer-attach-drive"
-          disabled={isOffline}
-          onPress={() => runAfterModalCloses(onPickDrive)}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: isOffline }}
-          accessibilityLabel="Attach from Drive"
-          style={({ pressed }) => [
-            styles.optionRow,
-            {
-              borderBottomColor: colors.borderHairline,
-              backgroundColor: pressed && !isOffline ? colors.bgHover : 'transparent',
-              opacity: isOffline ? 0.45 : 1,
-            },
-          ]}
-        >
-          <HardDrive size={18} color={colors.accentText} strokeWidth={1.9} />
-          <View style={styles.optionTextCol}>
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              Attach from Drive
-            </Text>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {isOffline
-                ? 'Offline — connect to attach from Drive'
-                : 'Copy files from your Outpost Drive'}
-            </Text>
-          </View>
-        </Pressable>
-      ) : null}
-
-      <Pressable
-        testID="composer-attach-document"
-        onPress={() => runAfterModalCloses(onPickDocument)}
-        accessibilityRole="button"
-        style={({ pressed }) => [
-          styles.optionRow,
-          {
-            borderBottomColor: colors.borderHairline,
-            backgroundColor: pressed ? colors.bgHover : 'transparent',
-          },
-        ]}
-      >
-        <FileText size={18} color={colors.textPrimary} strokeWidth={1.9} />
-        <View style={styles.optionTextCol}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            Choose file
-          </Text>
-        </View>
-      </Pressable>
-    </PickerSheetFrame>
+    />
   );
 }
 

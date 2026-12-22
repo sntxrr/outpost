@@ -8,6 +8,18 @@ import type {
 } from './types';
 
 export const CACHE_SCHEMA_VERSION = 4;
+/**
+ * Maximum FTS5 rows written per SQLite transaction during bulk catch-up/hydration
+ * bursts so foreground UI reads (`normal` priority) can interleave immediately
+ * between bounded chunks without waiting behind a monolithic write lock.
+ */
+export const DEFAULT_FTS_WRITE_CHUNK_SIZE = 25;
+
+export type CacheOperationPriority = 'normal' | 'background';
+
+export interface CacheOperationOptions {
+  readonly priority?: CacheOperationPriority;
+}
 
 const REQUIRED_CACHE_TABLES = [
   'query_snapshots',
@@ -624,11 +636,14 @@ export interface OpenCacheDatabaseResult {
 export interface CacheStore {
   readonly dbPath: string;
   readonly schemaVersion: number;
-  saveQuerySnapshot(snapshot: QuerySnapshotRecord): Promise<void>;
-  saveQuerySnapshots(snapshots: readonly QuerySnapshotRecord[]): Promise<void>;
+  saveQuerySnapshot(snapshot: QuerySnapshotRecord, options?: CacheOperationOptions): Promise<void>;
+  saveQuerySnapshots(
+    snapshots: readonly QuerySnapshotRecord[],
+    options?: CacheOperationOptions,
+  ): Promise<void>;
   getQuerySnapshot(queryHash: string): Promise<QuerySnapshotRecord | null>;
   listQuerySnapshots(): Promise<QuerySnapshotRecord[]>;
-  deleteQuerySnapshot(queryHash: string): Promise<void>;
+  deleteQuerySnapshot(queryHash: string, options?: CacheOperationOptions): Promise<void>;
   clearQuerySnapshots(): Promise<void>;
   getSyncCursor(): Promise<SyncCursorRecord | null>;
   setSyncCursor(lastSeq: string | bigint, updatedAt?: string): Promise<void>;
@@ -637,9 +652,15 @@ export interface CacheStore {
   setValue<T = unknown>(key: string, value: T, updatedAt?: string): Promise<void>;
   deleteValue(key: string): Promise<void>;
   /** Executes read/write queries serialized against cache lifecycle (`rebuild()`/`close()`). */
-  withDatabase<T>(fn: (db: SqliteQueryExecutor) => Promise<T>): Promise<T>;
+  withDatabase<T>(
+    fn: (db: SqliteQueryExecutor) => Promise<T>,
+    options?: CacheOperationOptions,
+  ): Promise<T>;
   /** Executes a transaction serialized against cache lifecycle (`rebuild()`/`close()`). */
-  withTransaction<T>(fn: (tx: SqliteTransaction) => Promise<T>): Promise<T>;
+  withTransaction<T>(
+    fn: (tx: SqliteTransaction) => Promise<T>,
+    options?: CacheOperationOptions,
+  ): Promise<T>;
   /**
    * Deletes and recreates ONLY the cache DB file (plus disk-cleanup hook for
    * `automatic-cache/`), preserving `durable.db` and `available-offline/` untouched.
@@ -872,6 +893,34 @@ function decodeSnapshotRow(row: RawQuerySnapshotRow): QuerySnapshotRecord | null
   }
 }
 
+const ftsWriteQueueByStore = new WeakMap<CacheStore, Promise<void>>();
+
+/**
+ * Serializes burst SQLite `cache.db` FTS5 write tasks per `CacheStore` so
+ * concurrent catch-up sync, Notes hydration, Contacts prefetch, and Drive/Mail
+ * indexing never contend on overlapping `BEGIN IMMEDIATE` write locks.
+ */
+export function serializeCacheFtsWrite<T>(
+  cache: CacheStore,
+  task: () => Promise<T>,
+): Promise<T> {
+  const prev = ftsWriteQueueByStore.get(cache) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  ftsWriteQueueByStore.set(cache, tail);
+  return next;
+}
+
+type InternalCacheQueueLane = 'normal' | 'lifecycle' | 'background';
+
+interface QueuedCacheOperation {
+  readonly lane: InternalCacheQueueLane;
+  readonly run: () => Promise<void>;
+}
+
 class SqliteCacheStore implements CacheStore {
   readonly dbPath: string;
   readonly schemaVersion: number;
@@ -880,7 +929,8 @@ class SqliteCacheStore implements CacheStore {
   private readonly onBeforeRebuildReopen?: () => Promise<void>;
   private readonly rebuildListeners = new Set<() => void>();
   private db: SqliteDatabase | null;
-  private lifecycleTail: Promise<void> = Promise.resolve();
+  private running = false;
+  private readonly pendingQueue: QueuedCacheOperation[] = [];
 
   constructor(
     dbPath: string,
@@ -898,25 +948,87 @@ class SqliteCacheStore implements CacheStore {
     this.onBeforeRebuildReopen = onBeforeRebuildReopen;
   }
 
-  private runSerialized<T>(fn: (db: SqliteDatabase) => Promise<T>): Promise<T> {
-    const run = this.lifecycleTail.then(async () => {
+  private dequeueNext(): QueuedCacheOperation | null {
+    if (this.pendingQueue.length === 0) {
+      return null;
+    }
+    // Treat `lifecycle` (`rebuild()` / `close()`) as a strict barrier:
+    // - No operation queued AFTER a lifecycle barrier may overtake it.
+    // - `normal` operations queued BEFORE the barrier run ahead of it and ahead of `background`.
+    // - If only `background` operations sit ahead of a barrier, run the barrier immediately
+    //   so sign-out/wipe or cache rebuild is never stalled by bulk FTS5 writes.
+    const firstBarrierIndex = this.pendingQueue.findIndex((op) => op.lane === 'lifecycle');
+    if (firstBarrierIndex === 0) {
+      return this.pendingQueue.shift() ?? null;
+    }
+    const searchLimit = firstBarrierIndex >= 0 ? firstBarrierIndex : this.pendingQueue.length;
+    for (let i = 0; i < searchLimit; i += 1) {
+      if (this.pendingQueue[i]!.lane === 'normal') {
+        return this.pendingQueue.splice(i, 1)[0] ?? null;
+      }
+    }
+    if (firstBarrierIndex > 0) {
+      return this.pendingQueue.splice(firstBarrierIndex, 1)[0] ?? null;
+    }
+    return this.pendingQueue.shift() ?? null;
+  }
+
+  private pumpQueue(): void {
+    if (this.running) {
+      return;
+    }
+    const next = this.dequeueNext();
+    if (!next) {
+      return;
+    }
+    this.running = true;
+    void next.run().finally(() => {
+      this.running = false;
+      this.pumpQueue();
+    });
+  }
+
+  private enqueue<T>(lane: InternalCacheQueueLane, fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.pendingQueue.push({
+        lane,
+        run: async () => {
+          try {
+            resolve(await fn());
+          } catch (error) {
+            reject(error);
+          }
+        },
+      });
+      this.pumpQueue();
+    });
+  }
+
+  private runSerialized<T>(
+    fn: (db: SqliteDatabase) => Promise<T>,
+    options?: CacheOperationOptions,
+  ): Promise<T> {
+    const lane: InternalCacheQueueLane =
+      options?.priority === 'background' ? 'background' : 'normal';
+    return this.enqueue(lane, async () => {
       if (!this.db) {
         throw new Error(`Cache database is closed: ${this.dbPath}`);
       }
       return fn(this.db);
     });
-    this.lifecycleTail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
-  saveQuerySnapshot(snapshot: QuerySnapshotRecord): Promise<void> {
-    return this.saveQuerySnapshots([snapshot]);
+  saveQuerySnapshot(
+    snapshot: QuerySnapshotRecord,
+    options?: CacheOperationOptions,
+  ): Promise<void> {
+    return this.saveQuerySnapshots([snapshot], options);
   }
 
-  saveQuerySnapshots(snapshots: readonly QuerySnapshotRecord[]): Promise<void> {
+  saveQuerySnapshots(
+    snapshots: readonly QuerySnapshotRecord[],
+    options?: CacheOperationOptions,
+  ): Promise<void> {
     if (snapshots.length === 0) {
       return Promise.resolve();
     }
@@ -957,7 +1069,7 @@ class SqliteCacheStore implements CacheStore {
           );
         }
       });
-    });
+    }, options);
   }
 
   getQuerySnapshot(queryHash: string): Promise<QuerySnapshotRecord | null> {
@@ -993,10 +1105,10 @@ class SqliteCacheStore implements CacheStore {
     });
   }
 
-  deleteQuerySnapshot(queryHash: string): Promise<void> {
+  deleteQuerySnapshot(queryHash: string, options?: CacheOperationOptions): Promise<void> {
     return this.runSerialized(async (db) => {
       await db.run('DELETE FROM query_snapshots WHERE query_hash = ?', [queryHash]);
-    });
+    }, options);
   }
 
   clearQuerySnapshots(): Promise<void> {
@@ -1082,16 +1194,22 @@ class SqliteCacheStore implements CacheStore {
     });
   }
 
-  withDatabase<T>(fn: (db: SqliteQueryExecutor) => Promise<T>): Promise<T> {
-    return this.runSerialized((db) => fn(db));
+  withDatabase<T>(
+    fn: (db: SqliteQueryExecutor) => Promise<T>,
+    options?: CacheOperationOptions,
+  ): Promise<T> {
+    return this.runSerialized((db) => fn(db), options);
   }
 
-  withTransaction<T>(fn: (tx: SqliteTransaction) => Promise<T>): Promise<T> {
-    return this.runSerialized((db) => db.transaction(fn));
+  withTransaction<T>(
+    fn: (tx: SqliteTransaction) => Promise<T>,
+    options?: CacheOperationOptions,
+  ): Promise<T> {
+    return this.runSerialized((db) => db.transaction(fn), options);
   }
 
   rebuild(): Promise<void> {
-    const run = this.lifecycleTail.then(async () => {
+    return this.enqueue('lifecycle', async () => {
       if (this.db) {
         const previous = this.db;
         // Close before clearing `this.db` or deleting files so a failed close
@@ -1112,12 +1230,7 @@ class SqliteCacheStore implements CacheStore {
         await fresh.close().catch(() => undefined);
         throw error;
       }
-    });
-    this.lifecycleTail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run.then(() => {
+    }).then(() => {
       for (const listener of [...this.rebuildListeners]) {
         if (!this.rebuildListeners.has(listener)) {
           continue;
@@ -1139,7 +1252,7 @@ class SqliteCacheStore implements CacheStore {
   }
 
   close(): Promise<void> {
-    const run = this.lifecycleTail.then(async () => {
+    return this.enqueue('lifecycle', async () => {
       if (!this.db) {
         return;
       }
@@ -1147,11 +1260,6 @@ class SqliteCacheStore implements CacheStore {
       this.db = null;
       await current.close();
     });
-    this.lifecycleTail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 }
 

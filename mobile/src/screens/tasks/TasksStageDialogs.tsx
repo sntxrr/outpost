@@ -9,7 +9,6 @@ import {
   Pencil,
   Plus,
   Trash2,
-  WifiOff,
   X,
 } from 'lucide-react-native';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -22,8 +21,11 @@ import {
   View,
 } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
-import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
+import {
+  InlineNoticeBanner,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -82,11 +84,9 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
   onNotice,
   onClose,
 }: TasksStageDialogsProps) {
-  const layout = useResponsiveLayout();
   const queryClient = useQueryClient();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [nameInput, setNameInput] = useState('');
   const [transferToStageId, setTransferToStageId] = useState<string>('');
@@ -272,23 +272,12 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
       return null;
     }
     return (
-      <View
+      <InlineNoticeBanner
         testID="tasks-stage-offline-indicator"
-        accessibilityRole="alert"
-        style={[
-          styles.offlineBanner,
-          {
-            backgroundColor: colors.bgSubtle,
-            borderColor: colors.borderHairline,
-            borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-          },
-        ]}
-      >
-        <WifiOff size={15} color={colors.statusWarn} strokeWidth={2} />
-        <Text style={[typography.caption, styles.flexOne, { color: colors.textSecondary }]}>
-          Offline — managing Stages requires a connection.
-        </Text>
-      </View>
+        tone="offline"
+        compact
+        message="Offline — managing Stages requires a connection."
+      />
     );
   };
 
@@ -505,8 +494,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                       styles.textInput,
                       {
                         color: colors.textPrimary,
-                        backgroundColor:
-                          effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
+                        backgroundColor: colors.bgElevated,
                         borderColor: colors.borderHairline,
                         borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
                       },
@@ -770,14 +758,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 12,
     gap: 10,
-  },
-  offlineBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderWidth: 1,
   },
   menuList: {
     gap: 2,

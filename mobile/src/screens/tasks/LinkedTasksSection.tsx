@@ -1,16 +1,14 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Hourglass, ListTodo, Repeat } from 'lucide-react-native';
-import React, { Suspense, memo, useCallback, useMemo, useRef, useState } from 'react';
+import React, { Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   getDeviceTimeZone,
@@ -24,11 +22,9 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskLinkKind } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { SwipeDismissSheet, confirmDiscardChanges, showToast } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -110,22 +106,15 @@ const LinkedTaskRow = memo(function LinkedTaskRow({
   onToggleDone,
   onOpen,
 }: LinkedTaskRowProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const done = isTaskEffectivelyDone(task, today);
   const blocked = isTaskBlocked(task);
   const dueLabel = formatTaskDueLabel(task.due_date, task.due_time, today, dateTimePrefs);
   const isOverdue = Boolean(task.due_date && task.due_date < today && !done);
 
-  const rowRadius =
-    effectiveSurface === 'flat'
-      ? radii.none
-      : effectiveSurface === 'hybrid'
-        ? radii.xs
-        : radii.sm;
+  const rowRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
 
   return (
     <View
@@ -284,11 +273,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -322,9 +308,15 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   });
 
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [inlineNotice, setInlineNotice] = useState<LinkedTaskNotice | null>(null);
   const [activeSheetTask, setActiveSheetTask] = useState<TaskResource | null>(null);
+  const [detailMarkdownOpen, setDetailMarkdownOpen] = useState(false);
+  const [detailDirty, setDetailDirty] = useState(false);
   const flushDetailRef = useRef<(() => void) | null>(null);
+  const closeDetailMarkdownRef = useRef<(() => Promise<void>) | null>(null);
+  const liveRuntimeRef = useRef({ apiClient, queueEngine, stagingStore, isOffline });
+  useEffect(() => {
+    liveRuntimeRef.current = { apiClient, queueEngine, stagingStore, isOffline };
+  }, [apiClient, isOffline, queueEngine, stagingStore]);
 
   const stagesQuery = useTaskStagesQuery(
     apiClient,
@@ -344,7 +336,18 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
       if (onNotice) {
         onNotice(notice);
       } else {
-        setInlineNotice(notice);
+        showToast({
+          id: 'linked-tasks-notice',
+          message: notice.message,
+          detail: notice.detail,
+          action: notice.undo
+            ? {
+                label: 'Undo',
+                undo: true,
+                run: notice.undo,
+              }
+            : undefined,
+        });
       }
     },
     [onNotice],
@@ -382,19 +385,38 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
           emitNotice({
             message:
               outcome.status === 'queued'
-                ? `Checked off ${task.ref} (offline)`
+                ? `Checked off ${task.ref} · Offline`
                 : `Checked off ${task.ref}`,
             undo: () => {
+              const live = liveRuntimeRef.current;
               void executeTaskUncomplete({
-                apiClient,
-                queueEngine,
-                stagingStore,
-                isOffline,
+                apiClient: live.apiClient,
+                queueEngine: live.queueEngine,
+                stagingStore: live.stagingStore,
+                isOffline: live.isOffline,
                 task: completedTask,
                 restoreSubtaskIds: cascadedIds && cascadedIds.length > 0 ? cascadedIds : undefined,
                 timezone,
                 queryClient,
-              }).then(() => setInlineNotice(null));
+              })
+                .then((undoOutcome) => {
+                  if (
+                    undoOutcome.status === 'error' ||
+                    undoOutcome.status === 'offline_blocked'
+                  ) {
+                    showToast({
+                      message: undoOutcome.message,
+                      tone: 'error',
+                    });
+                  }
+                })
+                .catch((err) => {
+                  showToast({
+                    message:
+                      err instanceof Error ? err.message : 'Could not reopen task.',
+                    tone: 'error',
+                  });
+                });
             },
           });
         } else {
@@ -409,8 +431,6 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
           });
           if (outcome.status === 'error' || outcome.status === 'offline_blocked') {
             emitNotice({ message: outcome.message });
-          } else {
-            setInlineNotice(null);
           }
         }
       } finally {
@@ -445,50 +465,27 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
 
   const handleCloseSheet = useCallback(() => {
     flushDetailRef.current?.();
+    setDetailMarkdownOpen(false);
+    setDetailDirty(false);
     setActiveSheetTask(null);
   }, []);
 
   const totalCount = waitingTasks.length + linkedTasks.length;
-  if (totalCount === 0 && hideWhenEmpty && !headerAction && !inlineNotice) {
+  if (totalCount === 0 && hideWhenEmpty && !headerAction) {
     return null;
   }
 
-  const isInsetCard = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybrid = !layout.isPhone && effectiveSurface === 'hybrid';
-  const containerStyle = isInsetCard
-    ? {
-        backgroundColor: colors.bgElevated,
-        borderColor: colors.borderHairline,
-        borderWidth: 1,
-        borderRadius: radii.md,
-        padding: compact ? spacing.sm : spacing.md,
-      }
-    : isHybrid
-      ? {
-          backgroundColor: colors.bgSubtle,
-          borderColor: colors.borderHairline,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderRadius: radii.sm,
-          padding: compact ? spacing.sm : spacing.md,
-        }
-      : {
-          backgroundColor: 'transparent',
-          borderTopColor: colors.borderHairline,
-          borderTopWidth: StyleSheet.hairlineWidth,
-          paddingVertical: compact ? spacing.xs : spacing.sm,
-        };
+  const containerStyle = {
+    backgroundColor: 'transparent',
+    borderTopColor: colors.borderHairline,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: compact ? spacing.xs : spacing.sm,
+  };
 
   const waitingHeading = contactName?.trim() ? `Waiting on ${contactName.trim()}` : 'Waiting on';
 
   return (
-    <View
-      testID={testID}
-      style={[
-        styles.section,
-        containerStyle,
-        isInsetCard ? shadowTokenToStyle(shadows.shadowSheet) : undefined,
-      ]}
-    >
+    <View testID={testID} style={[styles.section, containerStyle]}>
       {kind === 'contact' && waitingTasks.length > 0 ? (
         <View testID="contact-waiting-on-tasks" style={styles.group}>
           <View style={styles.groupHeader}>
@@ -562,146 +559,66 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
         </View>
       ) : null}
 
-      {inlineNotice ? (
-        <View
-          testID="linked-tasks-inline-notice"
-          style={[
-            styles.noticeBanner,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderHairline,
-              borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}
-          >
-            {inlineNotice.message}
-          </Text>
-          {inlineNotice.undo ? (
-            <Pressable
-              testID="linked-tasks-inline-notice-undo"
-              onPress={() => inlineNotice.undo?.()}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Undo"
-            >
-              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                Undo
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
-      {/* Fallback Task sheet modal when no external onOpenTask / overlay renderer is registered */}
-      <Modal
+      {/* Fallback Task sheet when no external onOpenTask / overlay renderer is registered */}
+      <SwipeDismissSheet
         visible={Boolean(activeSheetTask)}
-        transparent={!layout.isPhone}
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleCloseSheet}
+        detents={['max']}
+        avoidKeyboard={!detailMarkdownOpen}
+        swipeEnabled={!detailMarkdownOpen}
+        dismissOnBackdropPress={!detailMarkdownOpen}
+        confirmDismiss={
+          detailMarkdownOpen
+            ? async () => {
+                await closeDetailMarkdownRef.current?.();
+                return false;
+              }
+            : detailDirty
+              ? () => confirmDiscardChanges()
+              : undefined
+        }
+        onDismiss={handleCloseSheet}
+        tabletMaxWidth={620}
+        backdropAccessibilityLabel="Close task sheet"
+        testID="linked-task-detail-sheet"
+        sheetTestID="linked-task-detail-modal"
+        sheetStyle={detailMarkdownOpen ? { paddingBottom: 0 } : undefined}
       >
         {activeSheetTask ? (
-          layout.isPhone ? (
-            <View
-              testID="linked-task-detail-modal"
-              style={[
-                styles.phoneModalRoot,
-                {
-                  backgroundColor: colors.bgCanvas,
-                  paddingTop: insets.top,
-                  paddingBottom: insets.bottom,
-                  paddingLeft: insets.left,
-                  paddingRight: insets.right,
-                },
-              ]}
-            >
-              <Suspense
-                fallback={
-                  <View style={styles.loadingRow}>
-                    <ActivityIndicator size="small" color={colors.accent} />
-                  </View>
-                }
-              >
-                <LazyTaskDetailPane
-                  task={activeSheetTask}
-                  stages={effectiveStages}
-                  today={today}
-                  timezone={timezone}
-                  dateTimePrefs={dateTimePrefs}
-                  presentation="sheet"
-                  apiClient={apiClient}
-                  cacheStore={cacheStore}
-                  queueEngine={queueEngine}
-                  stagingStore={stagingStore}
-                  isOffline={isOffline}
-                  onRegisterFlush={(fn) => {
-                    flushDetailRef.current = fn;
-                  }}
-                  onClose={handleCloseSheet}
-                  onTaskDeleted={handleCloseSheet}
-                />
-              </Suspense>
-            </View>
-          ) : (
-            <View
-              testID="linked-task-detail-modal"
-              style={[styles.tabletModalBackdrop, { backgroundColor: overlayScrim[colorMode] }]}
-            >
-              <Pressable
-                onPress={handleCloseSheet}
-                accessibilityRole="button"
-                accessibilityLabel="Close task sheet"
-                style={StyleSheet.absoluteFill}
-              />
-              <View
-                style={[
-                  styles.tabletModalSheet,
-                  {
-                    backgroundColor: colors.bgCanvas,
-                    borderColor: colors.borderStrong,
-                    borderRadius: effectiveSurface === 'flat' ? radii.none : radii.lg,
-                    paddingHorizontal: metrics.contentPaddingHorizontal > 0 ? 0 : 0,
-                  },
-                  effectiveSurface === 'inset'
-                    ? shadowTokenToStyle(shadows.shadowOverlay)
-                    : undefined,
-                ]}
-              >
-                <Suspense
-                  fallback={
-                    <View style={styles.loadingRow}>
-                      <ActivityIndicator size="small" color={colors.accent} />
-                    </View>
-                  }
-                >
-                  <LazyTaskDetailPane
-                    task={activeSheetTask}
-                    stages={effectiveStages}
-                    today={today}
-                    timezone={timezone}
-                    dateTimePrefs={dateTimePrefs}
-                    presentation="overlay"
-                    apiClient={apiClient}
-                    cacheStore={cacheStore}
-                    queueEngine={queueEngine}
-                    stagingStore={stagingStore}
-                    isOffline={isOffline}
-                    onRegisterFlush={(fn) => {
-                      flushDetailRef.current = fn;
-                    }}
-                    onClose={handleCloseSheet}
-                    onTaskDeleted={handleCloseSheet}
-                  />
-                </Suspense>
+          <Suspense
+            fallback={
+              <View style={styles.loadingRow}>
+                <ActivityIndicator size="small" color={colors.accent} />
               </View>
-            </View>
-          )
+            }
+          >
+            <LazyTaskDetailPane
+              task={activeSheetTask}
+              stages={effectiveStages}
+              today={today}
+              timezone={timezone}
+              dateTimePrefs={dateTimePrefs}
+              presentation={layout.isPhone ? 'sheet' : 'overlay'}
+              embeddedInSheet
+              embeddedInModalSheet
+              apiClient={apiClient}
+              cacheStore={cacheStore}
+              queueEngine={queueEngine}
+              stagingStore={stagingStore}
+              isOffline={isOffline}
+              onRegisterFlush={(fn) => {
+                flushDetailRef.current = fn;
+              }}
+              onRegisterCloseMarkdownEditor={(fn) => {
+                closeDetailMarkdownRef.current = fn;
+              }}
+              onDirtyChange={setDetailDirty}
+              onMarkdownEditorOpenChange={setDetailMarkdownOpen}
+              onClose={handleCloseSheet}
+              onTaskDeleted={handleCloseSheet}
+            />
+          </Suspense>
         ) : null}
-      </Modal>
+      </SwipeDismissSheet>
     </View>
   );
 });
@@ -775,30 +692,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     paddingVertical: 4,
-  },
-  noticeBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-  },
-  phoneModalRoot: {
-    flex: 1,
-  },
-  tabletModalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  tabletModalSheet: {
-    width: '100%',
-    maxWidth: 620,
-    height: '86%',
-    borderWidth: 1,
-    overflow: 'hidden',
   },
 });

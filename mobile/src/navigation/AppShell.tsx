@@ -11,14 +11,29 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  ReduceMotion,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import { subscribeNativeHardwareKeyShortcuts } from '../../modules/outpost-keyboard-shortcuts/src';
 import { useOfflineIndicatorSlot, useOptionalMobileRuntime } from '../core';
-import { useResponsiveLayout, WorkspaceWidthProvider } from '../layout';
+import {
+  BottomChromeInsetProvider,
+  useResponsiveLayout,
+  WorkspaceWidthProvider,
+  type BottomChromeInsetStore,
+} from '../layout';
 import type { CacheStore } from '../storage';
-import { surfaceMetrics, useTheme } from '../theme';
+import { useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
 import {
   EMPTY_SHELL_BADGES,
@@ -26,6 +41,20 @@ import {
   type ShellBadgeSnapshot,
 } from './badge-counts';
 import { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
+import { computePhoneBottomBarHeight } from './bottom-bar-metrics';
+import {
+  DRAWER_CLOSE_SPRING_CONFIG,
+  DRAWER_DOCK_SPRING_CONFIG,
+  DRAWER_OPEN_SPRING_CONFIG,
+  DRAWER_SWIPE_ACTIVE_OFFSET_X,
+  DRAWER_SWIPE_FAIL_OFFSET_Y,
+  WORKBENCH_EDGE_SWIPE_WIDTH,
+  computeDockedDrawerWidth,
+  computeDrawerDragProgress,
+  computeDrawerScrimOpacity,
+  computeDrawerSpringVelocity,
+  resolveDrawerSwipeCommit,
+} from './drawer-motion-math';
 import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
 import { NavigationRail, type NavigationRailProps } from './NavigationRail';
 import { OverlayDetailHost } from './OverlayDetailHost';
@@ -195,10 +224,17 @@ interface ShellChromeSlotsStore {
   readonly getPhoneBottomBar: (route: ShellRouteId) => React.ReactNode | null;
   readonly subscribePhoneBottomBar: (listener: () => void) => () => void;
 
+  readonly setPhoneBottomBarHeight: (height: number | null) => void;
+  readonly getPhoneBottomBarHeight: () => number | null;
+  readonly subscribePhoneBottomBarHeight: (listener: () => void) => () => void;
+
   readonly setMinimizeBar: (ownerId: string, node: React.ReactNode | null) => void;
   readonly clearMinimizeBar: (ownerId: string) => void;
   readonly getMinimizeBar: () => React.ReactNode | null;
   readonly subscribeMinimizeBar: (listener: () => void) => () => void;
+  readonly setMinimizeBarHeight: (height: number) => void;
+  readonly getMinimizeBarHeight: () => number;
+  readonly subscribeMinimizeBarHeight: (listener: () => void) => () => void;
 
   readonly setSearchTrigger: (
     ownerId: string,
@@ -213,9 +249,13 @@ interface ShellChromeSlotsStore {
 function createShellChromeSlotsStore(): ShellChromeSlotsStore {
   const bottomBarByRoute = new Map<ShellRouteId, OwnedNodeEntry>();
   const bottomBarListeners = new Set<() => void>();
+  let phoneBottomBarHeight: number | null = null;
+  const phoneBottomBarHeightListeners = new Set<() => void>();
 
   const minimizeStack: OwnedNodeEntry[] = [];
   const minimizeListeners = new Set<() => void>();
+  let minimizeBarHeight = 0;
+  const minimizeBarHeightListeners = new Set<() => void>();
 
   const searchStack: OwnedSearchEntry[] = [];
   const searchListeners = new Set<() => void>();
@@ -260,6 +300,21 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
         bottomBarListeners.delete(listener);
       };
     },
+    setPhoneBottomBarHeight: (next) => {
+      const normalized = next !== null && next > 0 ? Math.round(next) : null;
+      if (phoneBottomBarHeight === normalized) {
+        return;
+      }
+      phoneBottomBarHeight = normalized;
+      notify(phoneBottomBarHeightListeners);
+    },
+    getPhoneBottomBarHeight: () => phoneBottomBarHeight,
+    subscribePhoneBottomBarHeight: (listener) => {
+      phoneBottomBarHeightListeners.add(listener);
+      return () => {
+        phoneBottomBarHeightListeners.delete(listener);
+      };
+    },
 
     setMinimizeBar: (ownerId, node) => {
       const idx = minimizeStack.findIndex((entry) => entry.ownerId === ownerId);
@@ -295,6 +350,21 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
       minimizeListeners.add(listener);
       return () => {
         minimizeListeners.delete(listener);
+      };
+    },
+    setMinimizeBarHeight: (next) => {
+      const normalized = next > 0 ? Math.round(next) : 0;
+      if (minimizeBarHeight === normalized) {
+        return;
+      }
+      minimizeBarHeight = normalized;
+      notify(minimizeBarHeightListeners);
+    },
+    getMinimizeBarHeight: () => minimizeBarHeight,
+    subscribeMinimizeBarHeight: (listener) => {
+      minimizeBarHeightListeners.add(listener);
+      return () => {
+        minimizeBarHeightListeners.delete(listener);
       };
     },
 
@@ -545,15 +615,32 @@ function ConnectedPhoneBottomBar(props: Omit<BottomTabBarProps, 'badges'>) {
   );
   const overrideNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  useEffect(() => {
+    return () => {
+      chromeSlots?.setPhoneBottomBarHeight(null);
+    };
+  }, [chromeSlots]);
+
+  const handleHeight = useCallback(
+    (height: number) => {
+      chromeSlots?.setPhoneBottomBarHeight(height);
+    },
+    [chromeSlots],
+  );
+
   if (overrideNode !== null) {
     return (
-      <View testID="shell-bottom-bar-override-slot" style={styles.bottomBarOverrideSlot}>
+      <View
+        testID="shell-bottom-bar-override-slot"
+        onLayout={(event) => handleHeight(event.nativeEvent.layout.height)}
+        style={styles.bottomBarOverrideSlot}
+      >
         {overrideNode}
       </View>
     );
   }
 
-  return <BottomTabBar {...props} badges={badges} />;
+  return <BottomTabBar {...props} badges={badges} onLayoutHeight={handleHeight} />;
 }
 
 function ConnectedNavigationRail(props: Omit<NavigationRailProps, 'badges'>) {
@@ -575,12 +662,35 @@ function ConnectedMinimizeBarSlot() {
   );
   const minimizeNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  useEffect(() => {
+    if (minimizeNode === null) {
+      chromeSlots?.setMinimizeBarHeight(0);
+    }
+  }, [chromeSlots, minimizeNode]);
+
+  useEffect(() => {
+    return () => {
+      chromeSlots?.setMinimizeBarHeight(0);
+    };
+  }, [chromeSlots]);
+
+  const handleLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      chromeSlots?.setMinimizeBarHeight(event.nativeEvent.layout.height);
+    },
+    [chromeSlots],
+  );
+
   if (minimizeNode === null) {
     return null;
   }
 
   return (
-    <View testID="shell-minimize-bar-slot" style={styles.minimizeBarSlot}>
+    <View
+      testID="shell-minimize-bar-slot"
+      onLayout={handleLayout}
+      style={styles.minimizeBarSlot}
+    >
       {minimizeNode}
     </View>
   );
@@ -707,7 +817,15 @@ export interface AppShellProps {
    * `MobileRuntime.storage.cache`; `null` keeps it for this session only).
    */
   readonly workbenchDockStore?: Pick<CacheStore, 'getValue' | 'setValue'> | null;
+  /** Optional explicit Reduced Motion override; defaults to `ReduceMotion.System`. */
+  readonly reduceMotion?: boolean;
   readonly children: React.ReactNode;
+}
+
+/** Writes a shared value inside a worklet helper so React Compiler treats it as a call. */
+function writeShellSV<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
 }
 
 /**
@@ -726,11 +844,13 @@ export function AppShell({
   badges,
   overlayHost,
   workbenchDockStore: explicitDockStore,
+  reduceMotion,
   children,
 }: AppShellProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
+  const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
   const mobileRuntime = useOptionalMobileRuntime();
   const dockStore =
     explicitDockStore !== undefined ? explicitDockStore : (mobileRuntime?.storage?.cache ?? null);
@@ -798,6 +918,159 @@ export function AppShell({
     workbenchState,
     workbenchCtx,
   );
+
+  // Fluid Reanimated + RNGH Workbench lifecycle: keeps Workbench mounted while animating
+  // closed or interactively pulled from the right edge, while snapping closed immediately
+  // when the viewport narrows past Workbench/dock breakpoints.
+  const [workbenchRendered, setWorkbenchRendered] = useState(workbenchOpen);
+  const [workbenchInteractiveDrag, setWorkbenchInteractiveDrag] = useState(false);
+  const [workbenchEdgeOpenCount, setWorkbenchEdgeOpenCount] = useState(0);
+  const [workbenchTrack, setWorkbenchTrack] = useState(() => ({
+    open: workbenchOpen,
+    docked: workbenchDocked,
+    canShow: layout.canShowWorkbench,
+    canDock,
+  }));
+  if (
+    workbenchTrack.open !== workbenchOpen ||
+    workbenchTrack.docked !== workbenchDocked ||
+    workbenchTrack.canShow !== layout.canShowWorkbench ||
+    workbenchTrack.canDock !== canDock
+  ) {
+    const lostWorkbench = !layout.canShowWorkbench;
+    const lostDock = workbenchTrack.docked && !canDock && !workbenchOpen;
+    setWorkbenchTrack({
+      open: workbenchOpen,
+      docked: workbenchDocked,
+      canShow: layout.canShowWorkbench,
+      canDock,
+    });
+    if (lostWorkbench || lostDock) {
+      setWorkbenchRendered(false);
+      setWorkbenchInteractiveDrag(false);
+    } else if (workbenchOpen) {
+      setWorkbenchRendered(true);
+    }
+  }
+
+  const workbenchProgressSV = useSharedValue(workbenchOpen ? 1 : 0);
+  const workbenchEdgeDraggingSV = useSharedValue(false);
+  const workbenchTargetDockedSV = useSharedValue(canDock && workbenchState.pinned);
+  const workbenchAnimTokenSV = useSharedValue(0);
+  const workbenchOpenSV = useSharedValue(workbenchOpen);
+  const workbenchInteractiveDragSV = useSharedValue(workbenchInteractiveDrag);
+  // -1 = none, 0 = skip close spring, 1 = skip open spring
+  const skipNextWorkbenchSpringSV = useSharedValue(-1);
+
+  const lastWorkbenchSyncRef = useRef({
+    open: workbenchOpen,
+    docked: workbenchDocked,
+    canShow: layout.canShowWorkbench,
+    canDock,
+  });
+
+  useEffect(() => {
+    writeShellSV(workbenchOpenSV, workbenchOpen);
+  }, [workbenchOpen, workbenchOpenSV]);
+
+  useEffect(() => {
+    writeShellSV(workbenchInteractiveDragSV, workbenchInteractiveDrag);
+  }, [workbenchInteractiveDrag, workbenchInteractiveDragSV]);
+
+  useEffect(() => {
+    writeShellSV(workbenchTargetDockedSV, canDock && workbenchState.pinned);
+  }, [canDock, workbenchState.pinned, workbenchTargetDockedSV]);
+
+  const handleWorkbenchCloseSettled = useCallback(
+    (token: number) => {
+      if (workbenchAnimTokenSV.value !== token) {
+        return;
+      }
+      if (!workbenchOpenSV.value && !workbenchInteractiveDragSV.value) {
+        setWorkbenchRendered(false);
+      }
+    },
+    [workbenchAnimTokenSV, workbenchInteractiveDragSV, workbenchOpenSV],
+  );
+
+  useEffect(() => {
+    const prev = lastWorkbenchSyncRef.current;
+    const lostWorkbench = !layout.canShowWorkbench;
+    const lostDock = prev.docked && !canDock && !workbenchOpen;
+    lastWorkbenchSyncRef.current = {
+      open: workbenchOpen,
+      docked: workbenchDocked,
+      canShow: layout.canShowWorkbench,
+      canDock,
+    };
+
+    if (lostWorkbench || lostDock) {
+      writeShellSV(skipNextWorkbenchSpringSV, -1);
+      writeShellSV(workbenchAnimTokenSV, workbenchAnimTokenSV.value + 1);
+      cancelAnimation(workbenchProgressSV);
+      writeShellSV(workbenchProgressSV, 0);
+      return;
+    }
+
+    if (prev.open === workbenchOpen) {
+      if (workbenchOpen && prev.docked !== workbenchDocked) {
+        cancelAnimation(workbenchProgressSV);
+        writeShellSV(workbenchProgressSV, 1);
+      }
+      return;
+    }
+
+    const expectedSkip = workbenchOpen ? 1 : 0;
+    if (skipNextWorkbenchSpringSV.value === expectedSkip) {
+      writeShellSV(skipNextWorkbenchSpringSV, -1);
+      return;
+    }
+    writeShellSV(skipNextWorkbenchSpringSV, -1);
+
+    const token = workbenchAnimTokenSV.value + 1;
+    writeShellSV(workbenchAnimTokenSV, token);
+
+    if (workbenchOpen) {
+      const cfg = workbenchDocked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_OPEN_SPRING_CONFIG;
+      writeShellSV(
+        workbenchProgressSV,
+        withSpring(1, {
+          ...cfg,
+          reduceMotion: reduceMotionMode,
+        }),
+      );
+      return;
+    }
+
+    const closingDocked = prev.docked;
+    const cfg = closingDocked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_CLOSE_SPRING_CONFIG;
+    writeShellSV(
+      workbenchProgressSV,
+      withSpring(
+        0,
+        {
+          ...cfg,
+          reduceMotion: reduceMotionMode,
+        },
+        (finished) => {
+          'worklet';
+          if (finished) {
+            scheduleOnRN(handleWorkbenchCloseSettled, token);
+          }
+        },
+      ),
+    );
+  }, [
+    canDock,
+    handleWorkbenchCloseSettled,
+    layout.canShowWorkbench,
+    reduceMotionMode,
+    skipNextWorkbenchSpringSV,
+    workbenchAnimTokenSV,
+    workbenchDocked,
+    workbenchOpen,
+    workbenchProgressSV,
+  ]);
 
   // Pin-to-Dock is remembered per device: restore it once, then save each change.
   // Track which store was read, not a boolean: on a cold launch the store arrives after the
@@ -882,6 +1155,200 @@ export function AppShell({
     dispatchWorkbench({ type: 'close' });
   }, [dispatchWorkbench]);
 
+  const beginWorkbenchEdgeOpen = useCallback(() => {
+    writeShellSV(workbenchAnimTokenSV, workbenchAnimTokenSV.value + 1);
+    writeShellSV(workbenchInteractiveDragSV, true);
+    setWorkbenchInteractiveDrag(true);
+    setWorkbenchRendered(true);
+  }, [workbenchAnimTokenSV, workbenchInteractiveDragSV]);
+
+  const commitWorkbenchEdgeOpen = useCallback(() => {
+    writeShellSV(workbenchInteractiveDragSV, false);
+    setWorkbenchInteractiveDrag(false);
+    writeShellSV(skipNextWorkbenchSpringSV, 1);
+    setWorkbenchEdgeOpenCount((count) => count + 1);
+  }, [skipNextWorkbenchSpringSV, workbenchInteractiveDragSV]);
+
+  useEffect(() => {
+    if (workbenchEdgeOpenCount === 0) {
+      return;
+    }
+    dispatchWorkbench({ type: 'open' });
+  }, [dispatchWorkbench, workbenchEdgeOpenCount]);
+
+  const cancelWorkbenchEdgeOpen = useCallback(() => {
+    writeShellSV(workbenchInteractiveDragSV, false);
+    setWorkbenchInteractiveDrag(false);
+    if (!workbenchOpenSV.value) {
+      setWorkbenchRendered(false);
+    }
+  }, [workbenchInteractiveDragSV, workbenchOpenSV]);
+
+  const handleWorkbenchInteractiveCloseCommit = useCallback(
+    (springVel: number) => {
+      const token = workbenchAnimTokenSV.value + 1;
+      writeShellSV(workbenchAnimTokenSV, token);
+      writeShellSV(workbenchOpenSV, false);
+      writeShellSV(skipNextWorkbenchSpringSV, 0);
+      dispatchWorkbench({ type: 'close' });
+      const cfg = workbenchDocked ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_CLOSE_SPRING_CONFIG;
+      writeShellSV(
+        workbenchProgressSV,
+        withSpring(
+          0,
+          {
+            ...cfg,
+            velocity: springVel,
+            reduceMotion: reduceMotionMode,
+          },
+          (finished) => {
+            'worklet';
+            if (finished) {
+              scheduleOnRN(handleWorkbenchCloseSettled, token);
+            }
+          },
+        ),
+      );
+    },
+    [
+      dispatchWorkbench,
+      handleWorkbenchCloseSettled,
+      reduceMotionMode,
+      skipNextWorkbenchSpringSV,
+      workbenchAnimTokenSV,
+      workbenchDocked,
+      workbenchOpenSV,
+      workbenchProgressSV,
+    ],
+  );
+
+  const workbenchEdgePan = useMemo(
+    () =>
+      Gesture.Pan()
+        .withTestId('workbench-edge-pan')
+        .enabled(layout.canShowWorkbench && !workbenchOpen)
+        .hitSlop({ right: 0, width: WORKBENCH_EDGE_SWIPE_WIDTH })
+        .activeOffsetX(-DRAWER_SWIPE_ACTIVE_OFFSET_X)
+        .failOffsetY([-DRAWER_SWIPE_FAIL_OFFSET_Y, DRAWER_SWIPE_FAIL_OFFSET_Y])
+        .onStart(() => {
+          'worklet';
+          writeShellSV(workbenchEdgeDraggingSV, true);
+          cancelAnimation(workbenchProgressSV);
+          writeShellSV(workbenchProgressSV, 0);
+          scheduleOnRN(beginWorkbenchEdgeOpen);
+        })
+        .onUpdate((event) => {
+          'worklet';
+          if (!workbenchEdgeDraggingSV.value) {
+            return;
+          }
+          writeShellSV(
+            workbenchProgressSV,
+            computeDrawerDragProgress({
+              side: 'right',
+              startProgress: 0,
+              translationX: event.translationX,
+              drawerWidth: WORKBENCH_DRAWER_WIDTH,
+            }),
+          );
+        })
+        .onEnd((event) => {
+          'worklet';
+          if (!workbenchEdgeDraggingSV.value) {
+            return;
+          }
+          writeShellSV(workbenchEdgeDraggingSV, false);
+          const shouldOpen = resolveDrawerSwipeCommit({
+            side: 'right',
+            startOpen: false,
+            translationX: event.translationX,
+            velocityX: event.velocityX,
+            drawerWidth: WORKBENCH_DRAWER_WIDTH,
+          });
+          const springVel = computeDrawerSpringVelocity(
+            event.velocityX,
+            WORKBENCH_DRAWER_WIDTH,
+            'right',
+          );
+          if (shouldOpen) {
+            const cfg = workbenchTargetDockedSV.value
+              ? DRAWER_DOCK_SPRING_CONFIG
+              : DRAWER_OPEN_SPRING_CONFIG;
+            writeShellSV(
+              workbenchProgressSV,
+              withSpring(1, {
+                ...cfg,
+                velocity: springVel,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+            scheduleOnRN(commitWorkbenchEdgeOpen);
+          } else {
+            const cfg = workbenchTargetDockedSV.value
+              ? DRAWER_DOCK_SPRING_CONFIG
+              : DRAWER_CLOSE_SPRING_CONFIG;
+            writeShellSV(
+              workbenchProgressSV,
+              withSpring(
+                0,
+                {
+                  ...cfg,
+                  velocity: springVel,
+                  reduceMotion: reduceMotionMode,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished) {
+                    scheduleOnRN(cancelWorkbenchEdgeOpen);
+                  }
+                },
+              ),
+            );
+          }
+        })
+        .onFinalize(() => {
+          'worklet';
+          if (workbenchEdgeDraggingSV.value) {
+            writeShellSV(workbenchEdgeDraggingSV, false);
+            writeShellSV(
+              workbenchProgressSV,
+              withSpring(
+                0,
+                {
+                  ...DRAWER_CLOSE_SPRING_CONFIG,
+                  reduceMotion: reduceMotionMode,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished) {
+                    scheduleOnRN(cancelWorkbenchEdgeOpen);
+                  }
+                },
+              ),
+            );
+          }
+        }),
+    [
+      beginWorkbenchEdgeOpen,
+      cancelWorkbenchEdgeOpen,
+      commitWorkbenchEdgeOpen,
+      layout.canShowWorkbench,
+      reduceMotionMode,
+      workbenchEdgeDraggingSV,
+      workbenchOpen,
+      workbenchProgressSV,
+      workbenchTargetDockedSV,
+    ],
+  );
+
+  const workbenchDockedAnimatedStyle = useAnimatedStyle(() => ({
+    width: computeDockedDrawerWidth(workbenchProgressSV.value, WORKBENCH_DRAWER_WIDTH),
+  }));
+
+  const workbenchBackdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: computeDrawerScrimOpacity(workbenchProgressSV.value),
+  }));
+
   const handleNavigateToCalendar = useCallback(() => {
     if (activeRouteRef.current !== 'calendar') {
       handleNavigate('calendar');
@@ -952,13 +1419,34 @@ export function AppShell({
 
   // Beside a docked Workbench the App lays out in the width left over, so two-pane Apps
   // drop to one pane instead of cramping.
-  const dockFootprint =
-    WORKBENCH_DRAWER_WIDTH + (surface === 'flat' ? 0 : surfaceMetrics[surface].workSurfaceMargin);
+  const dockFootprint = WORKBENCH_DRAWER_WIDTH;
   const dockedWorkspaceWidth = workbenchDocked ? layout.windowWidth - dockFootprint : null;
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
   const isUprightPhone = layout.navigationMode === 'bottom-tabs';
   const hasTopBanner = Boolean(resolvedOfflineIndicator || topBanner);
+
+  const phoneBottomBarHeightStore = useMemo<BottomChromeInsetStore>(
+    () => ({
+      getHeight: chromeSlotsStore.getPhoneBottomBarHeight,
+      subscribe: chromeSlotsStore.subscribePhoneBottomBarHeight,
+    }),
+    [chromeSlotsStore],
+  );
+  const minimizeBarHeightStore = useMemo<BottomChromeInsetStore>(
+    () => ({
+      getHeight: chromeSlotsStore.getMinimizeBarHeight,
+      subscribe: chromeSlotsStore.subscribeMinimizeBarHeight,
+    }),
+    [chromeSlotsStore],
+  );
+  const baseContentBottomHeight = isUprightPhone
+    ? computePhoneBottomBarHeight(insets.bottom)
+    : isSidewaysPhone
+      ? insets.bottom
+      : 0;
+  const contentConsumesBottomSafeArea =
+    isUprightPhone || (isSidewaysPhone && insets.bottom > 0);
 
   const contentColumn = (
     <View style={styles.mainColumn}>
@@ -981,37 +1469,92 @@ export function AppShell({
           {topBanner}
         </View>
       ) : null}
-      <View style={styles.workspaceRow}>
-        <WorkspaceWidthProvider width={dockedWorkspaceWidth}>
-          <View
-            testID="shell-content-slot"
-            style={[
-              styles.contentSlot,
-              isSidewaysPhone && {
-                paddingRight: insets.right,
-                paddingBottom: insets.bottom,
-              },
-            ]}
-          >
-            {children}
-          </View>
-        </WorkspaceWidthProvider>
-        {workbenchOpen ? (
-          <WorkbenchDrawer
-            activeRoute={activeRoute}
-            autoCloseOnNavigate={shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth)}
-            onNavigateToCalendar={handleNavigateToCalendar}
-            onClose={handleCloseWorkbench}
-            tab={workbenchState.tab}
-            onChangeTab={handleChangeWorkbenchTab}
-            docked={workbenchDocked}
-            pinned={workbenchState.pinned}
-            onTogglePin={canDock ? handleTogglePin : undefined}
-            focusScratchpadRequest={workbenchState.focusScratchpadRequest}
-            onScratchpadFocusHandled={handleScratchpadFocusHandled}
-          />
-        ) : null}
-      </View>
+      <GestureDetector gesture={workbenchEdgePan}>
+        <View style={styles.workspaceRow}>
+          <WorkspaceWidthProvider width={dockedWorkspaceWidth}>
+            <BottomChromeInsetProvider
+              height={baseContentBottomHeight}
+              consumesBottomSafeArea={contentConsumesBottomSafeArea}
+              measuredHeightStore={isUprightPhone ? phoneBottomBarHeightStore : undefined}
+              extraHeightStore={minimizeBarHeightStore}
+            >
+              <View
+                testID="shell-content-slot"
+                style={[
+                  styles.contentSlot,
+                  isSidewaysPhone && {
+                    paddingRight: insets.right,
+                    paddingBottom: insets.bottom,
+                  },
+                ]}
+              >
+                {children}
+              </View>
+            </BottomChromeInsetProvider>
+          </WorkspaceWidthProvider>
+          {(() => {
+            const showWorkbenchNode =
+              layout.canShowWorkbench && (workbenchRendered || workbenchInteractiveDrag);
+            if (!showWorkbenchNode) {
+              return null;
+            }
+            const autoCloseOnNav = shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth);
+            const effectiveDocked = workbenchOpen
+              ? workbenchDocked
+              : canDock && workbenchState.pinned;
+            const workbenchEl = (
+              <WorkbenchDrawer
+                activeRoute={activeRoute}
+                autoCloseOnNavigate={autoCloseOnNav}
+                onNavigateToCalendar={handleNavigateToCalendar}
+                onClose={handleCloseWorkbench}
+                onInteractiveCloseCommit={handleWorkbenchInteractiveCloseCommit}
+                progressSV={workbenchProgressSV}
+                reduceMotion={reduceMotion}
+                tab={workbenchState.tab}
+                onChangeTab={handleChangeWorkbenchTab}
+                docked={effectiveDocked}
+                pinned={workbenchState.pinned}
+                onTogglePin={canDock ? handleTogglePin : undefined}
+                focusScratchpadRequest={workbenchState.focusScratchpadRequest}
+                onScratchpadFocusHandled={handleScratchpadFocusHandled}
+              />
+            );
+            if (effectiveDocked) {
+              return (
+                <Animated.View
+                  testID="workbench-docked-container"
+                  style={[styles.workbenchDockedContainer, workbenchDockedAnimatedStyle]}
+                >
+                  {workbenchEl}
+                </Animated.View>
+              );
+            }
+            return (
+              <>
+                {autoCloseOnNav ? (
+                  <Animated.View
+                    pointerEvents={workbenchOpen ? 'auto' : 'none'}
+                    style={[styles.workbenchBackdropWrap, workbenchBackdropAnimatedStyle]}
+                  >
+                    <Pressable
+                      testID="workbench-backdrop"
+                      onPress={handleCloseWorkbench}
+                      accessibilityRole="button"
+                      accessibilityLabel="Close Workbench"
+                      style={[
+                        styles.workbenchBackdrop,
+                        { backgroundColor: theme.colors.overlayScrim },
+                      ]}
+                    />
+                  </Animated.View>
+                ) : null}
+                {workbenchEl}
+              </>
+            );
+          })()}
+        </View>
+      </GestureDetector>
       {!isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}
     </View>
   );
@@ -1029,37 +1572,35 @@ export function AppShell({
                     testID="outpost-app-shell"
                     style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
                   >
-                    {layout.navigationMode === 'rail' ? (
-                      <View style={styles.horizontalShell}>
+                    <View
+                      testID={isUprightPhone ? 'shell-vertical-container' : undefined}
+                      style={isUprightPhone ? styles.verticalShell : styles.horizontalShell}
+                    >
+                      {layout.navigationMode === 'rail' ? (
                         <ConnectedNavigationRail
                           activeRoute={activeRoute}
                           onSelectApp={handleSelectApp}
                           onScrubPreview={handleScrubPreview}
                         />
-                        {contentColumn}
-                      </View>
-                    ) : layout.navigationMode === 'sideways-strip' ? (
-                      <View style={styles.horizontalShell}>
+                      ) : layout.navigationMode === 'sideways-strip' ? (
                         <ConnectedSidewaysIconStrip
                           activeRoute={activeRoute}
                           isCompactLandscape={layout.isCompactLandscape}
                           onSelectApp={handleSelectApp}
                           onScrubPreview={handleScrubPreview}
                         />
-                        {contentColumn}
-                      </View>
-                    ) : (
-                      <View testID="shell-vertical-container" style={styles.verticalShell}>
-                        {contentColumn}
-                        <ConnectedMinimizeBarSlot />
+                      ) : null}
+                      {contentColumn}
+                      {isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}
+                      {isUprightPhone ? (
                         <ConnectedPhoneBottomBar
                           activeRoute={activeRoute}
                           isNarrowPhone={layout.isNarrowPhone}
                           onSelectApp={handleSelectApp}
                           onScrubPreview={handleScrubPreview}
                         />
-                      </View>
-                    )}
+                      ) : null}
+                    </View>
 
                     <NavLabelOverlay
                       item={longPressedItem}
@@ -1288,6 +1829,23 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+  },
+  workbenchDockedContainer: {
+    height: '100%',
+    overflow: 'hidden',
+    flexShrink: 0,
+  },
+  workbenchBackdropWrap: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 24,
+  },
+  workbenchBackdrop: {
+    flex: 1,
+    height: '100%',
   },
   minimizeBarSlot: {
     flexShrink: 0,

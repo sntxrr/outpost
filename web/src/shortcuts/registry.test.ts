@@ -7,6 +7,7 @@ import {
   deleteLegacyShortcutAliases,
   destructiveShortcutActions,
   keyboardStrokes,
+  normalizeShortcutOverrides,
   parseBinding,
   pillarScopeForPath,
   recordedKeyboardStroke,
@@ -1229,5 +1230,33 @@ describe('Drive and Notes Trash shortcuts (drive.trash, notes.trash)', () => {
     expect(customEmailMatcher.press('l', 0)).toBeNull();
     expect(customEmailMatcher.press('g', 10)).toEqual({ pending: true });
     expect(customEmailMatcher.press('v', 100)).toEqual({ action: 'mail.views' });
+  });
+
+  it('removes shell.toggleRail and gracefully ignores legacy saved shell.toggleRail overrides', () => {
+    expect(shortcuts.some((entry) => (entry.id as string) === 'shell.toggleRail')).toBe(false);
+    expect(createShortcutMatcher(shortcuts).press('\\', 0)).toBeNull();
+    // Backslash is now free to assign to another shortcut without conflict.
+    expect(validateBindings({ 'shell.toggleSidebar': '\\' })).toEqual({});
+
+    const rawOverrides: Record<string, string> = {
+      'shell.toggleRail': 'alt+r',
+      'nav.notes': 'g n',
+    };
+    const normalized = normalizeShortcutOverrides(rawOverrides);
+    expect(normalized).toEqual({ 'nav.notes': 'g n' });
+    expect(rawOverrides).toEqual({ 'shell.toggleRail': 'alt+r', 'nav.notes': 'g n' });
+
+    // Legacy saved shell.toggleRail overrides never produce a ghost shortcut or conflict with active shortcuts.
+    const definitions = configuredShortcuts({
+      'shell.toggleRail': 'alt+r',
+      'shell.toggleSidebar': 'alt+r',
+    });
+    expect(definitions.some((entry) => (entry.id as string) === 'shell.toggleRail')).toBe(false);
+    expect(definitions.find((entry) => entry.id === 'shell.toggleSidebar')?.binding).toBe('alt+r');
+    expect(createShortcutMatcher(definitions).press('alt+r', 0)).toEqual({ action: 'shell.toggleSidebar' });
+
+    const mutable: Record<string, string> = { 'shell.toggleRail': 'alt+r', 'nav.email': 'g m' };
+    deleteLegacyShortcutAliases(mutable, 'shell.toggleSidebar');
+    expect(mutable).toEqual({ 'nav.email': 'g m' });
   });
 });

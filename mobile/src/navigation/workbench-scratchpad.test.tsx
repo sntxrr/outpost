@@ -1,6 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -8,6 +8,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { getSharedScratchpadSession, createApiScratchpadTransport } from '@/notes/scratchpad-session';
 import { createNotesQueueHarness, type NotesQueueHarness } from '@/queue/notes-queue-test-harness';
 import { ScratchpadView } from '@/screens/notes/ScratchpadView';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import { WorkbenchDrawer, type WorkbenchTab } from './WorkbenchDrawer';
@@ -100,6 +101,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
 
   afterEach(async () => {
     await cleanup();
+    resetToastStore();
     queryClient.clear();
     await harness.cleanup();
     jest.restoreAllMocks();
@@ -123,7 +125,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
           insets: { top: 0, right: 0, bottom: 0, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <ScratchpadView
             surface="workbench"
             autoFocus={false}
@@ -167,7 +169,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <View style={{ flex: 1, flexDirection: 'row' }}>
               <ScratchpadView
                 apiClient={apiClient}
@@ -228,5 +230,77 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
     expect(shared.getSnapshot().content).toBe('While hidden');
     await view.unmount();
     shared.dispose();
+  });
+
+  it('routes Workbench Scratchpad notices through global ToastHost instead of a bespoke banner', async () => {
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/notes/scratchpad') {
+          return {
+            data: { content: 'Scratchpad draft line', etag: '"s1"' },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+      }),
+      POST: jest.fn(async (route: string) => {
+        if (route === '/api/v1/notes/scratchpad/save-as-note') {
+          return {
+            data: {
+              note: {
+                id: 'note_saved_1',
+                title: 'Scratchpad draft line',
+                etag: '"n1"',
+              },
+              etag: '"s2"',
+            },
+            response: new Response(null, { status: 201 }),
+          };
+        }
+        return { data: {}, response: new Response(null, { status: 200 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <WorkbenchDrawer
+              activeRoute="tasks"
+              onClose={jest.fn()}
+              apiClient={apiClient}
+              queueEngine={harness.engine}
+              notesStagingStore={harness.notesStagingStore}
+              isOffline={false}
+              timezone="UTC"
+              now={() => new Date('2026-12-20T15:00:00Z')}
+            />
+            <ToastHost />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(mockDoms.get('workbench')?.doc()).toBe('Scratchpad draft line');
+    });
+
+    await fireEvent.press(screen.getByTestId('workbench-scratchpad-save-as-note'));
+    await waitFor(() => {
+      expect(screen.getByTestId('toast-message')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('workbench-scratchpad-notice')).toBeNull();
+
+    await view.unmount();
+    getSharedScratchpadSession({
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      transport: createApiScratchpadTransport(apiClient),
+    }).dispose();
   });
 });

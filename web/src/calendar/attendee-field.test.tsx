@@ -48,4 +48,37 @@ describe('AttendeeField contact photos', () => {
     expect(html).toContain('data-avatar-source="initials"');
     expect(html).toContain('>AT<');
   });
+
+  it('omits hidden self addresses from attendee suggestions case-insensitively', () => {
+    const client = new QueryClient();
+    client.setQueryData(['contacts', 'user-1', 'search', 'attendees', 'alice'], {
+      items: [
+        {
+          id: 'cnt_alice',
+          address_book_id: 'ab_1',
+          address_book: 'Personal',
+          emails: ['Alice.Sync@Gmail.COM', 'alice.other@example.test'],
+          name_highlight: { text: 'Alice Sync', spans: [] },
+          organization: '',
+        },
+      ],
+      total_count: 1,
+    });
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <AttendeeField
+          userID="user-1"
+          attendees={[]}
+          excludedSelf={['alice.sync@gmail.com']}
+          text="alice"
+          setAttendees={() => {}}
+          setText={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(html).not.toContain('Alice.Sync@Gmail.COM');
+    expect(html).toContain('alice.other@example.test');
+  });
 });

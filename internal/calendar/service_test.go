@@ -279,6 +279,28 @@ func newTestHarness(t *testing.T) *testHarness {
 		ProviderOutbox:   outbox,
 		InvitationMailer: mailer,
 		FeedFetcher:      fetcher,
+		SelfAddressResolver: calendar.SelfAddressResolverFunc(func(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error) {
+			identities, err := q.ListMailIdentities(ctx, workspaceID)
+			if err != nil {
+				return nil, err
+			}
+			syncedLabels, err := q.ListSyncedCalendarAccountAddresses(ctx, workspaceID)
+			if err != nil {
+				return nil, err
+			}
+			addrs := make([]string, 0, len(identities)+len(syncedLabels))
+			for _, ident := range identities {
+				if trimmed := strings.TrimSpace(ident.Email); trimmed != "" {
+					addrs = append(addrs, trimmed)
+				}
+			}
+			for _, label := range syncedLabels {
+				if trimmed := strings.TrimSpace(label); trimmed != "" && calendar.ValidAttendee(trimmed) {
+					addrs = append(addrs, trimmed)
+				}
+			}
+			return addrs, nil
+		}),
 		OnWorkspaceChange: func(ch wsync.Change) {
 			h.mu.Lock()
 			defer h.mu.Unlock()

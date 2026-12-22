@@ -1,10 +1,11 @@
 package calendar
 
 import (
+	"context"
 	"errors"
 	"strings"
 
-	"github.com/emersion/go-ical"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
 // ErrInvalidOrigin is returned when a Calendar event write receives a zero or
@@ -206,33 +207,18 @@ func (o Origin) TrashesOnDelete() bool {
 	return o.kind == OriginKindUser || o.kind == OriginKindDAV || o.kind == OriginKindMCP
 }
 
-// calendarHasAttendees reports whether any VEVENT (master or RECURRENCE-ID
-// override) in raw carries an ATTENDEE property. Unparseable non-empty payloads
-// return an error so MCP guards fail closed.
-func calendarHasAttendees(raw string) (bool, error) {
-	if strings.TrimSpace(raw) == "" {
-		return false, nil
-	}
-	cal, err := decodeCalendar(raw)
-	if err != nil {
-		return false, err
-	}
-	for _, event := range cal.Events() {
-		if len(event.Props.Values(ical.PropAttendee)) > 0 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // checkMCPAttendeesAllowed enforces the MCP attendee safety wall across stored
-// and resulting iCalendar payloads.
-func checkMCPAttendeesAllowed(origin Origin, payloads ...string) error {
+// and resulting iCalendar payloads, honoring external-guest status so MCP is
+// not blocked on solo Google/CalDAV-synced events that only list the User as
+// attendee. Any payload with an external guest, an external organizer (received
+// invitation), or unparseable iCalendar fails closed with ErrMCPAttendeesForbidden
+// or FieldsError.
+func checkMCPAttendeesAllowed(origin Origin, selfAddrs map[string]bool, receivedInvitation bool, payloads ...string) error {
 	if origin.Kind() != OriginKindMCP {
 		return nil
 	}
 	for _, raw := range payloads {
-		has, err := calendarHasAttendees(raw)
+		has, err := CalendarHasExternalParticipants(raw, selfAddrs, receivedInvitation)
 		if err != nil {
 			return FieldsError(err)
 		}
@@ -241,4 +227,18 @@ func checkMCPAttendeesAllowed(origin Origin, payloads ...string) error {
 		}
 	}
 	return nil
+}
+
+// checkMCPAttendeesAllowedTx resolves the Workspace's self addresses (and
+// optional local received-invitation status for eventID) before enforcing
+// checkMCPAttendeesAllowed. Non-MCP origins short-circuit with zero DB queries.
+func (s *Service) checkMCPAttendeesAllowedTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, eventID string, payloads ...string) error {
+	if origin.Kind() != OriginKindMCP {
+		return nil
+	}
+	selfAddrs, opts, err := s.eventSelfContextTx(ctx, q, workspaceID, "", eventID)
+	if err != nil {
+		return err
+	}
+	return checkMCPAttendeesAllowed(origin, selfAddrs, opts.ReceivedInvitation, payloads...)
 }

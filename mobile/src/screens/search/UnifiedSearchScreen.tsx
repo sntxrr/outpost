@@ -28,14 +28,12 @@ import {
   SquareCheckBig,
   Star,
   Users,
-  WifiOff,
   X,
 } from 'lucide-react-native';
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -65,15 +63,15 @@ import {
 } from '@/storage';
 import {
   HairlineDivider,
-  MODAL_SUPPORTED_ORIENTATIONS,
+  InlineNoticeBanner,
   PersonAvatar,
-  shadowTokenToStyle,
   SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
   TwoPaneLayout,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -455,18 +453,13 @@ export function UnifiedSearchScreen({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
-  const { theme, surface, colorScheme } = useTheme();
-  const { colors, radii, shadows, spacing, typography, chromeMetrics } = theme;
+  const { theme, effectiveSurface, colorScheme } = useTheme();
+  const { colors, radii, spacing, typography, chromeMetrics } = theme;
   const isDark = colorScheme === 'dark';
 
-  // Honor all 3 tablet Surface styles (`inset`, `hybrid`, `flat`) on tablets,
-  // and always enforce the single Phone look on phones (upright & sideways).
-  const isTabletInset = !layout.isPhone && surface === 'inset';
-  const isTabletHybrid = !layout.isPhone && surface === 'hybrid';
-  const isTabletFlat = !layout.isPhone && surface === 'flat';
-  const activeSurfaceMetrics = layout.isPhone
-    ? allSurfaceMetrics.phone
-    : allSurfaceMetrics[surface];
+  // Native mobile locks tablets to Flat Architectural (`'flat'`) and phones to the single Phone look (`'phone'`).
+  const isTabletFlat = effectiveSurface === 'flat';
+  const activeSurfaceMetrics = theme.surfaceMetrics;
   const chipCornerRadius = isTabletFlat ? radii.xs : radii.pill;
 
   const apiClient =
@@ -482,7 +475,8 @@ export function UnifiedSearchScreen({
   const resolvedInstanceUrl =
     explicitInstanceUrl !== undefined
       ? explicitInstanceUrl
-      : coreRuntime?.authSession.state.status === 'signed_in'
+      : coreRuntime?.authSession.state.status === 'signed_in' ||
+          coreRuntime?.authSession.state.status === 'app_too_old'
         ? coreRuntime.authSession.state.instanceUrl
         : null;
 
@@ -540,7 +534,16 @@ export function UnifiedSearchScreen({
   const [notesFilters, setNotesFilters] = useState<NotesFilterState>(EMPTY_NOTES_FILTERS);
   const [driveFilters, setDriveFilters] = useState<DriveFilterState>(EMPTY_DRIVE_FILTERS);
 
-  const [pickerModal, setPickerModal] = useState<'book' | 'group' | 'calendar' | null>(null);
+  const [pickerSheet, setPickerSheet] = useState<{
+    readonly open: boolean;
+    readonly kind: 'book' | 'group' | 'calendar';
+  }>({ open: false, kind: 'calendar' });
+  const openPickerSheet = useCallback((kind: 'book' | 'group' | 'calendar') => {
+    setPickerSheet({ open: true, kind });
+  }, []);
+  const closePickerSheet = useCallback(() => {
+    setPickerSheet((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
   const [customDatePickerTarget, setCustomDatePickerTarget] = useState<'start' | 'end' | null>(
     null,
   );
@@ -2240,26 +2243,32 @@ export function UnifiedSearchScreen({
           groupId: keepsGroup ? prev.groupId : null,
         };
       });
-      setPickerModal(null);
+      closePickerSheet();
     },
-    [groupsByBook],
+    [closePickerSheet, groupsByBook],
   );
 
-  const handleSelectGroupFilter = useCallback((groupId: string | null) => {
-    setContactsFilters((prev) => ({
-      ...prev,
-      groupId,
-    }));
-    setPickerModal(null);
-  }, []);
+  const handleSelectGroupFilter = useCallback(
+    (groupId: string | null) => {
+      setContactsFilters((prev) => ({
+        ...prev,
+        groupId,
+      }));
+      closePickerSheet();
+    },
+    [closePickerSheet],
+  );
 
-  const handleSelectCalendarFilter = useCallback((calendarId: string | null) => {
-    setCalendarFilters((prev) => ({
-      ...prev,
-      calendarId,
-    }));
-    setPickerModal(null);
-  }, []);
+  const handleSelectCalendarFilter = useCallback(
+    (calendarId: string | null) => {
+      setCalendarFilters((prev) => ({
+        ...prev,
+        calendarId,
+      }));
+      closePickerSheet();
+    },
+    [closePickerSheet],
+  );
 
   const handleBackFromDetail = useCallback(() => {
     setIsDetailOpen(false);
@@ -2275,32 +2284,16 @@ export function UnifiedSearchScreen({
   const isLoadingResults = isOffline ? offlineLoading : onlineUnifiedQuery.isLoading;
 
   const getRowContainerStyle = useCallback(
-    (isSelected: boolean, pressed: boolean): ViewStyle => {
-      if (isTabletInset) {
-        return {
-          marginHorizontal: 8,
-          marginVertical: 3,
-          borderRadius: radii.md,
-          borderWidth: 1,
-          borderColor: isSelected ? colors.selectionBorder : colors.borderHairline,
-          backgroundColor: isSelected
-            ? colors.selectionBg
-            : pressed
-              ? colors.bgHover
-              : colors.bgElevated,
-        };
-      }
-      return {
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.borderHairline,
-        backgroundColor: isSelected
-          ? colors.selectionBg
-          : pressed
-            ? colors.bgHover
-            : 'transparent',
-      };
-    },
-    [colors, isTabletInset, radii.md],
+    (isSelected: boolean, pressed: boolean): ViewStyle => ({
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: colors.borderHairline,
+      backgroundColor: isSelected
+        ? colors.selectionBg
+        : pressed
+          ? colors.bgHover
+          : 'transparent',
+    }),
+    [colors],
   );
 
   const renderEmailRow = (item: UnifiedMailResultItem) => {
@@ -3564,23 +3557,18 @@ export function UnifiedSearchScreen({
   const listPane = (
     <View testID="unified-search-list-pane" style={styles.listPane}>
       {isOffline ? (
-        <View
+        <InlineNoticeBanner
           testID="unified-search-offline-banner"
-          style={[
-            styles.offlineBanner,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.xs,
-            },
-          ]}
-        >
-          <WifiOff size={14} color={colors.textSecondary} strokeWidth={1.85} />
-          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '500' }]}>
-            Offline: results from this device
-          </Text>
-        </View>
+          tone="offline"
+          compact
+          message="Offline: results from this device"
+          style={{
+            borderWidth: 0,
+            borderBottomWidth: 1,
+            borderRadius: 0,
+            paddingHorizontal: spacing.md,
+          }}
+        />
       ) : null}
 
       {isQueryActive ? renderResultsContent() : renderPreQueryContent()}
@@ -3685,110 +3673,8 @@ export function UnifiedSearchScreen({
       chromeMetrics.listPaneMinWidth,
       Math.min(360, Math.round(layout.windowWidth * 0.36)),
     );
-    const sheetShadow = shadowTokenToStyle(shadows.shadowSheet);
 
-    // 1. Inset & Cards: two distinct elevated rounded sheets on bgChrome separated by 12pt gap.
-    if (isTabletInset) {
-      return (
-        <View
-          testID="unified-search-two-pane"
-          style={[
-            styles.tabletTwoPaneRow,
-            {
-              backgroundColor: colors.bgChrome,
-              padding: allSurfaceMetrics.inset.workSurfaceMargin,
-              gap: spacing.md,
-            },
-          ]}
-        >
-          <View
-            testID="unified-search-two-pane-list-pane"
-            style={[
-              styles.paneBase,
-              {
-                width: resolvedListWidth,
-                flex: 0,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.inset.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            {listPane}
-          </View>
-          <View
-            testID="unified-search-two-pane-detail-pane"
-            style={[
-              styles.paneBase,
-              {
-                flex: 1,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.inset.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            {detailPane}
-          </View>
-        </View>
-      );
-    }
-
-    // 2. Inset & Flat (`hybrid`): one floating rounded work sheet divided internally by a 1px vertical hairline.
-    if (isTabletHybrid) {
-      return (
-        <View
-          testID="unified-search-two-pane"
-          style={[
-            styles.tabletTwoPaneRow,
-            {
-              backgroundColor: colors.bgChrome,
-              padding: allSurfaceMetrics.hybrid.workSurfaceMargin,
-            },
-          ]}
-        >
-          <View
-            testID="unified-search-hybrid-sheet"
-            style={[
-              styles.hybridSheet,
-              {
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.hybrid.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            <View
-              testID="unified-search-two-pane-list-pane"
-              style={[styles.paneBase, { width: resolvedListWidth, flex: 0 }]}
-            >
-              {listPane}
-            </View>
-            <HairlineDivider
-              orientation="vertical"
-              testID="unified-search-two-pane-divider"
-            />
-            <View
-              testID="unified-search-two-pane-detail-pane"
-              style={[styles.paneBase, { flex: 1 }]}
-            >
-              {detailPane}
-            </View>
-          </View>
-        </View>
-      );
-    }
-
-    // 3. Flat Architectural (`flat`): full-bleed panes separated by sharp 1px vertical hairline.
+    // Flat Architectural (`flat`): full-bleed panes separated by sharp 1px vertical hairline.
     return (
       <View
         testID="unified-search-two-pane"
@@ -4148,7 +4034,7 @@ export function UnifiedSearchScreen({
           >
             <Pressable
               testID="unified-search-filter-address-book"
-              onPress={() => setPickerModal('book')}
+              onPress={() => openPickerSheet('book')}
               accessibilityRole="button"
               accessibilityLabel={
                 selectedBook ? `Address Book: ${selectedBook.name}` : 'Address Book'
@@ -4188,7 +4074,7 @@ export function UnifiedSearchScreen({
 
             <Pressable
               testID="unified-search-filter-contact-group"
-              onPress={() => setPickerModal('group')}
+              onPress={() => openPickerSheet('group')}
               accessibilityRole="button"
               accessibilityLabel={
                 selectedGroup ? `Contact Group: ${selectedGroup.name}` : 'Contact Group'
@@ -4239,7 +4125,7 @@ export function UnifiedSearchScreen({
             >
               <Pressable
                 testID="unified-search-filter-calendar"
-                onPress={() => setPickerModal('calendar')}
+                onPress={() => openPickerSheet('calendar')}
                 accessibilityRole="button"
                 accessibilityLabel={
                   selectedCalendar ? `Calendar: ${selectedCalendar.name}` : 'Calendar'
@@ -4583,204 +4469,181 @@ export function UnifiedSearchScreen({
         onClose={() => setCustomDatePickerTarget(null)}
       />
 
-      {/* Address Book / Contact Group / Calendar picker modal */}
-      <Modal
-        visible={pickerModal !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setPickerModal(null)}
+      {/* Address Book / Contact Group / Calendar filter picker sheet */}
+      <SwipeDismissSheet
+        visible={pickerSheet.open}
+        onDismiss={closePickerSheet}
+        maxHeightRatio={0.7}
+        tabletMaxWidth={380}
+        backdropAccessibilityLabel="Close picker"
+        testID="unified-search-picker-modal"
+        sheetTestID={
+          pickerSheet.kind === 'book'
+            ? 'unified-search-book-picker'
+            : pickerSheet.kind === 'group'
+              ? 'unified-search-group-picker'
+              : 'unified-search-calendar-picker'
+        }
       >
-        <View style={styles.pickerBackdropWrap}>
-          <Pressable
-            testID="unified-search-picker-backdrop"
-            style={[styles.pickerBackdrop, { backgroundColor: colors.overlayScrim }]}
-            onPress={() => setPickerModal(null)}
-          />
-          <View
-            testID={
-              pickerModal === 'book'
-                ? 'unified-search-book-picker'
-                : pickerModal === 'group'
-                  ? 'unified-search-group-picker'
-                  : 'unified-search-calendar-picker'
-            }
-            style={[
-              styles.pickerSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: isTabletFlat ? radii.none : radii.lg,
-              },
-            ]}
+        <View
+          style={[
+            styles.pickerHeader,
+            { borderBottomColor: colors.borderHairline },
+          ]}
+        >
+          <Text
+            accessibilityRole="header"
+            style={[typography.heading, { color: colors.textPrimary }]}
           >
-            <View
-              style={[
-                styles.pickerHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                {pickerModal === 'book'
-                  ? 'Address Book'
-                  : pickerModal === 'group'
-                    ? 'Contact Group'
-                    : 'Calendar'}
-              </Text>
-              <Pressable
-                testID="unified-search-picker-close"
-                onPress={() => setPickerModal(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Close picker"
-                style={styles.iconButton}
-              >
-                <X size={18} color={colors.textPrimary} />
-              </Pressable>
-            </View>
-
-            <ScrollView style={styles.pickerList}>
-              {pickerModal === 'book' ? (
-                <>
-                  <Pressable
-                    testID="unified-search-book-option-all"
-                    onPress={() => handleSelectAddressBookFilter(null)}
-                    accessibilityRole="button"
-                    style={[
-                      styles.pickerOption,
-                      { borderBottomColor: colors.borderHairline },
-                    ]}
-                  >
-                    <Building2 size={15} color={colors.textSecondary} />
-                    <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
-                      All Address Books
-                    </Text>
-                    {!contactsFilters.addressBookId ? (
-                      <Check size={16} color={colors.accentText} />
-                    ) : null}
-                  </Pressable>
-                  {addressBooks.map((book) => (
-                    <Pressable
-                      key={book.id}
-                      testID={`unified-search-book-option-${book.id}`}
-                      onPress={() => handleSelectAddressBookFilter(book.id)}
-                      accessibilityRole="button"
-                      style={[
-                        styles.pickerOption,
-                        { borderBottomColor: colors.borderHairline },
-                      ]}
-                    >
-                      <View
-                        style={[
-                          styles.swatchDot,
-                          { backgroundColor: book.color || colors.accent },
-                        ]}
-                      />
-                      <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
-                        {book.name}
-                      </Text>
-                      {contactsFilters.addressBookId === book.id ? (
-                        <Check size={16} color={colors.accentText} />
-                      ) : null}
-                    </Pressable>
-                  ))}
-                </>
-              ) : pickerModal === 'group' ? (
-                <>
-                  <Pressable
-                    testID="unified-search-group-option-all"
-                    onPress={() => handleSelectGroupFilter(null)}
-                    accessibilityRole="button"
-                    style={[
-                      styles.pickerOption,
-                      { borderBottomColor: colors.borderHairline },
-                    ]}
-                  >
-                    <Users size={15} color={colors.textSecondary} />
-                    <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
-                      All Contact Groups
-                    </Text>
-                    {!contactsFilters.groupId ? (
-                      <Check size={16} color={colors.accentText} />
-                    ) : null}
-                  </Pressable>
-                  {availableGroups.map(({ group, bookName }) => (
-                    <Pressable
-                      key={group.id}
-                      testID={`unified-search-group-option-${group.id}`}
-                      onPress={() => handleSelectGroupFilter(group.id)}
-                      accessibilityRole="button"
-                      style={[
-                        styles.pickerOption,
-                        { borderBottomColor: colors.borderHairline },
-                      ]}
-                    >
-                      <Users size={15} color={colors.textSecondary} />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[typography.body, { color: colors.textPrimary }]}>
-                          {group.name}
-                        </Text>
-                        {!contactsFilters.addressBookId && bookName ? (
-                          <Text style={[typography.caption, { color: colors.textMuted }]}>
-                            {bookName}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {contactsFilters.groupId === group.id ? (
-                        <Check size={16} color={colors.accentText} />
-                      ) : null}
-                    </Pressable>
-                  ))}
-                </>
-              ) : (
-                <>
-                  <Pressable
-                    testID="unified-search-calendar-option-all"
-                    onPress={() => handleSelectCalendarFilter(null)}
-                    accessibilityRole="button"
-                    style={[
-                      styles.pickerOption,
-                      { borderBottomColor: colors.borderHairline },
-                    ]}
-                  >
-                    <CalendarDays size={15} color={colors.textSecondary} />
-                    <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
-                      All Calendars
-                    </Text>
-                    {!calendarFilters.calendarId ? (
-                      <Check size={16} color={colors.accentText} />
-                    ) : null}
-                  </Pressable>
-                  {calendars.map((cal) => (
-                    <Pressable
-                      key={cal.id}
-                      testID={`unified-search-calendar-option-${cal.id}`}
-                      onPress={() => handleSelectCalendarFilter(cal.id)}
-                      accessibilityRole="button"
-                      style={[
-                        styles.pickerOption,
-                        { borderBottomColor: colors.borderHairline },
-                      ]}
-                    >
-                      <View
-                        style={[
-                          styles.swatchDot,
-                          { backgroundColor: cal.color || colors.accent },
-                        ]}
-                      />
-                      <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
-                        {cal.name}
-                      </Text>
-                      {calendarFilters.calendarId === cal.id ? (
-                        <Check size={16} color={colors.accentText} />
-                      ) : null}
-                    </Pressable>
-                  ))}
-                </>
-              )}
-            </ScrollView>
-          </View>
+            {pickerSheet.kind === 'book'
+              ? 'Address Book'
+              : pickerSheet.kind === 'group'
+                ? 'Contact Group'
+                : 'Calendar'}
+          </Text>
         </View>
-      </Modal>
+
+        <SwipeDismissSheetScrollView style={styles.pickerList}>
+          {pickerSheet.kind === 'book' ? (
+            <>
+              <Pressable
+                testID="unified-search-book-option-all"
+                onPress={() => handleSelectAddressBookFilter(null)}
+                accessibilityRole="button"
+                style={[
+                  styles.pickerOption,
+                  { borderBottomColor: colors.borderHairline },
+                ]}
+              >
+                <Building2 size={15} color={colors.textSecondary} />
+                <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
+                  All Address Books
+                </Text>
+                {!contactsFilters.addressBookId ? (
+                  <Check size={16} color={colors.accentText} />
+                ) : null}
+              </Pressable>
+              {addressBooks.map((book) => (
+                <Pressable
+                  key={book.id}
+                  testID={`unified-search-book-option-${book.id}`}
+                  onPress={() => handleSelectAddressBookFilter(book.id)}
+                  accessibilityRole="button"
+                  style={[
+                    styles.pickerOption,
+                    { borderBottomColor: colors.borderHairline },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.swatchDot,
+                      { backgroundColor: book.color || colors.accent },
+                    ]}
+                  />
+                  <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
+                    {book.name}
+                  </Text>
+                  {contactsFilters.addressBookId === book.id ? (
+                    <Check size={16} color={colors.accentText} />
+                  ) : null}
+                </Pressable>
+              ))}
+            </>
+          ) : pickerSheet.kind === 'group' ? (
+            <>
+              <Pressable
+                testID="unified-search-group-option-all"
+                onPress={() => handleSelectGroupFilter(null)}
+                accessibilityRole="button"
+                style={[
+                  styles.pickerOption,
+                  { borderBottomColor: colors.borderHairline },
+                ]}
+              >
+                <Users size={15} color={colors.textSecondary} />
+                <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
+                  All Contact Groups
+                </Text>
+                {!contactsFilters.groupId ? (
+                  <Check size={16} color={colors.accentText} />
+                ) : null}
+              </Pressable>
+              {availableGroups.map(({ group, bookName }) => (
+                <Pressable
+                  key={group.id}
+                  testID={`unified-search-group-option-${group.id}`}
+                  onPress={() => handleSelectGroupFilter(group.id)}
+                  accessibilityRole="button"
+                  style={[
+                    styles.pickerOption,
+                    { borderBottomColor: colors.borderHairline },
+                  ]}
+                >
+                  <Users size={15} color={colors.textSecondary} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[typography.body, { color: colors.textPrimary }]}>
+                      {group.name}
+                    </Text>
+                    {!contactsFilters.addressBookId && bookName ? (
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        {bookName}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {contactsFilters.groupId === group.id ? (
+                    <Check size={16} color={colors.accentText} />
+                  ) : null}
+                </Pressable>
+              ))}
+            </>
+          ) : (
+            <>
+              <Pressable
+                testID="unified-search-calendar-option-all"
+                onPress={() => handleSelectCalendarFilter(null)}
+                accessibilityRole="button"
+                style={[
+                  styles.pickerOption,
+                  { borderBottomColor: colors.borderHairline },
+                ]}
+              >
+                <CalendarDays size={15} color={colors.textSecondary} />
+                <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
+                  All Calendars
+                </Text>
+                {!calendarFilters.calendarId ? (
+                  <Check size={16} color={colors.accentText} />
+                ) : null}
+              </Pressable>
+              {calendars.map((cal) => (
+                <Pressable
+                  key={cal.id}
+                  testID={`unified-search-calendar-option-${cal.id}`}
+                  onPress={() => handleSelectCalendarFilter(cal.id)}
+                  accessibilityRole="button"
+                  style={[
+                    styles.pickerOption,
+                    { borderBottomColor: colors.borderHairline },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.swatchDot,
+                      { backgroundColor: cal.color || colors.accent },
+                    ]}
+                  />
+                  <Text style={[typography.body, { flex: 1, color: colors.textPrimary }]}>
+                    {cal.name}
+                  </Text>
+                  {calendarFilters.calendarId === cal.id ? (
+                    <Check size={16} color={colors.accentText} />
+                  ) : null}
+                </Pressable>
+              ))}
+            </>
+          )}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -4903,12 +4766,6 @@ const styles = StyleSheet.create({
   },
   listScroll: {
     flex: 1,
-  },
-  offlineBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    borderBottomWidth: 1,
   },
   sectionErrorBanner: {
     flexDirection: 'row',
@@ -5048,26 +4905,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 32,
     gap: 8,
-  },
-  pickerBackdropWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  pickerBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  pickerSheet: {
-    width: '100%',
-    maxWidth: 380,
-    maxHeight: '70%',
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   pickerHeader: {
     flexDirection: 'row',

@@ -5,7 +5,7 @@ import * as GestureHandler from 'react-native-gesture-handler';
 import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { getPaletteTokens, ThemeProvider, type SurfaceStyle } from '@/theme';
+import { getPaletteTokens, ThemeProvider } from '@/theme';
 
 import {
   SwipeDismissSheet,
@@ -82,11 +82,10 @@ async function renderSheet(
   options: {
     readonly width?: number;
     readonly height?: number;
-    readonly surface?: SurfaceStyle;
     readonly mode?: 'light' | 'dark';
   } = {},
 ) {
-  const { width = 390, height = 844, surface = 'flat', mode = 'light' } = options;
+  const { width = 390, height = 844, mode = 'light' } = options;
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
   const wrap = (node: React.ReactElement) => (
     <SafeAreaProvider
@@ -95,7 +94,7 @@ async function renderSheet(
         insets: { top: 47, right: 0, bottom: 34, left: 0 },
       }}
     >
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {node}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -504,31 +503,124 @@ describe('SwipeDismissSheet', () => {
     expect(StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style).height).toBe(320);
   });
 
-  it.each<[SurfaceStyle, 'light' | 'dark']>([
-    ['inset', 'light'],
-    ['hybrid', 'light'],
-    ['flat', 'light'],
-    ['inset', 'dark'],
-    ['hybrid', 'dark'],
-    ['flat', 'dark'],
-  ])(
-    'renders a centered card on tablets in the %s Surface style (%s)',
-    async (surface, mode) => {
-      await renderSheet(<Sheet />, { width: 1024, height: 768, surface, mode });
+  it.each<['light' | 'dark']>([['light'], ['dark']])(
+    'renders a centered Flat Architectural card on tablets (%s)',
+    async (mode) => {
+      await renderSheet(<Sheet />, { width: 1024, height: 768, mode });
       const style = StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style);
       const colors = getPaletteTokens('graphite', mode).colors;
       expect(style.borderWidth).toBe(1);
-      if (surface === 'inset') {
-        expect(style.borderRadius).toBe(12);
-        expect(style.backgroundColor).toBe(colors.bgElevated);
-      } else if (surface === 'hybrid') {
-        expect(style.borderRadius).toBe(10);
-        expect(style.backgroundColor).toBe(colors.bgCanvas);
-      } else {
-        expect(style.borderRadius).toBe(0);
-        expect(style.borderColor).toBe(colors.borderStrong);
-      }
+      expect(style.borderRadius).toBe(0);
+      expect(style.backgroundColor).toBe(colors.bgCanvas);
+      expect(style.borderColor).toBe(colors.borderStrong);
       expect(StyleSheet.flatten(screen.getByTestId('sheet').props.style).justifyContent).toBe('center');
     },
   );
+
+  it('uses critically damped velocity-carrying springs for open, detent-snap, settle, and close, clamping reverse lift-off jitter', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringMock.mockClear();
+
+    const onDismiss = jest.fn();
+    const onDetentIndexChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        onDismiss={onDismiss}
+        detents={[320, 'max']}
+        onDetentIndexChange={onDetentIndexChange}
+      />,
+    );
+
+    // Open spring: critically damped, ReduceMotion.System
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Expand upward with flick velocity (-900 pt/s): carries +900 pt/s into height growth
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [-40, -100], end: -100, velocityY: -900 });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 900,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Collapse downward with slight upward lift-off jitter (-50 pt/s): clamped to 0, never pulls taller
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [120, 320], end: 320, velocityY: -50 });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(0);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      320,
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 0,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+    );
+
+    // Dismiss downward past distance threshold with slight upward lift-off jitter (-60 pt/s):
+    // close velocity clamped to 0 so sheet never jerks upward before leaving screen
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [100, 220], end: 220, velocityY: -60 });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 0,
+        reduceMotion: Reanimated.ReduceMotion.System,
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it('honors reduceMotion override across open, settle, and close springs', async () => {
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringMock.mockClear();
+
+    const onDismiss = jest.fn();
+    await renderSheet(<Sheet onDismiss={onDismiss} reduceMotion />);
+
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    // Short drag settles back with ReduceMotion.Always
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [20], end: 20, velocityY: 120 });
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        overshootClamping: true,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+    );
+
+    // Flick dismiss closes with ReduceMotion.Always and carries downward velocity
+    withSpringMock.mockClear();
+    await dragSheet('sheet', { updates: [40], end: 40, velocityY: 1100 });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.objectContaining({
+        overshootClamping: true,
+        velocity: 1100,
+        reduceMotion: Reanimated.ReduceMotion.Always,
+      }),
+      expect.any(Function),
+    );
+  });
 });

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { tasksCalendar, type ScheduledTask } from './dates';
-import { proposedTaskSnooze } from './time-grid-drag';
+import { findMonthDropDay, proposedTaskSnooze } from './time-grid-drag';
 
 function makeScheduledTask(overrides: {
   dueDate: string;
@@ -126,4 +126,34 @@ it('snoozes a date-only task across days in the all-day strip and onto a timed s
     color: tasksCalendar.color,
     isTask: true,
   });
+});
+
+it('resolves the underlying .calendar-month-day[data-calendar-day] even when a spanning bar overlay sits above it', () => {
+  const dayCell = {
+    dataset: { calendarDay: '2027-03-17' },
+    closest(selector: string) {
+      return selector === '.calendar-month-day[data-calendar-day]' ? dayCell : null;
+    },
+  } as unknown as HTMLElement;
+  const spanButton = {
+    closest() {
+      return null;
+    },
+  } as unknown as Element;
+  const outsideCell = {
+    dataset: { calendarDay: '2027-03-18' },
+    closest(selector: string) {
+      return selector === '.calendar-month-day[data-calendar-day]' ? outsideCell : null;
+    },
+  } as unknown as HTMLElement;
+  const container = {
+    contains(node: Node | null) {
+      return node === spanButton || node === (dayCell as unknown as Node);
+    },
+  } as unknown as Element;
+
+  // Pointer hits the spanning overlay button first, then the day cell underneath.
+  expect(findMonthDropDay(container, [spanButton, dayCell])).toBe('2027-03-17');
+  // Elements outside the grid container are ignored.
+  expect(findMonthDropDay(container, [outsideCell])).toBeUndefined();
 });

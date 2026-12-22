@@ -1317,4 +1317,374 @@ describe('PendingChangesEngine', () => {
       await storage.close();
     }
   });
+
+  it('cancels a pending offline delete by mutation ID so reconnect and restart never send it', async () => {
+    const storage = await openMobileStorage({ roots, scope, driver, filesystem });
+    const registry = createPendingChangesRegistry();
+    const { clock } = createManualClock();
+    const sentDeletes: string[] = [];
+    const restoredCacheIds: string[] = [];
+    let isOnline = false;
+
+    registerTestOnlyAction<{ noteId: string }>(registry, {
+      action: 'test.note.delete',
+      description: 'Deletes a note',
+      lateReplayPolicy: 'Idempotent delete',
+      conflictPolicy: 'Surface error',
+      applyOptimisticCache: async (cache, record) => {
+        await cache.setValue(`deleted:${record.payload.noteId}`, '1');
+      },
+      onDiscardCache: async (cache, record) => {
+        restoredCacheIds.push(record.payload.noteId);
+        await cache.deleteValue(`deleted:${record.payload.noteId}`);
+      },
+      execute: async (ctx) => {
+        if (!isOnline) {
+          return { kind: 'retryable', code: 'offline', message: 'Offline' };
+        }
+        sentDeletes.push(ctx.record.payload.noteId);
+        return { kind: 'succeeded' };
+      },
+    });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: scope.instanceUrl,
+      durableStore: storage.durable,
+      cacheStore: storage.cache,
+      registry,
+      authSession: createFakeAuthSession(),
+      clock,
+    });
+
+    try {
+      // Enqueue before start (purely pending) AND after a failed offline attempt (waitingRetry).
+      const pendingDelete = await engine.enqueue({
+        id: 'chg_del_pending',
+        itemKey: 'note:n1',
+        entityType: 'note',
+        entityId: 'n1',
+        action: 'test.note.delete',
+        payload: { noteId: 'n1' },
+      });
+
+      const cancelPending = await engine.cancelItem(pendingDelete.id);
+      expect(cancelPending.status).toBe('cancelled');
+      if (cancelPending.status === 'cancelled') {
+        expect(cancelPending.record.id).toBe('chg_del_pending');
+      }
+      expect(await storage.cache.getValue('deleted:n1')).toBeNull();
+      expect(await storage.durable.getPendingChangeById('chg_del_pending')).toBeNull();
+
+      // Cancelling the same ID again (or an unknown ID) reports not_found with its id.
+      expect(await engine.cancelItem('chg_del_pending')).toEqual({
+        id: 'chg_del_pending',
+        status: 'not_found',
+      });
+      expect(await engine.cancelItem('chg_unknown')).toEqual({
+        id: 'chg_unknown',
+        status: 'not_found',
+      });
+
+      // Enqueue a second delete while started & offline -> enters retry backoff.
+      await engine.start();
+      const retryingDelete = await engine.enqueue({
+        id: 'chg_del_backoff',
+        itemKey: 'note:n2',
+        entityType: 'note',
+        entityId: 'n2',
+        action: 'test.note.delete',
+        payload: { noteId: 'n2' },
+      });
+      const afterOfflineFlush = await engine.flush();
+      expect(afterOfflineFlush.counts.waitingRetry).toBe(1);
+
+      const cancelBackoff = await engine.cancelItem(retryingDelete.id);
+      expect(cancelBackoff.status).toBe('cancelled');
+      expect(restoredCacheIds).toEqual(['n1', 'n2']);
+      expect(await storage.cache.getValue('deleted:n2')).toBeNull();
+
+      // Reconnect and flush: neither cancelled delete is ever sent.
+      isOnline = true;
+      const afterReconnect = await engine.flush({ ignoreBackoff: true });
+      expect(afterReconnect.counts.total).toBe(0);
+      expect(sentDeletes).toEqual([]);
+    } finally {
+      await engine.stop();
+      await storage.close();
+    }
+
+    // Reopen durable storage in a fresh engine after restart: still never sent.
+    const reopened = await openMobileStorage({ roots, scope, driver, filesystem });
+    const restartedEngine = createPendingChangesEngine({
+      instanceUrl: scope.instanceUrl,
+      durableStore: reopened.durable,
+      cacheStore: reopened.cache,
+      registry,
+      authSession: createFakeAuthSession(),
+    });
+    try {
+      await restartedEngine.start();
+      await restartedEngine.flush();
+      expect(sentDeletes).toEqual([]);
+    } finally {
+      await restartedEngine.stop();
+      await reopened.close();
+    }
+  });
+
+  it('distinguishes cancelled_in_flight from already_completed and supports bulk cancelItems', async () => {
+    const storage = await openMobileStorage({ roots, scope, driver, filesystem });
+    const registry = createPendingChangesRegistry();
+    const discardedIds: string[] = [];
+    const sentIds: string[] = [];
+
+    let markInFlightStarted!: () => void;
+    const inFlightStarted = new Promise<void>((resolve) => {
+      markInFlightStarted = resolve;
+    });
+
+    let markRacingStarted!: () => void;
+    let racingAborted = false;
+    const racingStarted = new Promise<void>((resolve) => {
+      markRacingStarted = resolve;
+    });
+
+    registerTestOnlyAction<{ mode: 'abortable' | 'instant_ok' | 'race_ok' }>(registry, {
+      action: 'test.cancel_edge',
+      description: 'Exercises in-flight abort vs already-completed cancel semantics',
+      lateReplayPolicy: 'Idempotent delete',
+      conflictPolicy: 'Surface error',
+      onDiscardCache: async (_cache, record) => {
+        discardedIds.push(record.id);
+      },
+      execute: async (ctx) => {
+        if (ctx.record.payload.mode === 'abortable') {
+          markInFlightStarted();
+          return new Promise((_, reject) => {
+            ctx.signal.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        if (ctx.record.payload.mode === 'race_ok') {
+          markRacingStarted();
+          // Hold the server reply until abort ACTUALLY fires, then return succeeded
+          // to exercise the post-abort server-committed branch in executeWorker.
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) {
+              racingAborted = true;
+              resolve();
+              return;
+            }
+            ctx.signal.addEventListener(
+              'abort',
+              () => {
+                racingAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          sentIds.push(ctx.record.id);
+          return { kind: 'succeeded' };
+        }
+        sentIds.push(ctx.record.id);
+        return { kind: 'succeeded' };
+      },
+    });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: scope.instanceUrl,
+      durableStore: storage.durable,
+      cacheStore: storage.cache,
+      registry,
+      authSession: createFakeAuthSession(),
+    });
+
+    try {
+      await engine.start();
+
+      // 1. In-flight abortable delete -> cancelled_in_flight, removed, never retried.
+      const inFlightRec = await engine.enqueue({
+        id: 'chg_inflight_del',
+        itemKey: 'item:inflight',
+        entityType: 'note',
+        entityId: 'inflight',
+        action: 'test.cancel_edge',
+        payload: { mode: 'abortable' },
+      });
+      await inFlightStarted;
+      const inFlightRes = await engine.cancelItem(inFlightRec.id);
+      expect(inFlightRes.status).toBe('cancelled_in_flight');
+      expect(discardedIds).toEqual(['chg_inflight_del']);
+      expect(await storage.durable.getPendingChangeById(inFlightRec.id)).toBeNull();
+
+      // 2. Already completed delete -> already_completed (so Undo falls back to server restore).
+      const doneRec = await engine.enqueue({
+        id: 'chg_done_del',
+        itemKey: 'item:done',
+        entityType: 'note',
+        entityId: 'done',
+        action: 'test.cancel_edge',
+        payload: { mode: 'instant_ok' },
+      });
+      await engine.flush();
+      expect(sentIds).toContain('chg_done_del');
+      const afterDoneRes = await engine.cancelItem(doneRec.id);
+      expect(afterDoneRes).toEqual({ id: 'chg_done_del', status: 'already_completed' });
+
+      // 3. Post-abort success race: server reply arrives AFTER abort fires -> already_completed, NOT onDiscardCache.
+      const raceRec = await engine.enqueue({
+        id: 'chg_race_del',
+        itemKey: 'item:race_ok',
+        entityType: 'note',
+        entityId: 'race_ok',
+        action: 'test.cancel_edge',
+        payload: { mode: 'race_ok' },
+      });
+      await racingStarted;
+      const raceRes = await engine.cancelItem(raceRec.id);
+      expect(racingAborted).toBe(true);
+      expect(raceRes.id).toBe('chg_race_del');
+      expect(raceRes.status).toBe('already_completed');
+      expect(discardedIds).not.toContain('chg_race_del');
+      expect(await storage.durable.getPendingChangeById(raceRec.id)).toBeNull();
+
+      // 4. Bulk cancelItems() cancels multiple pending deletes, attaches id to every result,
+      //    and isolates per-item errors so remaining items still cancel cleanly.
+      await engine.stop();
+      const b1 = await engine.enqueue({
+        id: 'chg_bulk_1',
+        itemKey: 'item:b1',
+        entityType: 'note',
+        entityId: 'b1',
+        action: 'test.cancel_edge',
+        payload: { mode: 'instant_ok' },
+      });
+      const b2 = await engine.enqueue({
+        id: 'chg_bulk_2',
+        itemKey: 'item:b2',
+        entityType: 'note',
+        entityId: 'b2',
+        action: 'test.cancel_edge',
+        payload: { mode: 'instant_ok' },
+      });
+      const b3 = await engine.enqueue({
+        id: 'chg_bulk_3',
+        itemKey: 'item:b3',
+        entityType: 'note',
+        entityId: 'b3',
+        action: 'test.cancel_edge',
+        payload: { mode: 'instant_ok' },
+      });
+
+      const removeSpy = jest
+        .spyOn(storage.durable, 'removePendingChange')
+        .mockImplementationOnce(async () => {
+          throw new Error('simulated sqlite busy');
+        });
+      const bulkResults = await engine.cancelItems([
+        b1.id,
+        b2.id,
+        b3.id,
+        'chg_done_del',
+        'chg_missing',
+      ]);
+      removeSpy.mockRestore();
+
+      expect(bulkResults.map((r) => ({ id: r.id, status: r.status }))).toEqual([
+        { id: 'chg_bulk_1', status: 'error' },
+        { id: 'chg_bulk_2', status: 'cancelled' },
+        { id: 'chg_bulk_3', status: 'cancelled' },
+        { id: 'chg_done_del', status: 'already_completed' },
+        { id: 'chg_missing', status: 'not_found' },
+      ]);
+      // Clean up the item whose remove threw before starting drain check.
+      await engine.cancelItem(b1.id);
+
+      await engine.start();
+      await engine.flush();
+      expect(sentIds).not.toContain('chg_bulk_2');
+      expect(sentIds).not.toContain('chg_bulk_3');
+    } finally {
+      await engine.stop();
+      await storage.close();
+    }
+  });
+
+  it('reports clean cancelled (not cancelled_in_flight) when cancelling a worker parked in 401 token refresh', async () => {
+    const storage = await openMobileStorage({ roots, scope, driver, filesystem });
+    const registry = createPendingChangesRegistry();
+    let executeAttempts = 0;
+
+    let markRefreshEntered!: () => void;
+    let releaseRefresh!: () => void;
+    const refreshEntered = new Promise<void>((resolve) => {
+      markRefreshEntered = resolve;
+    });
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    const authSession = createFakeAuthSession({
+      onRefresh: async () => {
+        markRefreshEntered();
+        await refreshGate;
+        return {
+          status: 'ok',
+          accessToken: 'token-v2',
+          accessExpiresAt: '2026-12-22T00:00:00.000Z',
+        };
+      },
+    });
+
+    registerTestOnlyAction<Record<string, never>>(registry, {
+      action: 'test.401_cancel',
+      description: 'Returns 401 on first attempt to park worker in refreshSession',
+      lateReplayPolicy: 'Idempotent delete',
+      conflictPolicy: 'Surface error',
+      execute: async () => {
+        executeAttempts += 1;
+        if (executeAttempts === 1) {
+          return { kind: 'unauthorized', statusCode: 401 };
+        }
+        return { kind: 'succeeded' };
+      },
+    });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: scope.instanceUrl,
+      durableStore: storage.durable,
+      cacheStore: storage.cache,
+      registry,
+      authSession,
+    });
+
+    try {
+      await engine.start();
+      const rec = await engine.enqueue({
+        id: 'chg_401_cancel',
+        itemKey: 'item:401',
+        entityType: 'note',
+        entityId: '401',
+        action: 'test.401_cancel',
+        payload: {},
+      });
+
+      await refreshEntered;
+      const cancelPromise = engine.cancelItem(rec.id);
+      releaseRefresh();
+      const result = await cancelPromise;
+
+      expect(result.id).toBe('chg_401_cancel');
+      expect(result.status).toBe('cancelled');
+      expect(executeAttempts).toBe(1);
+      expect(await storage.durable.getPendingChangeById(rec.id)).toBeNull();
+    } finally {
+      await engine.stop();
+      await storage.close();
+    }
+  });
 });

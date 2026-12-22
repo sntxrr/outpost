@@ -1,15 +1,19 @@
 import { CompletionContext } from '@codemirror/autocomplete';
 import { insertNewlineAndIndent } from '@codemirror/commands';
+import { syntaxTree } from '@codemirror/language';
 import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView, getTooltip, showTooltip } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ancestorListIndentEm,
   attachmentHostAdapter,
   attachmentWidgets,
   caretInsideCompletionTrigger,
   isSentenceStartPrefix,
   markdownReturn,
+  MOBILE_TASK_MARKER_WIDTH_EM,
   setBlockStyle,
+  TASK_MARKER_WIDTH_EM,
   completeAttachment,
   completeItemLink,
   completeNoteTag,
@@ -25,6 +29,7 @@ import {
   itemLinkAutocompleteAdapter,
   itemLinkHostAdapter,
   itemLinkWidgets,
+  markdownFormatBarCapabilities,
   positionStoreAdapter,
   readMarkdownFormatState,
   serializeEditorDoc,
@@ -948,5 +953,82 @@ describe('@outpost/notes-editor-core: mobile keyboard input', () => {
     expect(caretInsideCompletionTrigger(mobileAt)).toBe(true);
     expect(caretInsideCompletionTrigger(mobileWiki)).toBe(true);
     expect(caretInsideCompletionTrigger(mobileNoteState('Closed [[Note]] here', 20))).toBe(false);
+  });
+});
+
+describe('@outpost/notes-editor-core: unified formatting bar surface capabilities', () => {
+  it('exposes Table and Horizontal rule on every surface, @ Item Link everywhere except task, and Attach only on file-backed note/drive surfaces', () => {
+    expect(markdownFormatBarCapabilities('note')).toEqual({
+      insertItemLink: true,
+      attach: true,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: false,
+    });
+    expect(markdownFormatBarCapabilities('notes')).toEqual({
+      insertItemLink: true,
+      attach: true,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: false,
+    });
+    expect(markdownFormatBarCapabilities('drive')).toEqual({
+      insertItemLink: true,
+      attach: true,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: false,
+    });
+    expect(markdownFormatBarCapabilities('scratchpad')).toEqual({
+      insertItemLink: true,
+      attach: false,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: false,
+    });
+    expect(markdownFormatBarCapabilities('workbench')).toEqual({
+      insertItemLink: true,
+      attach: false,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: true,
+    });
+    expect(markdownFormatBarCapabilities('task')).toEqual({
+      insertItemLink: false,
+      attach: false,
+      insertTable: true,
+      insertHorizontalRule: true,
+      compactInsert: false,
+    });
+  });
+
+  it('uses an enlarged 40px (2.5em) task marker box on mobile profile while keeping desktop web at 1.6em', () => {
+    expect(TASK_MARKER_WIDTH_EM).toBe(1.6);
+    expect(MOBILE_TASK_MARKER_WIDTH_EM).toBe(2.5);
+
+    const mobileState = finishParse(createMarkdownEditorState({
+      doc: '- [ ] Parent task\n  - [ ] Nested task',
+      mode: 'styled',
+      profile: 'mobile',
+      modeCompartment: new Compartment(),
+    }));
+    const webState = finishParse(createMarkdownEditorState({
+      doc: '- [ ] Parent task\n  - [ ] Nested task',
+      mode: 'styled',
+      profile: 'web',
+      modeCompartment: new Compartment(),
+    }));
+
+    const nestedIndent = (state: EditorState) => {
+      const line2 = state.doc.line(2);
+      const node = syntaxTree(state).resolveInner(line2.from + 4, 1);
+      // Find the nested ListItem's parent (the outer Task ListItem)
+      let current = node.parent;
+      while (current && current.name !== 'ListItem') current = current.parent;
+      return ancestorListIndentEm(state, current?.parent ?? null);
+    };
+
+    expect(nestedIndent(mobileState)).toBe(3);
+    expect(nestedIndent(webState)).toBe(2.1);
   });
 });

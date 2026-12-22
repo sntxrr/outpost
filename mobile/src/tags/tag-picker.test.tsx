@@ -85,13 +85,12 @@ function renderWithTheme(
     height = 844,
     insets,
     mode = 'light',
-    surface = 'flat',
     withQueryClient = true,
   } = options;
   const initialMetrics = mockViewport(width, height, insets);
   const content = (
     <SafeAreaProvider initialMetrics={initialMetrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {ui}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -571,7 +570,7 @@ describe('TagPicker — toggling ticked tags, canonical normalization & Create #
     // Parent closes and reopens -> fresh state with empty search & no stale alert
     await view.rerender(
       <SafeAreaProvider initialMetrics={mockViewport(390, 844)}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TagPicker
             visible={false}
             selectedTags={['alpha']}
@@ -587,7 +586,7 @@ describe('TagPicker — toggling ticked tags, canonical normalization & Create #
 
     await view.rerender(
       <SafeAreaProvider initialMetrics={mockViewport(390, 844)}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TagPicker
             visible
             selectedTags={['alpha']}
@@ -657,7 +656,9 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
       // Single-line search stays vertically centered: no inherited multi-line lineHeight.
       const searchStyle = StyleSheet.flatten(screen.getByTestId('tag-picker-search').props.style);
       expect(searchStyle.lineHeight).toBeUndefined();
-      expect(searchStyle.alignSelf).toBe('stretch');
+      expect(searchStyle.paddingTop).toBe(0);
+      expect(searchStyle.paddingBottom).toBe(0);
+      expect(searchStyle.alignSelf).toBe('center');
 
       const sheetStyle = StyleSheet.flatten(sheet.props.style);
       expect(sheetStyle.width).toBe('100%');
@@ -685,16 +686,12 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
     },
   );
 
-  it.each<{ readonly surface: SurfaceStyle; readonly mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ readonly mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders tablet anchored popover and TagPillList honoring $surface Surface style in $mode mode',
-    async ({ surface, mode }) => {
+    'renders tablet anchored popover and TagPillList in Flat Architectural in $mode mode',
+    async ({ mode }) => {
       const expectedColors = getPaletteTokens('graphite', mode).colors;
 
       await renderWithTheme(
@@ -709,7 +706,7 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
             suggestions={[makeSharedTag('urgent', 2), makeSharedTag('home', 1)]}
           />
         </>,
-        { width: 1024, height: 768, surface, mode },
+        { width: 1024, height: 768, mode },
       );
 
       // Anchored popover framing on tablets (never phone bottom sheet)
@@ -730,35 +727,15 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
       const pillWrap = screen.getByTestId('tablet-pills-pill-urgent').parent;
       const pillStyle = StyleSheet.flatten(pillWrap?.props.style);
 
-      if (surface === 'inset') {
-        expect(popoverStyle.borderRadius).toBe(12);
-        expect(popoverStyle.backgroundColor).toBe(expectedColors.bgSubtle);
-        expect(popoverStyle.borderColor).toBe(expectedColors.borderHairline);
-        expect(rowStyle.borderRadius).toBe(6);
-        expect(rowStyle.marginHorizontal).toBe(8);
-        expect(rowStyle.backgroundColor).toBe(expectedColors.bgElevated);
-        expect(pillStyle.borderRadius).toBe(999);
-        expect(pillStyle.backgroundColor).toBe(expectedColors.bgElevated);
-      } else if (surface === 'hybrid') {
-        expect(popoverStyle.borderRadius).toBe(10);
-        expect(popoverStyle.backgroundColor).toBe(expectedColors.bgCanvas);
-        expect(popoverStyle.borderColor).toBe(expectedColors.borderHairline);
-        expect(rowStyle.borderRadius).toBe(0);
-        expect(rowStyle.marginHorizontal).toBe(0);
-        expect(rowStyle.backgroundColor).toBe(expectedColors.bgCanvas);
-        expect(pillStyle.borderRadius).toBe(6);
-        expect(pillStyle.backgroundColor).toBe(expectedColors.badgeBg);
-      } else {
-        expect(popoverStyle.borderRadius).toBe(0);
-        expect(popoverStyle.backgroundColor).toBe(expectedColors.bgCanvas);
-        expect(popoverStyle.borderColor).toBe(expectedColors.borderStrong);
-        expect(rowStyle.borderRadius).toBe(0);
-        expect(rowStyle.marginHorizontal).toBe(0);
-        expect(rowStyle.backgroundColor).toBe(expectedColors.bgCanvas);
-        expect(pillStyle.borderRadius).toBe(4);
-        expect(pillStyle.backgroundColor).toBe(expectedColors.bgSubtle);
-        expect(pillStyle.borderColor).toBe(expectedColors.borderStrong);
-      }
+      expect(popoverStyle.borderRadius).toBe(0);
+      expect(popoverStyle.backgroundColor).toBe(expectedColors.bgCanvas);
+      expect(popoverStyle.borderColor).toBe(expectedColors.borderStrong);
+      expect(rowStyle.borderRadius).toBe(0);
+      expect(rowStyle.marginHorizontal).toBe(0);
+      expect(rowStyle.backgroundColor).toBe(expectedColors.bgCanvas);
+      expect(pillStyle.borderRadius).toBe(4);
+      expect(pillStyle.backgroundColor).toBe(expectedColors.bgSubtle);
+      expect(pillStyle.borderColor).toBe(expectedColors.borderStrong);
     },
   );
 

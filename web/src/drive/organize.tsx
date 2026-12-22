@@ -3,6 +3,8 @@ import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { Dialog } from '../components/ui/dialog';
 import { Sheet } from '../components/ui/sheet';
+import type { ToastTitleParts } from '../components/ui/toast';
+import { formatBulkTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { formatLinkUpdates } from '../notes/link-updates';
 import { DriveFolderPicker } from './folder-picker';
 import type { Item } from './listing';
@@ -21,6 +23,7 @@ export type DriveAction = OrganizeAction | { kind: 'trash'; items: Item[] };
  */
 export interface DriveOutcome {
   message: string;
+  titleParts?: ToastTitleParts;
   detail?: string;
   toast?: boolean;
   /** Reverses the action. Resolves to a note worth showing, such as a new name; rejects with what failed. */
@@ -110,7 +113,10 @@ export async function runDriveAction(action: DriveAction, value?: string): Promi
       // Queued work (S3) has no Undo: it has not happened yet when this returns.
       if (response.response.status === 202) return { message: 'Trash operation queued in Activity & Uploads.', toast: true };
       const items = [...action.items];
-      return { message: `${countLabel(items)} moved to Trash`, toast: true, undo: () => restoreItems(items) };
+      const copy = items.length === 1
+        ? formatSingleTrashToast(items[0]!.name, 'item')
+        : formatBulkTrashToast(items.length, 'item');
+      return { ...copy, toast: true, undo: () => restoreItems(items) };
     }
     case 'new-folder': {
       const item = requireData(await apiClient.POST('/api/v1/drive/items/folders', {

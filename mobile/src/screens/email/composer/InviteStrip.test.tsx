@@ -24,7 +24,7 @@ describe('InviteStrip date and time pickers', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <InviteStrip
             value={invite}
             onChange={onChange}
@@ -75,7 +75,7 @@ describe('InviteStrip date and time pickers', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <InviteStrip
             value={invite}
             onChange={onChange}

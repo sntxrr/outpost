@@ -3,7 +3,6 @@ import { QueryClientContext } from '@tanstack/react-query';
 import { File } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import {
-  Check,
   Eye,
   File as FileIcon,
   FileArchive,
@@ -15,7 +14,6 @@ import {
   FolderInput,
   Paperclip,
   Share2,
-  X,
 } from 'lucide-react-native';
 import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -25,6 +23,7 @@ import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
 import { openInAppLink } from '@/navigation';
 import type { CacheStore } from '@/storage';
 import { downloadScopedCacheFile } from '@/storage/scoped-cache-file';
+import { showToast } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import { DriveFolderPickerSheet } from '../drive/DriveSheets';
@@ -157,15 +156,9 @@ export function AttachmentBar({
   const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
 
   const [busyPartId, setBusyPartId] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [saveTarget, setSaveTarget] = useState<SaveToDriveTarget | null>(null);
   const [savingToDrive, setSavingToDrive] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [saveToast, setSaveToast] = useState<{
-    readonly message: string;
-    readonly items: readonly DriveItem[];
-    readonly folderId: string | null;
-  } | null>(null);
 
   // Ref-based in-flight guard stops same-frame double-taps before state disables the button.
   const savingToDriveRef = useRef(false);
@@ -216,7 +209,6 @@ export function AttachmentBar({
         return;
       }
       setBusyPartId(attachment.part_id);
-      setStatusMessage(null);
       try {
         if (onPreviewAttachment) {
           await onPreviewAttachment(attachment);
@@ -237,12 +229,16 @@ export function AttachmentBar({
             dialogTitle: attachment.filename || 'Attachment',
           });
         } else {
-          setStatusMessage('No preview handler available on this device.');
+          showToast({
+            message: 'No preview handler available on this device.',
+            tone: 'error',
+          });
         }
       } catch (err) {
-        setStatusMessage(
-          err instanceof Error ? err.message : 'Could not preview attachment.',
-        );
+        showToast({
+          message: err instanceof Error ? err.message : 'Could not preview attachment.',
+          tone: 'error',
+        });
       } finally {
         setBusyPartId(null);
       }
@@ -256,7 +252,6 @@ export function AttachmentBar({
         return;
       }
       setBusyPartId(attachment.part_id);
-      setStatusMessage(null);
       try {
         if (onShareAttachment) {
           await onShareAttachment(attachment);
@@ -265,7 +260,10 @@ export function AttachmentBar({
         const downloaded = await downloadToCache(attachment, false);
         const available = await Sharing.isAvailableAsync();
         if (!available) {
-          setStatusMessage('OS Share sheet is unavailable on this device.');
+          showToast({
+            message: 'OS Share sheet is unavailable on this device.',
+            tone: 'error',
+          });
           return;
         }
         await Sharing.shareAsync(downloaded.uri, {
@@ -273,7 +271,10 @@ export function AttachmentBar({
           dialogTitle: attachment.filename || 'Share attachment',
         });
       } catch (err) {
-        setStatusMessage(err instanceof Error ? err.message : 'Could not share attachment.');
+        showToast({
+          message: err instanceof Error ? err.message : 'Could not share attachment.',
+          tone: 'error',
+        });
       } finally {
         setBusyPartId(null);
       }
@@ -287,12 +288,10 @@ export function AttachmentBar({
         return;
       }
       if (!apiClient) {
-        setStatusMessage('Drive is unavailable right now.');
+        showToast({ message: 'Drive is unavailable right now.', tone: 'error' });
         return;
       }
-      setStatusMessage(null);
       setSaveError(null);
-      setSaveToast(null);
       setSaveTarget(target);
     },
     [apiClient, busyPartId, isOffline],
@@ -345,7 +344,28 @@ export function AttachmentBar({
         }
         setSaveTarget(null);
         setSaveError(null);
-        setSaveToast({ message: notice, items, folderId });
+        const first = items[0];
+        const canOpenInDrive = Boolean(onOpenInDrive || first?.id);
+        showToast({
+          id: `mail-attachment-save-${messageId}`,
+          message: notice,
+          action: canOpenInDrive
+            ? {
+                label: 'Open in Drive',
+                run: () => {
+                  if (onOpenInDrive) {
+                    onOpenInDrive({ items, folderId });
+                    return;
+                  }
+                  if (first?.id) {
+                    openInAppLink(`outpost-item://file/${encodeURIComponent(first.id)}`, {
+                      label: first.name,
+                    });
+                  }
+                },
+              }
+            : undefined,
+        });
         onSavedToDrive?.({ items, folderId });
       } catch (err) {
         setSaveError(err instanceof Error ? err.message : 'Could not save to Drive.');
@@ -354,7 +374,7 @@ export function AttachmentBar({
         setSavingToDrive(false);
       }
     },
-    [apiClient, isOffline, messageId, onSavedToDrive, queryClient, saveTarget],
+    [apiClient, isOffline, messageId, onOpenInDrive, onSavedToDrive, queryClient, saveTarget],
   );
 
   if (visibleAttachments.length === 0) {
@@ -524,73 +544,6 @@ export function AttachmentBar({
         })}
       </View>
 
-      {saveToast ? (
-        <View
-          testID="attachment-save-toast"
-          accessibilityLiveRegion="polite"
-          style={[
-            styles.saveToast,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderStrong,
-              borderRadius: radii.sm,
-            },
-          ]}
-        >
-          <Check size={14} color={colors.accentText} strokeWidth={2.2} />
-          <Text
-            style={[typography.caption, styles.saveToastText, { color: colors.textPrimary }]}
-          >
-            {saveToast.message}
-          </Text>
-          {onOpenInDrive || saveToast.items[0]?.id ? (
-            <Pressable
-              testID="attachment-save-toast-open"
-              onPress={() => {
-                if (onOpenInDrive) {
-                  onOpenInDrive({
-                    items: saveToast.items,
-                    folderId: saveToast.folderId,
-                  });
-                  return;
-                }
-                const first = saveToast.items[0];
-                if (first?.id) {
-                  openInAppLink(`outpost-item://file/${encodeURIComponent(first.id)}`, {
-                    label: first.name,
-                  });
-                }
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Open in Drive"
-              hitSlop={6}
-            >
-              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                Open in Drive
-              </Text>
-            </Pressable>
-          ) : null}
-          <Pressable
-            testID="attachment-save-toast-dismiss"
-            onPress={() => setSaveToast(null)}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss confirmation"
-            hitSlop={8}
-          >
-            <X size={14} color={colors.textMuted} strokeWidth={2} />
-          </Pressable>
-        </View>
-      ) : null}
-
-      {statusMessage ? (
-        <Text
-          testID="attachment-status-message"
-          style={[typography.caption, { color: colors.statusErr }]}
-        >
-          {statusMessage}
-        </Text>
-      ) : null}
-
       <DriveFolderPickerSheet
         visible={saveTarget !== null}
         title={
@@ -676,16 +629,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-  },
-  saveToast: {
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  saveToastText: {
-    flex: 1,
   },
 });

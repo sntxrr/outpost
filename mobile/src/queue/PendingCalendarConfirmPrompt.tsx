@@ -25,6 +25,10 @@ import {
   confirmSaveWithoutNotifyingAttendees,
 } from './calendar-replay-rules';
 import type { PendingChangesEngine } from './engine';
+import {
+  confirmDriveTrashRevokesShares,
+  isHeldDriveTrashShareItem,
+} from './drive-replay-rules';
 import { confirmNoteDeleteRevokesShares, isHeldNoteDeleteShareItem } from './notes-replay-rules';
 import type { PendingChangesSnapshot } from './types';
 
@@ -89,7 +93,11 @@ export function listHeldAttendeeNotifyCalendarItems(
  * Share Link.
  */
 export function isHeldForegroundPromptItem(record: PendingChangeRecord): boolean {
-  return isHeldAttendeeNotifyCalendarItem(record) || isHeldNoteDeleteShareItem(record);
+  return (
+    isHeldAttendeeNotifyCalendarItem(record) ||
+    isHeldNoteDeleteShareItem(record) ||
+    isHeldDriveTrashShareItem(record)
+  );
 }
 
 export function listHeldForegroundPromptItems(
@@ -206,7 +214,7 @@ export function PendingCalendarConfirmPrompt({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface, isPhone } = useTheme();
   const { colors, spacing, radii, typography } = theme;
 
   const engine =
@@ -330,11 +338,22 @@ export function PendingCalendarConfirmPrompt({
     setBusyAction('delete_anyway');
     setErrorMessage(null);
     try {
-      await confirmNoteDeleteRevokesShares(engine, activeItem.id);
-      void queryClient?.invalidateQueries({ queryKey: ['notes'] });
+      if (isHeldDriveTrashShareItem(activeItem)) {
+        await confirmDriveTrashRevokesShares(engine, activeItem.id);
+        void queryClient?.invalidateQueries({ queryKey: ['drive'] });
+      } else {
+        await confirmNoteDeleteRevokesShares(engine, activeItem.id);
+        void queryClient?.invalidateQueries({ queryKey: ['notes'] });
+      }
       onDeleteConfirmed?.(activeItem);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Unable to delete this note.');
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : isHeldDriveTrashShareItem(activeItem)
+            ? 'Unable to move this item to Trash.'
+            : 'Unable to delete this note.',
+      );
     } finally {
       busyRef.current = false;
       setBusyAction(null);
@@ -362,14 +381,17 @@ export function PendingCalendarConfirmPrompt({
   }
 
   const isNoteDelete = isHeldNoteDeleteShareItem(activeItem);
-  const buttonRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const isDriveTrash = isHeldDriveTrashShareItem(activeItem);
+  const isShareHoldDelete = isNoteDelete || isDriveTrash;
+  const buttonRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const sheetTestID = isPhone ? 'calendar-confirm-phone-sheet' : 'calendar-confirm-dialog';
-  const sheetStyle = !isPhone && surface === 'inset' ? { backgroundColor: colors.bgSubtle } : undefined;
 
-  if (isNoteDelete) {
+  if (isShareHoldDelete) {
     const shareCount = heldShareCount(activeItem);
     const noteTitle = resolveNoteItemTitle(activeItem);
-    const noteDeleteCount = heldItems.filter(isHeldNoteDeleteShareItem).length;
+    const shareHoldCount = heldItems.filter(
+      (item) => isHeldNoteDeleteShareItem(item) || isHeldDriveTrashShareItem(item),
+    ).length;
     return (
       <SwipeDismissSheet
         visible
@@ -380,7 +402,6 @@ export function PendingCalendarConfirmPrompt({
         tabletMaxWidth={480}
         maxHeightRatio={0.85}
         avoidKeyboard={false}
-        sheetStyle={sheetStyle}
       >
         <SwipeDismissSheetScrollView
           bounces={false}
@@ -393,10 +414,10 @@ export function PendingCalendarConfirmPrompt({
         >
           <View style={styles.headerCopy}>
             <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
-              Delete shared note?
+              {isDriveTrash ? 'Move shared item to Trash?' : 'Delete shared note?'}
             </Text>
             <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-              {`You deleted this note while offline. It has ${
+              {`You deleted this ${isDriveTrash ? 'item' : 'note'} while offline. It has ${
                 shareCount === 1 ? 'an active Share Link' : `${shareCount} active Share Links`
               }, so deleting it now stops ${shareCount === 1 ? 'that link' : 'those links'} from working.`}
             </Text>
@@ -407,8 +428,8 @@ export function PendingCalendarConfirmPrompt({
             style={[
               styles.summaryBlock,
               {
-                backgroundColor: !isPhone && surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
-                borderRadius: !isPhone && surface === 'inset' ? radii.md : buttonRadius,
+                backgroundColor: colors.bgSubtle,
+                borderRadius: buttonRadius,
                 borderWidth: 1,
                 borderColor: colors.borderHairline,
                 paddingHorizontal: spacing.md,
@@ -425,9 +446,9 @@ export function PendingCalendarConfirmPrompt({
                 {noteTitle}
               </Text>
             </View>
-            {noteDeleteCount > 1 ? (
+            {shareHoldCount > 1 ? (
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {`1 of ${noteDeleteCount} held note deletes`}
+                {`1 of ${shareHoldCount} held ${isDriveTrash ? 'item' : 'note'} deletes`}
               </Text>
             ) : null}
           </View>
@@ -538,7 +559,6 @@ export function PendingCalendarConfirmPrompt({
   const itemTitle = resolveCalendarItemTitle(activeItem);
   const actionSubtitle = describeCalendarHeldAction(activeItem);
   const isBusyNow = isBusy(busyAction);
-  const isInsetTabletCard = !isPhone && surface === 'inset';
   const calendarHeldCount = heldItems.filter(isHeldAttendeeNotifyCalendarItem).length;
 
   const summaryBlock = (
@@ -546,23 +566,14 @@ export function PendingCalendarConfirmPrompt({
       testID="calendar-confirm-item-summary"
       style={[
         styles.summaryBlock,
-        isInsetTabletCard
-          ? {
-              backgroundColor: colors.bgElevated,
-              borderRadius: radii.md,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.md,
-            }
-          : {
-              backgroundColor: colors.bgSubtle,
-              borderRadius: isPhone ? radii.sm : surface === 'flat' ? radii.none : radii.sm,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
+        {
+          backgroundColor: colors.bgSubtle,
+          borderRadius: buttonRadius,
+          borderWidth: 1,
+          borderColor: colors.borderHairline,
+          paddingHorizontal: spacing.md,
+          paddingVertical: spacing.sm,
+        },
       ]}
     >
       <View style={styles.summaryTitleRow}>
@@ -642,7 +653,7 @@ export function PendingCalendarConfirmPrompt({
           style={[
             styles.errorBox,
             {
-              borderRadius: isPhone || surface !== 'flat' ? radii.sm : radii.none,
+              borderRadius: buttonRadius,
               borderColor: colors.statusErr,
               backgroundColor: colors.bgSubtle,
               padding: spacing.sm,
@@ -666,7 +677,7 @@ export function PendingCalendarConfirmPrompt({
           style={({ pressed }) => [
             styles.actionButton,
             {
-              borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+              borderRadius: buttonRadius,
               backgroundColor: pressed ? colors.accentHover : colors.accent,
               opacity: isBusyNow || !engine ? 0.6 : 1,
             },
@@ -699,7 +710,7 @@ export function PendingCalendarConfirmPrompt({
               styles.actionButton,
               styles.secondaryButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
                 opacity: isBusyNow || !engine ? 0.6 : 1,
@@ -728,7 +739,7 @@ export function PendingCalendarConfirmPrompt({
               styles.secondaryButton,
               styles.flexButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 opacity: isBusyNow ? 0.6 : 1,
@@ -752,7 +763,7 @@ export function PendingCalendarConfirmPrompt({
               styles.secondaryButton,
               styles.flexButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 opacity: isBusyNow || !engine ? 0.6 : 1,
@@ -781,7 +792,6 @@ export function PendingCalendarConfirmPrompt({
       tabletMaxWidth={480}
       maxHeightRatio={0.85}
       avoidKeyboard={false}
-      sheetStyle={sheetStyle}
     >
       {promptContent}
     </SwipeDismissSheet>

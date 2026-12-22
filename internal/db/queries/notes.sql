@@ -19,12 +19,17 @@ DELETE FROM note_pins WHERE workspace_id = ? AND item_id = ?;
 -- name: ListNotesInRegisteredFolders :many
 WITH ranked_notes AS (
     SELECT i.id,
-           CAST(EXISTS(SELECT 1 FROM note_pins AS p WHERE p.workspace_id = i.workspace_id AND p.item_id = i.id) AS INTEGER) AS pinned,
+           CAST(CASE WHEN p.item_id IS NOT NULL THEN 1 ELSE 0 END AS INTEGER) AS pinned,
+           CAST(CASE WHEN CAST(sqlc.arg(pin_first) AS INTEGER) = 0 THEN 0
+                     WHEN p.item_id IS NOT NULL THEN 1
+                     ELSE 0
+                END AS INTEGER) AS sort_pinned,
            -- UUIDv7 item IDs sort by first indexing time and retain their order through edits and moves.
            CAST(CASE WHEN CAST(sqlc.arg(sort_by) AS TEXT) = 'created' THEN i.id ELSE '' END AS TEXT) AS sort_created,
            CAST(CASE WHEN CAST(sqlc.arg(sort_by) AS TEXT) = 'modified' THEN i.modified_ns ELSE 0 END AS INTEGER) AS sort_modified,
            lower(substr(i.name, 1, length(i.name) - 3)) AS sort_name
     FROM drive_items AS i
+    LEFT JOIN note_pins AS p ON p.workspace_id = i.workspace_id AND p.item_id = i.id
     WHERE i.workspace_id = sqlc.arg(workspace_id)
       AND i.kind = 'file' AND i.classification = 'visible' AND i.missing_since = 0
       AND (i.rel_path < '.trash/' OR i.rel_path >= '.trash0')
@@ -34,10 +39,7 @@ WITH ranked_notes AS (
           WHERE folder.workspace_id = i.workspace_id
             AND i.rel_path >= folder.rel_path || '/' AND i.rel_path < folder.rel_path || '0'
       )
-      AND (CAST(sqlc.arg(pinned_only) AS INTEGER) = 0 OR EXISTS (
-          SELECT 1 FROM note_pins AS p
-          WHERE p.workspace_id = i.workspace_id AND p.item_id = i.id
-      ))
+      AND (CAST(sqlc.arg(pinned_only) AS INTEGER) = 0 OR p.item_id IS NOT NULL)
       AND (CAST(sqlc.arg(has_tag_filter) AS INTEGER) = 0 OR EXISTS (
           SELECT 1 FROM note_tag_paths AS tag
           JOIN indexed_note_metadata AS meta ON meta.workspace_id = tag.workspace_id AND meta.item_id = tag.item_id
@@ -54,20 +56,20 @@ WITH ranked_notes AS (
       )
 
 )
-SELECT sqlc.embed(drive_items), r.pinned, r.sort_modified, r.sort_name
+SELECT sqlc.embed(drive_items), r.pinned, r.sort_pinned, r.sort_modified, r.sort_name
 FROM ranked_notes AS r
 JOIN drive_items ON drive_items.id = r.id AND drive_items.workspace_id = sqlc.arg(workspace_id)
 WHERE CAST(sqlc.arg(has_cursor) AS INTEGER) = 0
-   OR (r.pinned, r.sort_created, r.sort_modified) < (
+   OR (r.sort_pinned, r.sort_created, r.sort_modified) < (
        CAST(sqlc.arg(after_pinned) AS INTEGER), CAST(sqlc.arg(after_created) AS TEXT), CAST(sqlc.arg(after_modified) AS INTEGER)
    )
    OR (
-       (r.pinned, r.sort_created, r.sort_modified) = (
+       (r.sort_pinned, r.sort_created, r.sort_modified) = (
            CAST(sqlc.arg(after_pinned) AS INTEGER), CAST(sqlc.arg(after_created) AS TEXT), CAST(sqlc.arg(after_modified) AS INTEGER)
        )
        AND (r.sort_name, r.id) > (CAST(sqlc.arg(after_name) AS TEXT), CAST(sqlc.arg(after_id) AS TEXT))
    )
-ORDER BY r.pinned DESC, r.sort_created DESC, r.sort_modified DESC, r.sort_name ASC, r.id ASC
+ORDER BY r.sort_pinned DESC, r.sort_created DESC, r.sort_modified DESC, r.sort_name ASC, r.id ASC
 LIMIT sqlc.arg(page_size);
 
 -- name: ListUnindexedNoteMetadata :many

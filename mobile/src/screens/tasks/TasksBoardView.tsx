@@ -158,7 +158,7 @@ interface BoardCardItemProps {
   readonly isDropAfter: boolean;
   readonly isArmedSubtaskTarget: boolean;
   readonly disabled: boolean;
-  readonly effectiveSurface: 'inset' | 'hybrid' | 'flat' | 'phone';
+  readonly effectiveSurface: 'flat' | 'phone';
   readonly onPressCard: (task: TaskResource) => void;
   readonly onToggleComplete: (task: TaskResource) => void;
   readonly onTagPress?: (tag: string) => void;
@@ -211,7 +211,6 @@ const BoardCardItem = memo(function BoardCardItem({
   const { theme } = useTheme();
   const { colors, radii, shadows, typography } = theme;
 
-  const isInset = effectiveSurface === 'inset';
   const isFlat = effectiveSurface === 'flat';
   const cardRadius = isFlat ? radii.xs : radii.md;
   const chipRadius = isFlat ? radii.xs : radii.sm;
@@ -226,12 +225,7 @@ const BoardCardItem = memo(function BoardCardItem({
   const isOverdue = Boolean(!isDone && task.due_date && today && task.due_date < today);
   const isDueToday = Boolean(!isDone && task.due_date && task.due_date === today);
 
-  const cardShadow =
-    isLifted
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : isInset && !blocked
-        ? shadowTokenToStyle(shadows.shadowSheet)
-        : undefined;
+  const cardShadow = isLifted ? shadowTokenToStyle(shadows.shadowOverlay) : undefined;
 
   const callbacksRef = useRef({
     task,
@@ -565,7 +559,7 @@ interface BoardStageColumnProps {
   readonly isOffline: boolean;
   readonly canReorderStages: boolean;
   readonly refreshing: boolean;
-  readonly effectiveSurface: 'inset' | 'hybrid' | 'flat' | 'phone';
+  readonly effectiveSurface: 'flat' | 'phone';
   readonly cardDrag: CardDragState | null;
   readonly stageDrag: StageDragState | null;
   readonly onRefresh?: () => void | Promise<void>;
@@ -642,7 +636,6 @@ const BoardStageColumn = memo(function BoardStageColumn({
   const { theme } = useTheme();
   const { colors, radii, typography } = theme;
 
-  const isInset = effectiveSurface === 'inset';
   const isFlat = effectiveSurface === 'flat';
   const cardRadius = isFlat ? radii.xs : radii.md;
   const multiSelectActive = selectedTaskIds.size > 0;
@@ -782,21 +775,12 @@ const BoardStageColumn = memo(function BoardStageColumn({
       testID={`tasks-board-stage-${stage.id}`}
       style={[
         styles.column,
-        isInset
-          ? {
-              borderRadius: radii.sheet,
-              backgroundColor: colors.bgSubtle,
-              borderWidth: 1,
-              borderColor: isDropTargetStage
-                ? colors.selectionBorder
-                : colors.borderHairline,
-            }
-          : {
-              borderRadius: 0,
-              backgroundColor: isDropTargetStage ? colors.bgSubtle : 'transparent',
-              borderRightWidth: isLast ? 0 : 1,
-              borderRightColor: colors.borderHairline,
-            },
+        {
+          borderRadius: 0,
+          backgroundColor: isDropTargetStage ? colors.bgSubtle : 'transparent',
+          borderRightWidth: isLast ? 0 : 1,
+          borderRightColor: colors.borderHairline,
+        },
         isStageBeingDragged
           ? [
               styles.stageDragging,
@@ -826,7 +810,7 @@ const BoardStageColumn = memo(function BoardStageColumn({
           testID={`tasks-board-stage-header-${stage.id}`}
           style={[
             styles.columnHeader,
-            !isInset && {
+            {
               borderBottomWidth: 1,
               borderBottomColor: colors.borderHairline,
             },
@@ -984,14 +968,12 @@ export const TasksBoardView = memo(function TasksBoardView({
   onTagPress,
 }: TasksBoardViewProps) {
   const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, radii, typography } = theme;
 
-  const isInset = effectiveSurface === 'inset';
   const isFlat = effectiveSurface === 'flat';
-  const columnGap = isInset ? spacing.md : 0;
-  const boardPad = isInset ? spacing.md : 0;
+  const columnGap = 0;
+  const boardPad = 0;
   const stageStep = BOARD_STAGE_COLUMN_WIDTH + columnGap;
 
   const boardHostRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -1651,7 +1633,7 @@ export const TasksBoardView = memo(function TasksBoardView({
   );
 
   return (
-    <WorkSurface testID="tasks-board-surface" frameless={isInset}>
+    <WorkSurface testID="tasks-board-surface">
       <View
         ref={boardHostRef}
         testID="tasks-board-host"
@@ -1673,15 +1655,10 @@ export const TasksBoardView = memo(function TasksBoardView({
           removeClippedSubviews={false}
           contentContainerStyle={[
             styles.boardRow,
-            isInset
-              ? {
-                  padding: spacing.md,
-                  gap: spacing.md,
-                }
-              : {
-                  padding: 0,
-                  gap: 0,
-                },
+            {
+              padding: 0,
+              gap: 0,
+            },
           ]}
           ListFooterComponent={listFooter ?? undefined}
           ListEmptyComponent={

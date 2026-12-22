@@ -1,23 +1,23 @@
 import type { components, OutpostApiClient } from '@outpost/api-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { closeAllOverlayDetails, type DriveFolderHref } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue/engine';
 import {
   checkTrashImpact,
-  confirmTrashImpactWarning,
   formatTrashImpactWarning,
   getCachedActiveShareCount,
+  type TrashImpactWarning,
 } from '@/shares';
 import {
   getOfflineNoteText,
   type CacheStore,
   type DurableNotesStagingStore,
 } from '@/storage';
-import { useTheme } from '@/theme';
+import { ConfirmSheet, showToast } from '@/surfaces';
 
 import {
   DEFAULT_NOTES_EDITOR_PREFERENCES,
@@ -29,6 +29,7 @@ import {
   invalidateNotesQueries,
   moveNotes,
   setNotesPinned,
+  showNotesTrashOutcomeToast,
   trashNotes,
   type NotesMutationContext,
 } from './notes-mutations';
@@ -59,7 +60,6 @@ export interface NoteOverlayPaneProps {
   readonly navigateToHref?: (href: DriveFolderHref) => void;
 }
 
-const NOTICE_TIMEOUT_MS = 3_500;
 const FOLDERS_SNAPSHOT_KEY = 'notes.folders.snapshot';
 
 function findPinnedInNotesQueryCache(
@@ -116,8 +116,6 @@ export function NoteOverlayPane({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
-  const { theme } = useTheme();
-  const { colors, spacing, typography } = theme;
 
   const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
   const cacheStore =
@@ -132,24 +130,47 @@ export function NoteOverlayPane({
       : coreRuntime?.reachability.status === 'offline';
   const live = !isOffline && apiClient !== null;
 
-  const [notice, setNotice] = useState<{ readonly message: string; readonly isError: boolean } | null>(
-    null,
-  );
   const [localPinnedOverride, setLocalPinnedOverride] = useState<boolean | undefined>(undefined);
+  const [pendingTrashConfirm, setPendingTrashConfirm] = useState<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
 
   useEffect(() => {
-    if (!notice) {
-      return;
-    }
-    const timer = setTimeout(() => setNotice(null), NOTICE_TIMEOUT_MS);
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
-    return () => clearTimeout(timer);
-  }, [notice]);
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
+
+  const confirmTrashWarning = useCallback(
+    (warning: TrashImpactWarning) =>
+      new Promise<boolean>((resolve) => {
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
+      }),
+    [],
+  );
+
+  const resolveTrashConfirm = useCallback((confirmed: boolean) => {
+    setPendingTrashConfirm((current) => {
+      current?.resolve(confirmed);
+      return null;
+    });
+  }, []);
 
   const notify = useCallback((message: string, isError = false) => {
-    setNotice({ message, isError });
+    showToast({ message, ...(isError ? { tone: 'error' as const } : {}) });
   }, []);
 
   // Throws on non-ok response to match `useNotesLibrary` so an error never overwrites the
@@ -257,6 +278,10 @@ export function NoteOverlayPane({
     }),
     [apiClient, cacheStore, isOffline, queryClient, queueEngine, stagingStore],
   );
+  const mutationCtxRef = useRef(mutationCtx);
+  useEffect(() => {
+    mutationCtxRef.current = mutationCtx;
+  }, [mutationCtx]);
 
   const handleTogglePin = useCallback(
     (note: NoteListItem) => {
@@ -303,22 +328,28 @@ export function NoteOverlayPane({
           let confirmedShares = false;
           const warning = formatTrashImpactWarning(check, note.title || note.name);
           if (warning) {
-            if (!(await confirmTrashImpactWarning(warning))) {
+            if (!(await confirmTrashWarning(warning))) {
               return;
             }
             confirmedShares = check.kind === 'warn';
           }
-          await trashNotes(mutationCtx, [note], {
+          const outcome = await trashNotes(mutationCtx, [note], {
             confirmedShares,
             cachedActiveShareCounts: new Map([[note.id, cachedCount]]),
           });
           onClose();
+          showNotesTrashOutcomeToast({
+            ctx: mutationCtx,
+            getCtx: () => mutationCtxRef.current,
+            targets: [note],
+            outcome,
+          });
         } catch (err: unknown) {
           notify(err instanceof Error ? err.message : 'Could not delete note.', true);
         }
       })();
     },
-    [apiClient, isOffline, mutationCtx, notify, onClose, queryClient],
+    [apiClient, confirmTrashWarning, isOffline, mutationCtx, notify, onClose, queryClient],
   );
 
   // Save the Note before the overlay goes away (Back, swipe-down, backdrop, Close).
@@ -359,34 +390,11 @@ export function NoteOverlayPane({
 
   return (
     <View testID="note-overlay-pane" style={styles.root}>
-      {notice ? (
-        <View
-          testID="note-overlay-notice"
-          style={[
-            styles.noticeBanner,
-            {
-              backgroundColor: notice.isError ? colors.statusErr : colors.bgSubtle,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.xs,
-            },
-          ]}
-        >
-          <Text
-            style={[
-              typography.caption,
-              { color: notice.isError ? colors.bgCanvas : colors.textPrimary },
-            ]}
-          >
-            {notice.message}
-          </Text>
-        </View>
-      ) : null}
-
       <NoteEditorPane
         key={`overlay-note:${noteId}`}
         target={target}
         pinnedOverride={resolvedPinned}
+        hostSlot="overlay"
         apiClient={apiClient}
         cacheStore={cacheStore}
         queueEngine={queueEngine}
@@ -404,6 +412,18 @@ export function NoteOverlayPane({
         navigateToHref={handleNavigateToHref}
         onRegisterFlush={handleRegisterFlush}
       />
+      <ConfirmSheet
+        visible={pendingTrashConfirm !== null}
+        title={pendingTrashConfirm?.warning.title ?? ''}
+        message={pendingTrashConfirm?.warning.message ?? null}
+        confirmLabel={pendingTrashConfirm?.warning.confirmLabel ?? 'Move to Trash'}
+        cancelLabel={pendingTrashConfirm?.warning.cancelLabel ?? 'Cancel'}
+        tone="danger"
+        onConfirm={() => resolveTrashConfirm(true)}
+        onCancel={() => resolveTrashConfirm(false)}
+        onDismiss={() => resolveTrashConfirm(false)}
+        testID="note-overlay-trash-confirm"
+      />
     </View>
   );
 }
@@ -412,8 +432,5 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minHeight: 0,
-  },
-  noticeBanner: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
 });

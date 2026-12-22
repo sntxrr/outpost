@@ -169,7 +169,12 @@ export function formatTrashImpactWarning(
   };
 }
 
-/** Native confirm for a warning: resolves `true` on "Move to Trash". */
+/**
+ * Native confirm fallback for a warning: resolves `true` on "Move to Trash".
+ * Explicitly allowlisted per ADR-0038 for legacy/headless callers; screens
+ * (`DriveScreen`, `DriveOverlayPreview`, `NotesScreen`, `NoteOverlayPane`)
+ * override this with the shared `ConfirmSheet`.
+ */
 export function confirmTrashImpactWarning(warning: TrashImpactWarning): Promise<boolean> {
   return new Promise((resolve) => {
     Alert.alert(

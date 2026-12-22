@@ -1,17 +1,29 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import { Alert, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { DownloadJob, UploadJob } from '@/storage';
+import {
+  clearMonotonicProgressStore,
+  getMonotonicProgress,
+} from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import {
   DriveCollisionPromptSheet,
+  DriveOfflineConfirmHost,
   DriveOfflineConfirmSheet,
   DriveTransfersIndicator,
   DriveTransfersSheet,
 } from './DriveTransfersSheet';
 import { getDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import {
+  DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
+  availableOfflineHandlers,
+  driveDownloadProgressKey,
+  registerBackgroundAvailableOffline,
+} from './drive-offline-handlers';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 import { DriveTransfersHost } from './drive-transfers-extension';
 
@@ -132,7 +144,12 @@ function createFakeTransferManager(initial: Partial<DriveTransfersSnapshot> = {}
 }
 
 describe('Drive Transfers UI and extensions', () => {
+  beforeEach(() => {
+    clearMonotonicProgressStore();
+  });
+
   afterEach(() => {
+    clearMonotonicProgressStore();
     resetDriveExtensions();
   });
 
@@ -155,7 +172,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -196,7 +213,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersIndicator manager={manager} onPress={onOpen} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -212,7 +229,7 @@ describe('Drive Transfers UI and extensions', () => {
     const onCancel = jest.fn();
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveOfflineConfirmSheet
             request={{
               folderName: 'Photos 2026',
@@ -231,12 +248,12 @@ describe('Drive Transfers UI and extensions', () => {
 
     expect(screen.getByText(/120 files/)).toBeTruthy();
     expect(screen.getByText(/1\.5 GB/)).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('drive-offline-confirm-download'));
+    await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
     expect(onConfirm).toHaveBeenCalledTimes(1);
 
     await view.rerender(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveOfflineConfirmSheet
             request={{
               folderName: 'Legacy Folder',
@@ -264,7 +281,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersHost
             manager={manager}
             showHidden={false}
@@ -306,7 +323,7 @@ describe('Drive Transfers UI and extensions', () => {
       });
     });
 
-    await fireEvent.press(await screen.findByTestId('drive-offline-confirm-download'));
+    await fireEvent.press(await screen.findByTestId('drive-offline-confirm-sheet-confirm'));
     await waitFor(() => expect(resolved).toBe(true));
 
     await view.unmount();
@@ -320,7 +337,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveCollisionPromptSheet
             job={makeUpload('upl_c1', { filename: 'Budget.xlsx', status: 'collision', ifMatch: '"e-2"' })}
             onKeepBoth={onKeepBoth}
@@ -341,5 +358,502 @@ describe('Drive Transfers UI and extensions', () => {
     await fireEvent.press(screen.getByTestId('drive-collision-replace'));
     expect(onReplace).toHaveBeenCalledTimes(1);
     await view.unmount();
+  });
+
+  it('renders monotonic AnimatedProgressBar for download and upload rows that never regresses on stale SQLite snapshots and resets on retry', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      uploads: [
+        makeUpload('upl_1', {
+          status: 'uploading',
+          byteSize: 100,
+          bytesUploaded: 50,
+          attemptCount: 1,
+        }),
+      ],
+      downloads: [
+        makeDownload('dl_1', {
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 40,
+          attemptCount: 1,
+        }),
+      ],
+      activeCount: 2,
+      activeUploadCount: 1,
+      activeDownloadCount: 1,
+      totalBytes: 200,
+      transferredBytes: 90,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityRole).toBe(
+      'progressbar',
+    );
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 40,
+    });
+    expect(screen.getByTestId('transfer-upload-upl_1-progress').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 50,
+    });
+
+    // Advance download to 75%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 75,
+            attemptCount: 1,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+
+    // Stale SQLite snapshot regresses download (75 -> 55) and upload (50 -> 30): bars hold high-water marks.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        uploads: [
+          makeUpload('upl_1', {
+            status: 'uploading',
+            byteSize: 100,
+            bytesUploaded: 30,
+            attemptCount: 1,
+          }),
+        ],
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 55,
+            attemptCount: 1,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+    expect(StyleSheet.flatten(screen.getByTestId('transfer-download-dl_1-progress-fill').props.style).width).toBe(
+      '75%',
+    );
+    expect(screen.getByTestId('transfer-upload-upl_1-progress').props.accessibilityValue.now).toBe(50);
+
+    // Closing and reopening the sheet with the stale 55% snapshot still preserves 75%.
+    await view.unmount();
+    const reopened = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+
+    // Retrying increments attemptCount (1 -> 2): progress resets cleanly to 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 10,
+            attemptCount: 2,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(10);
+    await reopened.unmount();
+  });
+
+  it('keeps DriveTransfersIndicator progress bar and percentage monotonic across stale snapshots and resets for new transfers', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_1', {
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 60,
+          attemptCount: 1,
+        }),
+      ],
+      activeCount: 1,
+      activeUploadCount: 0,
+      activeDownloadCount: 1,
+      totalBytes: 100,
+      transferredBytes: 60,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityRole).toBe(
+      'progressbar',
+    );
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(60);
+    expect(screen.getByText('1 transfer · 60%')).toBeTruthy();
+
+    // Stale SQLite snapshot regresses to 40%: indicator holds 60% without jitter.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 40,
+            attemptCount: 1,
+          }),
+        ],
+        totalBytes: 100,
+        transferredBytes: 40,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(60);
+    expect(screen.getByText('1 transfer · 60%')).toBeTruthy();
+
+    // New transfer dl_2 replaces dl_1: indicator resets cleanly to 15%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_2', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 15,
+            attemptCount: 1,
+          }),
+        ],
+        totalBytes: 100,
+        transferredBytes: 15,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(15);
+    expect(screen.getByText('1 transfer · 15%')).toBeTruthy();
+    await view.unmount();
+  });
+
+  it('advances DriveTransfersIndicator smoothly from 0% to 100% across a multi-file folder download without snapping back as files complete', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_f1', {
+          markItemId: 'fld_album',
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 50,
+          attemptCount: 1,
+        }),
+        makeDownload('dl_f2', {
+          markItemId: 'fld_album',
+          status: 'queued',
+          byteSize: 100,
+          bytesDownloaded: 0,
+          attemptCount: 0,
+        }),
+        makeDownload('dl_f3', {
+          markItemId: 'fld_album',
+          status: 'queued',
+          byteSize: 100,
+          bytesDownloaded: 0,
+          attemptCount: 0,
+        }),
+      ],
+      activeCount: 3,
+      activeUploadCount: 0,
+      activeDownloadCount: 3,
+      totalBytes: 300,
+      transferredBytes: 50,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(17);
+
+    // File 1 finishes and File 2 starts downloading: progress rises smoothly (17% -> 40%), never snapping back to 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f2', {
+            markItemId: 'fld_album',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 20,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f3', {
+            markItemId: 'fld_album',
+            status: 'queued',
+            byteSize: 100,
+            bytesDownloaded: 0,
+            attemptCount: 0,
+          }),
+        ],
+        activeCount: 2,
+        activeDownloadCount: 2,
+        totalBytes: 200,
+        transferredBytes: 20,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(40);
+    expect(screen.getByText('2 transfers · 40%')).toBeTruthy();
+
+    // File 2 finishes and File 3 reaches 80%: rises smoothly to 93% (280/300).
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f2', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f3', {
+            markItemId: 'fld_album',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 80,
+            attemptCount: 1,
+          }),
+        ],
+        activeCount: 1,
+        activeDownloadCount: 1,
+        totalBytes: 100,
+        transferredBytes: 80,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(93);
+
+    // Queue drains completely to 0 active transfers, then a new batch starts cleanly at 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+          makeDownload('dl_f2', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+          makeDownload('dl_f3', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+        ],
+        activeCount: 0,
+        activeDownloadCount: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+      });
+    });
+    expect(screen.queryByTestId('drive-transfers-indicator')).toBeNull();
+
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_next', {
+            markItemId: 'fld_other',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 10,
+            attemptCount: 1,
+          }),
+        ],
+        activeCount: 1,
+        activeDownloadCount: 1,
+        totalBytes: 100,
+        transferredBytes: 10,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(10);
+    await view.unmount();
+  });
+
+  it('clears stored monotonic progress keys when an offline item or folder is unmarked so re-marking starts cleanly from 0%', async () => {
+    const { manager } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_folder_child', {
+          markItemId: 'fld_trip',
+          itemId: 'itm_photo_1',
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 80,
+          attemptCount: 1,
+        }),
+      ],
+      activeCount: 1,
+      activeUploadCount: 0,
+      activeDownloadCount: 1,
+      totalBytes: 100,
+      transferredBytes: 80,
+    });
+
+    // Mount real UI components so AnimatedProgressBar populates the monotonic store for both row and indicator.
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBe(0.8);
+    expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBe(0.8);
+
+    const handlers = availableOfflineHandlers(manager, {
+      getShowHidden: () => false,
+      confirmFolder: async () => true,
+    });
+
+    handlers.onAvailableOfflineUnmarked?.({
+      itemId: 'fld_trip',
+      orphanedLocalRelPaths: [],
+    });
+
+    expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBeUndefined();
+    expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBeUndefined();
+    await view.unmount();
+  });
+
+  it('prompts for background large-folder Available Offline via ConfirmSheet (never Alert.alert) and fails closed headless', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const { manager } = createFakeTransferManager();
+    const unregister = registerBackgroundAvailableOffline(manager);
+    try {
+      const ext = getDriveExtensions();
+      // Without a mounted ConfirmSheet host, fails closed cleanly without calling Alert.alert.
+      const headlessResult = await ext.confirmAvailableOffline!({
+        item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+      });
+      expect(headlessResult).toBe(false);
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // With DriveOfflineConfirmHost mounted, presents shared ConfirmSheet and resolves user's choice.
+      const view = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <DriveOfflineConfirmHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      let confirmed: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+          })
+          .then((result) => {
+            confirmed = result;
+          });
+      });
+
+      expect(await screen.findByTestId('drive-offline-confirm-sheet')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
+      await waitFor(() => expect(confirmed).toBe(true));
+
+      let cancelled: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+          })
+          .then((result) => {
+            cancelled = result;
+          });
+      });
+      await fireEvent.press(await screen.findByTestId('drive-offline-confirm-sheet-cancel'));
+      await waitFor(() => expect(cancelled).toBe(false));
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      unregister();
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('renders only a single ConfirmSheet when multiple DriveOfflineConfirmHost overlays are stacked', async () => {
+    const { manager } = createFakeTransferManager();
+    const unregister = registerBackgroundAvailableOffline(manager);
+    try {
+      const ext = getDriveExtensions();
+      const view = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <DriveOfflineConfirmHost />
+            <DriveOfflineConfirmHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      let result: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_stacked', kind: 'folder', name: 'Stacked Archive', path: 'Stacked Archive', size_bytes: 0 },
+          })
+          .then((value) => {
+            result = value;
+          });
+      });
+
+      expect(await screen.findAllByTestId('drive-offline-confirm-sheet')).toHaveLength(1);
+      await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
+      await waitFor(() => expect(result).toBe(true));
+
+      await view.unmount();
+    } finally {
+      unregister();
+    }
   });
 });

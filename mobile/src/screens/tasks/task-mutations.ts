@@ -176,7 +176,13 @@ export function optimisticallyMoveTaskInListCore(
 
 export type TaskMutationOutcome<T = TaskResource | void> =
   | { readonly status: 'sent'; readonly data?: T }
-  | { readonly status: 'queued'; readonly record: PendingChangeRecord | null; readonly data?: T }
+  | {
+      readonly status: 'queued';
+      readonly record: PendingChangeRecord | null;
+      readonly records?: readonly PendingChangeRecord[];
+      readonly recordsByTaskId?: Readonly<Record<string, PendingChangeRecord>>;
+      readonly data?: T;
+    }
   | { readonly status: 'offline_blocked'; readonly message: string }
   | { readonly status: 'error'; readonly message: string };
 

@@ -35,10 +35,13 @@ import { useTheme } from '@/theme';
 import type { MailSwipeAction } from '../settings/mail-settings-service';
 import type { MailRowDensity } from './mail-preferences';
 import {
+  doesTriageActionRemoveFromSelection,
   formatEmailTimestamp,
   resolveConfiguredSwipeAction,
   resolveSecondarySwipeActions,
   type EmailListItem,
+  type MailAddress,
+  type MailSelection,
   type MailTriageActionKind,
   type ResolvedRowAvatar,
   type ResolvedSwipeAction,
@@ -53,20 +56,44 @@ export interface EmailRowProps {
   readonly rowDensity: MailRowDensity;
   readonly showAvatar: boolean;
   readonly avatar: ResolvedRowAvatar;
+  /** Resolved correspondent driving avatar initials/accessibility (external sender on grouped threads). */
+  readonly avatarSender?: MailAddress | null;
+  readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
+  readonly fetchImpl?: typeof fetch;
   readonly showAccountColorBar: boolean;
   readonly accountColor?: string;
+  readonly selection?: MailSelection;
   readonly folderRole?: string;
   readonly swipeLeftConfig: MailSwipeAction;
   readonly swipeRightConfig: MailSwipeAction;
   readonly isOffline?: boolean;
   readonly openSwipeSide: 'left' | 'right' | null;
+  /** Identity/version key passed to `SwipeableRow.resetKey` so Undo/failure restores collapse cleanly. */
+  readonly resetKey?: string | number;
   readonly onOpenSwipeChange: (rowId: string, side: 'left' | 'right' | null) => void;
   readonly onPress: (item: EmailListItem) => void;
   readonly onLongPress: (item: EmailListItem) => void;
   readonly onToggleCheck: (item: EmailListItem) => void;
   readonly onOpenDraft?: (item: EmailListItem) => void;
-  readonly onExecuteSwipeAction: (item: EmailListItem, action: ResolvedSwipeAction) => void;
+  readonly onExecuteSwipeAction: (
+    item: EmailListItem,
+    action: ResolvedSwipeAction,
+  ) => void | boolean | Promise<void | boolean>;
   readonly now?: Date;
+}
+
+function swipeKindForAction(
+  action: ResolvedSwipeAction,
+  selection?: MailSelection,
+  folderRole?: string,
+): 'removing' | 'in-place' {
+  if (action.requiresPicker) {
+    return 'in-place';
+  }
+  return doesTriageActionRemoveFromSelection(action.actionKind, selection, folderRole)
+    ? 'removing'
+    : 'in-place';
 }
 
 function renderSwipeActionIcon(actionKind: MailTriageActionKind, color: string) {
@@ -128,13 +155,19 @@ export const EmailRow = memo(function EmailRow({
   rowDensity,
   showAvatar,
   avatar,
+  avatarSender,
+  instanceUrl,
+  getAccessToken,
+  fetchImpl,
   showAccountColorBar,
   accountColor,
+  selection,
   folderRole,
   swipeLeftConfig,
   swipeRightConfig,
   isOffline = false,
   openSwipeSide,
+  resetKey,
   onOpenSwipeChange,
   onPress,
   onLongPress,
@@ -205,6 +238,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -215,7 +249,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, leftActions, onExecuteSwipeAction],
+    [folderRole, isOffline, item, leftActions, onExecuteSwipeAction, selection],
   );
 
   const swipeRightActions = useMemo<readonly SwipeableRowAction[]>(
@@ -227,6 +261,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -237,7 +272,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, onExecuteSwipeAction, rightActions],
+    [folderRole, isOffline, item, onExecuteSwipeAction, rightActions, selection],
   );
 
   const renderAvatarOrCheckbox = () => {
@@ -294,6 +329,9 @@ export const EmailRow = memo(function EmailRow({
     const photoUrl =
       avatar.kind === 'contact' || avatar.kind === 'bimi' ? avatar.url : null;
     const photoSource = avatar.kind === 'bimi' ? 'bimi' : 'contact';
+    const effectiveAvatarSender = avatarSender !== undefined ? avatarSender : item.from;
+    const avatarDisplayName =
+      effectiveAvatarSender?.name?.trim() || effectiveAvatarSender?.address || senderLabel;
 
     return (
       <Pressable
@@ -308,18 +346,21 @@ export const EmailRow = memo(function EmailRow({
         style={styles.avatarPress}
       >
         <PersonAvatar
-          name={item.from?.name || senderLabel}
-          email={item.from?.address}
+          name={effectiveAvatarSender?.name || avatarDisplayName}
+          email={effectiveAvatarSender?.address}
           initials={avatar.kind === 'initials' ? avatar.initials : undefined}
           photoUrl={photoUrl}
           photoSource={photoSource}
+          instanceUrl={instanceUrl}
+          getAccessToken={getAccessToken}
+          fetchImpl={fetchImpl}
           size={avatarSize}
           imageTestID={`email-avatar-image-${item.id}`}
           initialsTestID={`email-avatar-initials-${item.id}`}
           accessibilityLabel={
             avatar.kind === 'bimi'
-              ? `Verified BIMI logo for ${senderLabel}`
-              : `Contact photo for ${senderLabel}`
+              ? `Verified BIMI logo for ${avatarDisplayName}`
+              : `Contact photo for ${avatarDisplayName}`
           }
         />
       </Pressable>
@@ -347,6 +388,7 @@ export const EmailRow = memo(function EmailRow({
       openSide={openSwipeSide}
       onOpenSideChange={handleOpenSideChange}
       enabled={!selectionMode}
+      resetKey={resetKey ?? item.id}
       containerStyle={outerCardStyle}
       foregroundStyle={{ backgroundColor: colors.bgCanvas }}
     >

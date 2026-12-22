@@ -1,15 +1,6 @@
 import * as Clipboard from 'expo-clipboard';
-import { AlertTriangle, Check, Copy, RefreshCw, Upload, X } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
-import {
-  ActivityIndicator,
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import {
   copyTaskDescriptionConflictText,
   resolveTaskDescriptionConflictOverwrite,
@@ -17,11 +8,7 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
-import {
-  chromeMetrics as designChromeMetrics,
-  useTheme,
-} from '@/theme';
+import { ConflictCompareSheet } from '@/surfaces';
 
 export interface TaskDescriptionConflictModalProps {
   readonly visible: boolean;
@@ -50,12 +37,13 @@ export interface TaskDescriptionConflictModalProps {
 }
 
 /**
- * Two-version compare modal for `412 Precondition Failed` conflicts on a Task's
- * Markdown `description` (ADR-0036 / #1117 / #1124).
+ * Two-version compare sheet for `412 Precondition Failed` conflicts on a Task's
+ * Markdown `description` (ADR-0036 / ADR-0038 / #1117 / #1213).
  *
- * Works seamlessly for both durable offline conflicts (`task_description_conflicts`
- * in `durable.db`) and online `412` conflicts, offering **Reload latest**,
- * **Overwrite** (anchored to the reviewed server ETag/prose), and **Copy unsaved text**.
+ * Composes shared `ConflictCompareSheet` and bridges both durable offline
+ * conflicts (`task_description_conflicts` in `durable.db`) and online `412`
+ * conflicts, offering **Reload latest**, **Overwrite** (anchored to the reviewed
+ * server ETag/prose), and **Copy unsaved text**.
  */
 export function TaskDescriptionConflictModal({
   visible,
@@ -74,11 +62,6 @@ export function TaskDescriptionConflictModal({
   onClose,
   testID = 'task-desc-conflict-modal',
 }: TaskDescriptionConflictModalProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-
   const [busyAction, setBusyAction] = useState<'reload' | 'overwrite' | 'copy' | null>(null);
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -209,330 +192,29 @@ export function TaskDescriptionConflictModal({
     taskId,
   ]);
 
-  const panelRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.md;
-
-  const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const sideBySide = !layout.isPhone && layout.fullWindowWidth >= 768;
-
   return (
-    <SwipeDismissSheet
+    <ConflictCompareSheet
       visible={visible}
+      title="Description conflict"
+      subtitle={taskRef ? `${taskRef} · ${taskTitle}` : taskTitle}
+      description="This task’s description was updated on another device while you were editing. Compare both versions before choosing how to resolve it."
+      remoteLabel="Latest on server"
+      remoteText={serverDescription}
+      remoteEmptyPlaceholder="(Empty description)"
+      localLabel="Your unsaved version"
+      localText={localDescription}
+      localEmptyPlaceholder="(Empty description)"
+      busy={busyAction !== null}
+      error={errorMsg}
+      onReloadLatest={handleReloadLatest}
+      onOverwrite={handleOverwrite}
+      onCopyUnsaved={handleCopyUnsaved}
+      copied={copied}
       onDismiss={onClose}
-      swipeEnabled={busyAction === null}
-      dismissOnBackdropPress={busyAction === null}
       tabletMaxWidth={720}
       backdropAccessibilityLabel="Close description conflict"
       testID={testID}
       sheetTestID={`${testID}-surface`}
-    >
-      {/* Header */}
-      <View
-        style={[
-          styles.header,
-          { borderBottomColor: colors.borderHairline },
-        ]}
-      >
-        <AlertTriangle size={18} color={colors.statusWarn} strokeWidth={2} />
-        <View style={styles.headerCopy}>
-          <Text
-            accessibilityRole="header"
-            style={[typography.bodySemibold, { color: colors.textPrimary }]}
-          >
-            Description conflict
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={[typography.caption, { color: colors.textSecondary }]}
-          >
-            {taskRef ? `${taskRef} · ${taskTitle}` : taskTitle}
-          </Text>
-        </View>
-        <Pressable
-          testID="task-desc-conflict-close"
-          onPress={onClose}
-          hitSlop={10}
-          accessibilityRole="button"
-          accessibilityLabel="Close description conflict"
-          style={styles.closeBtn}
-        >
-          <X size={18} color={colors.textMuted} strokeWidth={2} />
-        </Pressable>
-      </View>
-
-      <SwipeDismissSheetScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-            <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-              This task’s description was updated on another device while you were
-              editing. Compare both versions before choosing how to resolve it.
-            </Text>
-
-            <View
-              style={[
-                styles.compareGrid,
-                sideBySide ? styles.compareRow : styles.compareCol,
-              ]}
-            >
-              {/* Local unsaved version */}
-              <View
-                testID="task-desc-conflict-local"
-                style={[
-                  styles.versionPanel,
-                  sideBySide && styles.versionPanelHalf,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.selectionBorder,
-                    borderRadius: panelRadius,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    styles.panelLabel,
-                    { color: colors.accentText },
-                  ]}
-                >
-                  Your unsaved version
-                </Text>
-                <Text
-                  testID="task-desc-conflict-local-text"
-                  selectable
-                  style={[
-                    typography.body,
-                    {
-                      color: localDescription
-                        ? colors.textPrimary
-                        : colors.textMuted,
-                    },
-                  ]}
-                >
-                  {localDescription || '(Empty description)'}
-                </Text>
-              </View>
-
-              {/* Latest on server */}
-              <View
-                testID="task-desc-conflict-server"
-                style={[
-                  styles.versionPanel,
-                  sideBySide && styles.versionPanelHalf,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: panelRadius,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    styles.panelLabel,
-                    { color: colors.textSecondary },
-                  ]}
-                >
-                  Latest on server
-                </Text>
-                <Text
-                  testID="task-desc-conflict-server-text"
-                  selectable
-                  style={[
-                    typography.body,
-                    {
-                      color: serverDescription
-                        ? colors.textPrimary
-                        : colors.textMuted,
-                    },
-                  ]}
-                >
-                  {serverDescription || '(Empty description)'}
-                </Text>
-              </View>
-            </View>
-
-            {errorMsg ? (
-              <Text
-                testID="task-desc-conflict-error"
-                accessibilityRole="alert"
-                style={[typography.caption, { color: colors.statusErr }]}
-              >
-                {errorMsg}
-              </Text>
-            ) : null}
-          </SwipeDismissSheetScrollView>
-
-          {/* Actions */}
-          <View
-            style={[
-              styles.actions,
-              { borderTopColor: colors.borderHairline },
-            ]}
-          >
-            <Pressable
-              testID="task-desc-conflict-copy"
-              disabled={busyAction !== null}
-              onPress={() => void handleCopyUnsaved()}
-              accessibilityRole="button"
-              accessibilityLabel="Copy unsaved text"
-              style={({ pressed }) => [
-                styles.actionBtn,
-                {
-                  borderRadius: buttonRadius,
-                  borderColor: colors.borderStrong,
-                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                },
-              ]}
-            >
-              {copied ? (
-                <Check size={15} color={colors.statusOk} strokeWidth={2.2} />
-              ) : (
-                <Copy size={15} color={colors.textPrimary} strokeWidth={2} />
-              )}
-              <Text
-                style={[
-                  typography.bodyMedium,
-                  { color: copied ? colors.statusOk : colors.textPrimary },
-                ]}
-              >
-                {copied ? 'Copied unsaved text' : 'Copy unsaved text'}
-              </Text>
-            </Pressable>
-
-            <View style={styles.primaryActionsRow}>
-              <Pressable
-                testID="task-desc-conflict-reload"
-                disabled={busyAction !== null}
-                onPress={() => void handleReloadLatest()}
-                accessibilityRole="button"
-                accessibilityLabel="Reload latest"
-                style={({ pressed }) => [
-                  styles.actionBtn,
-                  styles.actionFlex,
-                  {
-                    borderRadius: buttonRadius,
-                    borderColor: colors.borderStrong,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                  },
-                ]}
-              >
-                {busyAction === 'reload' ? (
-                  <ActivityIndicator size="small" color={colors.textPrimary} />
-                ) : (
-                  <RefreshCw size={15} color={colors.textPrimary} strokeWidth={2} />
-                )}
-                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                  Reload latest
-                </Text>
-              </Pressable>
-
-              <Pressable
-                testID="task-desc-conflict-overwrite"
-                disabled={busyAction !== null}
-                onPress={() => void handleOverwrite()}
-                accessibilityRole="button"
-                accessibilityLabel="Overwrite"
-                style={({ pressed }) => [
-                  styles.actionBtn,
-                  styles.actionFlex,
-                  {
-                    borderRadius: buttonRadius,
-                    borderColor: colors.accent,
-                    backgroundColor: pressed ? colors.accentHover : colors.accent,
-                  },
-                ]}
-              >
-                {busyAction === 'overwrite' ? (
-                  <ActivityIndicator size="small" color={colors.accentFg} />
-                ) : (
-                  <Upload size={15} color={colors.accentFg} strokeWidth={2} />
-                )}
-                <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                  Overwrite
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-    </SwipeDismissSheet>
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-  },
-  headerCopy: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  closeBtn: {
-    minWidth: 36,
-    minHeight: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  scroll: {
-    flexShrink: 1,
-  },
-  scrollContent: {
-    padding: 16,
-    gap: 12,
-  },
-  compareGrid: {
-    gap: 10,
-  },
-  compareRow: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-  },
-  compareCol: {
-    flexDirection: 'column',
-  },
-  versionPanel: {
-    borderWidth: 1,
-    padding: 12,
-    gap: 6,
-  },
-  versionPanelHalf: {
-    flex: 1,
-  },
-  panelLabel: {
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.4,
-  },
-  actions: {
-    borderTopWidth: 1,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    gap: 8,
-  },
-  primaryActionsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  actionBtn: {
-    minHeight: designChromeMetrics.touchTargetMin,
-    paddingHorizontal: 14,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  actionFlex: {
-    flex: 1,
-  },
-});

@@ -1,9 +1,9 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientContext, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { Undo2, X } from 'lucide-react-native';
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 
+import type { CapabilitySource } from '@/auth/capabilities';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
@@ -15,24 +15,25 @@ import {
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
+  type DriveFolderHref,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import {
   checkTrashImpact,
-  confirmTrashImpactWarning,
   formatTrashImpactWarning,
   getCachedActiveShareCount,
   type TrashImpactWarning,
 } from '@/shares';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
-import { TwoPaneLayout, shadowTokenToStyle } from '@/surfaces';
+import { ConfirmSheet, TwoPaneLayout, showToast, showTrashToast } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { NotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
 import { DEFAULT_NOTES_EDITOR_PREFERENCES, type NotesEditorPreferences } from './NoteEditorPane';
 import { NoteTemplateSheet } from './NoteTemplateSheet';
 import type { NotesNoticeAction } from './ScratchpadView';
+import type { NoteShareActions } from './note-share';
 import { subscribeNotesCreateRequests } from './notes-create-actions';
 import { NotesBulkBar } from './NotesBulkBar';
 import { NotesDrawerContent } from './NotesDrawerContent';
@@ -41,17 +42,19 @@ import { NotesTrashView } from './NotesTrashView';
 import {
   createNoteFolder,
   deleteNoteForever,
+  duplicateNote,
   moveNotes,
+  renameNote,
   renameNoteFolder,
   restoreDeletedNote,
+  restoreTrashedNoteIds,
   setNotesPinned,
+  showNotesTrashOutcomeToast,
   tagNotes,
   trashNoteFolder,
   trashNotes,
-  undoTrashNotes,
   NotesNeedsConnectionError,
   type NotesMutationContext,
-  type NotesTrashOutcome,
 } from './notes-mutations';
 import {
   ALL_NOTES_SCOPE,
@@ -59,6 +62,7 @@ import {
   NOTES_LAST_NOTE_KEY,
   NOTES_LAST_SCOPE_KEY,
   PINNED_NOTES_SCOPE,
+  RECENT_NOTES_SCOPE,
   RECENTLY_DELETED_SCOPE,
   SCRATCHPAD_SCOPE,
   isFolderScope,
@@ -77,25 +81,19 @@ export interface NotesScreenProps {
   readonly isOffline?: boolean;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly notesStagingStore?: DurableNotesStagingStore | null;
-  /** Asks before revoking Share Links; defaults to the native alert. */
+  /** Optional explicit server capabilities override (tests). */
+  readonly capabilities?: CapabilitySource;
+  /** Asks before revoking Share Links; defaults to the shared `ConfirmSheet`. */
   readonly confirmTrashWarning?: (warning: TrashImpactWarning) => Promise<boolean>;
+  /** Optional overrides for device share & Drive navigation (tests). */
+  readonly shareActions?: NoteShareActions;
+  readonly navigateToHref?: (href: DriveFolderHref) => void;
   /**
    * The editor / `Scratchpad` seam: renders the detail side for a Note, a new Note,
    * or the `Scratchpad`. Defaults to the live editor (`NotesDetailPane`).
    */
   readonly renderDetailPane?: (props: NotesDetailSlotProps) => React.ReactNode;
 }
-
-type Banner =
-  | { readonly kind: 'undo'; readonly message: string; readonly outcome: NotesTrashOutcome }
-  | {
-      readonly kind: 'notice';
-      readonly message: string;
-      readonly isError: boolean;
-      readonly action?: NotesNoticeAction;
-    };
-
-const BANNER_MS = 6_000;
 
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof NotesNeedsConnectionError) {
@@ -132,21 +130,26 @@ export function NotesScreen(props: NotesScreenProps = {}) {
   );
 }
 
+const liveNotesMutationContexts = new Map<symbol, NotesMutationContext>();
+
 function NotesScreenInner({
   apiClient: apiClientProp,
   cacheStore: cacheStoreProp,
   isOffline: isOfflineProp,
   queueEngine: queueEngineProp,
   notesStagingStore: stagingProp,
-  confirmTrashWarning = confirmTrashImpactWarning,
+  capabilities,
+  confirmTrashWarning: confirmTrashWarningProp,
+  shareActions,
+  navigateToHref,
   renderDetailPane,
 }: NotesScreenProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const isTwoPane = layout.paneCount === 2;
 
@@ -164,6 +167,13 @@ function NotesScreenInner({
     () => ({ apiClient, isOffline, queueEngine, stagingStore, cacheStore, queryClient }),
     [apiClient, cacheStore, isOffline, queryClient, queueEngine, stagingStore],
   );
+  const [ctxKey] = useState(() => Symbol('notes-screen-ctx'));
+  useEffect(() => {
+    liveNotesMutationContexts.set(ctxKey, ctx);
+    return () => {
+      liveNotesMutationContexts.delete(ctxKey);
+    };
+  }, [ctx, ctxKey]);
 
   // ---------------------------------------------------------------------------
   // Scope (remembered per device) and tags
@@ -180,10 +190,62 @@ function NotesScreenInner({
   const [templateCreateParentId, setTemplateCreateParentId] = useState<string | null | undefined>(undefined);
   const [detailOpen, setDetailOpen] = useState(false);
   const [rawSelectedIds, setSelectedIds] = useState<ReadonlySet<string> | null>(null);
-  const [banner, setBanner] = useState<Banner | null>(null);
+  const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>({});
+  const [pendingTrashConfirm, setPendingTrashConfirm] = useState<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
   const restoredRef = useRef(false);
+
+  useEffect(() => {
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
+
+  const bumpRowResetVersions = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setRowResetVersions((prev) => {
+      const next = { ...prev };
+      for (const id of ids) {
+        next[id] = (next[id] ?? 0) + 1;
+      }
+      return next;
+    });
+  }, []);
+
+  const confirmTrashWarning = useCallback(
+    (warning: TrashImpactWarning): Promise<boolean> => {
+      if (confirmTrashWarningProp) {
+        return confirmTrashWarningProp(warning);
+      }
+      return new Promise<boolean>((resolve) => {
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
+      });
+    },
+    [confirmTrashWarningProp],
+  );
+
+  const resolveTrashConfirm = useCallback((confirmed: boolean) => {
+    setPendingTrashConfirm((current) => {
+      current?.resolve(confirmed);
+      return null;
+    });
+  }, []);
 
   const listScopeId = scopeId === SCRATCHPAD_SCOPE ? ALL_NOTES_SCOPE : scopeId;
   const library = useNotesLibrary({
@@ -192,8 +254,9 @@ function NotesScreenInner({
     isOffline,
     scopeId: listScopeId,
     tags: activeTags,
+    capabilities,
   });
-  const { folders, foldersById, notes } = library;
+  const { folders, foldersById, notes, refetch: refetchLibrary } = library;
 
   useEffect(() => {
     if (restoredRef.current || !cacheStore) {
@@ -265,14 +328,6 @@ function NotesScreenInner({
     }, []),
   );
 
-  useEffect(() => {
-    if (!banner) {
-      return;
-    }
-    const timer = setTimeout(() => setBanner(null), BANNER_MS);
-    return () => clearTimeout(timer);
-  }, [banner]);
-
   // The selection only ever covers notes that are still listed.
   const selectedIds = useMemo<ReadonlySet<string> | null>(() => {
     if (!rawSelectedIds) {
@@ -287,7 +342,18 @@ function NotesScreenInner({
   }, [notes, rawSelectedIds]);
 
   const notify = useCallback((message: string, isError = false, action?: NotesNoticeAction) => {
-    setBanner({ kind: 'notice', message, isError, ...(action ? { action } : {}) });
+    showToast({
+      message,
+      ...(isError ? { tone: 'error' as const } : {}),
+      ...(action
+        ? {
+            action: {
+              label: action.label,
+              run: action.onPress,
+            },
+          }
+        : {}),
+    });
   }, []);
 
   // ---------------------------------------------------------------------------
@@ -297,6 +363,9 @@ function NotesScreenInner({
   const handleSelectScope = useCallback(
     (next: string) => {
       setSelectedIds(null);
+      if (next === RECENT_NOTES_SCOPE) {
+        setActiveTags([]);
+      }
       if (drawerMode === 'overlay') {
         setDrawerOpen(false);
       }
@@ -495,11 +564,12 @@ function NotesScreenInner({
   );
 
   const deleteNotes = useCallback(
-    (targets: readonly NoteListItem[]) =>
-      run(async () => {
-        if (targets.length === 0) {
-          return;
-        }
+    async (targets: readonly NoteListItem[]): Promise<boolean> => {
+      if (targets.length === 0) {
+        return false;
+      }
+      let removed = false;
+      const ok = await run(async () => {
         const cachedByNote = new Map(
           targets.map((note) => [note.id, getCachedActiveShareCount(queryClient, note.id)] as const),
         );
@@ -514,7 +584,8 @@ function NotesScreenInner({
         });
         if (check.kind === 'gone') {
           notify(check.message, true);
-          void library.refetch();
+          void refetchLibrary();
+          removed = true;
           return;
         }
         let confirmed = false;
@@ -534,37 +605,70 @@ function NotesScreenInner({
           cachedActiveShareCounts: cachedByNote,
         });
         setSelectedIds(null);
+        // On a 202 S3 background job, the note remains in the list until the job completes
+        // (or if it fails); return false so SwipeableRow restores instead of staying collapsed at height 0.
+        if (outcome.kind === 'job') {
+          bumpRowResetVersions(targets.map((note) => note.id));
+          showNotesTrashOutcomeToast({
+            ctx,
+            getCtx: () => liveNotesMutationContexts.get(ctxKey) ?? ctx,
+            targets,
+            outcome,
+            onBeforeUndo: bumpRowResetVersions,
+          });
+          return;
+        }
+        removed = true;
         if (target?.kind === 'note' && targets.some((note) => note.id === target.noteId)) {
           setTarget(null);
           setDetailOpen(false);
         }
-        const what = targets.length === 1 ? `“${label}”` : noteCountLabel(targets.length);
-        if (outcome.kind === 'job') {
-          notify('Delete queued in Activity & Uploads.');
-          return;
-        }
-        setBanner({
-          kind: 'undo',
+        showNotesTrashOutcomeToast({
+          ctx,
+          getCtx: () => liveNotesMutationContexts.get(ctxKey) ?? ctx,
+          targets,
           outcome,
-          message: outcome.kind === 'queued' ? `Delete queued · ${what}` : `Moved ${what} to Recently deleted`,
+          onBeforeUndo: bumpRowResetVersions,
         });
-      }, 'Could not delete.'),
-    [apiClient, confirmTrashWarning, ctx, isOffline, library, notify, queryClient, run, target],
+      }, 'Could not delete.');
+      return ok && removed;
+    },
+    [
+      apiClient,
+      bumpRowResetVersions,
+      confirmTrashWarning,
+      ctx,
+      ctxKey,
+      isOffline,
+      notify,
+      queryClient,
+      refetchLibrary,
+      run,
+      target,
+    ],
   );
 
-  const handleUndo = useCallback(async () => {
-    if (banner?.kind !== 'undo') {
-      return;
-    }
-    const { outcome } = banner;
-    setBanner(null);
-    await run(() => undoTrashNotes(ctx, outcome), 'Could not undo.');
-  }, [banner, ctx, run]);
+  const handleTogglePinSingle = useCallback(
+    (note: NoteListItem) => {
+      void pinNotes([note], !note.pinned);
+    },
+    [pinNotes],
+  );
+
+  const handleDeleteSingle = useCallback(
+    (note: NoteListItem) => deleteNotes([note]),
+    [deleteNotes],
+  );
 
   const selectedNotes = useMemo(
     () => (selectedIds ? notes.filter((note) => selectedIds.has(note.id)) : []),
     [notes, selectedIds],
   );
+
+  const handleSelectAll = useCallback(() => {
+    if (notes.length === 0) return;
+    setSelectedIds(new Set(notes.map((note) => note.id)));
+  }, [notes]);
 
   const handleBulkMove = useCallback(
     (folder: NoteFolder) =>
@@ -590,6 +694,33 @@ function NotesScreenInner({
         }
       }, 'Could not tag.'),
     [ctx, notify, run, selectedNotes],
+  );
+
+  const handleBulkRename = useCallback(
+    async (note: NoteListItem, nextTitle: string) => {
+      const outcome = await renameNote(ctx, note, nextTitle);
+      setSelectedIds(null);
+      if (!outcome.changed) {
+        return;
+      }
+      if (outcome.queued) {
+        notify('Rename queued · syncs when you’re back online');
+      } else {
+        notify(`Renamed to “${outcome.title}”`);
+      }
+    },
+    [ctx, notify],
+  );
+
+  const handleBulkDuplicate = useCallback(
+    (note: NoteListItem) =>
+      run(async () => {
+        const created = await duplicateNote(ctx, note);
+        setSelectedIds(null);
+        notify(`Duplicated “${note.title.trim() || 'Untitled Note'}”`);
+        openNote(created.id);
+      }, 'Could not duplicate.'),
+    [ctx, notify, openNote, run],
   );
 
   const handleCreateFolder = useCallback(
@@ -619,14 +750,28 @@ function NotesScreenInner({
         if (warning && !(await confirmTrashWarning(warning))) {
           return;
         }
-        await trashNoteFolder(ctx, folder);
+        const { queuedJob } = await trashNoteFolder(ctx, folder);
         if (scopeId === folder.id) {
           setScopeId(ALL_NOTES_SCOPE);
           rememberScope(ALL_NOTES_SCOPE);
         }
-        notify(`Moved “${folder.name}” to Recently deleted`);
+        if (queuedJob) {
+          notify('Delete queued in Activity & Uploads.');
+          return;
+        }
+        showTrashToast({
+          id: `notes-folder-delete-${folder.id}`,
+          title: folder.name,
+          singularLabel: 'folder',
+          onUndo: async () => {
+            await restoreTrashedNoteIds(liveNotesMutationContexts.get(ctxKey) ?? ctx, [folder.id]);
+          },
+          onUndoError: (err) => {
+            notify(errorMessage(err, 'Could not undo.'), true);
+          },
+        });
       }, 'Could not delete the folder.'),
-    [apiClient, confirmTrashWarning, ctx, isOffline, notify, rememberScope, run, scopeId],
+    [apiClient, confirmTrashWarning, ctx, ctxKey, isOffline, notify, rememberScope, run, scopeId],
   );
 
   const trashQuery = useNotesTrash({
@@ -674,6 +819,9 @@ function NotesScreenInner({
   const scopeTitle = useMemo(() => {
     if (scopeId === ALL_NOTES_SCOPE) {
       return 'All notes';
+    }
+    if (scopeId === RECENT_NOTES_SCOPE) {
+      return 'Recent';
     }
     if (scopeId === PINNED_NOTES_SCOPE) {
       return 'Pinned';
@@ -726,7 +874,11 @@ function NotesScreenInner({
       onSelectScope={handleSelectScope}
       onToggleTag={(tag) => {
         setSelectedIds(null);
-        if (scopeId === RECENTLY_DELETED_SCOPE || scopeId === SCRATCHPAD_SCOPE) {
+        if (
+          scopeId === RECENTLY_DELETED_SCOPE ||
+          scopeId === SCRATCHPAD_SCOPE ||
+          scopeId === RECENT_NOTES_SCOPE
+        ) {
           // A #tag filter applies to notes: show them instead of staying put.
           handleSelectScope(ALL_NOTES_SCOPE);
         }
@@ -743,24 +895,38 @@ function NotesScreenInner({
     />
   );
 
-  const bulkBar = selectedIds ? (
-    <NotesBulkBar
-      selectedNotes={selectedNotes}
-      folders={folders ?? []}
-      isOffline={isOffline}
-      busy={busy}
-      apiClient={apiClient}
-      tagSuggestions={library.tags.map((tag) => ({
+  const tagSuggestions = useMemo(
+    () =>
+      library.tags.map((tag) => ({
         path: tag.tag,
         count: tag.count,
         note_count: tag.count,
         drive_count: 0,
         task_count: 0,
-      }))}
+      })),
+    [library.tags],
+  );
+
+  const bulkBar = selectedIds ? (
+    <NotesBulkBar
+      selectedNotes={selectedNotes}
+      totalCount={notes.length}
+      folders={folders ?? []}
+      isOffline={isOffline}
+      busy={busy}
+      apiClient={apiClient}
+      cacheStore={cacheStore}
+      tagSuggestions={tagSuggestions}
+      shareActions={shareActions}
+      navigateToHref={navigateToHref}
+      onSelectAll={handleSelectAll}
       onPin={(pinned) => pinNotes(selectedNotes, pinned).then(() => setSelectedIds(null))}
       onMove={handleBulkMove}
       onTag={handleBulkTag}
       onDelete={() => deleteNotes(selectedNotes)}
+      onRename={handleBulkRename}
+      onDuplicate={handleBulkDuplicate}
+      onNotify={notify}
       onClear={() => setSelectedIds(null)}
     />
   ) : null;
@@ -803,8 +969,9 @@ function NotesScreenInner({
         onRefresh={library.refetch}
         onPressNote={handlePressNote}
         onLongPressNote={handleLongPressNote}
-        onTogglePin={(note) => void pinNotes([note], !note.pinned)}
-        onDelete={(note) => void deleteNotes([note])}
+        onTogglePin={handleTogglePinSingle}
+        onDelete={handleDeleteSingle}
+        rowResetVersions={rowResetVersions}
         footer={bulkBar}
       />
     );
@@ -829,8 +996,8 @@ function NotesScreenInner({
         onBack: handleBack,
         onOpenNote: (noteId) => openNote(noteId),
         onCreated: handleCreated,
-        onListsChanged: () => void library.refetch(),
-        onTogglePin: (note) => void pinNotes([note], !note.pinned),
+        onListsChanged: () => void refetchLibrary(),
+        onTogglePin: handleTogglePinSingle,
         onDelete: (note) => void deleteNotes([note]),
         onMove: (note, folder) =>
           run(async () => {
@@ -839,7 +1006,11 @@ function NotesScreenInner({
           }, 'Could not move.'),
         onFilterTag: (tag) => {
           setSelectedIds(null);
-          if (scopeId === RECENTLY_DELETED_SCOPE || scopeId === SCRATCHPAD_SCOPE) {
+          if (
+            scopeId === RECENTLY_DELETED_SCOPE ||
+            scopeId === SCRATCHPAD_SCOPE ||
+            scopeId === RECENT_NOTES_SCOPE
+          ) {
             setScopeId(ALL_NOTES_SCOPE);
           }
           setActiveTags([tag]);
@@ -847,6 +1018,9 @@ function NotesScreenInner({
             setDetailOpen(false);
           }
         },
+        tagSuggestions,
+        shareActions,
+        navigateToHref,
         notify,
       }
     : null;
@@ -864,11 +1038,6 @@ function NotesScreenInner({
       </Text>
     </View>
   );
-
-  const bannerShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <AppDrawer
@@ -889,75 +1058,18 @@ function NotesScreenInner({
           onBack={handleBack}
           backLabel="Notes"
         />
-        {banner ? (
-          <View
-            testID={banner.kind === 'undo' ? 'notes-undo-banner' : 'notes-notice-banner'}
-            accessibilityRole="alert"
-            style={[
-              styles.banner,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: banner.kind === 'notice' && banner.isError ? colors.statusErr : colors.borderStrong,
-                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                margin: spacing.md,
-              },
-              bannerShadow,
-            ]}
-          >
-            <Text
-              numberOfLines={2}
-              style={[
-                typography.secondary,
-                styles.bannerText,
-                { color: banner.kind === 'notice' && banner.isError ? colors.statusErr : colors.textPrimary },
-              ]}
-            >
-              {banner.message}
-            </Text>
-            {banner.kind === 'notice' && banner.action ? (
-              <Pressable
-                testID="notes-banner-action"
-                onPress={() => {
-                  const { action } = banner;
-                  setBanner(null);
-                  action?.onPress();
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={banner.action.label}
-                style={({ pressed }) => [
-                  styles.undoAction,
-                  { borderRadius: radii.xs, backgroundColor: pressed ? colors.bgHover : colors.selectionBg },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.accentText }]}>{banner.action.label}</Text>
-              </Pressable>
-            ) : null}
-            {banner.kind === 'undo' ? (
-              <Pressable
-                testID="notes-undo-button"
-                onPress={() => void handleUndo()}
-                accessibilityRole="button"
-                accessibilityLabel="Undo"
-                style={({ pressed }) => [
-                  styles.undoAction,
-                  { borderRadius: radii.xs, backgroundColor: pressed ? colors.bgHover : colors.selectionBg },
-                ]}
-              >
-                <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
-                <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
-              </Pressable>
-            ) : null}
-            <Pressable
-              testID="notes-banner-dismiss"
-              onPress={() => setBanner(null)}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss"
-            >
-              <X size={15} color={colors.textMuted} strokeWidth={1.8} />
-            </Pressable>
-          </View>
-        ) : null}
+        <ConfirmSheet
+          visible={pendingTrashConfirm !== null}
+          title={pendingTrashConfirm?.warning.title ?? ''}
+          message={pendingTrashConfirm?.warning.message ?? null}
+          confirmLabel={pendingTrashConfirm?.warning.confirmLabel ?? 'Move to Trash'}
+          cancelLabel={pendingTrashConfirm?.warning.cancelLabel ?? 'Cancel'}
+          tone="danger"
+          onConfirm={() => resolveTrashConfirm(true)}
+          onCancel={() => resolveTrashConfirm(false)}
+          onDismiss={() => resolveTrashConfirm(false)}
+          testID="notes-trash-confirm"
+        />
         {templateCreateParentId !== undefined ? (
           <NoteTemplateSheet
             visible
@@ -986,28 +1098,5 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  banner: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  bannerText: {
-    flex: 1,
-    minWidth: 0,
-  },
-  undoAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
   },
 });

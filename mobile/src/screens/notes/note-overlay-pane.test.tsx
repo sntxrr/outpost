@@ -5,10 +5,13 @@ import React from 'react';
 import { Alert, Dimensions } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { warmDomHostRegistry } from '@/editor-dom';
 import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack, openInAppLink } from '@/navigation';
 import { shareLinksQueryKeys } from '@/shares';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
+import { DEFAULT_NOTES_EDITOR_PREFERENCES, NoteEditorPane } from './NoteEditorPane';
 import { NoteOverlayPane } from './NoteOverlayPane';
 import * as NotesMutations from './notes-mutations';
 
@@ -139,7 +142,7 @@ async function renderOverlay(
       }}
     >
       <QueryClientProvider client={queryClient}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <NoteOverlayPane
             noteId="nte_plan"
             apiClient={server.apiClient}
@@ -151,6 +154,7 @@ async function renderOverlay(
             onClose={jest.fn()}
             {...props}
           />
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>
@@ -165,45 +169,71 @@ function newQueryClient() {
 }
 
 beforeEach(() => {
+  resetToastStore();
   mockDom.doc = '';
   mockDom.reveals = [];
   mockDom.modes = [];
 });
 
 afterEach(() => {
+  resetToastStore();
   jest.restoreAllMocks();
   closeAllOverlayDetails();
 });
 
 describe('NoteOverlayPane delete', () => {
-  it('offline, warns before deleting a Note with cached Share Links and stamps only a confirmed warning', async () => {
-    const trash = jest
-      .spyOn(NotesMutations, 'trashNotes')
-      .mockResolvedValue({ kind: 'queued', notes: [], queued: [], offlineRecords: [] });
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-      buttons?.find((button) => button.style === 'destructive')?.onPress?.();
+  it('offline, warns via shared ConfirmSheet (never Alert.alert) before deleting a Note with cached Share Links and shows offline Trash toast', async () => {
+    const trash = jest.spyOn(NotesMutations, 'trashNotes').mockResolvedValue({
+      kind: 'queued',
+      notes: [
+        {
+          id: 'nte_plan',
+          title: 'Launch plan',
+          name: 'Launch plan.md',
+          path: 'Notes/Work/Launch plan.md',
+          relPath: 'Work/Launch plan.md',
+          parentId: 'itm_work',
+          noteFolderId: 'itm_root',
+          pinned: false,
+          modifiedAt: '2026-12-10T10:00:00Z',
+          preview: '',
+          tags: [],
+          sizeBytes: 24,
+        },
+      ],
+      queued: [{ recordId: 'chg_del_1', noteId: 'nte_plan' }],
+      offlineRecords: [],
     });
+    const alert = jest.spyOn(Alert, 'alert');
+    const onClose = jest.fn();
     const queryClient = newQueryClient();
     cacheActiveShareLinks(queryClient, 'nte_plan', 2);
-    const { goOffline } = await renderOverlay({}, queryClient);
+    const { goOffline } = await renderOverlay({ onClose }, queryClient);
     await goOffline();
 
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-delete'));
 
+    await waitFor(() => expect(screen.getByTestId('note-overlay-trash-confirm')).toBeTruthy());
+    expect(alert).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('note-overlay-trash-confirm-confirm'));
+
     await waitFor(() => expect(trash).toHaveBeenCalledTimes(1));
-    expect(alert).toHaveBeenCalledTimes(1);
     const [, notes, options] = trash.mock.calls[0]!;
     expect(notes.map((note) => note.id)).toEqual(['nte_plan']);
     expect(options.confirmedShares).toBe(true);
     expect(options.cachedActiveShareCounts.get('nte_plan')).toBe(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByTestId('toast-message').props.accessibilityLabel).toBe(
+        'Moved "Launch plan" to Trash · Offline',
+      ),
+    );
   });
 
-  it('offline, cancelling the Share Link warning keeps the Note', async () => {
+  it('offline, cancelling the Share Link ConfirmSheet keeps the Note without calling Alert.alert', async () => {
     const trash = jest.spyOn(NotesMutations, 'trashNotes');
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
-    });
+    const alert = jest.spyOn(Alert, 'alert');
     const queryClient = newQueryClient();
     cacheActiveShareLinks(queryClient, 'nte_plan', 1);
     const { goOffline } = await renderOverlay({}, queryClient);
@@ -212,7 +242,10 @@ describe('NoteOverlayPane delete', () => {
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-delete'));
 
-    await waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByTestId('note-overlay-trash-confirm')).toBeTruthy());
+    expect(alert).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('note-overlay-trash-confirm-cancel'));
+    await waitFor(() => expect(screen.queryByTestId('note-overlay-trash-confirm')).toBeNull());
     expect(trash).not.toHaveBeenCalled();
   });
 
@@ -230,6 +263,7 @@ describe('NoteOverlayPane delete', () => {
 
     await waitFor(() => expect(trash).toHaveBeenCalledTimes(1));
     expect(alert).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('note-overlay-trash-confirm')).toBeNull();
     // Reconnect replay then checks `/drive/trash/impact` itself and pauses in Sync issues
     // if a Share Link was added on another device.
     expect(trash.mock.calls[0]![2].confirmedShares).toBe(false);
@@ -280,5 +314,97 @@ describe('NoteOverlayPane Show in Drive and closing', () => {
 
     await view.unmount();
     expect(onRegisterBeforeClose).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe('NoteOverlayPane warm WebView slot isolation', () => {
+  it('uses the dedicated overlay slot so opening and closing a note overlay never clobbers or blocks the active tab primary slot', async () => {
+    const queryClient = newQueryClient();
+    const server = createNoteServer();
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+
+    // 1. Active NotesScreen tab claims the `primary` warm slot.
+    const tabView = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <NoteEditorPane
+              target={{ kind: 'note', noteId: 'nte_plan', note: null }}
+              apiClient={server.apiClient}
+              cacheStore={null}
+              queueEngine={null}
+              notesStagingStore={null}
+              isOffline={false}
+              preferences={DEFAULT_NOTES_EDITOR_PREFERENCES}
+              folders={[]}
+              onOpenNote={jest.fn()}
+              onTogglePin={jest.fn()}
+              onDelete={jest.fn()}
+              onMove={jest.fn()}
+              notify={jest.fn()}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('primary')).not.toBeNull());
+    const tabPrimaryOwner = warmDomHostRegistry.owner('primary');
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
+
+    // 2. Opening NoteOverlayPane claims `overlay`, leaving the active tab's `primary` owner untouched.
+    const overlayView = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <NoteOverlayPane
+              noteId="nte_plan"
+              apiClient={server.apiClient}
+              cacheStore={null}
+              queueEngine={null}
+              notesStagingStore={null}
+              isOffline={false}
+              onOpenNote={jest.fn()}
+              onClose={jest.fn()}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('overlay')).not.toBeNull());
+    expect(warmDomHostRegistry.owner('primary')).toBe(tabPrimaryOwner);
+    expect(warmDomHostRegistry.owner('overlay')).not.toBe(tabPrimaryOwner);
+
+    // 3. Closing NoteOverlayPane releases `overlay` while the active tab still holds `primary`.
+    await overlayView.unmount();
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
+    expect(warmDomHostRegistry.owner('primary')).toBe(tabPrimaryOwner);
+
+    await tabView.unmount();
+    expect(warmDomHostRegistry.owner('primary')).toBeNull();
+  });
+
+  it('leaves the primary slot free when NoteOverlayPane opens before NotesScreen or DriveScreen', async () => {
+    const queryClient = newQueryClient();
+    const { view } = await renderOverlay({}, queryClient);
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('overlay')).not.toBeNull());
+    expect(warmDomHostRegistry.owner('primary')).toBeNull();
+    expect(warmDomHostRegistry.claim('primary', 'drive-tab')).toBe(true);
+    warmDomHostRegistry.release('primary', 'drive-tab');
+
+    await view.unmount();
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
   });
 });

@@ -44,7 +44,7 @@ describe('App entry and shell integration', () => {
   it('renders the Outpost shell with resolved design tokens', async () => {
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="tokyo-night" initialMode="dark" initialSurface="inset">
+        <ThemeProvider initialPaletteId="tokyo-night" initialMode="dark">
           <AppShell activeRoute="email" onNavigate={jest.fn()}>
             <ThemeProbe />
           </AppShell>
@@ -89,7 +89,7 @@ describe('App entry and shell integration', () => {
     try {
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="tokyo-night" initialMode="dark" initialSurface="flat">
+          <ThemeProvider initialPaletteId="tokyo-night" initialMode="dark">
             <MultiTabHarness />
           </ThemeProvider>
         </SafeAreaProvider>,

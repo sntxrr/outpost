@@ -4,6 +4,7 @@ import { SelectionCount } from '../components/selection';
 import { ContextMenu, ContextMenuActionList, defineContextMenuActions } from '../components/ui/context-menu';
 import { IconButton, Tip } from '../components/ui/icon-button';
 import { Menu, MenuItem, MenuLinkItem, MenuTrigger } from '../components/ui/menu';
+import { formatBulkTrashToast } from '../components/ui/trash-toast';
 import { formatRecipient } from '../mail/compose/recipient-suggestions';
 import { openCompose } from '../mail/compose/store';
 import { PillarBar, PillarBarLead } from '../shell/pillar-frame';
@@ -388,7 +389,7 @@ export function ContactsListPane({
         <p className="contact-bulk-feedback" role="status">
           {bulk.data && (bulk.variables?.destination
             ? `${bulk.variables.action === 'copy' ? 'Copied' : 'Moved'} ${selectionLabel(bulk.data.count)} to ${bulk.variables.destination.name}.`
-            : `Deleted ${selectionLabel(bulk.data.count)}.`)}
+            : `${formatBulkTrashToast(bulk.data.count, 'contact').message}.`)}
         </p>
         {merge.error && <p role="alert">{isStale(merge.error)
           ? 'A selected Contact changed. Select the current Contacts and try again.'

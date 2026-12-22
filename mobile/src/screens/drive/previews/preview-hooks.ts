@@ -2,16 +2,20 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useQuery } from '@tanstack/react-query';
 import { File } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { DriveItem } from '../drive-logic';
 import {
   DrivePreviewNeedsConnectionError,
+  DriveShareCancelledError,
   ensureLocalDriveFile,
+  hasLocalDriveFile,
+  isAbortLikeError,
   loadDriveImage,
   loadDriveText,
   resolveAvailableOfflineUri,
   resolveDriveMediaSource,
+  type DriveFileDownloadProgress,
   type DriveFileVariant,
   type DriveImageResult,
   type DriveMediaSource,
@@ -211,30 +215,94 @@ export function describePreviewError(error: unknown): string {
   return 'Something went wrong opening this file.';
 }
 
-/** Share / Export for any preview: the local or cached copy goes to the OS share sheet. */
+/** Share / Export for any preview: the local or cached copy goes to the OS share sheet, downloading on demand with progress & cancellation when uncached. */
 export function useDriveShare(
   env: DrivePreviewEnv,
   item: DriveItem,
   options: { readonly etag: string | null; readonly isOffline: boolean; readonly mimeType?: string | null },
 ) {
   const [busy, setBusy] = useState(false);
+  const [progressState, setProgressState] = useState<{
+    readonly item: DriveItem;
+    readonly bytesWritten: number;
+    readonly totalBytes: number;
+  } | null>(null);
   // Keyed by item, so a failure on one photo doesn't follow the user to the next one.
   const [failure, setFailure] = useState<{ readonly itemId: string; readonly message: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setProgressState(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [item.id]);
+
   const share = useCallback(async () => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setFailure(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let local: LocalDriveFile | null = null;
     try {
-      const local = await ensureLocalDriveFile(env, item, options);
+      const cached = await hasLocalDriveFile(env, item, { etag: options.etag });
+      if (controller.signal.aborted) return;
+      if (!cached && !options.isOffline) {
+        setProgressState({
+          item,
+          bytesWritten: 0,
+          totalBytes: item.size_bytes > 0 ? item.size_bytes : -1,
+        });
+      }
+      local = await ensureLocalDriveFile(env, item, {
+        ...options,
+        signal: controller.signal,
+        onProgress: (progress: DriveFileDownloadProgress) => {
+          if (controller.signal.aborted) return;
+          setProgressState((prev) => ({
+            item,
+            bytesWritten:
+              prev && prev.item.id === item.id
+                ? Math.max(prev.bytesWritten, progress.bytesWritten)
+                : progress.bytesWritten,
+            totalBytes:
+              progress.totalBytes > 0
+                ? progress.totalBytes
+                : item.size_bytes > 0
+                  ? item.size_bytes
+                  : -1,
+          }));
+        },
+      });
+      setProgressState(null);
+      if (controller.signal.aborted) return;
       if (!(await shareLocalFile(local.uri, item, options.mimeType))) {
         setFailure({ itemId: item.id, message: 'Sharing isn’t available on this device.' });
       }
     } catch (error) {
+      if (controller.signal.aborted || error instanceof DriveShareCancelledError || isAbortLikeError(error)) {
+        return;
+      }
       setFailure({ itemId: item.id, message: describePreviewError(error) });
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      setProgressState(null);
+      local?.cleanup?.();
+      busyRef.current = false;
       setBusy(false);
     }
-  }, [busy, env, item, options]);
+  }, [env, item, options]);
   const notice = failure && failure.itemId === item.id ? failure.message : null;
-  return { share, busy, notice, clearNotice: () => setFailure(null) };
+  return { share, busy, notice, progressState, cancel, clearNotice: () => setFailure(null) };
 }

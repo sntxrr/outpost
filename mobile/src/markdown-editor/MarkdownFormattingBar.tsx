@@ -1,3 +1,4 @@
+import { markdownFormatBarCapabilities } from '@outpost/notes-editor-core';
 import * as Haptics from 'expo-haptics';
 import {
   AtSign,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react-native';
 import React, { useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -67,6 +69,15 @@ export interface MarkdownFormattingBarProps {
   readonly onAttach?: () => void;
   readonly onDismissKeyboard: () => void;
   readonly openedOffset?: number;
+  /**
+   * Whether to pad the bottom of the resting bar with `insets.bottom` when the
+   * keyboard is closed. Set `false` when an ancestor (such as `BottomTabBar`,
+   * `OverlayDetailHost`, or `SafeAreaView`) already accounts for the bottom
+   * safe area so the bar does not render double-height.
+   */
+  readonly applyBottomSafeArea?: boolean;
+  /** Optional banner or notice rendered directly above the formatting bar inside `<KeyboardStickyView>`. */
+  readonly topSlot?: React.ReactNode;
   readonly testID?: string;
 }
 
@@ -74,11 +85,14 @@ export interface MarkdownFormattingBarProps {
  * Native React Native `<KeyboardStickyView>` formatting bar driving the Expo
  * `"use dom"` CodeMirror 6 editor (`MarkdownEditorDom`).
  *
- * - On `surface="task"`: Text Style (`Aa`), Bold, Italic, Checklist, Indent,
- *   Outdent, Link and Dismiss keyboard — no `@` Item Link, Attach, Table or
- *   Horizontal Rule.
- * - On Notes, Drive `.md`, `Scratchpad` and `Workbench`: also `@` Item Link,
- *   Table and Horizontal Rule, plus Attach when the screen supplies `onAttach`.
+ * Driven by `@outpost/notes-editor-core`'s `markdownFormatBarCapabilities(surface)`:
+ * - Every surface (`note`, `drive`, `scratchpad`, `workbench`, `task`) exposes
+ *   Text Style (`Aa`), Bold, Italic, Checklist, Indent, Outdent, Link, Table,
+ *   Horizontal Rule, and Dismiss keyboard.
+ * - `@` Item Link is enabled on Notes, Drive `.md`, Scratchpad, and Workbench,
+ *   and omitted on `task` (which keeps ADR-0030's Contacts-only `@`).
+ * - Paperclip Attach is restricted strictly to file-backed `note` and `drive`
+ *   surfaces (when the screen supplies `onAttach`).
  *
  * There are no Undo, Redo or Emoji buttons: the keyboard's own undo (shake or
  * three-finger swipe on iOS) covers undo, and `:emoji:` shortcodes still work
@@ -92,11 +106,14 @@ export function MarkdownFormattingBar({
   onAttach,
   onDismissKeyboard,
   openedOffset = 0,
+  applyBottomSafeArea = true,
+  topSlot,
   testID = 'markdown-formatting-bar',
 }: MarkdownFormattingBarProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const keyboardVisible = useKeyboardState((state) => state.isVisible);
+  const keyboardHeight = useKeyboardState((state) => state.height);
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -105,8 +122,20 @@ export function MarkdownFormattingBar({
   const barHeight = isCompact ? MARKDOWN_BAR_COMPACT_HEIGHT : MARKDOWN_BAR_HEIGHT;
   const buttonSize = isCompact ? 34 : 36;
   const iconSize = isCompact ? 16 : 18;
-  const closedBottomPadding = keyboardVisible ? 0 : insets.bottom;
-  const showWave3Tools = surface !== 'task';
+  const closedBottomPadding = keyboardVisible || !applyBottomSafeArea ? 0 : insets.bottom;
+  const effectiveOpenedOffset =
+    keyboardVisible && keyboardHeight > 0
+      ? Math.min(openedOffset, keyboardHeight)
+      : openedOffset;
+  // Seals the bottom seam behind the software keyboard whenever the bar is
+  // riding on top of a keyboard taller than the bottom chrome: 40pt on iOS
+  // tucks behind iOS 26's rounded top corners, and 8dp on Android prevents
+  // sub-pixel text slivers from peeking between the bar and the keyboard.
+  const showKeyboardSkirt =
+    keyboardVisible && (keyboardHeight === 0 || keyboardHeight > openedOffset);
+  const keyboardSkirtHeight = Platform.OS === 'ios' ? 40 : 8;
+  const capabilities = markdownFormatBarCapabilities(surface);
+  const showAttach = capabilities.attach && Boolean(onAttach);
 
   const runCommand = (
     command: MarkdownFormatCommand,
@@ -128,9 +157,10 @@ export function MarkdownFormattingBar({
   return (
     <KeyboardStickyView
       testID="markdown-formatting-sticky-view"
-      offset={{ closed: 0, opened: openedOffset }}
+      offset={{ closed: 0, opened: effectiveOpenedOffset }}
       style={styles.stickyHost}
     >
+      {topSlot}
       {textStyleOpen ? (
         <View
           testID="md-text-style-tray"
@@ -486,93 +516,98 @@ export function MarkdownFormattingBar({
               <Link2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
             </Pressable>
 
-            {/* Everything but Task descriptions: @ Item Link, Attach, Table, HR */}
-            {showWave3Tools ? (
-              <>
-                <Pressable
-                  testID="md-tool-itemLink"
-                  disabled={formatState.readOnly}
-                  onPress={() => {
-                    void Haptics.selectionAsync().catch(() => undefined);
-                    onOpenItemLink?.();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Item link"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <AtSign size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
+            {/* @ Item Link (Notes, Drive .md, Scratchpad, Workbench; off on Task per ADR-0030) */}
+            {capabilities.insertItemLink ? (
+              <Pressable
+                testID="md-tool-itemLink"
+                disabled={formatState.readOnly}
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  onOpenItemLink?.();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Item link"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <AtSign size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                {onAttach ? (
-                <Pressable
-                  testID="md-tool-attach"
-                  disabled={formatState.readOnly}
-                  onPress={() => {
-                    void Haptics.selectionAsync().catch(() => undefined);
-                    onAttach?.();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Attach file"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
-                ) : null}
+            {/* Attach (file-backed Notes and Drive .md only) */}
+            {showAttach ? (
+              <Pressable
+                testID="md-tool-attach"
+                disabled={formatState.readOnly}
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  onAttach?.();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Attach file"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                <Pressable
-                  testID="md-tool-table"
-                  disabled={formatState.readOnly}
-                  onPress={() => runCommand('table')}
-                  accessibilityRole="button"
-                  accessibilityLabel="Insert table"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Table2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
+            {/* Table (all Markdown surfaces) */}
+            {capabilities.insertTable ? (
+              <Pressable
+                testID="md-tool-table"
+                disabled={formatState.readOnly}
+                onPress={() => runCommand('table')}
+                accessibilityRole="button"
+                accessibilityLabel="Insert table"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Table2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                <Pressable
-                  testID="md-tool-horizontalRule"
-                  disabled={formatState.readOnly}
-                  onPress={() => runCommand('horizontalRule')}
-                  accessibilityRole="button"
-                  accessibilityLabel="Horizontal rule"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Minus size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
-              </>
+            {/* Horizontal rule (all Markdown surfaces) */}
+            {capabilities.insertHorizontalRule ? (
+              <Pressable
+                testID="md-tool-horizontalRule"
+                disabled={formatState.readOnly}
+                onPress={() => runCommand('horizontalRule')}
+                accessibilityRole="button"
+                accessibilityLabel="Horizontal rule"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Minus size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
             ) : null}
 
           </ScrollView>
@@ -606,11 +641,14 @@ export function MarkdownFormattingBar({
         </View>
       </View>
 
-      {keyboardVisible ? (
+      {showKeyboardSkirt ? (
         <View
           testID="markdown-formatting-keyboard-skirt"
           pointerEvents="none"
-          style={[styles.keyboardSkirt, { backgroundColor: colors.bgElevated }]}
+          style={[
+            styles.keyboardSkirt,
+            { backgroundColor: colors.bgElevated, height: keyboardSkirtHeight },
+          ]}
         />
       ) : null}
     </KeyboardStickyView>

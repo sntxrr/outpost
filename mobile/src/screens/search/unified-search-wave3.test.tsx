@@ -191,7 +191,7 @@ async function renderSearch(
   await render(
     <QueryClientProvider client={qc}>
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <View style={{ flex: 1 }}>
             <UnifiedSearchScreen
               initialScope="all"

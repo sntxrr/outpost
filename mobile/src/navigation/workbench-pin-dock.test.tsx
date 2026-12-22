@@ -2,10 +2,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, StyleSheet, Text } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
-import { ThemeProvider, type SurfaceStyle } from '@/theme';
+import { ThemeProvider } from '@/theme';
 
 import { AppShell } from './AppShell';
 import { WORKBENCH_DOCK_PREFS_KEY } from './workbench-helpers';
@@ -41,7 +43,6 @@ async function setViewport(width: number, height: number) {
 function shellTree(
   dockStore: ReturnType<typeof createDockStore> | null,
   queryClient: QueryClient,
-  surface: SurfaceStyle = 'flat',
   activeRoute: 'email' | 'tasks' = 'email',
 ) {
   return (
@@ -52,7 +53,7 @@ function shellTree(
           insets: { top: 20, right: 0, bottom: 20, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface={surface}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute={activeRoute} onNavigate={jest.fn()} workbenchDockStore={dockStore}>
             <LayoutProbe />
           </AppShell>
@@ -143,16 +144,18 @@ describe('Workbench Pin-to-Dock (tablets >= 1024pt)', () => {
   it('comes back docked on the next launch when it was left pinned open', async () => {
     await setViewport(1194, 834);
     const dockStore = createDockStore({ pinned: true, dockOpen: true });
-    await render(shellTree(dockStore, queryClient, 'inset'));
+    await render(shellTree(dockStore, queryClient));
 
     await waitFor(() => expect(screen.getByTestId('workbench-drawer')).toBeTruthy());
     const style = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
-    // Inset & Cards docks as a card with margins, not a floating overlay.
+    // Flat Architectural tablet lock: docked Workbench sits flush with 0 margin and 1px left divider.
     expect(style.position).toBe('relative');
-    expect(style.marginRight).toBe(12);
+    expect(style.marginRight).toBeUndefined();
+    expect(style.borderRadius).toBe(0);
+    expect(style.borderLeftWidth).toBe(1);
     expect(style.top).toBeUndefined();
-    // 1194 − (320 + 12) = 862pt: still room for two panes.
-    expect(probe()).toBe('862|2|1194');
+    // 1194 − 320 = 874pt: still room for two panes.
+    expect(probe()).toBe('874|2|1194');
 
     // Closing keeps the pin, so the next launch starts closed but still pinned.
     await fireEvent.press(screen.getByTestId('workbench-close-button'));
@@ -188,5 +191,120 @@ describe('Workbench Pin-to-Dock (tablets >= 1024pt)', () => {
     await fireEvent.press(screen.getByTestId('workbench-tab-tasks'));
     expect(screen.getByTestId('workbench-tasks-pane')).toBeTruthy();
     expect(screen.queryByTestId('workbench-scratchpad-pane')).toBeNull();
+  });
+
+  it('supports right-edge interactive open swipe, animated scrim on 768-1023pt, header/left-bezel pan-to-close, and docked width spring on >=1024pt', async () => {
+    const gh = GestureHandler as unknown as {
+      __getMockGestureByTestId: (id: string) =>
+        | { readonly config: Record<string, unknown> }
+        | undefined;
+      __fireMockPanGesture: (
+        id: string,
+        steps: {
+          readonly beginX?: number;
+          readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
+          readonly end: { readonly translationX: number; readonly velocityX?: number };
+          readonly success?: boolean;
+        },
+      ) => void;
+    };
+    const withSpringSpy = Reanimated.withSpring as unknown as jest.Mock;
+
+    // 1. Medium tablet (834x1112): right-edge swipe opens floating card + animated scrim backdrop.
+    await setViewport(834, 1112);
+    const dockStore = createDockStore();
+    await render(shellTree(dockStore, queryClient));
+
+    const edgePan = gh.__getMockGestureByTestId('workbench-edge-pan');
+    expect(edgePan).toBeDefined();
+    expect(edgePan?.config.hitSlop).toEqual({ right: 0, width: 20 });
+    expect(edgePan?.config.enabled).toBe(true);
+
+    // Short drag cancels cleanly.
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-edge-pan', {
+        beginX: 826,
+        updates: [{ translationX: -16, velocityX: -60 }],
+        end: { translationX: -16, velocityX: -60 },
+      });
+    });
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // Deliberate leftward drag opens Workbench with animated scrim backdrop.
+    withSpringSpy.mockClear();
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-edge-pan', {
+        beginX: 828,
+        updates: [{ translationX: -90, velocityX: -400 }],
+        end: { translationX: -110, velocityX: -650 },
+      });
+    });
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+    expect(screen.getByTestId('workbench-backdrop')).toBeTruthy();
+    expect(withSpringSpy).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ overshootClamping: true }),
+    );
+
+    // Tapping the scrim closes Workbench.
+    await fireEvent.press(screen.getByTestId('workbench-backdrop'));
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // Reopen via right-edge swipe, then close via header pan-to-close.
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-edge-pan', {
+        beginX: 828,
+        updates: [{ translationX: -90, velocityX: -600 }],
+        end: { translationX: -90, velocityX: -600 },
+      });
+    });
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-header-pan', {
+        beginX: 120,
+        updates: [{ translationX: 90, velocityX: 600 }],
+        end: { translationX: 90, velocityX: 600 },
+      });
+    });
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // Reopen and close via left-bezel pan-to-close (20pt left strip).
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-edge-pan', {
+        beginX: 828,
+        updates: [{ translationX: -90, velocityX: -600 }],
+        end: { translationX: -90, velocityX: -600 },
+      });
+    });
+    const bezelPan = gh.__getMockGestureByTestId('workbench-left-bezel-pan');
+    expect(bezelPan).toBeDefined();
+    expect(bezelPan?.config.hitSlop).toEqual({ left: 0, width: 20 });
+
+    await act(async () => {
+      gh.__fireMockPanGesture('workbench-left-bezel-pan', {
+        beginX: 8,
+        updates: [{ translationX: 90, velocityX: 600 }],
+        end: { translationX: 90, velocityX: 600 },
+      });
+    });
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // 2. Wide tablet (1024x768) pinned docked: smooth docked width container animation.
+    await setViewport(1024, 768);
+    await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
+    await fireEvent.press(screen.getByTestId('workbench-pin-button'));
+
+    const dockedContainer = screen.getByTestId('workbench-docked-container');
+    expect(StyleSheet.flatten(dockedContainer.props.style).width).toBe(320);
+
+    withSpringSpy.mockClear();
+    await fireEvent.press(screen.getByTestId('workbench-close-button'));
+    expect(withSpringSpy).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({ overshootClamping: true }),
+      expect.any(Function),
+    );
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
   });
 });

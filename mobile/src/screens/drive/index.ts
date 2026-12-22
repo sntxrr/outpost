@@ -3,6 +3,7 @@ export { DriveFilePickerSheet, type DriveFilePickerSheetProps } from './DriveFil
 export { DriveFolderPickerSheet, type DriveFolderPickerSheetProps } from './DriveSheets';
 export {
   DriveCollisionPromptSheet,
+  DriveOfflineConfirmHost,
   DriveOfflineConfirmSheet,
   DriveTransfersIndicator,
   DriveTransfersSheet,
@@ -63,11 +64,20 @@ export {
   type TransportTusUploadRequest,
 } from './drive-transfer-manager';
 export {
+  DriveShareProgressSheet,
+  useDriveFileShare,
+  type DriveFileShareController,
+  type DriveFileShareProgressState,
+  type DriveShareProgressSheetProps,
+  type UseDriveFileShareOptions,
+} from './drive-file-share';
+export {
   DrivePreviewFallback,
   DrivePreviewHost,
   registerDrivePreviewRenderer,
   resetDrivePreviewRenderers,
   type DrivePreviewHostProps,
+  type DrivePreviewItemActions,
   type DrivePreviewRenderProps,
   type DrivePreviewRenderer,
   type DrivePreviewRequest,

@@ -30,21 +30,37 @@ import {
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
+  ReduceMotion,
+  cancelAnimation,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
-  withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
-import { useResponsiveLayout } from '../layout';
+import { BottomChromeInsetProvider, useResponsiveLayout } from '../layout';
 import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
 import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { CacheStore, DurableNotesStagingStore } from '../storage';
-import { shadowTokenToStyle } from '../surfaces';
+import { shadowTokenToStyle } from '../surfaces/shadows';
+import {
+  SHEET_CLOSE_SPRING_CONFIG,
+  SHEET_OPEN_SPRING_CONFIG,
+  SHEET_SETTLE_SPRING_CONFIG,
+  clampSheetSettleVelocity,
+  computeSheetCloseVelocity,
+} from '../surfaces/swipe-dismiss-sheet-math';
+import {
+  SwipeDismissScrollProvider,
+  SwipeDismissSheetFlatList,
+  SwipeDismissSheetScrollView,
+  useSwipeDismissScrollable,
+  type SwipeDismissScrollContextValue,
+} from '../surfaces/SwipeDismissSheet';
+import { closeToast, showToast } from '../surfaces/toast-store';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type AppId } from './apps';
 import {
@@ -81,10 +97,46 @@ function writeSV<T>(shared: SharedValue<T>, next: T): void {
   shared.value = next;
 }
 
-const PHONE_SWIPE_DISMISS_DISTANCE = 96;
-const PHONE_SWIPE_DISMISS_VELOCITY = 900;
-const PHONE_SWIPE_SPRING_CONFIG = { damping: 24, stiffness: 280, mass: 0.9 } as const;
+const OVERLAY_SWIPE_DISMISS_DISTANCE = 96;
+const OVERLAY_SWIPE_DISMISS_VELOCITY = 800;
+const OVERLAY_SWIPE_FLICK_MIN_DISTANCE = 12;
+const OVERLAY_SWIPE_REVERSE_VELOCITY_BLOCK = 200;
 const overlayBeforeCloseGuards = new Map<string, () => boolean | Promise<boolean>>();
+
+type NativeScrollGesture = ReturnType<typeof Gesture.Native>;
+
+/**
+ * ScrollView coordinated with `OverlayDetailHost` (and `SwipeDismissSheet`):
+ * scrolls normally while `scrollY > 0` and hands downward drags at the top to the host.
+ */
+export const OverlayDetailScrollView = SwipeDismissSheetScrollView;
+
+/** FlatList counterpart of `OverlayDetailScrollView`. */
+export const OverlayDetailFlatList = SwipeDismissSheetFlatList;
+
+/**
+ * Hook for connecting custom scroll containers (e.g. `KeyboardAwareScrollView`)
+ * inside `OverlayDetailHost` to scroll-at-top swipe-down dismissal.
+ */
+export const useOverlayDetailScrollCoordinator = useSwipeDismissScrollable;
+
+function shouldDismissOverlayOnRelease(
+  translationY: number,
+  velocityY: number,
+): boolean {
+  'worklet';
+  if (translationY <= 0) {
+    return false;
+  }
+  if (velocityY <= -OVERLAY_SWIPE_REVERSE_VELOCITY_BLOCK) {
+    return false;
+  }
+  const farEnough = translationY >= OVERLAY_SWIPE_DISMISS_DISTANCE;
+  const flick =
+    velocityY >= OVERLAY_SWIPE_DISMISS_VELOCITY &&
+    translationY >= OVERLAY_SWIPE_FLICK_MIN_DISTANCE;
+  return farEnough || flick;
+}
 
 export interface DeletedAppLinkChipProps {
   readonly appId: AppId;
@@ -1396,8 +1448,6 @@ export function registerLazyWave2OverlayRenderers(
   };
 }
 
-const OVERLAY_TOAST_AUTO_DISMISS_MS = 4_000;
-
 function OverlayStackLayer({
   entry,
   isTop,
@@ -1418,27 +1468,31 @@ function OverlayStackLayer({
 }) {
   const { theme } = useTheme();
   const { colors, spacing, typography } = theme;
-  const [dismissedToastText, setDismissedToastText] = useState<string | null>(null);
-
-  const activeToast =
-    entry.toastMessage && entry.toastMessage !== dismissedToastText
-      ? entry.toastMessage
-      : null;
+  const lastShownToastRef = useRef<string | null>(null);
+  const toastId = `overlay-detail-toast:${entry.entryId}`;
 
   useEffect(() => {
-    if (!activeToast) {
+    if (!isTop) {
       return;
     }
-    const timer = setTimeout(() => {
-      setDismissedToastText(activeToast);
-    }, OVERLAY_TOAST_AUTO_DISMISS_MS);
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
-      (timer as { unref?: () => void }).unref?.();
+    const nextMessage = entry.toastMessage?.trim();
+    if (!nextMessage || lastShownToastRef.current === nextMessage) {
+      return;
     }
+    lastShownToastRef.current = nextMessage;
+    showToast({
+      id: toastId,
+      message: nextMessage,
+    });
+  }, [entry.toastMessage, isTop, toastId]);
+
+  useEffect(() => {
     return () => {
-      clearTimeout(timer);
+      if (lastShownToastRef.current !== null) {
+        closeToast(toastId);
+      }
     };
-  }, [activeToast]);
+  }, [toastId]);
 
   const appDef = getShellRouteDefinition(entry.target.appId);
   const titleText = entry.target.label ?? appDef.label;
@@ -1467,30 +1521,6 @@ function OverlayStackLayer({
       accessibilityElementsHidden={!isTop}
       importantForAccessibility={isTop ? 'yes' : 'no-hide-descendants'}
     >
-      {activeToast ? (
-        <View
-          testID="overlay-detail-toast"
-          style={[
-            styles.toastBanner,
-            {
-              backgroundColor: colors.bgElevated,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
-          ]}
-        >
-          {entry.status === 'trashed' ? (
-            <Trash2 size={14} color={colors.textSecondary} strokeWidth={1.85} />
-          ) : (
-            <AlertCircle size={14} color={colors.textSecondary} strokeWidth={1.85} />
-          )}
-          <Text style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}>
-            {activeToast}
-          </Text>
-        </View>
-      ) : null}
-
       {showOfflineCachedBanner ? (
         <View
           testID="overlay-detail-offline-cached-banner"
@@ -1550,6 +1580,8 @@ export interface OverlayDetailHostProps {
   readonly onNavigateToApp?: (appId: AppId) => void;
   /** Optional per-kind renderers overriding the global renderer registry (handy in tests). */
   readonly renderers?: Partial<Record<BuiltLinkTargetKind, OverlayDetailRenderer>>;
+  /** Optional explicit Reduced Motion override; defaults to `ReduceMotion.System`. */
+  readonly reduceMotion?: boolean;
 }
 
 /**
@@ -1558,21 +1590,50 @@ export interface OverlayDetailHostProps {
  * it or losing its scroll position:
  * - Phones (`<768pt` or short side `<600pt`): full-screen sheet (`Phone look`)
  *   respecting top, bottom, left, and right safe-area insets with Back + `"Open in <App>"`.
- * - Tablets (`>=768pt` & short side `>=600pt`): large centered modal sheet with Close +
- *   `"Open in <App>"`, honoring all 3 Surface styles (`inset`, `hybrid`, `flat`) in Light & Dark modes.
+ * - Tablets (`>=768pt` & short side `>=600pt`): large centered Flat Architectural modal
+ *   sheet with Close + `"Open in <App>"` in Light & Dark modes.
+ * - Velocity-preserving critically damped spring open/close transitions and swipe-to-dismiss.
  * - Stacks nested links and unwinds one at a time back to the exact scroll spot.
  */
 export function OverlayDetailHost({
   onNavigateToApp,
   renderers,
+  reduceMotion,
 }: OverlayDetailHostProps) {
   const stack = useOverlayDetailStack();
   // Subscribe to dynamic renderer registrations so mounted overlays re-render if a screen registers late.
   useOverlayRendererRegistryVersion();
+
+  if (stack.length === 0) {
+    return null;
+  }
+
+  return (
+    <OverlayDetailHostActive
+      stack={stack}
+      onNavigateToApp={onNavigateToApp}
+      renderers={renderers}
+      reduceMotion={reduceMotion}
+    />
+  );
+}
+
+interface OverlayDetailHostActiveProps extends OverlayDetailHostProps {
+  readonly stack: readonly OverlayDetailEntry[];
+}
+
+function OverlayDetailHostActive({
+  stack,
+  onNavigateToApp,
+  renderers,
+  reduceMotion,
+}: OverlayDetailHostActiveProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
+  const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
+  const [initialReduceMotionMode] = useState(reduceMotionMode);
 
   const handleRegisterBeforeClose = useCallback(
     (entryId: string, guard: (() => boolean | Promise<boolean>) | null) => {
@@ -1585,13 +1646,76 @@ export function OverlayDetailHost({
     [],
   );
 
-  const topEntry = stack[stack.length - 1] ?? null;
-  const topEntryId = topEntry?.entryId ?? null;
+  const topEntry = stack[stack.length - 1]!;
+  const topEntryId = topEntry.entryId;
+  const isTabletSheet = !layout.isPhone && layout.windowWidth >= 768;
+  const dismissDistance = Math.max(layout.windowHeight, 600);
 
-  const phoneDragY = useSharedValue(0);
+  const translateY = useSharedValue(dismissDistance);
+  const mountedSV = useSharedValue(true);
+  const dismissingSV = useSharedValue(false);
+  const confirmingSV = useSharedValue(false);
+  const dragActiveSV = useSharedValue(false);
+  const dragInScrollSV = useSharedValue(false);
+  const effectiveDySV = useSharedValue(0);
+  const scrollBaselineSV = useSharedValue(0);
+  const touchInScrollSV = useSharedValue(false);
+  const scrollOffsetSV = useSharedValue(0);
+  const activeScrollIdSV = useSharedValue(-1);
+
+  const [scrollGestures, setScrollGestures] = useState<readonly NativeScrollGesture[]>([]);
+  const registerScrollGesture = useCallback((gesture: NativeScrollGesture) => {
+    setScrollGestures((prev) => (prev.includes(gesture) ? prev : [...prev, gesture]));
+    return () => {
+      setScrollGestures((prev) => prev.filter((g) => g !== gesture));
+    };
+  }, []);
+
+  // Spring in on initial open (`0 -> 1`); cancel animations cleanly on unmount.
   useEffect(() => {
-    writeSV(phoneDragY, 0);
-  }, [phoneDragY, topEntryId]);
+    writeSV(mountedSV, true);
+    writeSV(
+      translateY,
+      withSpring(0, {
+        ...SHEET_OPEN_SPRING_CONFIG,
+        reduceMotion: initialReduceMotionMode,
+      }),
+    );
+    return () => {
+      writeSV(mountedSV, false);
+      cancelAnimation(translateY);
+    };
+  }, [initialReduceMotionMode, mountedSV, translateY]);
+
+  // Reset drag/close flags when top entry switches within an already-open stack (e.g. 1 -> 2 or 2 -> 1).
+  const prevTopEntryIdRef = useRef(topEntryId);
+  useEffect(() => {
+    if (prevTopEntryIdRef.current === topEntryId) {
+      return;
+    }
+    prevTopEntryIdRef.current = topEntryId;
+    writeSV(dismissingSV, false);
+    writeSV(confirmingSV, false);
+    writeSV(dragActiveSV, false);
+    writeSV(dragInScrollSV, false);
+    writeSV(effectiveDySV, 0);
+    writeSV(scrollBaselineSV, 0);
+    writeSV(touchInScrollSV, false);
+    writeSV(scrollOffsetSV, 0);
+    cancelAnimation(translateY);
+    writeSV(translateY, 0);
+  }, [
+    confirmingSV,
+    dismissingSV,
+    dragActiveSV,
+    dragInScrollSV,
+    effectiveDySV,
+    scrollBaselineSV,
+    scrollOffsetSV,
+    topEntryId,
+    touchInScrollSV,
+    translateY,
+  ]);
 
   const runTopBeforeClose = useCallback(async (): Promise<boolean> => {
     const currentTop = getOverlayDetailStack()[getOverlayDetailStack().length - 1];
@@ -1610,58 +1734,262 @@ export function OverlayDetailHost({
     }
   }, []);
 
-  const handlePopOne = useCallback(() => {
-    const currentTop = getOverlayDetailStack()[getOverlayDetailStack().length - 1];
-    const guard = currentTop ? overlayBeforeCloseGuards.get(currentTop.entryId) : undefined;
-    if (!guard) {
-      popOverlayDetail();
-      return;
-    }
-    void runTopBeforeClose().then((allowed) => {
-      if (allowed) {
-        popOverlayDetail();
-      } else {
-        writeSV(phoneDragY, withSpring(0, PHONE_SWIPE_SPRING_CONFIG));
-      }
-    });
-  }, [phoneDragY, runTopBeforeClose]);
-
-  const dismissDistance = Math.max(layout.windowHeight, 600);
-  const phoneSwipeGesture = useMemo(
-    () =>
-      Gesture.Pan()
-        .withTestId('overlay-detail-phone-swipe-pan')
-        .activeOffsetY(12)
-        .failOffsetX([-24, 24])
-        .onUpdate((event) => {
-          'worklet';
-          writeSV(phoneDragY, Math.max(0, event.translationY));
-        })
-        .onEnd((event) => {
-          'worklet';
-          if (
-            event.translationY >= PHONE_SWIPE_DISMISS_DISTANCE ||
-            event.velocityY >= PHONE_SWIPE_DISMISS_VELOCITY
-          ) {
-            writeSV(
-              phoneDragY,
-              withTiming(dismissDistance, { duration: 180 }, (finished) => {
-                'worklet';
-                if (finished) {
-                  scheduleOnRN(handlePopOne);
-                }
-              }),
-            );
-            return;
-          }
-          writeSV(phoneDragY, withSpring(0, PHONE_SWIPE_SPRING_CONFIG));
+  const settleToRest = useCallback(
+    (velocityY = 0) => {
+      writeSV(
+        translateY,
+        withSpring(0, {
+          ...SHEET_SETTLE_SPRING_CONFIG,
+          velocity: clampSheetSettleVelocity(velocityY),
+          reduceMotion: reduceMotionMode,
         }),
-    [dismissDistance, handlePopOne, phoneDragY],
+      );
+    },
+    [reduceMotionMode, translateY],
   );
 
-  const phoneAnimatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: phoneDragY.value }],
+  const commitPop = useCallback(
+    (expectedEntryId: string) => {
+      if (!mountedSV.value) {
+        return;
+      }
+      writeSV(dismissingSV, false);
+      const currentStack = getOverlayDetailStack();
+      const currentTop = currentStack[currentStack.length - 1];
+      if (!currentTop || currentTop.entryId !== expectedEntryId) {
+        writeSV(translateY, 0);
+        return;
+      }
+      popOverlayDetail();
+    },
+    [dismissingSV, mountedSV, translateY],
+  );
+
+  const animateOutThenPop = useCallback(
+    (entryId: string, velocityY: number) => {
+      if (dismissingSV.value) {
+        return;
+      }
+      writeSV(dismissingSV, true);
+      const closeVelocity = computeSheetCloseVelocity(velocityY);
+      writeSV(
+        translateY,
+        withSpring(
+          dismissDistance,
+          {
+            ...SHEET_CLOSE_SPRING_CONFIG,
+            velocity: closeVelocity,
+            reduceMotion: reduceMotionMode,
+          },
+          (finished) => {
+            'worklet';
+            if (finished) {
+              scheduleOnRN(commitPop, entryId);
+            } else {
+              writeSV(dismissingSV, false);
+            }
+          },
+        ),
+      );
+    },
+    [commitPop, dismissDistance, dismissingSV, reduceMotionMode, translateY],
+  );
+
+  const requestDismiss = useCallback(
+    (velocityY: number, animateWhenStacked: boolean) => {
+      if (dismissingSV.value || confirmingSV.value) {
+        return;
+      }
+      const currentStack = getOverlayDetailStack();
+      const currentTop = currentStack[currentStack.length - 1];
+      if (!currentTop) {
+        return;
+      }
+      const shouldAnimateOut = animateWhenStacked || currentStack.length === 1;
+      const guard = overlayBeforeCloseGuards.get(currentTop.entryId);
+
+      const finish = () => {
+        if (!mountedSV.value) {
+          return;
+        }
+        if (shouldAnimateOut) {
+          animateOutThenPop(currentTop.entryId, velocityY);
+        } else {
+          commitPop(currentTop.entryId);
+        }
+      };
+
+      if (!guard) {
+        finish();
+        return;
+      }
+
+      if (animateWhenStacked) {
+        // Spring back cleanly while the unsaved-changes/flush guard runs.
+        settleToRest(0);
+      }
+      writeSV(confirmingSV, true);
+      void runTopBeforeClose().then((allowed) => {
+        writeSV(confirmingSV, false);
+        if (!mountedSV.value) {
+          return;
+        }
+        if (allowed) {
+          finish();
+        } else {
+          settleToRest(0);
+        }
+      });
+    },
+    [
+      animateOutThenPop,
+      commitPop,
+      confirmingSV,
+      dismissingSV,
+      mountedSV,
+      runTopBeforeClose,
+      settleToRest,
+    ],
+  );
+
+  const handlePopOne = useCallback(() => {
+    requestDismiss(0, false);
+  }, [requestDismiss]);
+
+  const handleGestureDismiss = useCallback(
+    (velocityY: number) => {
+      requestDismiss(velocityY, true);
+    },
+    [requestDismiss],
+  );
+
+  const overlaySwipeGesture = useMemo(() => {
+    const pan = Gesture.Pan()
+      .withTestId(isTabletSheet ? 'overlay-detail-tablet-swipe-pan' : 'overlay-detail-phone-swipe-pan')
+      .activeOffsetY(12)
+      .failOffsetX([-24, 24]);
+
+    if (scrollGestures.length > 0) {
+      pan.simultaneousWithExternalGesture(...scrollGestures);
+    }
+
+    pan
+      .onBegin(() => {
+        'worklet';
+        writeSV(effectiveDySV, 0);
+        writeSV(scrollBaselineSV, 0);
+        writeSV(dragActiveSV, false);
+      })
+      .onStart(() => {
+        'worklet';
+        if (dismissingSV.value || confirmingSV.value) {
+          return;
+        }
+        writeSV(dragActiveSV, true);
+        writeSV(dragInScrollSV, touchInScrollSV.value);
+        cancelAnimation(translateY);
+      })
+      .onUpdate((event) => {
+        'worklet';
+        if (dismissingSV.value || confirmingSV.value) {
+          return;
+        }
+        if (!dragActiveSV.value) {
+          writeSV(dragActiveSV, true);
+          writeSV(dragInScrollSV, touchInScrollSV.value);
+          cancelAnimation(translateY);
+        }
+        let dy = Math.max(0, event.translationY);
+        if (dragInScrollSV.value) {
+          // Inside a coordinated ScrollView / FlatList: keep overlay anchored while content
+          // is scrolled past the top, then transition smoothly into pull-down once scrollY <= 0.
+          if (scrollOffsetSV.value > 0.5 && effectiveDySV.value <= 0.5) {
+            writeSV(scrollBaselineSV, event.translationY);
+            writeSV(effectiveDySV, 0);
+            return;
+          }
+          dy = Math.max(0, event.translationY - scrollBaselineSV.value);
+        }
+        writeSV(effectiveDySV, dy);
+        writeSV(translateY, dy);
+      })
+      .onEnd((event, success) => {
+        'worklet';
+        if (dismissingSV.value || confirmingSV.value || !dragActiveSV.value) {
+          return;
+        }
+        writeSV(dragActiveSV, false);
+        const dy = effectiveDySV.value;
+        const velocityY = dragInScrollSV.value && dy === 0 ? 0 : event.velocityY;
+        if (!success || !shouldDismissOverlayOnRelease(dy, velocityY)) {
+          writeSV(
+            translateY,
+            withSpring(0, {
+              ...SHEET_SETTLE_SPRING_CONFIG,
+              velocity: clampSheetSettleVelocity(velocityY),
+              reduceMotion: reduceMotionMode,
+            }),
+          );
+          return;
+        }
+        scheduleOnRN(handleGestureDismiss, velocityY);
+      })
+      .onFinalize(() => {
+        'worklet';
+        writeSV(touchInScrollSV, false);
+        writeSV(dragInScrollSV, false);
+        if (!dragActiveSV.value) {
+          return;
+        }
+        writeSV(dragActiveSV, false);
+        if (!dismissingSV.value) {
+          writeSV(
+            translateY,
+            withSpring(0, {
+              ...SHEET_SETTLE_SPRING_CONFIG,
+              reduceMotion: reduceMotionMode,
+            }),
+          );
+        }
+      });
+
+    return pan;
+  }, [
+    confirmingSV,
+    dismissingSV,
+    dragActiveSV,
+    dragInScrollSV,
+    effectiveDySV,
+    handleGestureDismiss,
+    isTabletSheet,
+    reduceMotionMode,
+    scrollBaselineSV,
+    scrollGestures,
+    scrollOffsetSV,
+    touchInScrollSV,
+    translateY,
+  ]);
+
+  const scrollContextValue = useMemo<SwipeDismissScrollContextValue>(
+    () => ({
+      registerScrollGesture,
+      touchInScrollSV,
+      scrollOffsetSV,
+      activeScrollIdSV,
+      testID: 'overlay-detail',
+    }),
+    [activeScrollIdSV, registerScrollGesture, scrollOffsetSV, touchInScrollSV],
+  );
+
+  const overlayAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: translateY.value }],
   }));
+
+  const backdropAnimatedStyle = useAnimatedStyle(() => {
+    const travel = Math.max(1, dismissDistance);
+    const progress = Math.min(1, Math.max(0, translateY.value / travel));
+    return { opacity: 1 - progress };
+  });
 
   const handleOpenInApp = useCallback(() => {
     if (!topEntry || topEntry.status === 'deleted') {
@@ -1705,11 +2033,21 @@ export function OverlayDetailHost({
     [topEntry, onNavigateToApp],
   );
 
+  const [tabletBottomGap, setTabletBottomGap] = useState(0);
+  const tabletRootHeightRef = useRef(0);
+  const tabletSheetBottomRef = useRef(0);
+
+  const recomputeTabletBottomGap = useCallback(() => {
+    const rootH = tabletRootHeightRef.current;
+    const sheetBottom = tabletSheetBottomRef.current;
+    if (rootH > 0 && sheetBottom > 0) {
+      const next = Math.max(0, Math.round(rootH - sheetBottom));
+      setTabletBottomGap((prev) => (prev === next ? prev : next));
+    }
+  }, []);
+
   // Android hardware Back unwinds one overlay detail at a time.
   useEffect(() => {
-    if (stack.length === 0) {
-      return;
-    }
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       handlePopOne();
       return true;
@@ -1717,13 +2055,8 @@ export function OverlayDetailHost({
     return () => {
       sub.remove();
     };
-  }, [handlePopOne, stack.length]);
+  }, [handlePopOne]);
 
-  if (!topEntry) {
-    return null;
-  }
-
-  const isTabletSheet = !layout.isPhone && layout.windowWidth >= 768;
   const appDef = getShellRouteDefinition(topEntry.target.appId);
   const titleText = topEntry.target.label ?? appDef.label;
   const openInAppLabel = `Open in ${appDef.label}`;
@@ -1731,19 +2064,21 @@ export function OverlayDetailHost({
   // Render every entry in the overlay stack with lower entries hidden via `display: 'none'`
   // so popping back restores the lower overlay immediately without unmounting or re-fetching.
   const bodyContent = (
-    <View style={styles.bodyFill}>
-      {stack.map((entry, idx) => (
-        <OverlayStackLayer
-          key={entry.entryId}
-          entry={entry}
-          isTop={idx === stack.length - 1}
-          renderers={renderers}
-          onOpenTrash={handleOpenTrash}
-          onPopOne={handlePopOne}
-          onRegisterBeforeClose={handleRegisterBeforeClose}
-        />
-      ))}
-    </View>
+    <SwipeDismissScrollProvider value={scrollContextValue}>
+      <View style={styles.bodyFill}>
+        {stack.map((entry, idx) => (
+          <OverlayStackLayer
+            key={entry.entryId}
+            entry={entry}
+            isTop={idx === stack.length - 1}
+            renderers={renderers}
+            onOpenTrash={handleOpenTrash}
+            onPopOne={handlePopOne}
+            onRegisterBeforeClose={handleRegisterBeforeClose}
+          />
+        ))}
+      </View>
+    </SwipeDismissScrollProvider>
   );
 
   const headerBar = (
@@ -1850,32 +2185,21 @@ export function OverlayDetailHost({
   );
 
   if (isTabletSheet) {
-    const tabletSurfaceStyle: ViewStyle =
-      surface === 'inset'
-        ? {
-            backgroundColor: colors.bgElevated,
-            borderRadius: radii.lg,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-          }
-        : surface === 'hybrid'
-          ? {
-              backgroundColor: colors.bgCanvas,
-              borderRadius: radii.sheet,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-            }
-          : {
-              backgroundColor: colors.bgCanvas,
-              borderRadius: radii.none,
-              borderWidth: 1,
-              borderColor: colors.borderStrong,
-            };
+    const tabletSurfaceStyle: ViewStyle = {
+      backgroundColor: colors.bgCanvas,
+      borderRadius: radii.none,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+    };
 
     return (
       <View
         testID="overlay-detail-host"
         accessibilityViewIsModal
+        onLayout={(event) => {
+          tabletRootHeightRef.current = event.nativeEvent.layout.height;
+          recomputeTabletBottomGap();
+        }}
         style={[
           styles.tabletOverlayRoot,
           {
@@ -1886,38 +2210,60 @@ export function OverlayDetailHost({
           },
         ]}
       >
-        <Pressable
-          testID="overlay-detail-backdrop"
-          onPress={handlePopOne}
-          accessibilityRole="button"
-          accessibilityLabel="Close sheet"
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          testID="overlay-detail-tablet-sheet"
+        <Animated.View
+          pointerEvents="box-none"
           style={[
-            styles.tabletSheet,
-            tabletSurfaceStyle,
-            shadowTokenToStyle(shadows.shadowOverlay),
+            styles.backdrop,
+            { backgroundColor: colors.overlayScrim },
+            backdropAnimatedStyle,
           ]}
         >
-          <View
+          <Pressable
+            testID="overlay-detail-backdrop"
+            onPress={handlePopOne}
+            accessibilityRole="button"
+            accessibilityLabel="Close sheet"
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+        <GestureDetector gesture={overlaySwipeGesture}>
+          <Animated.View
+            testID="overlay-detail-tablet-sheet"
+            onLayout={(event) => {
+              tabletSheetBottomRef.current =
+                event.nativeEvent.layout.y + event.nativeEvent.layout.height;
+              recomputeTabletBottomGap();
+            }}
             style={[
-              styles.tabletSheetInner,
-              tabletSurfaceStyle.borderRadius
-                ? { borderRadius: tabletSurfaceStyle.borderRadius, overflow: 'hidden' }
-                : null,
+              styles.tabletSheet,
+              tabletSurfaceStyle,
+              shadowTokenToStyle(shadows.shadowOverlay),
+              overlayAnimatedStyle,
             ]}
           >
-            {headerBar}
             <View
-              testID="overlay-detail-content"
-              style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}
+              style={[
+                styles.tabletSheetInner,
+                tabletSurfaceStyle.borderRadius
+                  ? { borderRadius: tabletSurfaceStyle.borderRadius, overflow: 'hidden' }
+                  : null,
+              ]}
             >
-              {bodyContent}
+              {headerBar}
+              <BottomChromeInsetProvider
+                height={tabletBottomGap > 0 ? tabletBottomGap : Math.max(24, insets.bottom)}
+                consumesBottomSafeArea
+              >
+                <View
+                  testID="overlay-detail-content"
+                  style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}
+                >
+                  {bodyContent}
+                </View>
+              </BottomChromeInsetProvider>
             </View>
-          </View>
-        </View>
+          </Animated.View>
+        </GestureDetector>
       </View>
     );
   }
@@ -1928,32 +2274,36 @@ export function OverlayDetailHost({
       accessibilityViewIsModal
       style={[
         styles.phoneOverlayRoot,
-        phoneAnimatedStyle,
+        overlayAnimatedStyle,
         {
           backgroundColor: colors.bgCanvas,
           paddingBottom: insets.bottom,
         },
       ]}
     >
-      <View testID="overlay-detail-phone-screen" style={styles.phoneScreen}>
-        <GestureDetector gesture={phoneSwipeGesture}>
-          <View testID="overlay-detail-phone-swipe-handle">
-            {headerBar}
-          </View>
-        </GestureDetector>
-        <View
-          testID="overlay-detail-content"
-          style={[
-            styles.contentArea,
-            {
-              paddingLeft: insets.left,
-              paddingRight: insets.right,
-            },
-          ]}
-        >
-          {bodyContent}
+      <GestureDetector gesture={overlaySwipeGesture}>
+        <View testID="overlay-detail-phone-screen" style={styles.phoneScreen}>
+          <View testID="overlay-detail-phone-swipe-handle">{headerBar}</View>
+          <BottomChromeInsetProvider
+            height={insets.bottom}
+            consumesBottomSafeArea={insets.bottom > 0}
+            isOverlayLayer
+          >
+            <View
+              testID="overlay-detail-content"
+              style={[
+                styles.contentArea,
+                {
+                  paddingLeft: insets.left,
+                  paddingRight: insets.right,
+                },
+              ]}
+            >
+              {bodyContent}
+            </View>
+          </BottomChromeInsetProvider>
         </View>
-      </View>
+      </GestureDetector>
     </Animated.View>
   );
 }
@@ -2058,12 +2408,6 @@ const styles = StyleSheet.create({
   },
   defaultBody: {
     flex: 1,
-  },
-  toastBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    borderBottomWidth: 1,
   },
   movedBanner: {
     flexDirection: 'row',

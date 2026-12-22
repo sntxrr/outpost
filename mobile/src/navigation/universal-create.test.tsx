@@ -67,7 +67,7 @@ async function renderShell(options: {
       <SafeAreaProvider
         initialMetrics={{ frame: { x: 0, y: 0, width, height }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute={route} onNavigate={onNavigate}>
             <NewButtonScreen route={route} onPress={onPressNew} disabled={options.newDisabled} />
           </AppShell>

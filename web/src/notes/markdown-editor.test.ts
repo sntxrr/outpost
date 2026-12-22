@@ -6,9 +6,12 @@ import { EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { describe, expect, it } from 'vitest';
 import { serializeEditorDoc } from './editor-buffer';
+import { insertHorizontalRule, insertTable } from './format-commands';
+import { readFormatState } from './format-bar';
 import { transformListPaste } from './list-paste';
 import { expandStyledClipboardRange } from './styled-clipboard';
 import { exitEmptyBlockquote, styledTagOptions, unwrapLineMarker } from './styled-markdown';
+import { interactiveTableEditorEnabled } from './table-editor';
 import {
   completeStandaloneWikilink,
   createStandaloneMarkdownState,
@@ -225,5 +228,34 @@ describe('standalone Markdown editor cursor theme, list paste, and hanging inden
 
     const workbenchState = createStandaloneMarkdownState({ doc: 'Track #work today', surface: 'workbench' });
     expect(workbenchState.facet(styledTagOptions).enabled).toBe(true);
+  });
+
+  it('supports Table, Horizontal rule, and format state tracking on task descriptions while keeping tables non-interactive', () => {
+    let state = finishParse(createStandaloneMarkdownState({
+      doc: 'Agenda',
+      surface: 'task',
+      initialSelection: { anchor: 6, head: 6 },
+    }));
+    expect(state.facet(interactiveTableEditorEnabled)).toBe(false);
+
+    expect(insertTable({ state, dispatch: (tr) => { state = finishParse(tr.state); } })).toBe(true);
+    expect(serializeEditorDoc(state)).toBe('Agenda\n\n| Column A | Column B |\n| --- | --- |\n|  |  |');
+    expect(state.sliceDoc(state.selection.main.from, state.selection.main.to)).toBe('Column A');
+
+    state = state.update({ selection: EditorSelection.cursor(state.doc.length) }).state;
+    expect(insertHorizontalRule({ state, dispatch: (tr) => { state = finishParse(tr.state); } })).toBe(true);
+    expect(serializeEditorDoc(state)).toContain('\n\n---\n\n');
+
+    const checklistState = finishParse(createStandaloneMarkdownState({
+      doc: '- [ ] **Ship** *toolbar*',
+      surface: 'task',
+      initialSelection: { anchor: 10, head: 10 },
+    }));
+    expect(readFormatState(checklistState)).toEqual({
+      bold: true,
+      italic: false,
+      strike: false,
+      block: 'checklist',
+    });
   });
 });

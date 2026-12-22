@@ -33,6 +33,7 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import {
   ThemeProvider,
   getPaletteTokens,
@@ -196,9 +197,9 @@ async function renderWithProviders(
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'inset'}
         >
           {ui}
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -265,6 +266,7 @@ async function createRealQueueHarness(options?: {
 
 afterEach(async () => {
   await cleanup();
+  resetToastStore();
   jest.restoreAllMocks();
 });
 
@@ -650,8 +652,14 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
     });
     expect(onDeleted).toHaveBeenCalledWith({
       eventId: 'evt_follow_online',
+      title: 'Tokyo Architecture Sync',
+      series: false,
+      scope: undefined,
+      recurrenceId: null,
+      occurrenceStart: '2026-12-09T14:00:00Z',
       queuedOffline: false,
       followingTasksAction: 'delete',
+      movedToTrash: true,
     });
   });
 
@@ -684,7 +692,9 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
       await waitFor(() => {
         expect(onDeleted).toHaveBeenCalledWith({
           eventId: 'evt_follow_offline',
+          title: 'Tokyo Architecture Sync',
           queuedOffline: true,
+          mutationId: expect.any(String),
           followingTasksAction: 'keep',
         });
       });
@@ -915,7 +925,7 @@ describe('Slice 4: CalendarQuickCreateSheet -> "More options" handoff & Calendar
           conferenceUrl: 'https://video.example.com/j/123456',
           url: 'https://docs.example.com/rfc-42',
           attendees: ['maya@outpost.example', 'kenji@partner.example'],
-          reminders: [{ key: 0, position: 0, minutes: '15' }],
+          reminders: [{ key: 0, position: 0, value: '15', unit: 'minutes' }],
           unlinkEmail: false,
         },
       ),
@@ -1147,54 +1157,6 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
     readonly expectedEditorPadLeft: number;
   }>([
     {
-      label: 'tablet Inset & Cards (light)',
-      surface: 'inset',
-      mode: 'light',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 8,
-      expectedDetailSectionBg: 'bgElevated',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Cards (dark)',
-      surface: 'inset',
-      mode: 'dark',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 8,
-      expectedDetailSectionBg: 'bgElevated',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Flat / hybrid (light)',
-      surface: 'hybrid',
-      mode: 'light',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 6,
-      expectedDetailSectionBg: 'bgSubtle',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Flat / hybrid (dark)',
-      surface: 'hybrid',
-      mode: 'dark',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 6,
-      expectedDetailSectionBg: 'bgSubtle',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
       label: 'tablet Flat Architectural (light)',
       surface: 'flat',
       mode: 'light',
@@ -1270,7 +1232,7 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
           }}
         >
           <QueryClientProvider client={queryClient}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <CalendarEventDetailPane
                 eventDocument={doc}
                 calendars={[WORK_CAL]}
@@ -2178,10 +2140,10 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       id: 'evt_plain_trash',
     });
 
-    // Shows "Moved to Trash" toast with Undo button calling POST /api/v1/calendar/trash/{id}/restore
-    const toast = await screen.findByTestId('calendar-undo-toast');
-    expect(within(toast).getByText('Moved to Trash')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-undo-button'));
+    // Shows unified "Moved "<title>" to Trash" toast via global ToastHost with Undo calling POST /api/v1/calendar/trash/{id}/restore
+    const toast = await screen.findByTestId('toast-item');
+    expect(within(toast).getByLabelText('Moved "Solo Focus Block" to Trash')).toBeTruthy();
+    await fireEvent.press(within(toast).getByTestId('toast-action'));
 
     await waitFor(() => {
       expect(restoreCalls).toHaveLength(1);
@@ -2191,8 +2153,163 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       id: 'evt_plain_trash',
     });
     await waitFor(() => {
-      expect(screen.queryByTestId('calendar-undo-toast')).toBeNull();
+      expect(screen.queryByTestId('toast-item')).toBeNull();
     });
+  });
+
+  it('shows Trash + Undo toast with linked-tasks detail when deleting online with followingTasksAction=delete, and shows 5s Trash toast without Undo when notifying attendees', async () => {
+    const deleteQueries: (Record<string, unknown> | undefined)[] = [];
+    const restoreCalls: string[] = [];
+
+    const followingDoc = makeEventDocument({
+      id: 'evt_with_tasks',
+      summary: 'Sprint Demo',
+      following_task_count: 2,
+      has_guests: false,
+      attendees: [],
+      attendee_statuses: [],
+      etag: '"tasks-del-1"',
+    });
+    const guestDoc = makeEventDocument({
+      id: 'evt_with_guests',
+      summary: 'Partner Review',
+      has_guests: true,
+      participation: undefined,
+      organizer: 'me@outpost.example',
+      attendees: ['guest@partner.example'],
+      attendee_statuses: [
+        { email: 'me@outpost.example', status: 'accepted', is_self: true },
+        { email: 'guest@partner.example', status: 'accepted', is_self: false },
+      ],
+      etag: '"guests-del-1"',
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/calendar/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/preferences') {
+          return { data: { calendar_timezone: 'UTC' }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'acc_1',
+                  email: 'me@outpost.example',
+                  display_name: 'Me',
+                  is_primary: true,
+                  has_smtp: true,
+                  state: 'ready',
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/mail/identities') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'id_1',
+                  account_id: 'acc_1',
+                  email: 'me@outpost.example',
+                  display_name: 'Me',
+                  is_primary: true,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/events/{id}') {
+          const id = opts?.params?.path?.id;
+          return {
+            data: id === guestDoc.id ? guestDoc : followingDoc,
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async (_path: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+        deleteQueries.push(opts?.params?.query);
+        return { data: undefined, response: { ok: true, status: 204, headers: new Headers() } };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/calendar/trash/{id}/restore' && opts?.params?.path?.id) {
+          restoreCalls.push(opts.params.path.id);
+          return { data: followingDoc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1) Delete with followingTasksAction === 'delete': Trash toast with linked-tasks detail + Undo
+    const first = await renderWithProviders(
+      <CalendarEventDetailPane
+        apiClient={apiClient}
+        eventDocument={followingDoc}
+        calendars={[WORK_CAL]}
+        dateTimePrefs={{ timezone: 'UTC' }}
+        ownEmails={['me@outpost.example']}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByTestId('calendar-detail-delete-button'));
+    await fireEvent.press(await screen.findByTestId('calendar-delete-event-and-tasks'));
+
+    await waitFor(() => {
+      expect(deleteQueries).toHaveLength(1);
+    });
+    expect(deleteQueries[0]).toEqual(
+      expect.objectContaining({ following_tasks_action: 'delete' }),
+    );
+
+    const tasksToast = await screen.findByTestId('toast-item');
+    expect(within(tasksToast).getByLabelText('Moved "Sprint Demo" to Trash')).toBeTruthy();
+    expect(within(tasksToast).getByTestId('toast-detail')).toHaveTextContent(
+      'Linked tasks stay in Tasks Trash; Undo restores only the event.',
+    );
+    await fireEvent.press(within(tasksToast).getByTestId('toast-action'));
+    await waitFor(() => {
+      expect(restoreCalls).toEqual(['evt_with_tasks']);
+    });
+
+    await first.unmount();
+    resetToastStore();
+
+    // 2) Delete with notifyAttendees === true: informational Trash toast without Undo
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        apiClient={apiClient}
+        eventDocument={guestDoc}
+        calendars={[WORK_CAL]}
+        dateTimePrefs={{ timezone: 'UTC' }}
+        ownEmails={['me@outpost.example']}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByTestId('calendar-detail-delete-button'));
+    await fireEvent.press(await screen.findByTestId('calendar-delete-notify-guests'));
+
+    await waitFor(() => {
+      expect(deleteQueries).toHaveLength(2);
+    });
+    expect(deleteQueries[1]).toEqual(
+      expect.objectContaining({
+        send_invitations_from: 'id_1',
+        send_invitations_to: ['guest@partner.example'],
+      }),
+    );
+
+    const notifyToast = await screen.findByTestId('toast-item');
+    expect(within(notifyToast).getByLabelText('Moved "Partner Review" to Trash')).toBeTruthy();
+    expect(within(notifyToast).queryByTestId('toast-action')).toBeNull();
   });
 
   it('searches Contacts (with real photo_url) -> recent emails -> raw typed email on keyboard Return with no + button', async () => {
@@ -2534,5 +2651,155 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       location: 'Oak Studio',
       description: 'Bring laser measure and sample boards',
     });
+  });
+});
+
+describe('Ticket #1216: Standalone full-height editor, reminder unit selector, SingleLineSearchInput & WritableCalendarPicker', () => {
+  it('gives standalone CalendarEventEditorSheet an explicit max detent height and flexShrink/flexGrow root so it never collapses to 52pt', async () => {
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={makeEventDocument({ id: 'evt_full_height', summary: 'Standup' })}
+        calendars={[WORK_CAL]}
+        onClose={jest.fn()}
+      />,
+      { width: 390, height: 844 },
+    );
+
+    const sheetStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-event-editor-sheet').props.style,
+    );
+    // Standalone editor uses detents={['max']} -> explicit height far above the 52pt header
+    expect(typeof sheetStyle.height).toBe('number');
+    expect(sheetStyle.height as number).toBeGreaterThan(500);
+
+    const rootStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-editor-root').props.style,
+    );
+    expect(rootStyle.flexShrink).toBe(1);
+    expect(rootStyle.flexGrow).toBe(1);
+    expect(rootStyle.flex).toBeUndefined();
+  });
+
+  it('loads reminders in cleanest exact units, clamps oversized values on unit switch, blocks over-cap saves, and serializes exact minutes_before', async () => {
+    const patchCalls: { path: string; opts: unknown }[] = [];
+    const apiClient = {
+      PATCH: jest.fn(async (reqPath: string, opts: unknown) => {
+        patchCalls.push({ path: reqPath, opts });
+        return {
+          data: makeEventDocument({ id: 'evt_rem_1', summary: 'Release Cut' }),
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const doc = makeEventDocument({
+      id: 'evt_rem_1',
+      summary: 'Release Cut',
+      attendees: [],
+      attendee_statuses: [],
+      alarm_offsets: [
+        { minutes_before: 43200, position: 0 }, // -> 30 days
+        { minutes_before: 10080, position: 1 }, // -> 1 week
+        { minutes_before: 1440, position: 2 },  // -> 1 day
+        { minutes_before: 60, position: 3 },    // -> 1 hour
+      ],
+    });
+
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={doc}
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    // Cleanest-unit display on load
+    expect(screen.getByTestId('calendar-editor-reminder-input-0').props.value).toBe('30');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-0')).getByText('days')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-1').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-1')).getByText('week')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-2').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-2')).getByText('day')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-3').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-3')).getByText('hour')).toBeTruthy();
+
+    // Switching row 0 (30 days) to weeks clamps oversized 30 -> 4 weeks
+    await fireEvent.press(screen.getByTestId('calendar-editor-reminder-unit-0'));
+    expect(screen.getByTestId('calendar-editor-reminder-unit-sheet')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-editor-reminder-unit-option-weeks'));
+    expect(screen.getByTestId('calendar-editor-reminder-input-0').props.value).toBe('4');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-0')).getByText('weeks')).toBeTruthy();
+
+    // Clearing a reminder row to blank highlights that row inline once Save is attempted
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '');
+    expect(screen.queryByTestId('calendar-editor-reminder-error-0')).toBeNull();
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+    expect(screen.getByTestId('calendar-editor-reminder-error-0')).toHaveTextContent(
+      /valid reminder/,
+    );
+    expect(screen.getByTestId('calendar-editor-error')).toHaveTextContent(/valid reminder/);
+    expect(patchCalls).toHaveLength(0);
+
+    // Entering an over-cap value (5 weeks) displays validation error and blocks Save
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '5');
+    expect(screen.getByTestId('calendar-editor-reminder-error-0')).toHaveTextContent(/4 weeks/);
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+    expect(screen.getByTestId('calendar-editor-error')).toHaveTextContent(/4 weeks/);
+    expect(patchCalls).toHaveLength(0);
+
+    // Fix row 0 back to 2 weeks (20160 min) and save -> verifies exact minutes_before payload
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '2');
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]!.opts).toMatchObject({
+      body: {
+        alarm_offsets: [
+          { minutes_before: 20160, position: 0 },
+          { minutes_before: 10080, position: 1 },
+          { minutes_before: 1440, position: 2 },
+          { minutes_before: 60, position: 3 },
+        ],
+      },
+    });
+  });
+
+  it('uses SingleLineSearchInput for attendee search and unified WritableCalendarPicker without raw Modal', async () => {
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="create"
+        calendars={[WORK_CAL]}
+        onClose={jest.fn()}
+      />,
+    );
+
+    const attendeeInput = screen.getByTestId('calendar-editor-attendee-input');
+    const flattened = StyleSheet.flatten(attendeeInput.props.style);
+    // SingleLineSearchInput strips lineHeight & vertical padding for crisp iOS/Android alignment
+    expect(flattened.lineHeight).toBeUndefined();
+    expect(flattened.paddingTop).toBe(0);
+    expect(flattened.paddingBottom).toBe(0);
+
+    await fireEvent.changeText(attendeeInput, 'maya');
+    expect(screen.getByTestId('calendar-editor-attendee-input-clear')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-editor-attendee-input-clear'));
+    expect(screen.getByTestId('calendar-editor-attendee-input').props.value).toBe('');
+
+    // Unified WritableCalendarPicker opens SwipeDismissSheet (with grab handle) instead of raw Modal
+    await fireEvent.press(screen.getByTestId('calendar-editor-calendar-trigger'));
+    expect(screen.getByTestId('calendar-editor-calendar-modal-grab-handle')).toBeTruthy();
+    expect(screen.getByTestId('calendar-editor-calendar-option-cal_work')).toBeTruthy();
   });
 });

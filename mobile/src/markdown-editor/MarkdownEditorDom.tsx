@@ -7,6 +7,7 @@ import { EditorView, type ViewUpdate } from '@codemirror/view';
 import {
   createEditorPositionController,
   createMarkdownEditorHandle,
+  frontmatterEnd,
   openItemLinkPicker,
   resolveItemLinkInsertMarkdown,
   revealSource,
@@ -104,8 +105,12 @@ export interface MarkdownEditorDomProps {
   readonly onItemLinkLongPress?: (uri: string, label: string, source: string, pos: number) => void;
   /** The web view needs an attachment for `token` (toolbar Attach, `![[` Browse, or a paste). */
   readonly onRequestAttach?: (token: string, query: string) => void;
+  /** Signals native after `completeAttachment` runs so evicted WebView insertions can recover cleanly. */
+  readonly onAttachmentCompleted?: (token: string, applied: boolean) => void;
   /** A non-image attachment link was tapped. */
   readonly onOpenAttachment?: (id: string, name: string) => void;
+  /** Optional reading-measure cap (px) for `.cm-content` while keeping the host full width. */
+  readonly contentMaxWidth?: number;
   /** Remembered caret and scroll changed for `itemKey`. */
   readonly onSavePosition?: (itemKey: string, positionJson: string) => void;
 }
@@ -176,6 +181,10 @@ html, body {
 }
 
 .notes-editor-host .cm-content {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--editor-content-max-width, none);
+  margin-inline: auto;
   padding: 12px 16px 88px 16px;
   min-height: calc(100vh - 32px);
   caret-color: var(--accent, #2563eb);
@@ -261,21 +270,69 @@ html, body {
   padding-inline: 8px;
 }
 
-.notes-editor-host .cm-styled-task-box {
-  display: inline-flex;
-  align-items: center;
-  box-sizing: border-box;
-  min-width: 1.65em;
-  padding-inline: 0.1em 0.45em;
-  vertical-align: -0.15em;
+.cm-editor[data-editor-profile="mobile"] .cm-line:has(> .cm-styled-task-box) {
+  padding-block: 4px;
 }
 
-.notes-editor-host .cm-styled-task {
-  width: 1.15em;
-  height: 1.15em;
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  inline-size: var(--cm-list-marker, 2.5em);
+  min-inline-size: 40px;
+  block-size: 1.65em;
+  padding: 0;
   margin: 0;
-  accent-color: var(--accent, #2563eb);
+  vertical-align: middle;
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 40px;
+  block-size: 40px;
+  margin: -7px 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task::before {
+  content: "";
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1.75px solid var(--border-strong, #9ca3af);
+  background: transparent;
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::before {
+  border-color: var(--accent, #2563eb);
+  background: var(--accent, #2563eb);
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 11px;
+  border: solid var(--accent-fg, #ffffff);
+  border-width: 0 2.25px 2.25px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .notes-editor-host .cm-styled-list-mark {
@@ -611,7 +668,6 @@ function applyExtendedMarkdownTokens(doc: Document, tokens: MarkdownDomThemeToke
   root.style.setProperty('--bg-active', tokens.bgActive);
   root.style.setProperty('--accent-hover', tokens.accentHover);
   root.style.setProperty('--accent-soft', tokens.accentSoft);
-  root.style.setProperty('--accent-fg', tokens.accentFg);
   root.style.setProperty('--selection-border', tokens.selectionBorder);
   root.style.setProperty('--status-ok', tokens.statusOk);
   root.style.setProperty('--status-warn', tokens.statusWarn);
@@ -672,7 +728,9 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onOpenItemLink,
       onItemLinkLongPress,
       onRequestAttach,
+      onAttachmentCompleted,
       onOpenAttachment,
+      contentMaxWidth,
       onSavePosition,
     },
     ref,
@@ -745,6 +803,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     const onOpenItemLinkRef = useRef(onOpenItemLink);
     const onItemLinkLongPressRef = useRef(onItemLinkLongPress);
     const onRequestAttachRef = useRef(onRequestAttach);
+    const onAttachmentCompletedRef = useRef(onAttachmentCompleted);
     const onOpenAttachmentRef = useRef(onOpenAttachment);
     const onSavePositionRef = useRef(onSavePosition);
 
@@ -753,9 +812,18 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onOpenItemLinkRef.current = onOpenItemLink;
       onItemLinkLongPressRef.current = onItemLinkLongPress;
       onRequestAttachRef.current = onRequestAttach;
+      onAttachmentCompletedRef.current = onAttachmentCompleted;
       onOpenAttachmentRef.current = onOpenAttachment;
       onSavePositionRef.current = onSavePosition;
-    }, [onHostRequest, onOpenItemLink, onItemLinkLongPress, onRequestAttach, onOpenAttachment, onSavePosition]);
+    }, [
+      onAttachmentCompleted,
+      onHostRequest,
+      onItemLinkLongPress,
+      onOpenAttachment,
+      onOpenItemLink,
+      onRequestAttach,
+      onSavePosition,
+    ]);
 
     useEffect(() => {
       onDomReadyRef.current = onDomReady;
@@ -817,6 +885,16 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
         // Ignore malformed token payloads during early hydration.
       }
     }, [themeTokensJson]);
+
+    // Sync tablet reading-measure cap so the editor host & formatting bar stay full width
+    // while prose centers cleanly inside `contentMaxWidth` (matching the web app).
+    useEffect(() => {
+      if (typeof document === 'undefined') return;
+      document.documentElement.style.setProperty(
+        '--editor-content-max-width',
+        contentMaxWidth && contentMaxWidth > 0 ? `${Math.round(contentMaxWidth)}px` : 'none',
+      );
+    }, [contentMaxWidth]);
 
     const emitFormatState = useCallback((force = false) => {
       const handle = handleRef.current;
@@ -1371,13 +1449,57 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           requesterRef.current?.deliver(requestId, responseJson);
         },
 
-        completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => {
+        completeAttachment: (token: DomBridgeArg, source: DomBridgeArg, fallbackOffset?: DomBridgeArg) => {
           const view = viewRef.current;
           const scope = scopeRef.current;
           if (!view || !scope || typeof token !== 'string') return;
           if (typeof source === 'string' && source.length > 0) {
-            scope.attachmentRanges.complete(view, token, source);
-            view.focus();
+            const hasTrackedRange = scope.attachmentRanges.has(token);
+            let applied = scope.attachmentRanges.complete(view, token, source);
+            // Fall back ONLY when the tracked range is missing because the WebView
+            // reloaded while Camera/picker/upload ran (native passes `fallbackOffset`).
+            // Never override an intentional `false` return from `insertAttachment`
+            // when the user edited/deleted the trigger range in a live session.
+            const allowReloadFallback =
+              !hasTrackedRange &&
+              typeof fallbackOffset === 'number' &&
+              Number.isFinite(fallbackOffset);
+            if (!applied && allowReloadFallback && !view.state.readOnly) {
+              const docText = view.state.doc.toString();
+              const docLen = docText.length;
+              const fmEnd = Math.min(docLen, frontmatterEnd(view.state));
+              const closesFrontmatterAtEof =
+                fmEnd > 0 && fmEnd === docLen && !docText.endsWith('\n');
+              const liveHead = Math.max(0, Math.min(docLen, view.state.selection.main.head));
+              let pos: number;
+              if (
+                !closesFrontmatterAtEof &&
+                Number.isInteger(fallbackOffset) &&
+                fallbackOffset >= fmEnd &&
+                fallbackOffset <= docLen
+              ) {
+                pos = fallbackOffset;
+              } else if (!closesFrontmatterAtEof && liveHead >= fmEnd) {
+                pos = liveHead;
+              } else {
+                pos = docLen;
+              }
+              const needsBreak = pos === docLen && docLen > 0 && !docText.endsWith('\n');
+              const insert = needsBreak ? `\n${source}` : source;
+              view.dispatch({
+                changes: { from: pos, to: pos, insert },
+                selection: EditorSelection.cursor(pos + insert.length),
+                userEvent: 'input',
+                annotations: isolateHistory.of('full'),
+                scrollIntoView: true,
+              });
+              applied = true;
+            }
+            if (applied) {
+              changeFlusherRef.current.flush();
+              view.focus();
+            }
+            onAttachmentCompletedRef.current?.(token, applied);
           } else {
             scope.attachmentRanges.cancel(token);
           }

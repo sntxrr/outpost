@@ -54,6 +54,9 @@ function buildSnapshotFromQuery(
   if (query.state.status !== 'success' || query.state.data === undefined) {
     return null;
   }
+  if (isPhotoRecordKey(query.queryKey) && isEmptyPhotoRecord(query.state.data)) {
+    return null;
+  }
   const latestSeq =
     options?.latestSeq !== undefined
       ? serializeLatestSeq(options.latestSeq)
@@ -81,6 +84,22 @@ function isPhotoRecordKey(queryKey: QueryKey): boolean {
     (domain === 'unified-search' && scope === 'sender-photos') ||
     (domain === 'calendar' && scope === 'attendee-photos')
   );
+}
+
+/**
+ * Returns true when a photo lookup snapshot is an empty plain record (`{}`) or
+ * an empty `Map`. Empty photo lookups have no offline rendering value (missing
+ * entries already fall back to initials) and must never be persisted into
+ * `cache.db` where they could mask freshly uploaded Contact photos.
+ */
+function isEmptyPhotoRecord(data: unknown): boolean {
+  if (data instanceof Map) {
+    return data.size === 0;
+  }
+  if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
+    return Object.keys(data as Record<string, unknown>).length === 0;
+  }
+  return false;
 }
 
 /**
@@ -120,12 +139,13 @@ export async function hydrateQueryClientFromCache(
     }
     let data: unknown = snapshot.data;
     if (isPhotoRecordKey(snapshot.queryKey)) {
-      data = toPhotoRecord(snapshot.data);
-      if (data === null) {
+      const photoRecord = toPhotoRecord(snapshot.data);
+      if (photoRecord === null || Object.keys(photoRecord).length === 0) {
         skippedCount += 1;
         await cacheStore.deleteQuerySnapshot(snapshot.queryHash).catch(() => undefined);
         continue;
       }
+      data = photoRecord;
     }
     queryClient.setQueryData(snapshot.queryKey, data, {
       updatedAt: snapshot.dataUpdatedAt,
@@ -179,6 +199,10 @@ export function attachQueryCachePersistence(
   let disposed = false;
   let pendingTail: Promise<void> = Promise.resolve();
   const lastPersistedVersionByHash = new Map<string, string>();
+  const clearedEmptyPhotoHashes = new Set<string>();
+  const pendingSnapshotsByHash = new Map<string, QuerySnapshotRecord>();
+  const pendingDeletes = new Set<string>();
+  let microtaskFlushScheduled = false;
 
   const snapshotVersionKey = (snapshot: QuerySnapshotRecord): string =>
     `${snapshot.dataUpdatedAt}:${snapshot.latestSeq ?? ''}:${snapshot.etag ?? ''}`;
@@ -192,6 +216,36 @@ export function attachQueryCachePersistence(
       }
     });
     pendingTail = next;
+  };
+
+  const drainPendingBatch = (): void => {
+    microtaskFlushScheduled = false;
+    if (pendingSnapshotsByHash.size > 0) {
+      const batch = [...pendingSnapshotsByHash.values()];
+      pendingSnapshotsByHash.clear();
+      enqueue(() =>
+        batch.length === 1
+          ? cacheStore.saveQuerySnapshot(batch[0]!, { priority: 'background' })
+          : cacheStore.saveQuerySnapshots(batch, { priority: 'background' }),
+      );
+    }
+    if (pendingDeletes.size > 0) {
+      const deletes = [...pendingDeletes];
+      pendingDeletes.clear();
+      for (const queryHash of deletes) {
+        enqueue(() => cacheStore.deleteQuerySnapshot(queryHash, { priority: 'background' }));
+      }
+    }
+  };
+
+  const scheduleMicrotaskFlush = (): void => {
+    if (microtaskFlushScheduled) {
+      return;
+    }
+    microtaskFlushScheduled = true;
+    void Promise.resolve().then(() => {
+      drainPendingBatch();
+    });
   };
 
   const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
@@ -214,25 +268,45 @@ export function attachQueryCachePersistence(
       }
       const snapshot = buildSnapshotFromQuery(queryClient, query, { persistedAt: now() });
       if (!snapshot) {
+        if (
+          query.state.status === 'success' &&
+          isPhotoRecordKey(query.queryKey) &&
+          isEmptyPhotoRecord(query.state.data)
+        ) {
+          lastPersistedVersionByHash.delete(query.queryHash);
+          pendingSnapshotsByHash.delete(query.queryHash);
+          if (!clearedEmptyPhotoHashes.has(query.queryHash)) {
+            clearedEmptyPhotoHashes.add(query.queryHash);
+            pendingDeletes.add(query.queryHash);
+            scheduleMicrotaskFlush();
+          }
+        }
         return;
       }
       const versionKey = snapshotVersionKey(snapshot);
       if (lastPersistedVersionByHash.get(snapshot.queryHash) === versionKey) {
         return;
       }
+      clearedEmptyPhotoHashes.delete(snapshot.queryHash);
       lastPersistedVersionByHash.set(snapshot.queryHash, versionKey);
-      enqueue(() => cacheStore.saveQuerySnapshot(snapshot));
+      pendingDeletes.delete(snapshot.queryHash);
+      pendingSnapshotsByHash.set(snapshot.queryHash, snapshot);
+      scheduleMicrotaskFlush();
       return;
     }
     if (syncRemovals && event.type === 'removed') {
       const queryHash = event.query.queryHash || hashKey(event.query.queryKey);
+      clearedEmptyPhotoHashes.delete(queryHash);
       lastPersistedVersionByHash.delete(queryHash);
-      enqueue(() => cacheStore.deleteQuerySnapshot(queryHash));
+      pendingSnapshotsByHash.delete(queryHash);
+      pendingDeletes.add(queryHash);
+      scheduleMicrotaskFlush();
     }
   });
 
   return {
     async flush(): Promise<void> {
+      drainPendingBatch();
       await pendingTail;
     },
 
@@ -250,6 +324,7 @@ export function attachQueryCachePersistence(
           snapshots.push(snapshot);
         }
       }
+      drainPendingBatch();
       await pendingTail;
       await cacheStore.saveQuerySnapshots(snapshots);
       return snapshots.length;
@@ -257,11 +332,13 @@ export function attachQueryCachePersistence(
 
     async dispose(): Promise<void> {
       if (disposed) {
+        drainPendingBatch();
         await pendingTail;
         return;
       }
       disposed = true;
       unsubscribe();
+      drainPendingBatch();
       await pendingTail;
     },
   };

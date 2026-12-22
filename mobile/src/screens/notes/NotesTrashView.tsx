@@ -3,6 +3,7 @@ import React, { useCallback, useState } from 'react';
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { usePullToRefresh } from '@/core';
+import { ConfirmSheet } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -50,7 +51,7 @@ export function NotesTrashView({
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
   const { refreshControl } = usePullToRefresh({ testID: 'notes-trash-refresh', onRefresh });
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<NoteTrashItem | null>(null);
 
   const renderItem = useCallback(
     ({ item, index }: { item: NoteTrashItem; index: number }) => {
@@ -58,7 +59,6 @@ export function NotesTrashView({
       const from = trashEntryFolder(item);
       const left = daysLeft(item.expires_at);
       const busy = busyId === item.id;
-      const confirming = confirmingId === item.id;
       const Icon = item.kind === 'folder' ? Folder : FileText;
       return (
         <View
@@ -94,75 +94,40 @@ export function NotesTrashView({
                 .join(' · ')}
             </Text>
           </View>
-          {confirming ? (
-            <View style={styles.actions}>
-              <Pressable
-                testID={`notes-trash-cancel-${item.id}`}
-                onPress={() => setConfirmingId(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Cancel"
-                style={({ pressed }) => [
-                  styles.textButton,
-                  { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                testID={`notes-trash-delete-confirm-${item.id}`}
-                disabled={busy || isOffline}
-                onPress={() => {
-                  setConfirmingId(null);
-                  void onDeleteForever(item);
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={`Delete ${name} forever`}
-                style={({ pressed }) => [
-                  styles.textButton,
-                  { borderRadius: radii.sm, borderColor: colors.statusErr, backgroundColor: colors.statusErr, opacity: pressed ? 0.85 : 1 },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                  Delete forever
-                </Text>
-              </Pressable>
-            </View>
-          ) : (
-            <View style={styles.actions}>
-              <Pressable
-                testID={`notes-trash-restore-${item.id}`}
-                disabled={busy || isOffline}
-                onPress={() => void onRestore(item)}
-                accessibilityRole="button"
-                accessibilityLabel={`Restore ${name}`}
-                accessibilityState={{ disabled: busy || isOffline }}
-                style={({ pressed }) => [
-                  styles.iconButton,
-                  { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle, opacity: isOffline ? 0.45 : 1 },
-                ]}
-              >
-                <RotateCcw size={15} color={colors.textPrimary} strokeWidth={2} />
-              </Pressable>
-              <Pressable
-                testID={`notes-trash-delete-${item.id}`}
-                disabled={busy || isOffline}
-                onPress={() => setConfirmingId(item.id)}
-                accessibilityRole="button"
-                accessibilityLabel={`Delete ${name} forever`}
-                accessibilityState={{ disabled: busy || isOffline }}
-                style={({ pressed }) => [
-                  styles.iconButton,
-                  { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle, opacity: isOffline ? 0.45 : 1 },
-                ]}
-              >
-                <Trash2 size={15} color={colors.statusErr} strokeWidth={2} />
-              </Pressable>
-            </View>
-          )}
+          <View style={styles.actions}>
+            <Pressable
+              testID={`notes-trash-restore-${item.id}`}
+              disabled={busy || isOffline}
+              onPress={() => void onRestore(item)}
+              accessibilityRole="button"
+              accessibilityLabel={`Restore ${name}`}
+              accessibilityState={{ disabled: busy || isOffline }}
+              style={({ pressed }) => [
+                styles.iconButton,
+                { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle, opacity: isOffline ? 0.45 : 1 },
+              ]}
+            >
+              <RotateCcw size={15} color={colors.textPrimary} strokeWidth={2} />
+            </Pressable>
+            <Pressable
+              testID={`notes-trash-delete-${item.id}`}
+              disabled={busy || isOffline}
+              onPress={() => setPendingDelete(item)}
+              accessibilityRole="button"
+              accessibilityLabel={`Delete ${name} forever`}
+              accessibilityState={{ disabled: busy || isOffline }}
+              style={({ pressed }) => [
+                styles.iconButton,
+                { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle, opacity: isOffline ? 0.45 : 1 },
+              ]}
+            >
+              <Trash2 size={15} color={colors.statusErr} strokeWidth={2} />
+            </Pressable>
+          </View>
         </View>
       );
     },
-    [busyId, colors, confirmingId, isOffline, items.length, onDeleteForever, onRestore, radii, spacing, surfaceMetrics, typography],
+    [busyId, colors, isOffline, items.length, onRestore, radii, spacing, surfaceMetrics, typography],
   );
 
   if (isOffline) {
@@ -209,6 +174,8 @@ export function NotesTrashView({
     );
   }
 
+  const pendingName = pendingDelete ? trashEntryName(pendingDelete) : '';
+
   return (
     <View testID="notes-trash-view" style={styles.fill}>
       {header}
@@ -218,10 +185,27 @@ export function NotesTrashView({
         keyExtractor={(item) => item.id}
         removeClippedSubviews={false}
         renderItem={renderItem}
-        // renderItem changes whenever any state a row draws changes.
-        extraData={renderItem}
+        extraData={busyId}
         refreshControl={refreshControl}
         contentContainerStyle={{ paddingBottom: spacing.xxl }}
+      />
+      <ConfirmSheet
+        visible={pendingDelete !== null}
+        title={pendingName ? `Delete “${pendingName}” forever?` : 'Delete forever?'}
+        message="This item will be permanently removed and cannot be restored."
+        confirmLabel="Delete forever"
+        cancelLabel="Cancel"
+        tone="danger"
+        busy={pendingDelete !== null && busyId === pendingDelete.id}
+        onConfirm={() => {
+          const target = pendingDelete;
+          setPendingDelete(null);
+          if (target) {
+            void onDeleteForever(target);
+          }
+        }}
+        onDismiss={() => setPendingDelete(null)}
+        testID="notes-trash-delete-confirm-sheet"
       />
     </View>
   );

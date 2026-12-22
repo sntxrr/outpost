@@ -1,20 +1,34 @@
 const { defineConfig } = require('eslint/config');
 const expoConfig = require('eslint-config-expo/flat');
 const noRemoveClippedSubviews = require('./eslint-rules/no-remove-clipped-subviews');
+const noRawPrimitives = require('./eslint-rules/no-raw-primitives');
+
+const outpostPlugin = {
+  rules: {
+    'no-remove-clipped-subviews': noRemoveClippedSubviews,
+    'no-raw-primitives': noRawPrimitives,
+  },
+};
 
 module.exports = defineConfig([
   expoConfig,
   {
     files: ['app/**/*.{js,jsx,ts,tsx}', 'src/**/*.{js,jsx,ts,tsx}'],
     plugins: {
-      outpost: {
-        rules: {
-          'no-remove-clipped-subviews': noRemoveClippedSubviews,
-        },
-      },
+      outpost: outpostPlugin,
     },
     rules: {
       'outpost/no-remove-clipped-subviews': 'error',
+    },
+  },
+  {
+    files: ['app/**/*.{js,jsx,ts,tsx}', 'src/**/*.{js,jsx,ts,tsx}'],
+    ignores: ['**/*.test.{js,jsx,ts,tsx}', '**/*.spec.{js,jsx,ts,tsx}'],
+    plugins: {
+      outpost: outpostPlugin,
+    },
+    rules: {
+      'outpost/no-raw-primitives': 'error',
     },
   },
   {

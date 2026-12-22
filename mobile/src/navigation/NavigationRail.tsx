@@ -26,9 +26,11 @@ export interface NavigationRailProps {
 
 /**
  * Tablet presentation of Outpost's unified six-App navigator (from 600pt width).
- * Anchors Outpost's fire-lookout tower mark at top and the 6 Apps in the primary column
- * (with hold-and-scrub switching), matching the Web shell rail. Workbench lives in
- * `ShellHeader` (from 768pt) and Settings lives in `ShellUserMenu`.
+ * Fixed slim icons-only rail (~56pt + left safe area): anchors Outpost's fire-lookout
+ * tower mark at top and the 6 Apps in the primary column (with active accent indicator,
+ * badges, accessibility labels, and hold-to-scrub floating label HUD), matching the Web
+ * shell rail. Workbench lives in `ShellHeader` (from 768pt) and Settings lives in
+ * `ShellUserMenu`.
  */
 export function NavigationRail({
   activeRoute,
@@ -139,11 +141,12 @@ export function NavigationRail({
                 {highlighted ? (
                   <View
                     pointerEvents="none"
+                    testID={`nav-rail-${app.id}-active-indicator`}
                     style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
                   />
                 ) : null}
                 <View style={styles.iconWrap}>
-                  <Icon size={20} color={tint} strokeWidth={highlighted ? 2.15 : 1.75} />
+                  <Icon size={21} color={tint} strokeWidth={highlighted ? 2.15 : 1.75} />
                   {badge.kind === 'dot' ? (
                     <View
                       pointerEvents="none"
@@ -184,23 +187,6 @@ export function NavigationRail({
                     </View>
                   ) : null}
                 </View>
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.85}
-                  style={[
-                    styles.label,
-                    {
-                      color: tint,
-                      fontFamily: highlighted
-                        ? fontFamilies.sans.semibold
-                        : fontFamilies.sans.medium,
-                    },
-                  ]}
-                >
-                  {app.label}
-                </Text>
               </Pressable>
             );
           })}
@@ -227,19 +213,17 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   railItem: {
-    minHeight: 50,
+    minHeight: 44,
+    minWidth: 44,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 6,
-    paddingHorizontal: 2,
-    gap: 3,
     position: 'relative',
   },
   activeEdge: {
     position: 'absolute',
     left: 0,
-    top: 9,
-    bottom: 9,
+    top: 8,
+    bottom: 8,
     width: 2.5,
     borderRadius: 1,
   },
@@ -260,7 +244,7 @@ const styles = StyleSheet.create({
   badgeCount: {
     position: 'absolute',
     top: -6,
-    right: -13,
+    right: -11,
     minWidth: 16,
     height: 16,
     paddingHorizontal: 3.5,
@@ -274,11 +258,5 @@ const styles = StyleSheet.create({
     lineHeight: 11,
     fontVariant: ['tabular-nums'],
     includeFontPadding: false,
-  },
-  label: {
-    fontSize: 10.5,
-    lineHeight: 13,
-    letterSpacing: -0.15,
-    textAlign: 'center',
   },
 });

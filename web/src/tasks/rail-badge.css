@@ -4,18 +4,26 @@
   /* ------------------------------------------------------------ Navigation Rail badge */
   .tasks-rail-slot {
     @apply inline-flex shrink-0 items-center gap-1;
-    margin-inline-start: auto;
+    position: absolute;
+    inset-block-start: -0.25rem;
+    inset-inline-end: -0.375rem;
   }
 
   .tasks-rail-slot:empty {
     display: none;
   }
 
+  .tasks-rail-slot:has(.tasks-rail-dot) {
+    inset-block-start: 0.25rem;
+    inset-inline-end: 0.25rem;
+  }
+
   .tasks-rail-count {
-    @apply inline-flex min-w-5 items-center justify-center rounded-full px-1.5 text-[0.6875rem] font-semibold tabular-nums;
-    block-size: 1.15rem;
-    background: var(--badge-bg);
-    color: var(--badge-text);
+    @apply inline-flex min-w-4 items-center justify-center rounded-full px-1 text-[0.6875rem] font-bold leading-none tabular-nums;
+    block-size: 1rem;
+    background: var(--accent);
+    color: var(--accent-fg);
+    box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
   .tasks-rail-dot {
@@ -23,44 +31,14 @@
     background: var(--accent);
   }
 
-  .rail[data-expanded="false"] .tasks-rail-slot {
-    position: absolute;
-    inset-block-start: -0.25rem;
-    inset-inline-end: -0.375rem;
-    margin-inline-start: 0;
-  }
-
-  .rail[data-expanded="false"] .tasks-rail-slot:has(.tasks-rail-dot) {
-    inset-block-start: 0.25rem;
-    inset-inline-end: 0.25rem;
-  }
-
-  .rail[data-expanded="false"] .tasks-rail-count {
-    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-    block-size: 1rem;
-    background: var(--accent);
-    color: var(--accent-fg);
-    box-shadow: 0 0 0 2px var(--bg-rail);
-  }
-
   :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot {
-    position: absolute;
     inset-block-start: 0.125rem;
     inset-inline: calc(50% + 0.75rem) auto;
-    margin-inline-start: 0;
   }
 
   :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-slot:has(.tasks-rail-dot) {
     inset-block-start: 0.25rem;
     inset-inline: calc(50% + 0.5rem) auto;
-  }
-
-  :root[data-surface="phone"] .rail .rail-pillars .tasks-rail-count {
-    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-    block-size: 1rem;
-    background: var(--accent);
-    color: var(--accent-fg);
-    box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
   @media (orientation: landscape) {

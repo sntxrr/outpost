@@ -28,6 +28,29 @@ export interface DrivePreviewRequest {
   readonly siblings: readonly DriveItem[];
 }
 
+export interface DrivePreviewItemActions {
+  readonly onRename?: (item: DriveItem) => void;
+  readonly onMove?: (item: DriveItem) => void;
+  readonly onCopy?: (item: DriveItem) => void;
+  readonly onToggleStar?: (item: DriveItem) => void | Promise<void>;
+  readonly onToggleAvailableOffline?: (item: DriveItem) => void | Promise<void>;
+  readonly onShareLink?: (item: DriveItem) => void;
+  readonly onAddToTasks?: (item: DriveItem) => void;
+  readonly onTrash?: (item: DriveItem) => void | boolean | Promise<void | boolean>;
+  /** Whether Outpost Share Links are enabled for this workspace. */
+  readonly sharingAvailable?: boolean;
+  /** Whether Trash can be queued while offline (when `queueEngine` is wired). */
+  readonly canTrashOffline?: boolean;
+  /**
+   * Optional inline confirmation overlay (e.g. `ConfirmSheet` with `useModal={false}`)
+   * mounted inside `PreviewFrame`'s full-screen `<Modal>` so confirmations never
+   * conflict as sibling native `<Modal>`s on iOS.
+   */
+  readonly confirmOverlay?: React.ReactNode;
+  /** Called on Android Back when `confirmOverlay` should close instead of the preview. */
+  readonly onCancelConfirmOverlay?: () => boolean;
+}
+
 export interface DrivePreviewRenderProps {
   readonly request: DrivePreviewRequest;
   readonly apiClient: OutpostApiClient | null;
@@ -40,6 +63,8 @@ export interface DrivePreviewRenderProps {
   readonly onOpenDetails: (item: DriveItem) => void;
   /** Move to another file in `siblings` (image pager). */
   readonly onNavigate: (item: DriveItem) => void;
+  /** Full Drive item actions surfaced in `PreviewFrame`'s toolbar (`Share Link`) and `⋯` menu. */
+  readonly itemActions?: DrivePreviewItemActions;
   /**
    * When `true`, renders inline inside a parent container (such as `OverlayDetailHost`)
    * without wrapping in a separate full-screen `<Modal>` or drawing a duplicate Close button.
@@ -63,6 +88,44 @@ interface Registration {
 let registrations: readonly Registration[] = [];
 let nextId = 1;
 const listeners = new Set<() => void>();
+
+let activePreviewModalCount = 0;
+const previewModalListeners = new Set<() => void>();
+
+function emitPreviewModalChange(): void {
+  for (const listener of [...previewModalListeners]) {
+    listener();
+  }
+}
+
+/** Tracks when a non-embedded full-screen `PreviewFrame` `<Modal>` is mounted. */
+export function registerActivePreviewModal(): () => void {
+  activePreviewModalCount += 1;
+  emitPreviewModalChange();
+  return () => {
+    activePreviewModalCount = Math.max(0, activePreviewModalCount - 1);
+    emitPreviewModalChange();
+  };
+}
+
+function subscribePreviewModal(listener: () => void): () => void {
+  previewModalListeners.add(listener);
+  return () => {
+    previewModalListeners.delete(listener);
+  };
+}
+
+function getHasActivePreviewModal(): boolean {
+  return activePreviewModalCount > 0;
+}
+
+export function useHasActivePreviewModal(): boolean {
+  return useSyncExternalStore(
+    subscribePreviewModal,
+    getHasActivePreviewModal,
+    getHasActivePreviewModal,
+  );
+}
 
 function emit(): void {
   for (const listener of listeners) {

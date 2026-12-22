@@ -3,12 +3,6 @@ import { createJSONStorage, persist } from 'zustand/middleware';
 import type { SearchPillar } from './search-entries';
 
 interface ShellState {
-  /**
-   * Whether the Navigation Rail is pinned open, showing each Pillar's name
-   * beside its icon. Unpinned, it shows icons only. One choice for every
-   * page, remembered on this device.
-   */
-  railPinned: boolean;
   sidebarOpen: boolean;
   /**
    * Whether the non-modal contextual `?` shortcut card is open. Pillar
@@ -30,7 +24,6 @@ interface ShellState {
    * (true for Cmd/Ctrl+K and `/`; false when returning focus from results).
    */
   searchFocusOpen: boolean;
-  toggleRail: () => void;
   setSidebarOpen: (open: boolean) => void;
   setShortcutCardOpen: (open: boolean) => void;
   toggleShortcutCard: () => void;
@@ -39,13 +32,11 @@ interface ShellState {
 
 export const useShellState = create<ShellState>()(persist(
   (set) => ({
-    railPinned: false,
     sidebarOpen: true,
     shortcutCardOpen: false,
     searchFocusRequest: 0,
     searchRequestedScope: null,
     searchFocusOpen: true,
-    toggleRail: () => set((state) => ({ railPinned: !state.railPinned })),
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
     setShortcutCardOpen: (shortcutCardOpen) => set({ shortcutCardOpen }),
     toggleShortcutCard: () => set((state) => ({ shortcutCardOpen: !state.shortcutCardOpen })),
@@ -59,6 +50,11 @@ export const useShellState = create<ShellState>()(persist(
   {
     name: 'outpost.shell',
     storage: createJSONStorage(() => localStorage),
-    partialize: ({ railPinned, sidebarOpen }) => ({ railPinned, sidebarOpen }),
+    partialize: ({ sidebarOpen }) => ({ sidebarOpen }),
+    merge: (persisted, current) => {
+      if (!persisted || typeof persisted !== 'object') return current;
+      const { sidebarOpen } = persisted as Partial<Pick<ShellState, 'sidebarOpen'>>;
+      return typeof sidebarOpen === 'boolean' ? { ...current, sidebarOpen } : current;
+    },
   },
 ));

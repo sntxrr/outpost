@@ -20,9 +20,10 @@ import { savePreferences } from '../settings/save-preferences';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { configuredShortcuts, shortcutBinding, type ShortcutActionId } from '../shortcuts/registry';
 import {
-  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, scheduleEvents, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
+  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
   type BirthdayOccurrence, type CalendarEvent as Event, type CalendarResource as Calendar, type CalendarSearch, type CalendarView, type ScheduledEvent,
 } from './dates';
+import { scheduleEvents } from './span-layout';
 import { taskColumnsQuery } from '../tasks/api/columns';
 import { formatDueDate, formatTaskTime } from '../tasks/api/format';
 import { patchTaskRequest, useSnoozeTask, useToggleTaskDone } from '../tasks/api/mutations';
@@ -49,6 +50,7 @@ import { AgendaList, calendarColor, CalendarScheduleContextMenu, MonthGrid, Time
 import { QuickCreate, type CreateDraft } from './quick-create';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
+import { formatSeriesTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { findShellCreateMenuAnchor, findShellPrimaryCreateTrigger } from '../shell/chrome';
 import { calendarDeleteQuery, deletePending, deleteWithUndo, usePendingDeletes, type PendingDelete } from './pending-deletes';
 import { nextWholeHourRange, wallTime } from './quick-time';
@@ -1246,8 +1248,11 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         client.invalidateQueries({ queryKey: ['tasks', userID] }),
       ]).catch(() => {});
       const deletedTasks = item.followingTasksAction === 'delete';
+      const trashCopy = item.scope === 'series'
+        ? formatSeriesTrashToast(item.title)
+        : formatSingleTrashToast(item.title, 'event');
       showToast({
-        message: item.scope === 'series' ? 'Series moved to Trash' : 'Event moved to Trash',
+        ...trashCopy,
         detail: deletedTasks
           ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
           : undefined,
@@ -1310,6 +1315,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
           ...current.selection,
           etag: updated.etag,
           participation: updated.participation ?? current.selection.participation,
+          has_guests: updated.has_guests ?? current.selection.has_guests,
         },
       };
     });
@@ -1318,6 +1324,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         ...selectedEvent.current,
         etag: updated.etag,
         participation: updated.participation ?? selectedEvent.current.participation,
+        has_guests: updated.has_guests ?? selectedEvent.current.has_guests,
       };
     }
   }

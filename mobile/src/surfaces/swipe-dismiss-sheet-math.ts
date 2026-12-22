@@ -7,24 +7,32 @@
 /** A detent is a fixed sheet height in points, or `'max'` for the tallest height that fits. */
 export type SwipeDismissSheetDetent = number | 'max';
 
-/** Bouncy open spring: settles with a small, calm overshoot. */
+/** Calm critically damped open spring (Fluid Interfaces, damping ratio ζ ≈ 1.01). */
 export const SHEET_OPEN_SPRING_CONFIG = {
-  damping: 20,
-  stiffness: 240,
-  mass: 0.9,
-  overshootClamping: false,
+  damping: 36,
+  stiffness: 320,
+  mass: 1,
+  overshootClamping: true,
 } as const;
 
-/** Detent change and spring-back after a cancelled drag (same bounce as open). */
-export const SHEET_SETTLE_SPRING_CONFIG = SHEET_OPEN_SPRING_CONFIG;
+/** Critically damped detent-snap and drag-cancel settle spring (damping ratio ζ ≈ 1.00). */
+export const SHEET_SETTLE_SPRING_CONFIG = {
+  damping: 37,
+  stiffness: 340,
+  mass: 1,
+  overshootClamping: true,
+} as const;
 
-/** Close spring: never overshoots back into view once it leaves. */
+/** Brisk critically damped close spring carrying release velocity off-screen (ζ = 1.00). */
 export const SHEET_CLOSE_SPRING_CONFIG = {
-  damping: 26,
-  stiffness: 260,
+  damping: 36,
+  stiffness: 360,
   mass: 0.9,
   overshootClamping: true,
 } as const;
+
+/** Upper cap (pt/s) on release velocity carried into sheet springs. */
+export const SHEET_MAX_RELEASE_VELOCITY = 3500;
 
 /** Extra distance (pt) past its own height that a bottom sheet travels to leave the screen. */
 export const SHEET_OFFSCREEN_MARGIN = 48;
@@ -103,6 +111,47 @@ export interface SheetDragFrame {
   readonly translateY: number;
   /** Visual height (pt), or `null` to keep the content-sized height. */
   readonly height: number | null;
+}
+
+/**
+ * Clamps release velocity (pt/s) for a closing bottom sheet/card so minor upward lift-off
+ * jitter never pulls the sheet back up while still carrying downward flick momentum.
+ */
+export function computeSheetCloseVelocity(velocityY: number): number {
+  'worklet';
+  return Math.max(0, Math.min(SHEET_MAX_RELEASE_VELOCITY, velocityY));
+}
+
+/**
+ * Computes directed height velocity (pt/s) for detent-snap transitions:
+ * - `'expand'` (growing taller): non-negative velocity carrying upward flick (`-velocityY`).
+ * - `'collapse'` (shrinking shorter): non-positive velocity carrying downward flick (`-velocityY`).
+ */
+export function computeSheetDetentVelocity(
+  action: 'expand' | 'collapse',
+  velocityY: number,
+): number {
+  'worklet';
+  const heightVelocity = -velocityY;
+  if (action === 'expand') {
+    const clamped = Math.max(0, Math.min(SHEET_MAX_RELEASE_VELOCITY, heightVelocity));
+    return clamped === 0 ? 0 : clamped;
+  }
+  const clamped = Math.min(0, Math.max(-SHEET_MAX_RELEASE_VELOCITY, heightVelocity));
+  return clamped === 0 ? 0 : clamped;
+}
+
+/**
+ * Bounds release velocity (pt/s) for spring-back settle animations so extreme gesture
+ * spikes stay calm.
+ */
+export function clampSheetSettleVelocity(velocity: number): number {
+  'worklet';
+  const clamped = Math.max(
+    -SHEET_MAX_RELEASE_VELOCITY,
+    Math.min(SHEET_MAX_RELEASE_VELOCITY, velocity),
+  );
+  return clamped === 0 ? 0 : clamped;
 }
 
 /** Soft, bounded stretch for drags past a hard stop. */
