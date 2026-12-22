@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["com.tumbleweedlabs.outpost.documents.OutpostDocumentsProviderModule"]
+  }
+}

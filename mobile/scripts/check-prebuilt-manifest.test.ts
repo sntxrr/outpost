@@ -16,6 +16,7 @@ import {
 import {
   checkPrebuiltManifests,
   parsePlistXml,
+  validateAndroidDocumentsProviderModuleManifestXml,
   validateAndroidShareModuleManifestXml,
   validatePrebuiltAndroidDir,
   validatePrebuiltAndroidManifestXml,
@@ -56,6 +57,8 @@ function buildValidAndroidManifestXml(options?: {
   includeShareActivity?: boolean;
   shareActivityExported?: string;
   omitShareMultiple?: boolean;
+  includeDocumentsProvider?: boolean;
+  documentsProviderAuthority?: string;
 }): string {
   const variant = options?.variant ?? 'production';
   const blockedRemovals = options?.omitBlockedRemovals
@@ -145,6 +148,23 @@ ${
 }
     </activity>`
     : '';
+  const documentsProvider = options?.includeDocumentsProvider
+    ? `    <provider
+      android:name="com.tumbleweedlabs.outpost.documents.OutpostDocumentsProvider"
+      android:authorities="${
+        options?.documentsProviderAuthority ??
+        (variant === 'development'
+          ? 'com.tumbleweedlabs.outpost.dev.documents'
+          : 'com.tumbleweedlabs.outpost.documents')
+      }"
+      android:exported="true"
+      android:grantUriPermissions="true"
+      android:permission="android.permission.MANAGE_DOCUMENTS">
+      <intent-filter>
+        <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+      </intent-filter>
+    </provider>`
+    : '';
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -169,6 +189,7 @@ ${importMimeFilters}
 ${webcalFilters}
     </activity>
 ${shareActivity}
+${documentsProvider}
     <service
       android:name="expo.modules.audio.service.AudioControlsService"
       android:foregroundServiceType="mediaPlayback"
@@ -802,6 +823,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       const mergedXml = buildValidAndroidManifestXml({
         omitBlockedRemovals: true,
         includeShareActivity: true,
+        includeDocumentsProvider: true,
       });
       expect(
         validatePrebuiltAndroidManifestXml(mergedXml, {
@@ -813,6 +835,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       const mergedWithoutShare = buildValidAndroidManifestXml({
         omitBlockedRemovals: true,
         includeShareActivity: false,
+        includeDocumentsProvider: true,
       });
       expect(
         validatePrebuiltAndroidManifestXml(mergedWithoutShare, {
@@ -821,9 +844,22 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         }).some((e) => e.includes('OutpostShareActivity')),
       ).toBe(true);
 
+      const mergedWithoutDocsProvider = buildValidAndroidManifestXml({
+        omitBlockedRemovals: true,
+        includeShareActivity: true,
+        includeDocumentsProvider: false,
+      });
+      expect(
+        validatePrebuiltAndroidManifestXml(mergedWithoutDocsProvider, {
+          variant: 'production',
+          isMergedManifest: true,
+        }).some((e) => e.includes('OutpostDocumentsProvider')),
+      ).toBe(true);
+
       const mergedWithBanned = buildValidAndroidManifestXml({
         omitBlockedRemovals: true,
         includeShareActivity: true,
+        includeDocumentsProvider: true,
         extraPermissions: ['<uses-permission android:name="android.permission.CALL_PHONE" />'],
       });
       const errors = validatePrebuiltAndroidManifestXml(mergedWithBanned, {
@@ -831,6 +867,82 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         isMergedManifest: true,
       });
       expect(errors.some((e) => e.includes('CALL_PHONE'))).toBe(true);
+    });
+
+    it('validates outpost-documents-provider AndroidManifest.xml (authority, MANAGE_DOCUMENTS, DOCUMENTS_PROVIDER, exported, grantUriPermissions, zero permissions) (#1245)', () => {
+      const realDocsManifest = fs.readFileSync(
+        path.join(
+          MOBILE_ROOT,
+          'modules',
+          'outpost-documents-provider',
+          'android',
+          'src',
+          'main',
+          'AndroidManifest.xml',
+        ),
+        'utf8',
+      );
+      expect(validateAndroidDocumentsProviderModuleManifestXml(realDocsManifest)).toEqual([]);
+
+      const wrongAuthority = realDocsManifest.replace(
+        '${applicationId}.documents',
+        'com.example.wrong',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(wrongAuthority).some((e) =>
+          e.includes('authorities'),
+        ),
+      ).toBe(true);
+
+      const notExported = realDocsManifest.replace(
+        'android:exported="true"',
+        'android:exported="false"',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(notExported).some((e) =>
+          e.includes('exported'),
+        ),
+      ).toBe(true);
+
+      const noGrantUri = realDocsManifest.replace(
+        'android:grantUriPermissions="true"',
+        'android:grantUriPermissions="false"',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(noGrantUri).some((e) =>
+          e.includes('grantUriPermissions'),
+        ),
+      ).toBe(true);
+
+      const wrongPermission = realDocsManifest.replace(
+        'android.permission.MANAGE_DOCUMENTS',
+        'android.permission.INTERNET',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(wrongPermission).some((e) =>
+          e.includes('MANAGE_DOCUMENTS'),
+        ),
+      ).toBe(true);
+
+      const missingAction = realDocsManifest.replace(
+        'android.content.action.DOCUMENTS_PROVIDER',
+        'android.intent.action.VIEW',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(missingAction).some((e) =>
+          e.includes('DOCUMENTS_PROVIDER'),
+        ),
+      ).toBe(true);
+
+      const withBannedPerm = realDocsManifest.replace(
+        '<application>',
+        '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n  <application>',
+      );
+      expect(
+        validateAndroidDocumentsProviderModuleManifestXml(withBannedPerm).some((e) =>
+          e.includes('MANAGE_EXTERNAL_STORAGE'),
+        ),
+      ).toBe(true);
     });
 
     it('validates outpost-share AndroidManifest.xml (OutpostShareActivity exported, ACTION_SEND/ACTION_SEND_MULTIPLE, zero banned permissions) (#1243)', () => {

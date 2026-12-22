@@ -5,10 +5,20 @@ export const ALLOWED_ANDROID_FOREGROUND_SERVICE_PERMISSIONS: readonly string[];
 export const ANDROID_SHARE_ACTIVITY_NAME: string;
 export const ANDROID_SHARE_INTENT_ACTIONS: readonly string[];
 export const ANDROID_SHARE_REQUIRED_MIME_TYPES: readonly string[];
+export const ANDROID_DOCUMENTS_PROVIDER_NAME: string;
+export const ANDROID_DOCUMENTS_PROVIDER_PERMISSION: string;
+export const ANDROID_DOCUMENTS_PROVIDER_ACTION: string;
 
 export function parsePlistXml(xml: string): unknown;
 
 export function validateAndroidShareModuleManifestXml(
+  xml: string,
+  options?: {
+    readonly variant?: 'production' | 'development';
+  },
+): string[];
+
+export function validateAndroidDocumentsProviderModuleManifestXml(
   xml: string,
   options?: {
     readonly variant?: 'production' | 'development';
@@ -20,6 +30,7 @@ export function validatePrebuiltAndroidManifestXml(
   options?: {
     readonly variant?: 'production' | 'development';
     readonly isMergedManifest?: boolean;
+    readonly applicationId?: string;
   },
 ): string[];
 
@@ -29,6 +40,7 @@ export function validatePrebuiltAndroidDir(options: {
   readonly requireGoogleServices?: boolean;
   readonly mergedManifestPath?: string;
   readonly shareModuleManifestPath?: string;
+  readonly documentsProviderModuleManifestPath?: string;
 }): string[];
 
 export interface PrebuiltIosExtensionXml {

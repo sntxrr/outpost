@@ -310,10 +310,10 @@ jobs:
         run: |
           (cd mobile && npx expo prebuild --platform android --clean)
           node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
-      - name: Run Android Gradle JVM unit tests (:outpost-push, :outpost-auth-store, :outpost-tus, and :outpost-share)
+      - name: Run Android Gradle JVM unit tests (:outpost-push, :outpost-auth-store, :outpost-tus, :outpost-share, and :outpost-documents-provider)
         run: |
           cd mobile/android
-          ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest
+          ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest :outpost-documents-provider:testDebugUnitTest
 
   mobile-integration:
     name: Mobile live TLS integration suite
