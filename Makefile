@@ -49,6 +49,7 @@ build-binary:
 	CGO_ENABLED=0 go build -o outpost-fakemail ./cmd/outpost-fakemail
 	CGO_ENABLED=0 go build -o outpost-push-relay ./cmd/outpost-push-relay
 	CGO_ENABLED=0 go build -o outpost-fakepush ./cmd/outpost-fakepush
+	CGO_ENABLED=0 go build -o outpost-fakes3 ./cmd/outpost-fakes3
 
 # Builds the three standalone static binaries, the notices bundle and SHA256SUMS.
 # Example: make build-release TAG=v1.0.0-rc.1 [OUT=bin/release/v1.0.0-rc.1] [TARGETS=linux/amd64]
@@ -132,7 +133,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat test-run-mobile-e2e lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -267,6 +268,10 @@ test-release-upgrade:
 test-mobile-compat:
 	scripts/test-mobile-compat.test.sh
 
+# Lints scripts/run-mobile-e2e.sh and verifies local HTTPS cert generation, Showcase seeding, and Maestro runner wiring.
+test-run-mobile-e2e:
+	scripts/run-mobile-e2e.test.sh
+
 .PHONY: check-deploy test-check-deploy test-check-binary check-packaging
 
 # Validates deploy/docker-compose.yml and the systemd units, skipping a
@@ -324,7 +329,7 @@ ci-contract-checks:
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
 		test-check-binary test-check-new-tests test-pre-pr test-report-flakes \
-		test-mobile-compat
+		test-mobile-compat test-run-mobile-e2e
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test

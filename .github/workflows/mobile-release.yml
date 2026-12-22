@@ -9,9 +9,11 @@ name: Mobile Release
 #   - Swift native unit tests (`swift test`) and iOS post-prebuild manifest guard
 #   - Android post-prebuild manifest guard and Gradle JVM unit tests
 #   - Live TLS Node integration suite (`outpost`, `outpost-fakemail`,
-#     `outpost-push-relay`, `outpost-fakepush`)
+#     `outpost-push-relay`, `outpost-fakepush`, `outpost-fakes3`)
 #   - ADR-0037 app-edge compatibility gate (current mobile integration suite
 #     against the oldest supported final server release starting at v1.0.4)
+#   - Real-server Showcase Maestro E2E on both Android KVM and iOS Simulator
+#     (including ADR-0037 app-edge compat-smoke once a floor server tag exists)
 #
 # Signing and upload jobs run strictly behind the protected `mobile-release`
 # GitHub Environment (manual maintainer approval), using only revocable CI keys
@@ -374,9 +376,17 @@ jobs:
       - name: Run current mobile integration suite against oldest supported server floor
         run: scripts/test-mobile-compat.sh --edge app
 
+  mobile-e2e:
+    name: Maestro E2E (Android & iOS)
+    needs: prepare
+    uses: ./.github/workflows/mobile-e2e.yml
+    with:
+      ref: ${{ needs.prepare.outputs.checkout_ref }}
+      run_compat_smoke: true
+
   release-ios:
     name: Sign and upload iOS build to TestFlight Internal
-    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat]
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat, mobile-e2e]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
     runs-on: macos-15
     environment: mobile-release
@@ -422,7 +432,7 @@ jobs:
 
   release-android:
     name: Sign and upload Android .aab to Google Play Internal Testing
-    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat]
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat, mobile-e2e]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
     runs-on: ubuntu-latest
     environment: mobile-release

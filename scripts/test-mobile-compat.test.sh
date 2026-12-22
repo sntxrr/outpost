@@ -59,11 +59,16 @@ echo "go PWD=$PWD $*" >>"$FAKE_LOG"
 if [[ ${1:-} == build ]]; then
     out=""
     pkg=""
+    tags=""
     shift
     while (($# > 0)); do
         case "$1" in
             -o)
                 out=$2
+                shift 2
+                ;;
+            -tags)
+                tags=$2
                 shift 2
                 ;;
             *)
@@ -83,7 +88,7 @@ if [[ ${1:-} == build ]]; then
     mkdir -p "$(dirname -- "$out")"
     cat >"$out" <<BIN
 #!/usr/bin/env bash
-echo "built_from=$version pkg=$pkg"
+echo "built_from=$version pkg=$pkg${tags:+ tags=$tags}"
 BIN
     chmod +x "$out"
     exit 0
@@ -135,6 +140,10 @@ printf 'npm args=[%s] suite_marker=%s OUTPOST_BIN=(%s) FAKEMAIL=(%s) RELAY=(%s) 
 
 if [[ $* == *" ci"* || $* == *" install"* ]]; then
     mkdir -p "$prefix/node_modules"
+    exit 0
+fi
+if [[ $* == *"run build"* ]]; then
+    mkdir -p "$prefix/build"
     exit 0
 fi
 if [[ -n ${FAKE_NPM_EXIT:-} && $* == *"test:integration"* ]]; then
@@ -480,6 +489,148 @@ test_server_edge_builds_candidate_from_repo_when_no_bin_given() {
     assert_eq "$wt_count" "1" "temp git worktree must be removed after subdirectory run"
 }
 
+add_fake_maestro_runner() {
+    local repo=$1
+    mkdir -p "$repo/scripts" "$repo/cmd/outpost-seed" "$repo/web"
+    printf 'package main\nfunc main() {}\n' >"$repo/cmd/outpost-seed/main.go"
+    printf '{"name":"outpost-web","scripts":{"build":"echo ok"}}\n' >"$repo/web/package.json"
+    printf '{"name":"outpost-web","lockfileVersion":3}\n' >"$repo/web/package-lock.json"
+    cat >"$repo/scripts/run-mobile-e2e.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+outpost_info="unset"
+seed_info="unset"
+args=("$@")
+i=0
+while ((i < ${#args[@]})); do
+    case "${args[i]}" in
+        --outpost-bin)
+            outpost_info=$("${args[i + 1]}")
+            i=$((i + 2))
+            ;;
+        --seed-bin)
+            seed_info=$("${args[i + 1]}")
+            i=$((i + 2))
+            ;;
+        *)
+            i=$((i + 1))
+            ;;
+    esac
+done
+printf 'maestro-runner args=[%s] OUTPOST=(%s) SEED=(%s)\n' "$*" "$outpost_info" "$seed_info" >>"$FAKE_LOG"
+if [[ -n ${FAKE_MAESTRO_EXIT:-} ]]; then
+    echo "simulated maestro compat-smoke failure" >&2
+    exit "$FAKE_MAESTRO_EXIT"
+fi
+EOF
+    chmod +x "$repo/scripts/run-mobile-e2e.sh"
+}
+
+test_app_edge_runs_maestro_compat_smoke_alongside_node_suite() {
+    local t="$scratch/$current"
+    make_fake_toolchain "$t/bin" "$t/log"
+    new_repo "$t/repo"
+    add_fake_maestro_runner "$t/repo"
+    local now=1800000000
+
+    # No tag >= floor yet -> clean no-op even with --maestro-platform ios.
+    commit_and_tag "$t/repo" "server-v1.0.3" "v1.0.3" $((now - 86400 * 20)) 0
+    local out
+    out=$(PATH="$t/bin:$PATH" FAKE_LOG="$t/log" \
+        "$script" --edge app --maestro-platform ios --repo-dir "$t/repo" --now "$now" 2>&1)
+    assert_contains "$out" "no-op"
+    assert_eq "$(cat "$t/log")" "" "no-op must not invoke go, npm, or maestro runner"
+
+    # Once v1.0.4 exists, run BOTH Node live-TLS integration AND Maestro compat-smoke.
+    commit_and_tag "$t/repo" "server-v1.0.4" "v1.0.4" $((now - 86400 * 10)) 1
+    commit_and_tag "$t/repo" "current-mobile-head" "v1.1.0" $((now - 86400 * 1)) 0
+
+    out=$(PATH="$t/bin:$PATH" FAKE_LOG="$t/log" \
+        "$script" --edge app --maestro-platform ios --repo-dir "$t/repo" --now "$now" 2>&1)
+    assert_contains "$out" "v1.0.4"
+    assert_contains "$out" "compat-smoke"
+
+    local log
+    log=$(cat "$t/log")
+    # Node integration suite ran against floor v1.0.4 server built with -tags webui.
+    assert_contains "$log" "test:integration"
+    assert_contains "$log" "suite_marker=current-mobile-head"
+    assert_contains "$log" "OUTPOST_BIN=(built_from=server-v1.0.4 pkg=./cmd/outpost tags=webui)"
+    # Maestro compat-smoke ran against the SAME floor v1.0.4 server + floor seed binary.
+    assert_contains "$log" "maestro-runner args=["
+    assert_contains "$log" "--platform ios"
+    assert_contains "$log" "--include-tags compat-smoke"
+    assert_contains "$log" "--test-suite-name mobile-compat-app-ios"
+    assert_contains "$log" "OUTPOST=(built_from=server-v1.0.4 pkg=./cmd/outpost tags=webui)"
+    assert_contains "$log" "SEED=(built_from=server-v1.0.4 pkg=./cmd/outpost-seed)"
+
+    local wt_count
+    wt_count=$(git -C "$t/repo" worktree list --porcelain | grep -c '^worktree ')
+    assert_eq "$wt_count" "1" "temp git worktree must be removed after app-edge maestro run"
+}
+
+test_app_edge_maestro_only_forwards_flags_validates_args_and_cleans_up() {
+    local t="$scratch/$current"
+    make_fake_toolchain "$t/bin" "$t/log"
+    new_repo "$t/repo"
+    add_fake_maestro_runner "$t/repo"
+    local now=1800000000
+
+    commit_and_tag "$t/repo" "server-v1.0.4" "v1.0.4" $((now - 86400 * 10)) 1
+    commit_and_tag "$t/repo" "current-mobile-head" "" $((now - 86400 * 1)) 0
+
+    touch "$t/app-release.apk"
+
+    PATH="$t/bin:$PATH" FAKE_LOG="$t/log" \
+        "$script" --edge app \
+        --repo-dir "$t/repo" \
+        --now "$now" \
+        --maestro-platform android \
+        --maestro-only \
+        --maestro-app-path "$t/app-release.apk" \
+        --maestro-skip-build \
+        --maestro-device emulator-5554 \
+        --maestro-artifacts-dir "$t/art" \
+        --maestro-junit-out "$t/junit.xml" >/dev/null
+
+    local log
+    log=$(cat "$t/log")
+    assert_not_contains "$log" "test:integration"
+    assert_contains "$log" "maestro-runner args=["
+    assert_contains "$log" "--platform android"
+    assert_contains "$log" "--include-tags compat-smoke"
+    assert_contains "$log" "--app-path $t/app-release.apk"
+    assert_contains "$log" "--skip-build"
+    assert_contains "$log" "--device emulator-5554"
+    assert_contains "$log" "--artifacts-dir $t/art"
+    assert_contains "$log" "--junit-out $t/junit.xml"
+
+    # Failure in Maestro compat-smoke must propagate non-zero and still clean up worktree.
+    local status=0 out=""
+    out=$(PATH="$t/bin:$PATH" FAKE_LOG="$t/log" FAKE_MAESTRO_EXIT=1 \
+        "$script" --edge app --repo-dir "$t/repo" --now "$now" \
+        --maestro-platform android --maestro-only 2>&1) || status=$?
+    ((status != 0)) || fail "expected non-zero exit when maestro compat-smoke fails"
+    assert_contains "$out" "simulated maestro compat-smoke failure"
+
+    local wt_count
+    wt_count=$(git -C "$t/repo" worktree list --porcelain | grep -c '^worktree ')
+    assert_eq "$wt_count" "1" "temp git worktree must be removed even on maestro failure"
+
+    # CLI validation for invalid maestro option combinations.
+    status=0
+    "$script" --edge server --maestro-platform ios >/dev/null 2>&1 || status=$?
+    assert_eq "$status" "2" "--maestro-platform with --edge server must exit 2"
+
+    status=0
+    "$script" --edge app --maestro-platform web >/dev/null 2>&1 || status=$?
+    assert_eq "$status" "2" "invalid --maestro-platform must exit 2"
+
+    status=0
+    "$script" --edge app --maestro-only >/dev/null 2>&1 || status=$?
+    assert_eq "$status" "2" "--maestro-only without --maestro-platform must exit 2"
+}
+
 test_publish_release_workflow_rejects_non_server_tags() {
     local wf="$root/.github/workflows/publish-release.yml"
     [[ -f $wf ]] || fail "missing $wf"
@@ -565,12 +716,16 @@ test_release_workflows_wire_two_edge_compatibility_gates() {
     assert_contains "$mobile_compat_job" "fetch-tags: true"
     assert_not_contains "$mobile_compat_job" "if: false"
 
-    # Both signing jobs in mobile-release.yml must gate on mobile-compat.
-    local release_ios_job release_android_job
+    # Both signing jobs in mobile-release.yml must gate on mobile-compat and mobile-e2e.
+    local release_ios_job release_android_job mobile_e2e_job
     release_ios_job=$(extract_job_block "$mobile_wf" "release-ios")
     release_android_job=$(extract_job_block "$mobile_wf" "release-android")
+    mobile_e2e_job=$(extract_job_block "$mobile_wf" "mobile-e2e")
+    assert_contains "$mobile_e2e_job" "uses: ./.github/workflows/mobile-e2e.yml"
     assert_contains "$release_ios_job" "mobile-compat"
+    assert_contains "$release_ios_job" "mobile-e2e"
     assert_contains "$release_android_job" "mobile-compat"
+    assert_contains "$release_android_job" "mobile-e2e"
 
     assert_contains "$server_body" 'tags: ["v*"]'
 
@@ -585,6 +740,48 @@ test_release_workflows_wire_two_edge_compatibility_gates() {
     assert_contains "$server_release_job" "mobile-compat"
 }
 
+test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
+    local e2e_wf="$root/.github/workflows/mobile-e2e.yml"
+    local ci_wf="$root/.github/workflows/ci.yml"
+    [[ -f $e2e_wf ]] || fail "missing $e2e_wf"
+    [[ -f $ci_wf ]] || fail "missing $ci_wf"
+
+    local e2e_body android_job ios_job flakes_job ci_mobile_job
+    e2e_body=$(cat "$e2e_wf")
+    android_job=$(extract_job_block "$e2e_wf" "maestro-android")
+    ios_job=$(extract_job_block "$e2e_wf" "maestro-ios")
+    flakes_job=$(extract_job_block "$e2e_wf" "report-flakes")
+    ci_mobile_job=$(extract_job_block "$ci_wf" "mobile-checks")
+
+    # mobile-e2e.yml triggers: nightly schedule, PR label mobile-e2e, manual dispatch, and workflow_call.
+    assert_contains "$e2e_body" "schedule:"
+    assert_contains "$e2e_body" "pull_request:"
+    assert_contains "$e2e_body" "workflow_dispatch:"
+    assert_contains "$e2e_body" "workflow_call:"
+    assert_contains "$e2e_body" "mobile-e2e"
+
+    # Android KVM (ubuntu-latest) + iOS (macos-15) jobs invoke scripts/run-mobile-e2e.sh
+    # and upload screenshots/logs on failure with 7-day retention.
+    assert_contains "$android_job" "runs-on: ubuntu-latest"
+    assert_contains "$android_job" "scripts/run-mobile-e2e.sh"
+    assert_contains "$android_job" "retention-days: 7"
+    assert_contains "$android_job" "failure()"
+
+    assert_contains "$ios_job" "runs-on: macos-15"
+    assert_contains "$ios_job" "scripts/run-mobile-e2e.sh"
+    assert_contains "$ios_job" "retention-days: 7"
+    assert_contains "$ios_job" "failure()"
+
+    # Nightly report-flakes job runs scripts/report-flakes and enforces --dry-run off main.
+    assert_contains "$flakes_job" "scripts/report-flakes"
+    assert_contains "$flakes_job" 'refs/heads/main'
+    assert_contains "$flakes_job" "--dry-run"
+
+    # ci.yml mobile-checks prebuilds outpost-fakes3 and exports OUTPOST_FAKES3_BIN.
+    assert_contains "$ci_mobile_job" "./cmd/outpost-fakes3"
+    assert_contains "$ci_mobile_job" "OUTPOST_FAKES3_BIN:"
+}
+
 lint
 run test_app_edge_noop_before_v104_and_ignores_prereleases
 run test_app_edge_selects_oldest_supported_semver_within_12m_window
@@ -596,8 +793,11 @@ run test_server_edge_executes_when_all_mobile_tags_predate_window
 run test_cleans_up_worktree_even_when_integration_tests_fail
 run test_reads_floor_from_compatibility_ts_and_validates_cli_args
 run test_server_edge_builds_candidate_from_repo_when_no_bin_given
+run test_app_edge_runs_maestro_compat_smoke_alongside_node_suite
+run test_app_edge_maestro_only_forwards_flags_validates_args_and_cleans_up
 run test_publish_release_workflow_rejects_non_server_tags
 run test_release_workflows_wire_two_edge_compatibility_gates
+run test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3
 
 if ((failures > 0)); then
     printf '%d test-mobile-compat test(s) failed\n' "$failures" >&2

@@ -1191,6 +1191,164 @@ EOF
     assert_contains "$standalone_body" "1/2 failed"
 }
 
+# 16. Maestro JUnit XML parsing: platform-scoped canonical keys (iOS vs Android),
+# passing XML skips gh, failure details + ANSI stripping + reproduce hint,
+# cross-run flake (1/2) vs regression (2/2), and exact-prefix deduplication.
+test_maestro_junit_parsing_and_repeat_aggregation() {
+    init_case
+
+    # Passing iOS JUnit XML should produce zero issues and zero gh calls.
+    cat >"$t/pass-ios.maestro.xml" <<'EOF'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="mobile-e2e-ios" device="iPhone 16 Pro" tests="2" failures="0" time="45.2">
+    <testcase id="01-auth-https-signin" name="01-auth-https-signin" classname="01-auth-https-signin" file="mobile/maestro/01-auth-https-signin.yaml" time="25.0" status="SUCCESS">
+      <properties>
+        <property name="tags" value="showcase,compat-smoke"/>
+      </properties>
+    </testcase>
+    <testcase id="02-six-app-navigation" name="02-six-app-navigation" classname="02-six-app-navigation" file="mobile/maestro/02-six-app-navigation.yaml" time="20.2" status="SUCCESS"/>
+  </testsuite>
+</testsuites>
+EOF
+    out=$(run_report --run-id 1200 --maestro-junit "$t/pass-ios.maestro.xml")
+    assert_contains "$out" "no test or shard failures detected"
+    assert_eq "$(py_eval 'len(calls)')" "0"
+    assert_eq "$(py_eval 'len(issues)')" "0"
+
+    # Failing iOS + Android JUnit reports discovered via --artifacts-dir with status.json.
+    # - 05-app-lock fails on iOS (1/1) while passing on Android -> must stay iOS-only (no cross-platform pass bleed).
+    # - 01-auth-https-signin fails on Android run 1 and passes on Android run 2 -> 1/2 Intermittent flake.
+    # - 03-unified-search fails on Android run 1 AND run 2 -> 2/2 Likely real regression.
+    mkdir -p "$t/art/flake-mobile-e2e-ios" "$t/art/flake-mobile-e2e-android-1" "$t/art/flake-mobile-e2e-android-2"
+
+    cat >"$t/art/flake-mobile-e2e-ios/maestro-junit.xml" <<'EOF'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="mobile-e2e-ios" device="iPhone 16 Pro" tests="2" failures="1" time="90.0">
+    <testcase id="01-auth-https-signin" name="01-auth-https-signin" classname="01-auth-https-signin" file="/Users/runner/work/outpost/outpost/mobile/maestro/01-auth-https-signin.yaml" time="30.0" status="SUCCESS"/>
+    <testcase id="05-app-lock" name="05-app-lock" classname="05-app-lock" file="/Users/runner/work/outpost/outpost/mobile/maestro/05-app-lock.yaml" time="60.0" status="ERROR">
+      <failure type="AssertionError" message="Element not visible: app-lock-shield">Assertion is false: &#27;[31m"app-lock-shield" is visible&#27;[0m</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+EOF
+    cat >"$t/art/flake-mobile-e2e-ios/status.json" <<'EOF'
+{"suite":"mobile-e2e-ios","status":"failure","exit_code":1,"report":"maestro-junit.xml","kind":"maestro","platform":"ios"}
+EOF
+
+    cat >"$t/art/flake-mobile-e2e-android-1/maestro-junit.xml" <<'EOF'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuite name="mobile-e2e-android" device="emulator-5554" tests="3" failures="2" time="110.0">
+  <testcase id="01-auth-https-signin" name="01-auth-https-signin" classname="01-auth-https-signin" time="40.0" status="ERROR">
+    <failure>Timed out waiting for "Sign in to Outpost"</failure>
+  </testcase>
+  <testcase id="03-unified-search" name="03-unified-search" classname="03-unified-search" time="35.0" status="ERROR">
+    <error message="No search result matched Kyoto">Search results list remained empty</error>
+  </testcase>
+  <testcase id="05-app-lock" name="05-app-lock" classname="05-app-lock" time="35.0" status="SUCCESS"/>
+</testsuite>
+EOF
+    cat >"$t/art/flake-mobile-e2e-android-1/status.json" <<'EOF'
+{"suite":"mobile-e2e-android","shard":"1/2","status":"failure","exit_code":1,"report":"maestro-junit.xml","kind":"maestro","platform":"android"}
+EOF
+
+    cat >"$t/art/flake-mobile-e2e-android-2/maestro-junit.xml" <<'EOF'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuite name="mobile-e2e-android" device="emulator-5554" tests="3" failures="1" time="100.0">
+  <testcase id="01-auth-https-signin" name="01-auth-https-signin" classname="01-auth-https-signin" time="30.0" status="SUCCESS"/>
+  <testcase id="03-unified-search" name="03-unified-search" classname="03-unified-search" time="35.0" status="ERROR">
+    <error message="No search result matched Kyoto">Search results list remained empty</error>
+  </testcase>
+  <testcase id="05-app-lock" name="05-app-lock" classname="05-app-lock" time="35.0" status="SUCCESS"/>
+</testsuite>
+EOF
+    cat >"$t/art/flake-mobile-e2e-android-2/status.json" <<'EOF'
+{"suite":"mobile-e2e-android","shard":"2/2","status":"failure","exit_code":1,"report":"maestro-junit.xml","kind":"maestro","platform":"android"}
+EOF
+
+    run_report --run-id 1201 --sha cafebabe --run-url https://github.com/tumbleweedlabs/outpost/actions/runs/1201 \
+        --artifacts-dir "$t/art" \
+        --job-result "mobile-e2e-ios=failure" \
+        --job-result "mobile-e2e-android=failure" >/dev/null
+
+    assert_eq "$(py_eval 'len(issues)')" "3"
+    ios_title="Flaky test: mobile/maestro/ios › 05-app-lock"
+    android_flake_title="Flaky test: mobile/maestro/android › 01-auth-https-signin"
+    android_reg_title="Flaky test: mobile/maestro/android › 03-unified-search"
+    assert_eq "$(py_eval "'''$ios_title''' in by_title")" "True"
+    assert_eq "$(py_eval "'''$android_flake_title''' in by_title")" "True"
+    assert_eq "$(py_eval "'''$android_reg_title''' in by_title")" "True"
+    # No spurious infra issues since test failures were parsed for both suites.
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-ios" in by_title')" "False"
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-android" in by_title')" "False"
+
+    ios_body=$(py_eval "by_title['''$ios_title''']['body']")
+    assert_contains "$ios_body" "**Suite:** Maestro E2E"
+    assert_contains "$ios_body" "Failed 1/1 run"
+    assert_contains "$ios_body" "Element not visible: app-lock-shield"
+    assert_not_contains "$ios_body" $'\x1b['
+    assert_contains "$ios_body" "scripts/run-mobile-e2e.sh --platform ios --flows mobile/maestro/05-app-lock.yaml"
+    assert_contains "$ios_body" "<!-- flake-run:1201:mobile/maestro/ios › 05-app-lock -->"
+
+    android_flake_body=$(py_eval "by_title['''$android_flake_title''']['body']")
+    assert_contains "$android_flake_body" "Intermittent flake (failed 1/2 repeats)"
+    assert_contains "$android_flake_body" "1/2 failed"
+    assert_contains "$android_flake_body" "scripts/run-mobile-e2e.sh --platform android --flows mobile/maestro/01-auth-https-signin.yaml"
+    assert_contains "$android_flake_body" "<!-- flake-run:1201:mobile/maestro/android › 01-auth-https-signin -->"
+
+    android_reg_body=$(py_eval "by_title['''$android_reg_title''']['body']")
+    assert_contains "$android_reg_body" "Likely real regression on \`main\` (failed 2/2 repeats)"
+    assert_contains "$android_reg_body" "2/2 failed"
+    assert_contains "$android_reg_body" "No search result matched Kyoto"
+
+    # Re-running with the same run-id is strictly idempotent.
+    out=$(run_report --run-id 1201 --artifacts-dir "$t/art")
+    assert_contains "$out" "skip #"
+    assert_eq "$(py_eval 'len(issues)')" "3"
+}
+
+# 17. Maestro malformed XML, cancelled flows, and missing JUnit XML on failed
+# jobs emit infra failures without blaming innocent cancelled flows.
+test_maestro_malformed_cancelled_and_missing_reports() {
+    init_case
+    mkdir -p "$t/art/ios-malformed" "$t/art/android-cancelled" "$t/art/ios-missing"
+
+    printf '<testsuites><broken\n' >"$t/art/ios-malformed/maestro-junit.xml"
+    cat >"$t/art/ios-malformed/status.json" <<'EOF'
+{"suite":"mobile-e2e-ios","shard":"1/2","status":"failure","exit_code":1,"report":"maestro-junit.xml","kind":"maestro"}
+EOF
+
+    cat >"$t/art/android-cancelled/maestro-junit.xml" <<'EOF'
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="mobile-e2e-android" tests="1" failures="0">
+    <testcase id="04-external-deep-link" name="04-external-deep-link" classname="04-external-deep-link" status="CANCELLED"/>
+  </testsuite>
+</testsuites>
+EOF
+    cat >"$t/art/android-cancelled/status.json" <<'EOF'
+{"suite":"mobile-e2e-android","status":"cancelled","exit_code":143,"report":"maestro-junit.xml","kind":"maestro"}
+EOF
+
+    cat >"$t/art/ios-missing/status.json" <<'EOF'
+{"suite":"mobile-e2e-ios","shard":"2/2","status":"failure","exit_code":1,"report":"maestro-junit.xml","kind":"maestro","reason":"xcodebuild failed"}
+EOF
+
+    run_report --run-id 1202 --artifacts-dir "$t/art" \
+        --job-result "mobile-e2e-orphan=failure" >/dev/null
+
+    assert_eq "$(py_eval '"Flaky test: mobile/maestro/android › 04-external-deep-link" in by_title')" "False"
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-ios/1/2" in by_title')" "True"
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-ios/2/2" in by_title')" "True"
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-android" in by_title')" "True"
+    assert_eq "$(py_eval '"Flaky test: infra/mobile-e2e-orphan" in by_title')" "True"
+
+    assert_contains "$(py_eval 'by_title["Flaky test: infra/mobile-e2e-ios/1/2"]["body"]')" "malformed Maestro JUnit XML"
+    assert_contains "$(py_eval 'by_title["Flaky test: infra/mobile-e2e-ios/2/2"]["body"]')" "xcodebuild failed"
+    assert_contains "$(py_eval 'by_title["Flaky test: infra/mobile-e2e-android"]["body"]')" "cancelled"
+}
+
 run_case() {
     current=$1
     local rc=0
@@ -1226,6 +1384,8 @@ run_case test_go_parallel_timeout_and_panic_blame
 run_case test_playwright_interrupted_global_error_and_corrupt_go_log
 run_case test_gh_write_failure_exits_nonzero
 run_case test_playwright_cross_shard_repeat_aggregation
+run_case test_maestro_junit_parsing_and_repeat_aggregation
+run_case test_maestro_malformed_cancelled_and_missing_reports
 
 if ((failures > 0)); then
     printf '%d test(s) failed\n' "$failures" >&2
