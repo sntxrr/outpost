@@ -226,7 +226,7 @@ func TestSPAHandlerDirectWrapsSecurityHeaders(t *testing.T) {
 	spa := httpapi.SPAHandler(fstest.MapFS{
 		"index.html":  {Data: []byte("<!doctype html><html><body>App</body></html>")},
 		"assets/a.js": {Data: []byte("console.log(1);")},
-	})
+	}, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/drive", nil)
 	rec := httptest.NewRecorder()
