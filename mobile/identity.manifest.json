@@ -17,6 +17,10 @@
   "pushRelay": {
     "url": "https://push.outpost.tumbleweedlabs.com"
   },
+  "entitlements": {
+    "iosNotificationFiltering": false,
+    "iosMailClient": false
+  },
   "variants": {
     "production": {
       "displayName": "Outpost",

@@ -2,9 +2,34 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/;
+const IOS_NOTIFICATION_FILTERING_ENV = 'OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING';
+const IOS_MAIL_CLIENT_ENV = 'OUTPOST_ENABLE_IOS_MAIL_CLIENT';
 
 function defaultManifestPath() {
   return path.resolve(__dirname, '..', 'identity.manifest.json');
+}
+
+function resolveBooleanEntitlementFlag(manifestValue, env, envName) {
+  if (typeof manifestValue !== 'boolean') {
+    throw new Error(`Committed manifest entitlement flag for ${envName} must be a boolean.`);
+  }
+  const raw = env?.[envName];
+  if (raw === undefined || raw === null) {
+    return manifestValue;
+  }
+  const trimmed = String(raw).trim().toLowerCase();
+  if (trimmed === '') {
+    return manifestValue;
+  }
+  if (trimmed === '1' || trimmed === 'true') {
+    return true;
+  }
+  if (trimmed === '0' || trimmed === 'false') {
+    return false;
+  }
+  throw new Error(
+    `Invalid ${envName} value "${String(raw)}". Expected "1", "0", "true", "false", or unset.`,
+  );
 }
 
 function resolveVariantName(rawVariant) {
@@ -42,6 +67,15 @@ function loadIdentityManifest(manifestPath = defaultManifestPath()) {
   if (!parsed.oauth || !parsed.oauth.clientId || !Array.isArray(parsed.oauth.scopes)) {
     throw new Error('identity.manifest.json is missing required oauth configuration.');
   }
+  if (
+    !parsed.entitlements ||
+    typeof parsed.entitlements.iosNotificationFiltering !== 'boolean' ||
+    typeof parsed.entitlements.iosMailClient !== 'boolean'
+  ) {
+    throw new Error(
+      'identity.manifest.json must declare boolean entitlements.iosNotificationFiltering and entitlements.iosMailClient.',
+    );
+  }
   if (!parsed.variants?.production || !parsed.variants?.development) {
     throw new Error(
       'identity.manifest.json must declare both "production" and "development" variants.',
@@ -72,6 +106,23 @@ function resolveIdentity(manifest, variant, env = process.env) {
     );
   }
 
+  const manifestEntitlements = manifest.entitlements ?? {
+    iosNotificationFiltering: false,
+    iosMailClient: false,
+  };
+  const entitlements = {
+    iosNotificationFiltering: resolveBooleanEntitlementFlag(
+      manifestEntitlements.iosNotificationFiltering,
+      env,
+      IOS_NOTIFICATION_FILTERING_ENV,
+    ),
+    iosMailClient: resolveBooleanEntitlementFlag(
+      manifestEntitlements.iosMailClient,
+      env,
+      IOS_MAIL_CLIENT_ENV,
+    ),
+  };
+
   return {
     variant,
     displayName: variantConfig.displayName,
@@ -86,13 +137,17 @@ function resolveIdentity(manifest, variant, env = process.env) {
       redirectUri: variantConfig.oauth.redirectUri,
     },
     pushRelayUrl: manifest.pushRelay.url,
+    entitlements,
   };
 }
 
 module.exports = {
   APPLE_TEAM_ID_PATTERN,
+  IOS_MAIL_CLIENT_ENV,
+  IOS_NOTIFICATION_FILTERING_ENV,
   defaultManifestPath,
   loadIdentityManifest,
+  resolveBooleanEntitlementFlag,
   resolveIdentity,
   resolveVariantName,
   validateAppleTeamId,
