@@ -142,6 +142,10 @@ import {
   type WaitingReminderNotificationsAdapter,
 } from '../queue';
 import {
+  ANDROID_NO_BACKUP_DIRNAME,
+  HANDOFF_ROOT_NAMESPACE,
+  SHARED_METADATA_NAMESPACE,
+  SHARED_TRANSFER_STAGING_NAMESPACE,
   attachQueryCachePersistence,
   createAutomaticFileCache,
   createDeviceSettingsStore,
@@ -160,6 +164,7 @@ import {
   hydrateQueryClientFromCache,
   joinStoragePath,
   openMobileStorage,
+  resolveStorageNamespaceRoots,
   type AutomaticFileCache,
   type BinaryFileStore,
   type DurableMailStagingStore,
@@ -237,24 +242,41 @@ import {
   type MobileUserProfile,
 } from './mobile-runtime-context';
 
-function resolveNativeTransferStorageDirs(roots: StorageRootPaths): string[] {
+export function resolveNativeTransferStorageDirs(
+  roots: StorageRootPaths,
+  platform: string = Platform.OS,
+): string[] {
   const base = roots.persistentBaseDir.replace(/\/+$/, '');
   const slashIdx = base.lastIndexOf('/');
   const parent = slashIdx > 0 ? base.slice(0, slashIdx) : null;
   const dirs = new Set<string>();
   // Android fallback (filesDir) + generic persistent root
-  dirs.add(joinStoragePath(base, 'outpost-transfers'));
+  dirs.add(joinStoragePath(base, SHARED_TRANSFER_STAGING_NAMESPACE));
   dirs.add(joinStoragePath(base, 'outpost-offline'));
   if (parent) {
-    if (Platform.OS === 'ios') {
+    if (platform === 'ios') {
       // iOS TransferPaths.swift uses Library/Application Support/{outpost-transfers,outpost-offline}
-      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-transfers'));
+      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', SHARED_TRANSFER_STAGING_NAMESPACE));
       dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-offline'));
-    } else if (Platform.OS === 'android') {
-      // Android TransferPaths.kt uses noBackupFilesDir/{outpost-transfers,outpost-offline}
-      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-transfers'));
-      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-offline'));
+    } else if (platform === 'android') {
+      // Android TransferPaths.kt / OutpostAuthStoreProvider use noBackupFilesDir for transfers,
+      // offline files, durable Share hand-off, and non-auth shared metadata (never cacheDir).
+      dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, SHARED_TRANSFER_STAGING_NAMESPACE));
+      dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, 'outpost-offline'));
+      dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, HANDOFF_ROOT_NAMESPACE));
+      dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, SHARED_METADATA_NAMESPACE));
     }
+  }
+  // Shared App Group (iOS) / no_backup (Android) extension transfer staging, hand-off, and metadata.
+  const namespaces = resolveStorageNamespaceRoots(roots);
+  if (namespaces.sharedTransferStagingDir) {
+    dirs.add(namespaces.sharedTransferStagingDir);
+  }
+  if (namespaces.sharedMetadataDir) {
+    dirs.add(namespaces.sharedMetadataDir);
+  }
+  if (namespaces.handoffNamespaceDir) {
+    dirs.add(namespaces.handoffNamespaceDir);
   }
   return [...dirs];
 }

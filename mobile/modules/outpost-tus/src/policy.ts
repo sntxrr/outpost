@@ -10,10 +10,19 @@ export const TUS_CHUNK_BYTES_CELLULAR = 4 * MiB;
 export const TUS_CHUNK_BYTES_WIFI = 16 * MiB;
 
 const ALLOWED_CHUNK_SIZES = new Set([TUS_CHUNK_BYTES_CELLULAR, TUS_CHUNK_BYTES_WIFI]);
+const ALLOWED_PROCESSES = new Set(['app', 'share-extension', 'file-provider']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export type UploadTier = 'simple' | 'tus';
+
+export interface PlanUploadTierOptions {
+  /**
+   * Background uploads (including Share Extension and File Provider uploads)
+   * always use `tus` regardless of file size (ADR-0013).
+   */
+  readonly background?: boolean;
+}
 
 export class OutpostTusValidationError extends Error {
   readonly code: string;
@@ -31,9 +40,15 @@ function assertByteSize(byteSize: number, field: string): void {
   }
 }
 
-/** Uploads over 5 MiB use resumable native `tus`; the rest use one simple request. */
-export function planUploadTier(byteSize: number): UploadTier {
+/**
+ * Foreground uploads over 5 MiB use resumable native `tus` and smaller ones use
+ * one simple request; background uploads always use `tus` regardless of size (ADR-0013).
+ */
+export function planUploadTier(byteSize: number, options?: PlanUploadTierOptions): UploadTier {
   assertByteSize(byteSize, 'byteSize');
+  if (options?.background) {
+    return 'tus';
+  }
   return byteSize > SIMPLE_UPLOAD_MAX_BYTES ? 'tus' : 'simple';
 }
 
@@ -95,10 +110,10 @@ export function validateStartTusUploadOptions(options: StartTusUploadOptions): S
     throw new OutpostTusValidationError('invalid_file_name', 'fileName must be a single non-empty name.');
   }
   assertByteSize(options.byteSize, 'byteSize');
-  if (planUploadTier(options.byteSize) !== 'tus') {
+  if (options.ownerProcess !== undefined && !ALLOWED_PROCESSES.has(options.ownerProcess)) {
     throw new OutpostTusValidationError(
-      'use_simple_upload',
-      `Files of ${SIMPLE_UPLOAD_MAX_BYTES} bytes or less use the simple upload endpoint.`,
+      'invalid_owner_process',
+      `ownerProcess must be one of app, share-extension, or file-provider.`,
     );
   }
   if (!ALLOWED_CHUNK_SIZES.has(options.chunkSizeBytes)) {

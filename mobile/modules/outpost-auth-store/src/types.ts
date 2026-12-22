@@ -97,7 +97,49 @@ export interface NativeSignInMarker {
   readonly signedIn: boolean;
   readonly instanceUrl?: string;
   readonly familyId?: string;
+  readonly userId?: string;
   readonly updatedAt?: string;
+}
+
+/**
+ * Non-auth server capability snapshot mirrored to native extensions in a separate
+ * backup-excluded file (`capabilities.json`). Never determines sign-in state.
+ */
+export interface SharedCapabilitiesMetadata {
+  readonly instanceUrl: string;
+  readonly capabilities: readonly string[];
+  readonly serverVersion?: string;
+  readonly updatedAt: string;
+}
+
+/**
+ * Non-auth App Lock flag mirrored to native extensions (`app-lock.json`) so the
+ * Share Sheet hides cached Drive folder names while App Lock is enabled.
+ * Never determines sign-in state.
+ */
+export interface SharedAppLockMetadata {
+  readonly appLockEnabled: boolean;
+  readonly updatedAt?: string;
+}
+
+export interface SharedDriveFolderEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly parentId?: string | null;
+  readonly path?: string | null;
+}
+
+/**
+ * Non-auth Drive folder tree snapshot mirrored to native extensions (`drive-folders.json`)
+ * so Share Sheet can pick a destination folder without opening SQLite (ADR-0036).
+ * Never determines sign-in state.
+ */
+export interface SharedDriveFolderSnapshot {
+  readonly instanceUrl: string;
+  readonly userId?: string;
+  readonly folders: readonly SharedDriveFolderEntry[];
+  readonly lastUsedFolderId?: string | null;
+  readonly updatedAt: string;
 }
 
 /**
@@ -110,6 +152,14 @@ export interface NativeAuthStoreBridge {
   clearCredentials(): Promise<void>;
   refresh(options?: NativeRefreshOptions): Promise<NativeRefreshResult>;
   getSignInMarker(): Promise<NativeSignInMarker>;
+  updateSignInMarkerUserId?(userId: string | null): Promise<void>;
   hasInstallMarker(): Promise<boolean>;
   writeInstallMarker(): Promise<void>;
+  getSharedCapabilities?(): Promise<SharedCapabilitiesMetadata | null>;
+  setSharedCapabilities?(metadata: SharedCapabilitiesMetadata): Promise<void>;
+  getSharedAppLock?(): Promise<SharedAppLockMetadata>;
+  setSharedAppLock?(metadata: SharedAppLockMetadata): Promise<void>;
+  getSharedDriveFolders?(): Promise<SharedDriveFolderSnapshot | null>;
+  setSharedDriveFolders?(snapshot: SharedDriveFolderSnapshot): Promise<void>;
+  clearSharedMetadata?(): Promise<void>;
 }

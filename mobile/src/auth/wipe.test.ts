@@ -902,4 +902,62 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       await temp.cleanup();
     }
   });
+
+  it('wipes shared App Group / Android no_backup staging, metadata, and hand-off directories and detects leftovers (#1236)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const sharedStagingDir = path.join(temp.roots.handoffBaseDir!, 'outpost-transfers');
+      const sharedMetaDir = path.join(temp.roots.handoffBaseDir!, 'outpost-shared-meta');
+      const handoffDir = path.join(temp.roots.handoffBaseDir!, 'outpost-handoff');
+
+      await filesystem.ensureDir(path.join(sharedStagingDir, 'processes', 'share-extension'));
+      await filesystem.ensureDir(sharedMetaDir);
+      await filesystem.ensureDir(handoffDir);
+
+      const stagedExtFile = path.join(sharedStagingDir, 'processes', 'share-extension', 'ext-1.upload');
+      const metaFile = path.join(sharedMetaDir, 'drive-folders.json');
+      const handoffFile = path.join(handoffDir, 'capture-1.json');
+      await Promise.all([
+        writeFile(stagedExtFile, 'staged-bytes'),
+        writeFile(metaFile, '{"folders":[]}'),
+        writeFile(handoffFile, '{"kind":"scratchpad"}'),
+      ]);
+
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      const coordinator = createTestWipeCoordinator();
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await coordinator.triggerWipe({ reason: 'user_sign_out' });
+
+      expect(await filesystem.exists(stagedExtFile)).toBe(false);
+      expect(await filesystem.exists(sharedStagingDir)).toBe(false);
+      expect(await filesystem.exists(metaFile)).toBe(false);
+      expect(await filesystem.exists(sharedMetaDir)).toBe(false);
+      expect(await filesystem.exists(handoffFile)).toBe(false);
+      expect(await filesystem.exists(handoffDir)).toBe(false);
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(false);
+
+      // Leftover strictly in sharedTransferStagingDir or sharedMetadataDir is detected cleanly.
+      await filesystem.ensureDir(sharedStagingDir);
+      await writeFile(path.join(sharedStagingDir, 'leftover.part'), 'bytes');
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+      await filesystem.remove(sharedStagingDir);
+
+      await filesystem.ensureDir(sharedMetaDir);
+      await writeFile(path.join(sharedMetaDir, 'app-lock.json'), '{"appLockEnabled":true}');
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      unregister();
+    } finally {
+      await temp.cleanup();
+    }
+  });
 });

@@ -31,7 +31,8 @@ data class UploadRequest(
   val ifMatch: String?,
   val idempotencyKey: String,
   val requiresUnmeteredNetwork: Boolean,
-  val protocolRevision: Int
+  val protocolRevision: Int,
+  val ownerProcess: TransferProcess = TransferProcess.APP
 )
 
 data class DownloadRequest(
@@ -60,8 +61,10 @@ enum class RunOutcome {
  */
 class OutpostTransferManager private constructor(context: Context) {
   private val appContext = context.applicationContext
-  val paths = TransferPaths(appContext.noBackupFilesDir ?: appContext.filesDir)
-  val store = TransferRecordStore(paths.recordsFile)
+  val paths = TransferPaths(appContext.noBackupFilesDir ?: appContext.filesDir, TransferProcess.APP)
+  val coordinator = TransferPartitionCoordinator(paths)
+  val store: TransferRecordStore
+    get() = coordinator.ownStore
 
   @Volatile
   var tokenProvider: AccessTokenProvider = AuthStoreAccessTokenProvider(appContext)
@@ -79,11 +82,15 @@ class OutpostTransferManager private constructor(context: Context) {
     paths.stagingDir.mkdirs()
     paths.partialDir.mkdirs()
     paths.offlineRoot.mkdirs()
-    store.pruneTerminal(System.currentTimeMillis() - TERMINAL_RETENTION_MS)
-    // A fresh process runs nothing yet: a record still marked running lost its job to a
-    // crash, reboot or force-stop. Queue it so the next job (or resume) picks it up.
-    store.all().filter { it.state == TransferState.RUNNING }.forEach { record ->
-      store.update(record.transferId) { it.copy(state = TransferState.QUEUED, updatedAtMs = now()) }
+    paths.handoffDir.mkdirs()
+    for (process in TransferProcess.entries) {
+      val partitionStore = coordinator.store(process)
+      partitionStore.pruneTerminal(System.currentTimeMillis() - TERMINAL_RETENTION_MS)
+      // A fresh process runs nothing yet: a record still marked running lost its job to a
+      // crash, reboot or force-stop. Queue it so the next job (or resume) picks it up.
+      partitionStore.all().filter { it.state == TransferState.RUNNING }.forEach { record ->
+        partitionStore.update(record.transferId) { it.copy(state = TransferState.QUEUED, updatedAtMs = now()) }
+      }
     }
   }
 
@@ -95,12 +102,20 @@ class OutpostTransferManager private constructor(context: Context) {
     if (record != null) sink?.invoke(STATE_EVENT, record.snapshot())
   }
 
-  fun listTransfers(): List<Map<String, Any?>> = store.all().map { it.snapshot() }
+  fun listTransfers(): List<Map<String, Any?>> = coordinator.allRecords().map { it.snapshot() }
+
+  private fun findRecord(transferId: String): TransferRecord? =
+    coordinator.findPartition(transferId)?.second
+
+  private fun storeFor(transferId: String): TransferRecordStore {
+    val owner = coordinator.findPartition(transferId)?.first ?: TransferProcess.APP
+    return coordinator.store(owner)
+  }
 
   // region Public operations
 
   fun startUpload(request: UploadRequest) {
-    store.get(request.transferId)?.let {
+    findRecord(request.transferId)?.let {
       if (!it.state.isTerminal) throw TransferStartException("duplicate_transfer", "Transfer ${request.transferId} is already scheduled.")
     }
     TransferHttp.uploadsEndpoint(request.instanceUrl)
@@ -123,10 +138,11 @@ class OutpostTransferManager private constructor(context: Context) {
       )
     }
 
-    // Stage into durable app-private storage first: picker/camera files may be temporary.
-    val staged = paths.stagedUpload(request.transferId)
+    // Stage into durable app-private storage partitioned by owner process: never cacheDir.
+    val stagingDir = paths.stagingDir(request.ownerProcess)
+    val staged = paths.stagedUpload(request.transferId, request.ownerProcess)
     try {
-      paths.stagingDir.mkdirs()
+      stagingDir.mkdirs()
       sourceFile.inputStream().use { input -> FileOutputStream(staged).use { input.copyTo(it, BUFFER_BYTES) } }
     } catch (e: IOException) {
       staged.delete()
@@ -146,6 +162,8 @@ class OutpostTransferManager private constructor(context: Context) {
       requiresUnmeteredNetwork = request.requiresUnmeteredNetwork,
       totalBytes = staged.length(),
       updatedAtMs = System.currentTimeMillis(),
+      ownerProcess = request.ownerProcess,
+      signOutEpoch = coordinator.currentSignOutEpoch(),
       fileName = request.fileName,
       parentId = request.parentId,
       collision = request.collision,
@@ -154,7 +172,7 @@ class OutpostTransferManager private constructor(context: Context) {
       chunkSizeBytes = request.chunkSizeBytes,
       stagedPath = staged.absolutePath
     )
-    store.put(record)
+    coordinator.store(request.ownerProcess).put(record)
     emitState(record)
     TransferScheduler.schedule(appContext, record)
   }
@@ -186,9 +204,9 @@ class OutpostTransferManager private constructor(context: Context) {
   }
 
   fun pause(transferId: String): Boolean {
-    val record = store.get(transferId) ?: return false
+    val (owner, record) = coordinator.findPartition(transferId) ?: return false
     if (record.state != TransferState.RUNNING && record.state != TransferState.QUEUED) return false
-    val paused = store.update(transferId) { it.copy(state = TransferState.PAUSED, updatedAtMs = now()) }
+    val paused = coordinator.store(owner).update(transferId) { it.copy(state = TransferState.PAUSED, updatedAtMs = now()) }
     stopFlags[transferId]?.set(true)
     TransferScheduler.cancel(appContext, transferId)
     emitState(paused)
@@ -196,7 +214,7 @@ class OutpostTransferManager private constructor(context: Context) {
   }
 
   fun resume(transferId: String): Boolean {
-    val record = store.get(transferId) ?: return false
+    val (owner, record) = coordinator.findPartition(transferId) ?: return false
     // QUEUED is accepted so a transfer whose job the OS dropped (reboot, force-stop) can
     // be started again; one that is running right now is left alone.
     val resumable = record.state == TransferState.PAUSED || record.state == TransferState.FAILED ||
@@ -206,14 +224,14 @@ class OutpostTransferManager private constructor(context: Context) {
       fail(transferId, TransferErrorInfo("not_resumable", "The staged upload is gone."))
       return false
     }
-    val queued = store.update(transferId) { it.copy(state = TransferState.QUEUED, error = null, updatedAtMs = now()) }
+    val queued = coordinator.store(owner).update(transferId) { it.copy(state = TransferState.QUEUED, error = null, updatedAtMs = now()) }
     emitState(queued)
     TransferScheduler.schedule(appContext, queued!!)
     return true
   }
 
   fun cancel(transferId: String): Boolean {
-    val record = store.get(transferId) ?: return false
+    val (owner, record) = coordinator.findPartition(transferId) ?: return false
     if (record.state.isTerminal) return false
     stopFlags[transferId]?.set(true)
     TransferScheduler.cancel(appContext, transferId)
@@ -222,42 +240,39 @@ class OutpostTransferManager private constructor(context: Context) {
       record.uploadUrl?.takeIf { TransferHttp.isSameOrigin(it, record.instanceUrl) }
         ?.let { url -> background.execute { sendTusDelete(url, record.protocolRevision) } }
     }
-    val cancelled = store.update(transferId) { it.copy(state = TransferState.CANCELLED, updatedAtMs = now()) }
+    val cancelled = coordinator.store(owner).update(transferId) { it.copy(state = TransferState.CANCELLED, updatedAtMs = now()) }
     emitState(cancelled)
     return true
   }
 
   /**
-   * Sign-out wipe: stops every job and worker, deletes staged and partial
-   * bytes, asks the Instance to drop unfinished `tus` sessions, and forgets
-   * every record. Finished `Available Offline` files are left for the
-   * caller's storage wipe.
+   * Sign-out wipe: stops every job and worker across app and extension partitions,
+   * bumps the sign-out epoch, deletes staged and partial bytes, asks the Instance
+   * to drop unfinished `tus` sessions, and forgets every record.
    */
   fun cancelAllTransfers(): List<String> {
-    val records = store.all()
-    records.forEach { stopFlags[it.transferId]?.set(true) }
-    TransferScheduler.cancelAll(appContext, records.map { it.transferId })
-    records.forEach { deleteLocalBytes(it) }
+    val allRecords = coordinator.allRecords()
+    allRecords.forEach { stopFlags[it.transferId]?.set(true) }
+    TransferScheduler.cancelAll(appContext, allRecords.map { it.transferId })
+    allRecords.forEach { deleteLocalBytes(it) }
+    val summary = coordinator.cancelAllPartitions()
     paths.stagingDir.deleteRecursively()
     paths.partialDir.deleteRecursively()
     paths.stagingDir.mkdirs()
     paths.partialDir.mkdirs()
-    val remote = records.filter {
-      it.kind == TransferKind.UPLOAD && !it.state.isTerminal && it.uploadUrl != null &&
-        TransferHttp.isSameOrigin(it.uploadUrl, it.instanceUrl)
+    if (summary.remoteUploadsToDelete.isNotEmpty()) {
+      background.execute {
+        summary.remoteUploadsToDelete.forEach { sendTusDelete(it.url, it.protocolRevision) }
+      }
     }
-    if (remote.isNotEmpty()) {
-      background.execute { remote.forEach { sendTusDelete(it.uploadUrl!!, it.protocolRevision) } }
-    }
-    store.removeAll()
     lastPersistedBytes.clear()
-    return records.filter { !it.state.isTerminal }.map { it.transferId }.sorted()
+    return summary.cancelledTransferIds
   }
 
   /** Called from `onStopJob` / worker stop: true when the OS (not the user) interrupted it. */
   fun shouldReschedule(transferId: String): Boolean {
     stopFlags[transferId]?.set(true)
-    val state = store.get(transferId)?.state ?: return false
+    val state = findRecord(transferId)?.state ?: return false
     return state == TransferState.RUNNING || state == TransferState.QUEUED
   }
 
@@ -266,8 +281,12 @@ class OutpostTransferManager private constructor(context: Context) {
   // region Running transfers (called on JobService / Worker threads)
 
   fun runTransfer(transferId: String, systemStopped: () -> Boolean, onProgress: (Long, Long) -> Unit): RunOutcome {
-    val record = store.get(transferId) ?: return RunOutcome.DONE
+    val record = findRecord(transferId) ?: return RunOutcome.DONE
     if (record.state != TransferState.QUEUED && record.state != TransferState.RUNNING) return RunOutcome.DONE
+    if (coordinator.isCancelledBySignOut(record)) {
+      deleteLocalBytes(record)
+      return RunOutcome.DONE
+    }
     // A pause-then-resume can start a new job while the old one is still unwinding from a
     // blocking read. Let the scheduler retry instead of writing the same files twice.
     if (!activeRuns.add(transferId)) return RunOutcome.RETRY
@@ -286,8 +305,9 @@ class OutpostTransferManager private constructor(context: Context) {
   ): RunOutcome {
     val stopFlag = AtomicBoolean(false)
     stopFlags[transferId] = stopFlag
-    val stopped = { stopFlag.get() || systemStopped() }
-    val running = store.update(transferId) { it.copy(state = TransferState.RUNNING, updatedAtMs = now()) }
+    val stopped = { stopFlag.get() || systemStopped() || coordinator.isCancelledBySignOut(record) }
+    val partitionStore = coordinator.store(record.ownerProcess)
+    val running = partitionStore.update(transferId) { it.copy(state = TransferState.RUNNING, updatedAtMs = now()) }
     emitState(running)
     return try {
       when (record.kind) {
@@ -304,6 +324,7 @@ class OutpostTransferManager private constructor(context: Context) {
 
   private fun runUpload(record: TransferRecord, stopped: () -> Boolean, onProgress: (Long, Long) -> Unit): RunOutcome {
     val transferId = record.transferId
+    val partitionStore = coordinator.store(record.ownerProcess)
     val staged = record.stagedPath?.let(::File)
     if (staged == null || !staged.isFile) {
       fail(transferId, TransferErrorInfo("not_resumable", "The staged upload is gone."))
@@ -314,8 +335,12 @@ class OutpostTransferManager private constructor(context: Context) {
     var recreatedSession = false
 
     while (true) {
-      val current = store.get(transferId) ?: return RunOutcome.DONE
+      val current = partitionStore.get(transferId) ?: return RunOutcome.DONE
       if (current.state != TransferState.RUNNING) return RunOutcome.DONE
+      if (coordinator.isCancelledBySignOut(current)) {
+        staged.delete()
+        return RunOutcome.DONE
+      }
 
       // A session URL saved by an older build is checked before the token is sent to it.
       if (current.uploadUrl != null && !TransferHttp.isSameOrigin(current.uploadUrl, current.instanceUrl)) {
@@ -336,7 +361,7 @@ class OutpostTransferManager private constructor(context: Context) {
           return RunOutcome.DONE
         }
         if (created.location != null) {
-          store.update(transferId) { it.copy(uploadUrl = created.location) }
+          partitionStore.update(transferId) { it.copy(uploadUrl = created.location) }
           return@run created.location
         }
         when (TransferHttp.classifyUploadFailure(created.status, UploadPhase.CREATE)) {
@@ -371,6 +396,10 @@ class OutpostTransferManager private constructor(context: Context) {
           if (stopped()) {
             // Closing mid-request sends what was written; the Instance keeps those bytes.
             runCatching { uploader.finish() }
+            if (coordinator.isCancelledBySignOut(current)) {
+              staged.delete()
+              return RunOutcome.DONE
+            }
             return stoppedOutcome(transferId)
           }
           if (uploader.uploadChunk() < 0) break
@@ -378,7 +407,7 @@ class OutpostTransferManager private constructor(context: Context) {
         }
         uploader.finish()
       } catch (e: ProtocolException) {
-        if (stoppedByUser(transferId)) return RunOutcome.DONE
+        if (stoppedByUser(transferId) || coordinator.isCancelledBySignOut(current)) return RunOutcome.DONE
         // tus-java-client disconnects before throwing, so only the status survives.
         val status = runCatching { e.causingConnection?.responseCode ?: -1 }.getOrDefault(-1)
         when (TransferHttp.classifyUploadFailure(status, phase)) {
@@ -392,7 +421,7 @@ class OutpostTransferManager private constructor(context: Context) {
             // Start a new session from the staged bytes. A fresh Idempotency-Key is
             // required: the old one would replay the expired session.
             recreatedSession = true
-            store.update(transferId) {
+            partitionStore.update(transferId) {
               it.copy(uploadUrl = null, idempotencyKey = UUID.randomUUID().toString(), bytesTransferred = 0)
             }
             progress(transferId, TransferKind.UPLOAD, 0, current.totalBytes, onProgress)
@@ -403,7 +432,7 @@ class OutpostTransferManager private constructor(context: Context) {
         fail(transferId, TransferHttp.errorInfo(status, null, TransferHttp.UPLOAD_FAILED))
         return RunOutcome.DONE
       } catch (e: IOException) {
-        if (stoppedByUser(transferId)) return RunOutcome.DONE
+        if (stoppedByUser(transferId) || coordinator.isCancelledBySignOut(current)) return RunOutcome.DONE
         runCatching { uploader?.finish() }
         return retryOrStop(transferId, e)
       }
@@ -411,7 +440,7 @@ class OutpostTransferManager private constructor(context: Context) {
       // 3. Committed: read which Drive item it became.
       val (itemId, etag) = fetchCommittedItem(uploadUrl, current.protocolRevision)
       staged.delete()
-      val completed = store.update(transferId) {
+      val completed = partitionStore.update(transferId) {
         it.copy(
           state = TransferState.COMPLETED,
           bytesTransferred = it.totalBytes,
@@ -589,16 +618,17 @@ class OutpostTransferManager private constructor(context: Context) {
   }
 
   private fun stoppedOutcome(transferId: String): RunOutcome {
-    val state = store.get(transferId)?.state
+    val state = findRecord(transferId)?.state
     // A user pause/cancel already updated the record; a system stop should run again.
     return if (state == TransferState.RUNNING) RunOutcome.RETRY else RunOutcome.DONE
   }
 
   private fun retryOrStop(transferId: String, error: Exception? = null): RunOutcome {
-    val state = store.get(transferId)?.state
+    val targetStore = storeFor(transferId)
+    val state = targetStore.get(transferId)?.state
     if (state != TransferState.RUNNING) return RunOutcome.DONE
     if (error != null) Log.w(TAG, "transfer $transferId interrupted: ${error.message}")
-    val queued = store.update(transferId) {
+    val queued = targetStore.update(transferId) {
       it.copy(
         state = TransferState.QUEUED,
         error = TransferErrorInfo("network_error", error?.message ?: "The connection was interrupted."),
@@ -611,7 +641,7 @@ class OutpostTransferManager private constructor(context: Context) {
 
   /** True once the user paused or cancelled (or a wipe removed) the transfer. */
   private fun stoppedByUser(transferId: String): Boolean {
-    val state = store.get(transferId)?.state ?: return true
+    val state = findRecord(transferId)?.state ?: return true
     return state == TransferState.PAUSED || state == TransferState.CANCELLED
   }
 
@@ -619,7 +649,7 @@ class OutpostTransferManager private constructor(context: Context) {
     // Errors that surface while a pause or cancel tears down a request must not
     // overwrite the user's choice.
     if (stoppedByUser(transferId)) return
-    val failed = store.update(transferId) { it.copy(state = TransferState.FAILED, error = error, updatedAtMs = now()) }
+    val failed = storeFor(transferId).update(transferId) { it.copy(state = TransferState.FAILED, error = error, updatedAtMs = now()) }
     emitState(failed)
   }
 
@@ -627,7 +657,7 @@ class OutpostTransferManager private constructor(context: Context) {
     val last = lastPersistedBytes[transferId] ?: 0L
     val persist = bytes - last >= PERSIST_EVERY_BYTES || bytes >= total
     if (persist) lastPersistedBytes[transferId] = bytes
-    store.update(transferId, persist) { it.copy(bytesTransferred = bytes, totalBytes = if (total > 0) total else it.totalBytes) }
+    storeFor(transferId).update(transferId, persist) { it.copy(bytesTransferred = bytes, totalBytes = if (total > 0) total else it.totalBytes) }
     onProgress(bytes, total)
     sink?.invoke(
       PROGRESS_EVENT,
@@ -688,7 +718,7 @@ class OutpostTransferManager private constructor(context: Context) {
 
   private fun deleteLocalBytes(record: TransferRecord) {
     record.stagedPath?.let { File(it).delete() }
-    paths.stagedUpload(record.transferId).delete()
+    paths.stagedUpload(record.transferId, record.ownerProcess).delete()
     paths.partialDownload(record.transferId).delete()
   }
 

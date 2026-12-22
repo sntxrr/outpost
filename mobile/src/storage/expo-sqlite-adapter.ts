@@ -1,6 +1,12 @@
 import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 
-import type { StorageRootPaths } from './paths';
+import {
+  SHARED_METADATA_NAMESPACE,
+  SHARED_TRANSFER_STAGING_NAMESPACE,
+  joinStoragePath,
+  resolveAndroidNoBackupBaseDir,
+  type StorageRootPaths,
+} from './paths';
 import {
   SQLITE_SIDECAR_SUFFIXES,
   type BinaryFileStore,
@@ -446,22 +452,61 @@ export function createExpoBinaryFileStore(): BinaryFileStore {
   };
 }
 
+export interface ExpoStoragePathsProvider {
+  readonly document: { readonly uri: string };
+  readonly cache: { readonly uri: string };
+  readonly appleSharedContainers?: Readonly<Record<string, { readonly uri: string } | undefined>>;
+}
+
+function detectRuntimePlatform(): string {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require('react-native') as { readonly Platform?: { readonly OS?: string } };
+    if (typeof rn.Platform?.OS === 'string') {
+      return rn.Platform.OS;
+    }
+  } catch {
+    // Pure Node environment without react-native.
+  }
+  return 'unknown';
+}
+
 /**
- * Resolves the default backup-excluded Expo storage roots (Documents for durable
- * storage + SQLite, Caches for OS-clearable automatic cache tier, and optional
- * iOS App Group shared container for extension hand-off).
+ * Resolves the default backup-excluded Expo storage roots:
+ * - iOS: Documents for durable storage + SQLite, Caches for OS-clearable automatic
+ *   cache, and the App Group shared container for extension hand-off, background
+ *   transfer staging (`outpost-transfers`), and shared non-auth metadata (`outpost-shared-meta`).
+ * - Android: `filesDir` for durable storage + SQLite, `cacheDir` for automatic cache,
+ *   and `noBackupFilesDir` (`no_backup`) for durable hand-off, transfer staging,
+ *   and shared metadata (never `cacheDir`, per ADR-0036).
  */
 export async function getDefaultExpoStorageRoots(options?: {
   readonly appGroup?: string;
+  readonly platform?: string;
+  readonly pathsProvider?: ExpoStoragePathsProvider;
 }): Promise<StorageRootPaths> {
-  const { Paths } = await loadExpoFileSystemModule();
-  const sharedContainers = Paths.appleSharedContainers ?? {};
-  const handoffContainer = options?.appGroup ? sharedContainers[options.appGroup] : undefined;
+  const paths = options?.pathsProvider ?? (await loadExpoFileSystemModule()).Paths;
+  const platform = options?.platform ?? detectRuntimePlatform();
+
+  let handoffBaseDir: string | null = null;
+  if (platform === 'android') {
+    handoffBaseDir = resolveAndroidNoBackupBaseDir(paths.document.uri);
+  } else {
+    const sharedContainers = paths.appleSharedContainers ?? {};
+    const handoffContainer = options?.appGroup ? sharedContainers[options.appGroup] : undefined;
+    handoffBaseDir = handoffContainer?.uri ?? null;
+  }
 
   return {
-    persistentBaseDir: Paths.document.uri,
-    cacheBaseDir: Paths.cache.uri,
-    handoffBaseDir: handoffContainer?.uri ?? null,
+    persistentBaseDir: paths.document.uri,
+    cacheBaseDir: paths.cache.uri,
+    handoffBaseDir,
+    sharedTransferStagingDir: handoffBaseDir
+      ? joinStoragePath(handoffBaseDir, SHARED_TRANSFER_STAGING_NAMESPACE)
+      : null,
+    sharedMetadataDir: handoffBaseDir
+      ? joinStoragePath(handoffBaseDir, SHARED_METADATA_NAMESPACE)
+      : null,
   };
 }
 

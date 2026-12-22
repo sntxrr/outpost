@@ -147,8 +147,16 @@ function createLazyNativeAuthStoreBridge(): NativeAuthStoreBridge {
     clearCredentials: async () => (await load()).clearCredentials(),
     refresh: async (opts) => (await load()).refresh(opts),
     getSignInMarker: async () => (await load()).getSignInMarker(),
+    updateSignInMarkerUserId: async (userId) => (await load()).updateSignInMarkerUserId?.(userId),
     hasInstallMarker: async () => (await load()).hasInstallMarker(),
     writeInstallMarker: async () => (await load()).writeInstallMarker(),
+    getSharedCapabilities: async () => (await load()).getSharedCapabilities?.() ?? null,
+    setSharedCapabilities: async (meta) => (await load()).setSharedCapabilities?.(meta),
+    getSharedAppLock: async () => (await load()).getSharedAppLock?.() ?? { appLockEnabled: false },
+    setSharedAppLock: async (meta) => (await load()).setSharedAppLock?.(meta),
+    getSharedDriveFolders: async () => (await load()).getSharedDriveFolders?.() ?? null,
+    setSharedDriveFolders: async (snap) => (await load()).setSharedDriveFolders?.(snap),
+    clearSharedMetadata: async () => (await load()).clearSharedMetadata?.(),
   };
 }
 
@@ -577,6 +585,9 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     }
     credentialsTemporarilyUnavailable = false;
     await bridge.saveCredentials(record);
+    if (metadata.userId !== undefined) {
+      await bridge.updateSignInMarkerUserId?.(metadata.userId).catch(() => undefined);
+    }
     setState({
       status: 'signed_in',
       instanceUrl: record.instanceUrl,
@@ -591,6 +602,9 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   function updateSessionMetadata(patch: SignedInSessionMetadata): void {
     if (currentState.status !== 'signed_in') {
       return;
+    }
+    if (patch.userId !== undefined && patch.userId !== currentState.userId) {
+      void bridge.updateSignInMarkerUserId?.(patch.userId).catch(() => undefined);
     }
     setState({
       ...currentState,

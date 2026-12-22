@@ -155,4 +155,8 @@ export {
   type NativeRefreshOptions,
   type NativeRefreshResult,
   type NativeSignInMarker,
+  type SharedAppLockMetadata,
+  type SharedCapabilitiesMetadata,
+  type SharedDriveFolderEntry,
+  type SharedDriveFolderSnapshot,
 } from '../../modules/outpost-auth-store/src';

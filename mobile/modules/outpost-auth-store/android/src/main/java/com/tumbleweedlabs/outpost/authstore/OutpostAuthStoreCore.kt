@@ -17,6 +17,7 @@ class OutpostAuthStoreCore(
   private val credentialStorage: CredentialStorage,
   private val signInMarkerStorage: SignInMarkerStorage,
   private val installMarkerStorage: InstallMarkerStorage,
+  private val sharedMetadataStorage: SharedMetadataStorage = NoOpSharedMetadataStorage(),
   private val httpClient: AuthHttpClient = HttpUrlConnectionAuthHttpClient(),
   private val clock: () -> Long = { System.currentTimeMillis() },
   private val generateAttemptId: () -> String = { UUID.randomUUID().toString().lowercase(Locale.US) },
@@ -28,14 +29,52 @@ class OutpostAuthStoreCore(
     credentialStorage.read()
   }
 
-  fun saveCredentials(record: AuthCredentialRecord) = lock.withLock {
+  fun saveCredentials(record: AuthCredentialRecord, userId: String? = null) = lock.withLock {
     require(record.isValid()) { "AuthCredentialRecord is missing required fields" }
     credentialStorage.save(record)
+    val existing = signInMarkerStorage.read()
+    val resolvedUserId = userId?.trim()?.takeIf { it.isNotEmpty() }
+      ?: if (existing.signedIn && existing.instanceUrl == record.instanceUrl && existing.familyId == record.familyId) {
+        existing.userId
+      } else {
+        null
+      }
     signInMarkerStorage.write(
       SignInMarker(
         signedIn = true,
         instanceUrl = record.instanceUrl,
         familyId = record.familyId,
+        userId = resolvedUserId,
+        updatedAt = formatIso8601Utc(clock())
+      )
+    )
+  }
+
+  /**
+   * Updates the optional `user_id` field on an already-signed-in marker.
+   * Safe no-op when signed out so metadata updates never mark a device signed in.
+   */
+  fun updateSignInMarkerUserId(userId: String?) = lock.withLock {
+    val read = credentialStorage.read()
+    if (read !is CredentialReadResult.Ok) {
+      return@withLock
+    }
+    val record = read.record
+    val existing = signInMarkerStorage.read()
+    val normalizedUserId = userId?.trim()?.takeIf { it.isNotEmpty() }
+    if (existing.signedIn &&
+      existing.instanceUrl == record.instanceUrl &&
+      existing.familyId == record.familyId &&
+      existing.userId == normalizedUserId
+    ) {
+      return@withLock
+    }
+    signInMarkerStorage.write(
+      SignInMarker(
+        signedIn = true,
+        instanceUrl = record.instanceUrl,
+        familyId = record.familyId,
+        userId = normalizedUserId,
         updatedAt = formatIso8601Utc(clock())
       )
     )
@@ -53,6 +92,11 @@ class OutpostAuthStoreCore(
     } catch (t: Throwable) {
       if (firstError == null) firstError = t
     }
+    try {
+      sharedMetadataStorage.clearAll()
+    } catch (t: Throwable) {
+      if (firstError == null) firstError = t
+    }
     if (firstError != null) {
       throw firstError
     }
@@ -60,6 +104,28 @@ class OutpostAuthStoreCore(
 
   fun getSignInMarker(): SignInMarker = lock.withLock {
     signInMarkerStorage.read()
+  }
+
+  fun getSharedCapabilities(): SharedCapabilitiesMetadata? = sharedMetadataStorage.readCapabilities()
+
+  fun setSharedCapabilities(metadata: SharedCapabilitiesMetadata) {
+    sharedMetadataStorage.writeCapabilities(metadata)
+  }
+
+  fun getSharedAppLock(): SharedAppLockMetadata = sharedMetadataStorage.readAppLock()
+
+  fun setSharedAppLock(metadata: SharedAppLockMetadata) {
+    sharedMetadataStorage.writeAppLock(metadata)
+  }
+
+  fun getSharedDriveFolderSnapshot(): SharedDriveFolderSnapshot? = sharedMetadataStorage.readDriveFolderSnapshot()
+
+  fun setSharedDriveFolderSnapshot(snapshot: SharedDriveFolderSnapshot) {
+    sharedMetadataStorage.writeDriveFolderSnapshot(snapshot)
+  }
+
+  fun clearSharedMetadata() {
+    sharedMetadataStorage.clearAll()
   }
 
   fun hasInstallMarker(): Boolean = installMarkerStorage.exists()
@@ -232,11 +298,22 @@ class OutpostAuthStoreCore(
       try {
         credentialStorage.save(updated)
         try {
+          val existingMarker = signInMarkerStorage.read()
+          val preservedUserId =
+            if (existingMarker.signedIn &&
+              existingMarker.instanceUrl == updated.instanceUrl &&
+              existingMarker.familyId == familyId
+            ) {
+              existingMarker.userId
+            } else {
+              null
+            }
           signInMarkerStorage.write(
             SignInMarker(
               signedIn = true,
               instanceUrl = updated.instanceUrl,
               familyId = familyId,
+              userId = preservedUserId,
               updatedAt = formatIso8601Utc(clock())
             )
           )
@@ -258,7 +335,7 @@ class OutpostAuthStoreCore(
       )
     }
 
-    // 3. Definitive OAuth rejection: clear stored credentials and sign-in marker.
+    // 3. Definitive OAuth rejection: clear stored credentials, sign-in marker, and shared metadata.
     if (response.statusCode == 400 && errorField != null && DEFINITIVE_OAUTH_ERRORS.contains(errorField)) {
       try {
         credentialStorage.clear()
@@ -266,6 +343,10 @@ class OutpostAuthStoreCore(
       }
       try {
         signInMarkerStorage.clear()
+      } catch (_: Exception) {
+      }
+      try {
+        sharedMetadataStorage.clearAll()
       } catch (_: Exception) {
       }
       val description = json?.optString("error_description", "")?.takeIf { it.isNotEmpty() }

@@ -689,6 +689,12 @@ export async function hasLeftoverLocalData(
   if (namespaces.handoffNamespaceDir) {
     dirChecks.push(filesystem.exists(namespaces.handoffNamespaceDir));
   }
+  if (namespaces.sharedTransferStagingDir) {
+    dirChecks.push(filesystem.exists(namespaces.sharedTransferStagingDir));
+  }
+  if (namespaces.sharedMetadataDir) {
+    dirChecks.push(filesystem.exists(namespaces.sharedMetadataDir));
+  }
   const dirResults = await Promise.all(dirChecks);
   if (dirResults.some(Boolean)) {
     return true;

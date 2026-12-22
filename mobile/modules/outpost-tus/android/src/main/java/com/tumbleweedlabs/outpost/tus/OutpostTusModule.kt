@@ -78,7 +78,8 @@ class OutpostTusModule : Module() {
         ifMatch = options.string("ifMatch"),
         idempotencyKey = options.string("idempotencyKey") ?: return null,
         requiresUnmeteredNetwork = options["requiresUnmeteredNetwork"] as? Boolean ?: false,
-        protocolRevision = options.long("protocolRevision")?.toInt() ?: 1
+        protocolRevision = options.long("protocolRevision")?.toInt() ?: 1,
+        ownerProcess = TransferProcess.fromWire(options.string("ownerProcess"))
       )
     }
 
