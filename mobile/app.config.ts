@@ -3,6 +3,7 @@ import type { ConfigContext, ExpoConfig } from 'expo/config';
 import {
   ANDROID_BLOCKED_PERMISSIONS,
   IOS_CAMERA_USAGE_DESCRIPTION,
+  IOS_FACE_ID_USAGE_DESCRIPTION,
   IOS_MICROPHONE_USAGE_DESCRIPTION,
   IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
   loadIdentityManifest,
@@ -87,6 +88,12 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       ],
       // Defaults: no background video playback or Picture in Picture.
       'expo-video',
+      [
+        'expo-local-authentication',
+        {
+          faceIDPermission: IOS_FACE_ID_USAGE_DESCRIPTION,
+        },
+      ],
       [
         'expo-notifications',
         {

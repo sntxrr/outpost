@@ -1,6 +1,8 @@
 package com.tumbleweedlabs.outpost.authstore
 
 import android.content.Context
+import android.view.Window
+import android.view.WindowManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
@@ -9,7 +11,20 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
+private class AndroidWindowFlagTarget(
+  private val window: Window
+) : WindowFlagTarget {
+  override fun addFlags(flags: Int) {
+    window.addFlags(flags)
+  }
+
+  override fun clearFlags(flags: Int) {
+    window.clearFlags(flags)
+  }
+}
+
 class OutpostAuthStoreModule : Module() {
+  private val screenPrivacy = ScreenPrivacyFlagController(WindowManager.LayoutParams.FLAG_SECURE)
   private val threadIndex = AtomicInteger(1)
   // OutpostAuthStoreCore serializes credential reads/writes/refreshes behind one lock;
   // bounding the pool prevents burst bridge traffic from spawning unbounded OS threads.
@@ -24,11 +39,53 @@ class OutpostAuthStoreModule : Module() {
 
   private fun getOrCreateStore(): OutpostAuthStoreCore = OutpostAuthStoreProvider.get(context)
 
+  private fun runOnActivityWindow(
+    onWindow: (WindowFlagTarget?) -> Unit,
+    onDone: (() -> Unit)? = null,
+    onError: ((Throwable) -> Unit)? = null
+  ) {
+    val activity = appContext.currentActivity
+    if (activity == null) {
+      try {
+        onWindow(null)
+        onDone?.invoke()
+      } catch (t: Throwable) {
+        onError?.invoke(t)
+      }
+      return
+    }
+    activity.runOnUiThread {
+      try {
+        val window = activity.window
+        onWindow(window?.let { AndroidWindowFlagTarget(it) })
+        onDone?.invoke()
+      } catch (t: Throwable) {
+        onError?.invoke(t)
+      }
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("OutpostAuthStore")
 
+    OnActivityEntersForeground {
+      runOnActivityWindow(
+        onWindow = { target -> screenPrivacy.applyToWindow(target) }
+      )
+    }
+
     OnDestroy {
       executor.shutdown()
+    }
+
+    AsyncFunction("setScreenPrivacyEnabled") { enabled: Boolean, promise: Promise ->
+      runOnActivityWindow(
+        onWindow = { target -> screenPrivacy.setEnabled(enabled, target) },
+        onDone = { promise.resolve(null) },
+        onError = { t ->
+          promise.reject("SET_SCREEN_PRIVACY_FAILED", t.message ?: "Failed to update FLAG_SECURE", t)
+        }
+      )
     }
 
     AsyncFunction("readCredentials") { promise: Promise ->

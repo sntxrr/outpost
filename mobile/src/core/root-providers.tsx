@@ -90,6 +90,12 @@ import {
 } from '../notifications';
 import { ME_CAPABILITIES_QUERY_KEY, type MeCapabilities } from '../settings/me-capabilities';
 import {
+  createAppLockController,
+  type AppLockController,
+  type LocalAuthenticator,
+  type ScreenPrivacyAdapter,
+} from '../security/app-lock';
+import {
   clearAuthorizedImageCache,
   notifyAuthorizedImageAuthRefreshed,
 } from './authorized-image-cache';
@@ -459,6 +465,10 @@ export interface LiveMobileRuntimeConfig {
   readonly linking?: ExternalIntentLinkingSource | null;
   /** Optional App Lock deferral predicate for external intents (#1238 / #1239). */
   readonly isAppLocked?: () => boolean;
+  /** Optional injectable biometric/passcode authenticator for App Lock (#1239). */
+  readonly appLockAuthenticator?: LocalAuthenticator;
+  /** Optional injectable Android FLAG_SECURE adapter for App Lock (#1239). */
+  readonly appLockScreenPrivacy?: ScreenPrivacyAdapter;
   /** Optional custom toast handler for external-intent notices (mismatch / signed-out). */
   readonly onExternalIntentToast?: (toast: ExternalIntentToast) => void;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
@@ -1056,6 +1066,7 @@ export function RootProviders({
   const [liveTapRouter, setLiveTapRouter] = useState<NotificationTapRouter | null>(null);
   const [liveExternalIntentCoordinator, setLiveExternalIntentCoordinator] =
     useState<ExternalIntentCoordinator | null>(null);
+  const [liveAppLock, setLiveAppLock] = useState<AppLockController | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
   const [liveAppearanceCache, setLiveAppearanceCache] =
@@ -1083,6 +1094,7 @@ export function RootProviders({
   const livePushManagerRef = useRef<PushManager | null>(null);
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
   const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
+  const liveAppLockRef = useRef<AppLockController | null>(null);
   const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
@@ -1124,6 +1136,75 @@ export function RootProviders({
   useEffect(() => {
     liveRuntimeConfigRef.current = liveRuntime;
   }, [liveRuntime]);
+
+  // Initialize App Lock controller before boot() so cold-launch priming from
+  // SharedMetadataStorage can lock immediately before splash hides (#1239).
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const cfg = liveRuntimeConfigRef.current;
+    const appLock = createAppLockController({
+      ...(cfg?.appLockAuthenticator ? { authenticator: cfg.appLockAuthenticator } : {}),
+      ...(cfg?.appLockScreenPrivacy ? { screenPrivacy: cfg.appLockScreenPrivacy } : {}),
+      sharedMetadataMirror: {
+        readEnabled: async () =>
+          (await liveAuthStoreRef.current?.getSharedAppLock?.())?.appLockEnabled ?? false,
+        writeEnabled: async (enabled) => {
+          await liveAuthStoreRef.current?.setSharedAppLock?.({
+            appLockEnabled: enabled,
+            updatedAt: new Date().toISOString(),
+          });
+        },
+      },
+      isSignedIn: () => liveAuthStoreRef.current?.getState().status === 'signed_in',
+      onUnlocked: () => {
+        void liveExternalIntentCoordinatorRef.current?.flushPendingIntent().catch(() => undefined);
+        void liveTapRouterRef.current?.flushPendingTap().catch(() => undefined);
+      },
+      onCancelPendingRoutes: () => {
+        liveExternalIntentCoordinatorRef.current?.clearPendingIntent();
+        liveTapRouterRef.current?.clearPendingTap();
+      },
+    });
+    liveAppLockRef.current = appLock;
+    setLiveAppLock(appLock);
+    return () => {
+      if (liveAppLockRef.current === appLock) {
+        liveAppLockRef.current = null;
+        setLiveAppLock(null);
+      }
+    };
+  }, [isLiveMode]);
+
+  const subscribeAppLock = useCallback(
+    (listener: () => void) => (liveAppLock ? liveAppLock.subscribe(listener) : () => undefined),
+    [liveAppLock],
+  );
+  const getAppLockOverlayActive = useCallback(() => {
+    if (!liveAppLock) {
+      return false;
+    }
+    const snap = liveAppLock.getSnapshot();
+    return snap.enabled && (snap.locked || snap.shieldVisible);
+  }, [liveAppLock]);
+  const appLockOverlayActive = useSyncExternalStore(
+    subscribeAppLock,
+    getAppLockOverlayActive,
+    getAppLockOverlayActive,
+  );
+
+  // Hydrate App Lock settings from durable.db whenever signed-in storage opens.
+  useEffect(() => {
+    if (!isLiveMode || !liveAppLock) {
+      return;
+    }
+    if (liveAuthState.status !== 'signed_in' || !liveStorage) {
+      return;
+    }
+    const deviceSettings = createDeviceSettingsStore({ durableStore: liveStorage.durable });
+    void liveAppLock.hydrateFromSettings(deviceSettings).catch(() => undefined);
+  }, [isLiveMode, liveAppLock, liveAuthState.status, liveStorage]);
 
   // Dispose reachability tracker on unmount.
   useEffect(() => {
@@ -1393,6 +1474,7 @@ export function RootProviders({
 
             liveTapRouterRef.current?.clearPendingTap();
             liveExternalIntentCoordinatorRef.current?.clearPendingIntent();
+            await liveAppLockRef.current?.reset().catch(() => undefined);
           },
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
@@ -1546,10 +1628,15 @@ export function RootProviders({
 
         if (initialState.status === 'signed_in') {
           try {
-            const [cachedMeta, cachedPhoto] = await Promise.all([
+            const [cachedMeta, cachedPhoto, sharedAppLock] = await Promise.all([
               sessionMetaStore.read(),
               userPhotoCacheStore.read().catch(() => null),
+              store.getSharedAppLock?.().catch(() => ({ appLockEnabled: false })) ??
+                Promise.resolve({ appLockEnabled: false }),
             ]);
+            if (!cancelled && sharedAppLock.appLockEnabled) {
+              liveAppLockRef.current?.primeFromSharedMetadata(true);
+            }
             if (
               !cancelled &&
               cachedMeta &&
@@ -3247,6 +3334,8 @@ export function RootProviders({
         liveAuthStoreRef.current?.getState().status === 'signed_in' &&
         liveStorageRef.current !== null &&
         wiredApiClientRef.current !== null,
+      isLocked: () =>
+        Boolean(liveAppLockRef.current?.isLocked() || liveRuntimeConfigRef.current?.isAppLocked?.()),
       getAuthStatus: () => liveAuthStoreRef.current?.getState().status ?? 'loading',
       getSessionContext: () => {
         const st = liveAuthStoreRef.current?.getState();
@@ -3335,7 +3424,8 @@ export function RootProviders({
         liveAuthStoreRef.current?.getState().status === 'signed_in' &&
         liveStorageRef.current !== null &&
         wiredApiClientRef.current !== null,
-      isLocked: () => Boolean(liveRuntimeConfigRef.current?.isAppLocked?.()),
+      isLocked: () =>
+        Boolean(liveAppLockRef.current?.isLocked() || liveRuntimeConfigRef.current?.isAppLocked?.()),
       navigateToApp: (appId, opts) => {
         const customNav = liveRuntimeConfigRef.current?.navigateToApp;
         if (customNav) {
@@ -3408,6 +3498,7 @@ export function RootProviders({
       pushManager: livePushManager,
       tapRouter: liveTapRouter,
       externalIntentCoordinator: liveExternalIntentCoordinator,
+      appLock: liveAppLock,
       localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
       userProfile: liveUserProfile,
@@ -3435,6 +3526,7 @@ export function RootProviders({
       livePushManager,
       liveTapRouter,
       liveExternalIntentCoordinator,
+      liveAppLock,
       liveLocalReminders,
       liveAppearanceCache,
       liveUserProfile,
@@ -3481,7 +3573,7 @@ export function RootProviders({
                 pushBridge={pushBridge}
                 tapRouter={liveTapRouter}
                 pushManager={livePushManager}
-                enabled={liveAuthState.status === 'signed_in'}
+                enabled={liveAuthState.status === 'signed_in' && !appLockOverlayActive}
               />
             ) : null}
             <ToastHost />

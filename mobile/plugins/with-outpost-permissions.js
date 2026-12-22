@@ -30,6 +30,12 @@ const IOS_MICROPHONE_USAGE_DESCRIPTION =
   'Outpost uses the microphone only to record sound when you capture a video to upload to Drive.';
 
 /**
+ * Shown on iOS when the user enables optional App Lock or unlocks Outpost with Face ID.
+ */
+const IOS_FACE_ID_USAGE_DESCRIPTION =
+  'Outpost uses Face ID to unlock the app when you enable App Lock.';
+
+/**
  * Event location → Maps chooser probes these with `canOpenURL` (Apple Maps
  * `maps://` is always available and needs no declaration).
  */
@@ -116,6 +122,7 @@ function applyIosBackgroundAndPermissionInfoPlist(infoPlist) {
     NSCameraUsageDescription: IOS_CAMERA_USAGE_DESCRIPTION,
     NSPhotoLibraryUsageDescription: IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
     NSMicrophoneUsageDescription: IOS_MICROPHONE_USAGE_DESCRIPTION,
+    NSFaceIDUsageDescription: IOS_FACE_ID_USAGE_DESCRIPTION,
   };
 }
 
@@ -220,6 +227,7 @@ module.exports = {
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_CAMERA_USAGE_DESCRIPTION,
+  IOS_FACE_ID_USAGE_DESCRIPTION,
   IOS_MAPS_QUERY_SCHEMES,
   IOS_MICROPHONE_USAGE_DESCRIPTION,
   IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,

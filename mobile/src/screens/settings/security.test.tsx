@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -6,7 +10,16 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import type { AuthSessionProvider } from '@/core';
+import {
+  APP_LOCK_FILES_DISCLOSURE,
+  createAppLockController,
+  type LocalAuthAttemptResult,
+} from '@/security';
+import { createDeviceSettingsStore, openDurableDatabase } from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { ThemeProvider } from '@/theme';
+
+import { createMemoryAuthStoreBridge } from '../../../modules/outpost-auth-store/src/memory-bridge';
 
 import {
   buildWebSecuritySettingsUrl,
@@ -431,6 +444,133 @@ describe('Settings -> SecurityScreen & security-service', () => {
         expect(screen.queryByTestId('security-external-lookups-switch')).toBeNull();
       } finally {
         queryClient.clear();
+      }
+    });
+  });
+
+  describe('App Lock (#1239)', () => {
+    let tempDir: string;
+
+    beforeEach(async () => {
+      tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-security-applock-'));
+    });
+
+    afterEach(async () => {
+      await rm(tempDir, { recursive: true, force: true });
+    });
+
+    it('verifies biometrics/passcode before enabling, persists timeout via SwipeDismissSheet, shows Files-app disclosure, and mirrors appLockEnabled to SharedMetadataStorage', async () => {
+      const durable = await openDurableDatabase({
+        dbPath: path.join(tempDir, 'durable.db'),
+        driver: createNodeSqliteDriver(),
+      });
+      try {
+        const deviceSettings = createDeviceSettingsStore({ durableStore: durable });
+        const authBridge = createMemoryAuthStoreBridge();
+        const authCalls: { promptMessage: string; disableDeviceFallback: boolean }[] = [];
+        let nextAuthResult: LocalAuthAttemptResult = { success: false, error: 'user_cancel' };
+
+        const appLock = createAppLockController({
+          authenticator: {
+            getEnrolledLevel: async () => 2,
+            authenticate: async (opts) => {
+              authCalls.push({
+                promptMessage: opts.promptMessage,
+                disableDeviceFallback: opts.disableDeviceFallback,
+              });
+              return nextAuthResult;
+            },
+          },
+          sharedMetadataMirror: {
+            readEnabled: async () => (await authBridge.getSharedAppLock!()).appLockEnabled,
+            writeEnabled: async (enabled) => {
+              await authBridge.setSharedAppLock!({
+                appLockEnabled: enabled,
+                updatedAt: '2026-12-22T00:00:00.000Z',
+              });
+            },
+          },
+          isSignedIn: () => true,
+        });
+        await appLock.hydrateFromSettings(deviceSettings);
+
+        await render(
+          <SafeAreaProvider initialMetrics={initialMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <SecurityScreen
+                apiClient={null}
+                appLock={appLock}
+                deviceSettings={deviceSettings}
+                openWebBrowser={async () => undefined}
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>,
+        );
+
+        // Off by default with exact one-line Files-app disclosure.
+        expect(screen.getByTestId('security-app-lock-switch').props.value).toBe(false);
+        expect(screen.getByTestId('security-app-lock-disclosure')).toHaveTextContent(
+          APP_LOCK_FILES_DISCLOSURE,
+        );
+
+        // Toggle ON while verification cancels -> stays OFF and shows InlineNoticeBanner.
+        await act(async () => {
+          fireEvent(screen.getByTestId('security-app-lock-switch'), 'valueChange', true);
+        });
+        await waitFor(() => {
+          expect(authCalls).toHaveLength(1);
+          expect(authCalls[0]?.disableDeviceFallback).toBe(false);
+          expect(screen.getByTestId('security-app-lock-switch').props.value).toBe(false);
+          expect(screen.getByTestId('security-app-lock-notice')).toBeTruthy();
+        });
+        expect((await authBridge.getSharedAppLock!()).appLockEnabled).toBe(false);
+
+        // Toggle ON with successful verification -> enables, mirrors SharedMetadataStorage, shows timeout picker.
+        nextAuthResult = { success: true };
+        await act(async () => {
+          fireEvent(screen.getByTestId('security-app-lock-switch'), 'valueChange', true);
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('security-app-lock-switch').props.value).toBe(true);
+          expect(screen.getByTestId('security-app-lock-timeout-row')).toBeTruthy();
+        });
+        expect(screen.queryByTestId('security-app-lock-notice')).toBeNull();
+        expect(await deviceSettings.getBoolean('security.app_lock_enabled', false)).toBe(true);
+        expect((await authBridge.getSharedAppLock!()).appLockEnabled).toBe(true);
+
+        // Open Lock timeout SwipeDismissSheet and pick "5 minutes".
+        await act(async () => {
+          fireEvent.press(screen.getByTestId('security-app-lock-timeout-row'));
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('security-app-lock-timeout-sheet')).toBeTruthy();
+          expect(screen.getByTestId('security-app-lock-timeout-option-0')).toBeTruthy();
+          expect(screen.getByTestId('security-app-lock-timeout-option-60')).toBeTruthy();
+          expect(screen.getByTestId('security-app-lock-timeout-option-300')).toBeTruthy();
+          expect(screen.getByTestId('security-app-lock-timeout-option-900')).toBeTruthy();
+        });
+
+        await act(async () => {
+          fireEvent.press(screen.getByTestId('security-app-lock-timeout-option-300'));
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('security-app-lock-timeout-value')).toHaveTextContent(
+            '5 minutes',
+          );
+        });
+        expect(await deviceSettings.getNumber('security.app_lock_timeout_seconds', 0)).toBe(300);
+
+        // Toggle OFF -> disables and clears SharedMetadataStorage mirror.
+        await act(async () => {
+          fireEvent(screen.getByTestId('security-app-lock-switch'), 'valueChange', false);
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('security-app-lock-switch').props.value).toBe(false);
+        });
+        expect(await deviceSettings.getBoolean('security.app_lock_enabled', true)).toBe(false);
+        expect((await authBridge.getSharedAppLock!()).appLockEnabled).toBe(false);
+      } finally {
+        await durable.close();
       }
     });
   });

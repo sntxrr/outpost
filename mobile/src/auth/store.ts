@@ -5,6 +5,7 @@ import {
   type NativeCredentialReadResult,
   type NativeRefreshOptions,
   type NativeSignInMarker,
+  type SharedAppLockMetadata,
 } from '../../modules/outpost-auth-store/src/types';
 import type {
   AppTooOldDetails,
@@ -93,6 +94,8 @@ export interface OutpostAuthStore extends AuthSessionProvider {
   getLastFreshInstallResult(): FreshInstallCheckResult | null;
   readStoredCredentials(): Promise<NativeCredentialReadResult>;
   getSignInMarker(): Promise<NativeSignInMarker>;
+  getSharedAppLock?(): Promise<SharedAppLockMetadata>;
+  setSharedAppLock?(metadata: SharedAppLockMetadata): Promise<void>;
   setSignedInCredentials(
     record: AuthCredentialRecord,
     metadata?: SignedInSessionMetadata,
@@ -671,6 +674,11 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     getLastFreshInstallResult: () => lastFreshInstallResult,
     readStoredCredentials: () => bridge.readCredentials(),
     getSignInMarker: () => bridge.getSignInMarker(),
+    getSharedAppLock: async () =>
+      (await bridge.getSharedAppLock?.()) ?? { appLockEnabled: false },
+    setSharedAppLock: async (metadata) => {
+      await bridge.setSharedAppLock?.(metadata);
+    },
     setSignedInCredentials,
     updateSessionMetadata,
     markAppTooOld,

@@ -129,6 +129,7 @@ function buildValidMainInfoPlistXml(options?: {
   scheme?: string;
   allowsArbitraryLoads?: boolean;
   includeMailto?: boolean;
+  faceIdUsageDescription?: string | null;
 }): string {
   const variant = options?.variant ?? 'production';
   const bundleId =
@@ -137,6 +138,13 @@ function buildValidMainInfoPlistXml(options?: {
   const appGroup = options?.appGroup ?? `group.${bundleId}`;
   const keychainGroup = options?.keychainGroup ?? `$(AppIdentifierPrefix)${bundleId}`;
   const scheme = options?.scheme ?? bundleId;
+  const faceIdBlock =
+    options?.faceIdUsageDescription === null
+      ? ''
+      : `  <key>NSFaceIDUsageDescription</key>\n  <string>${
+          options?.faceIdUsageDescription ??
+          'Outpost uses Face ID to unlock the app when you enable App Lock.'
+        }</string>`;
   const mailtoUrlType = options?.includeMailto
     ? `    <dict>
       <key>CFBundleURLName</key>
@@ -176,6 +184,7 @@ ${mailtoUrlType}
   <array>
 ${modes.map((m) => `    <string>${m}</string>`).join('\n')}
   </array>
+${faceIdBlock}
   <key>OutpostOAuthClientId</key>
   <string>outpost-mobile</string>
   <key>OutpostOAuthRedirectUri</key>
@@ -746,6 +755,30 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         identity: prodIdentityWithTeam,
       });
       expect(missingMode.some((e) => e.includes('remote-notification'))).toBe(true);
+    });
+
+    it('enforces a contextual NSFaceIDUsageDescription on prebuilt iOS main Info.plist (#1239)', () => {
+      const missingFaceId = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({ faceIdUsageDescription: null }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity: prodIdentityWithTeam,
+      });
+      expect(missingFaceId.some((e) => e.includes('NSFaceIDUsageDescription'))).toBe(true);
+
+      const genericFaceId = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({
+          faceIdUsageDescription: 'Allow $(PRODUCT_NAME) to use Face ID',
+        }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity: prodIdentityWithTeam,
+      });
+      expect(
+        genericFaceId.some((e) => e.includes('NSFaceIDUsageDescription') && e.includes('App Lock')),
+      ).toBe(true);
     });
 
     it('enforces App Group and Keychain Access Group parity between main app and NSE', () => {

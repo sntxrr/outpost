@@ -1230,4 +1230,76 @@ describe('notification tap-router', () => {
     expect(openedTargets.map((t) => t.id)).toEqual(['tsk_fast']);
     unsub();
   });
+
+  it('queues notification taps behind App Lock without hydrating or navigating, flushes immediately upon unlock, and discards on clear (#1239)', async () => {
+    let locked = true;
+    const apiCalls: string[] = [];
+    const navigated: AppId[] = [];
+    const openedTargets: WorkspaceLinkTarget[] = [];
+
+    const apiClient = createFakeApiClient(async (routePath) => {
+      apiCalls.push(routePath);
+      return {
+        response: { ok: true, status: 200 },
+        data: { id: 'thr_locked_1', subject: 'Private message' },
+      };
+    });
+
+    const router = createNotificationTapRouter({
+      getApiClient: () => apiClient,
+      isOffline: () => false,
+      isReady: () => true,
+      getAuthStatus: () => 'signed_in',
+      isLocked: () => locked,
+      navigateToApp: (appId) => {
+        navigated.push(appId);
+      },
+      openTarget: (target) => {
+        openedTargets.push(target);
+      },
+    });
+
+    // Tap while locked is queued in memory with zero network or navigation side effects.
+    const queuedRes = await router.handleTap({
+      launchMode: 'warm_tap',
+      eventType: 'mail',
+      targetKind: 'mail_thread',
+      targetId: 'thr_locked_1',
+      url: '/mail?message=thr_locked_1',
+    });
+    expect(queuedRes).toEqual({ status: 'queued', launchMode: 'warm_tap' });
+    expect(router.getPendingTap()?.targetId).toBe('thr_locked_1');
+    expect(apiCalls).toEqual([]);
+    expect(navigated).toEqual([]);
+    expect(openedTargets).toEqual([]);
+
+    // Flushing while still locked remains queued.
+    expect(await router.flushPendingTap()).toEqual({ status: 'queued', launchMode: 'warm_tap' });
+    expect(router.getPendingTap()?.targetId).toBe('thr_locked_1');
+
+    // Unlocking and flushing opens the pending notification target immediately.
+    locked = false;
+    const flushed = await router.flushPendingTap();
+    expect(flushed).toMatchObject({
+      status: 'opened_item',
+      target: { kind: 'email-thread', appId: 'email', id: 'thr_locked_1' },
+    });
+    expect(router.getPendingTap()).toBeNull();
+    expect(openedTargets.map((t) => t.id)).toEqual(['thr_locked_1']);
+
+    // Dynamic setLockGuard defers a second tap; clearPendingTap discards it cleanly (cancel/wipe).
+    const detachGuard = router.setLockGuard(() => true);
+    const secondQueued = await router.handleTap({
+      launchMode: 'warm_tap',
+      eventType: 'task_reminder',
+      targetKind: 'task',
+      targetId: 'tsk_cancelled',
+    });
+    expect(secondQueued).toEqual({ status: 'queued', launchMode: 'warm_tap' });
+    router.clearPendingTap();
+    expect(router.getPendingTap()).toBeNull();
+    detachGuard();
+    expect(await router.flushPendingTap()).toBeNull();
+    expect(openedTargets.map((t) => t.id)).toEqual(['thr_locked_1']);
+  });
 });
