@@ -18,7 +18,7 @@ An Outpost `Instance` is updated by its `Admin`, and the mobile app is updated b
 - **Every release says what it needs.** The release notes for each server and each app release state the protocol revision, the oldest app or server it works with, and any feature that needs both sides updated before it appears.
 - **CI tests the two edges, starting from the first mobile-capable floors.**
   - *Starting-floor rule:* `v1.0.4` is the oldest stable server release carrying the mobile-capable API floor (Waves 0–3). On the **app edge** (mobile release CI), each mobile build compiles the oldest supported server release starting at `v1.0.4` (staying a clean no-op until `v1.0.4` is tagged final) and runs the current mobile test suite against it; checks for capabilities newer than the floor (such as `mobile_push`) skip cleanly when the floor server does not advertise them, while every baseline flow runs in full. On the **server edge** (server release CI), the check stays a clean no-op until the first `mobile-v*` tag exists; once a `mobile-v*` tag is published, candidate server builds run the oldest supported `mobile-v*` tag's test suite against the candidate server binary.
-  - *Test harness progression:* Both edges run the live-TLS Node integration suite (`mobile/tests/integration`) until full Maestro end-to-end tests land in Wave 5. A release that breaks either active edge fails.
+  - *Test harness strategy:* Both compatibility edges retain the fast live-TLS Node integration suite (`mobile/tests/integration`) permanently — exercising real TLS API, auth, sync, and capability contracts in seconds on every server and mobile release — complemented on the **app edge** by a focused Maestro end-to-end smoke set (`mobile/maestro/`) driving the compiled iOS and Android apps against the oldest supported server release. A release that breaks either active edge fails.
 
 ## Considered Options
 
@@ -29,11 +29,11 @@ An Outpost `Instance` is updated by its `Admin`, and the mobile app is updated b
 ## Tried and dropped
 
 - **Comparing version strings (`min_client_api_version`, `MIN_SUPPORTED_SERVER_VERSION`).** This was the first design. A version string says when something was built, not what it can do. Forks, backports, and pre-releases all break the comparison, and it gives no way to say "this one feature needs a newer server".
-- **Waiting for Maestro E2E before enabling two-edge compatibility CI.** Deferring compatibility checks until Wave 5 would leave internal TestFlight and Google Play builds unguarded against regressions on older `Instance`s. Running `mobile/tests/integration` under Node exercises real TLS API, auth, sync, and capability contracts immediately, and swaps cleanly to Maestro once Wave 5 lands.
+- **Waiting for Maestro E2E before enabling two-edge compatibility CI, or replacing the Node integration suite with Maestro alone.** Deferring compatibility checks until Wave 5 would have left internal TestFlight and Google Play builds unguarded against regressions on older `Instance`s; replacing the live-TLS Node integration suite entirely with Maestro would make the server edge slow and emulator-bound while covering fewer API/capability edge cases. Keeping `mobile/tests/integration` on both edges and pairing it with a focused Maestro app-edge smoke set gives fast contract coverage everywhere plus compiled-UI proof where the app meets older servers.
 
 ## Consequences
 
 - The server keeps accepting requests the way a 6-month-old app sends them, and the app keeps a working path for every server back to 12 months (bounded below by `v1.0.4` during the first year). Code for an old path can be deleted only once it is outside its window.
-- CI fetches and builds the oldest supported server release (starting at `v1.0.4`) on the app edge, and fetches the oldest supported `mobile-v*` tag on the server edge once the first mobile release tag exists.
+- CI fetches and builds the oldest supported server release (starting at `v1.0.4`) on the app edge (running `mobile/tests/integration` plus the focused Maestro app-edge smoke set), and fetches the oldest supported `mobile-v*` tag on the server edge (running `mobile/tests/integration`) once the first mobile release tag exists.
 - A `User` on an old `Instance` sees unsupported controls replaced by "Needs Outpost server X or later". That is the price of the app updating ahead of the `Instance`, and it gives the `User` something specific to ask their `Admin` for.
 - The windows are measured from release dates, so a release that is skipped does not shorten them.
