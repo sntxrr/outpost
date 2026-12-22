@@ -19,6 +19,7 @@ const {
   ANDROID_GOOGLE_SERVICES_CLASSPATH,
   ANDROID_GOOGLE_SERVICES_DEST_RELATIVE_PATH,
   ANDROID_GOOGLE_SERVICES_PLUGIN,
+  ANDROID_MAILTO_INTENT_ACTIONS,
   ANDROID_PUSH_SERVICE_NAME,
   ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
@@ -377,6 +378,38 @@ export function validatePrebuiltAndroidManifestXml(
     if (!hasPriorityZeroMessagingFilter) {
       errors.push(
         `${variant} prebuilt AndroidManifest.xml ${ANDROID_PUSH_SERVICE_NAME} must declare ${ANDROID_FIREBASE_MESSAGING_ACTION} intent-filter at android:priority="${ANDROID_PUSH_SERVICE_PRIORITY}"`,
+      );
+    }
+  }
+
+  const activities = appNode.children.filter((c) => c.tag === 'activity');
+  for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+    const hasMailtoIntentFilter = activities.some((activity) =>
+      activity.children
+        .filter((c) => c.tag === 'intent-filter')
+        .some(
+          (filter) =>
+            filter.children.some(
+              (child) => child.tag === 'action' && child.attrs['android:name'] === actionName,
+            ) &&
+            filter.children.some(
+              (child) => child.tag === 'data' && child.attrs['android:scheme'] === 'mailto',
+            ) &&
+            filter.children.some(
+              (child) =>
+                child.tag === 'category' &&
+                child.attrs['android:name'] === 'android.intent.category.DEFAULT',
+            ) &&
+            filter.children.some(
+              (child) =>
+                child.tag === 'category' &&
+                child.attrs['android:name'] === 'android.intent.category.BROWSABLE',
+            ),
+        ),
+    );
+    if (!hasMailtoIntentFilter) {
+      errors.push(
+        `${variant} prebuilt AndroidManifest.xml must declare ${actionName} intent-filter for mailto: (DEFAULT + BROWSABLE)`,
       );
     }
   }

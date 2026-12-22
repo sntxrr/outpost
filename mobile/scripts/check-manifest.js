@@ -22,6 +22,7 @@ const {
   ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
   ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
   ANDROID_FIREBASE_MESSAGING_ACTION,
+  ANDROID_MAILTO_INTENT_ACTIONS,
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
@@ -569,6 +570,30 @@ function validateAndroidManifestPermissions(androidManifest, variant) {
     if (!hasPriorityZeroMessagingFilter) {
       errors.push(
         `${variant} AndroidManifest ${ANDROID_PUSH_SERVICE_NAME} must declare ${ANDROID_FIREBASE_MESSAGING_ACTION} intent-filter at android:priority="${ANDROID_PUSH_SERVICE_PRIORITY}"`,
+      );
+    }
+  }
+
+  const mainActivity = (androidManifest?.manifest?.application?.[0]?.activity ?? []).find(
+    (act) => act?.$?.['android:name'] === '.MainActivity',
+  );
+  const mainIntentFilters = Array.isArray(mainActivity?.['intent-filter'])
+    ? mainActivity['intent-filter']
+    : [];
+  for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+    const hasMailtoFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === actionName) &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:scheme'] === 'mailto') &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+    );
+    if (!hasMailtoFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ${actionName} intent-filter for mailto: (DEFAULT + BROWSABLE)`,
       );
     }
   }

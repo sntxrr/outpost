@@ -48,6 +48,8 @@ function buildValidAndroidManifestXml(options?: {
   pushServiceExported?: string;
   allowBackup?: string;
   usesCleartextTraffic?: string;
+  omitMailtoSendto?: boolean;
+  omitMailtoView?: boolean;
 }): string {
   const variant = options?.variant ?? 'production';
   const blockedRemovals = options?.omitBlockedRemovals
@@ -65,6 +67,22 @@ function buildValidAndroidManifestXml(options?: {
   const cleartext =
     options?.usesCleartextTraffic ?? (variant === 'production' ? 'false' : 'true');
   const extraServices = (options?.extraServices ?? []).join('\n');
+  const sendtoFilter = options?.omitMailtoSendto
+    ? ''
+    : `      <intent-filter>
+        <action android:name="android.intent.action.SENDTO" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="mailto" />
+      </intent-filter>`;
+  const viewFilter = options?.omitMailtoView
+    ? ''
+    : `      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="mailto" />
+      </intent-filter>`;
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -78,6 +96,14 @@ ${extraPerms}
     android:allowBackup="${allowBackup}"
     android:usesCleartextTraffic="${cleartext}"
     android:networkSecurityConfig="@xml/network_security_config">
+    <activity android:name=".MainActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+${sendtoFilter}
+${viewFilter}
+    </activity>
     <service
       android:name="expo.modules.audio.service.AudioControlsService"
       android:foregroundServiceType="mediaPlayback"
@@ -1040,6 +1066,24 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       });
       expect(cliMissingFlagValue.status).toBe(2);
       expect(cliMissingFlagValue.stderr).toContain('Missing value for --platform');
+    });
+
+    it('rejects Android prebuilt manifests missing ACTION_SENDTO or ACTION_VIEW mailto: intent filters (#1238)', () => {
+      const missingSendto = validatePrebuiltAndroidManifestXml(
+        buildValidAndroidManifestXml({ omitMailtoSendto: true }),
+        { variant: 'production' },
+      );
+      expect(missingSendto.some((e) => e.includes('android.intent.action.SENDTO') && e.includes('mailto'))).toBe(
+        true,
+      );
+
+      const missingView = validatePrebuiltAndroidManifestXml(
+        buildValidAndroidManifestXml({ omitMailtoView: true }),
+        { variant: 'production' },
+      );
+      expect(missingView.some((e) => e.includes('android.intent.action.VIEW') && e.includes('mailto'))).toBe(
+        true,
+      );
     });
   });
 });

@@ -82,11 +82,38 @@ export type ParsedOutpostLink =
       readonly target: WorkspaceLinkTarget;
       readonly built: boolean;
       readonly rawUrl: string;
+      readonly instanceOrigin?: string;
+    }
+  | {
+      readonly type: 'workspace-app';
+      readonly appId: AppId;
+      readonly view?: WorkspaceLinkTarget['view'];
+      readonly canonicalPath: string;
+      readonly rawUrl: string;
+      readonly instanceOrigin?: string;
     }
   | {
       readonly type: 'mailto';
       readonly seed: ComposerSeed;
       readonly rawUrl: string;
+    };
+
+export type LinkInstanceOriginValidation =
+  | { readonly valid: true }
+  | {
+      readonly valid: false;
+      readonly reason: 'invalid_origin';
+    }
+  | {
+      readonly valid: false;
+      readonly reason: 'signed_out';
+      readonly expectedOrigin: string;
+    }
+  | {
+      readonly valid: false;
+      readonly reason: 'instance_mismatch';
+      readonly expectedOrigin: string;
+      readonly actualOrigin: string;
     };
 
 export type OverlayTargetStatus =
@@ -161,6 +188,12 @@ export type OpenInAppLinkResult =
       readonly handled: true;
       readonly action: 'overlay';
       readonly entry: OverlayDetailEntry;
+    }
+  | {
+      readonly handled: true;
+      readonly action: 'app';
+      readonly appId: AppId;
+      readonly view?: WorkspaceLinkTarget['view'];
     }
   | {
       readonly handled: true;
@@ -294,7 +327,72 @@ export interface StructuredPushTargetFields {
 
 export type ParseWorkspacePathOptions = Omit<StructuredPushTargetFields, 'url'>;
 
-function unwrapOutpostOpenPath(trimmed: string): string | null {
+/**
+ * Normalizes an Outpost Instance origin (`https://host[:port]` or `http://host[:port]`),
+ * rejecting malformed URLs, embedded credentials, non-empty paths, queries, or fragments.
+ */
+export function normalizeInstanceOrigin(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\r\n]/.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password) {
+    return null;
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return null;
+  }
+  return parsed.origin;
+}
+
+/**
+ * Validates an incoming deep link's `instance` origin against the currently signed-in
+ * Outpost Instance origin. Links without an `instance` parameter pass as valid.
+ */
+export function validateLinkInstanceOrigin(
+  linkInstanceOrigin: string | null | undefined,
+  signedInInstanceUrl: string | null | undefined,
+): LinkInstanceOriginValidation {
+  if (linkInstanceOrigin === undefined || linkInstanceOrigin === null || linkInstanceOrigin === '') {
+    return { valid: true };
+  }
+  const expectedOrigin = normalizeInstanceOrigin(linkInstanceOrigin);
+  if (!expectedOrigin) {
+    return { valid: false, reason: 'invalid_origin' };
+  }
+  const actualOrigin = normalizeInstanceOrigin(signedInInstanceUrl);
+  if (!actualOrigin) {
+    return { valid: false, reason: 'signed_out', expectedOrigin };
+  }
+  if (expectedOrigin !== actualOrigin) {
+    return {
+      valid: false,
+      reason: 'instance_mismatch',
+      expectedOrigin,
+      actualOrigin,
+    };
+  }
+  return { valid: true };
+}
+
+type UnwrappedOutpostOpenLink =
+  | { readonly path: string; readonly instanceOrigin?: string }
+  | { readonly invalid: true }
+  | null;
+
+function unwrapOutpostOpenLink(trimmed: string): UnwrappedOutpostOpenLink {
   for (const scheme of OUTPOST_LINK_SCHEMES) {
     const prefix = `${scheme}://`;
     if (trimmed.toLowerCase().startsWith(prefix)) {
@@ -308,10 +406,29 @@ function unwrapOutpostOpenPath(trimmed: string): string | null {
       }
       const params = parseQueryString(rest.slice(queryIdx + 1));
       const pathParam = params.get('path');
-      return pathParam && pathParam.length > 0 ? pathParam : null;
+      if (!pathParam || pathParam.length === 0) {
+        return null;
+      }
+      const rawInstance = params.get('instance');
+      if (rawInstance !== undefined && rawInstance.trim().length > 0) {
+        const instanceOrigin = normalizeInstanceOrigin(rawInstance);
+        if (!instanceOrigin) {
+          return { invalid: true };
+        }
+        return { path: pathParam, instanceOrigin };
+      }
+      return { path: pathParam };
     }
   }
   return null;
+}
+
+function unwrapOutpostOpenPath(trimmed: string): string | null {
+  const unwrapped = unwrapOutpostOpenLink(trimmed);
+  if (!unwrapped || 'invalid' in unwrapped) {
+    return null;
+  }
+  return unwrapped.path;
 }
 
 function extractWorkspacePathQueryParams(rawUrl: string): Map<string, string> {
@@ -434,11 +551,10 @@ function parseWorkspacePathOnly(
 
   // Contacts routes
   if (head === 'contacts') {
-    if (segments.length < 2) {
-      return null;
-    }
     let id: string | undefined;
-    if (segments.length === 2) {
+    if (segments.length === 1) {
+      id = params.get('contact')?.trim() || undefined;
+    } else if (segments.length === 2) {
       id = segments[1];
     } else if (segments.length === 3 && (second === 'contact' || second === 'contacts')) {
       id = segments[2];
@@ -545,6 +661,36 @@ function parseWorkspacePathOnly(
   }
 
   if (head === 'drive') {
+    if (segments.length === 1) {
+      const fileId =
+        params.get('file')?.trim() ||
+        params.get('preview')?.trim() ||
+        params.get('select')?.trim() ||
+        undefined;
+      if (isValidItemId(fileId)) {
+        const parentId = params.get('parent_id') ?? params.get('folder') ?? undefined;
+        return {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: fileId,
+          ...(label ? { label } : {}),
+          ...(parentId ? { parentId } : {}),
+          canonicalPath: buildCanonicalPath('drive-file', fileId, { isFolder: false }),
+        };
+      }
+      const folderId = params.get('folder')?.trim() || undefined;
+      if (isValidItemId(folderId)) {
+        return {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: folderId,
+          ...(label ? { label } : {}),
+          isFolder: true,
+          canonicalPath: buildCanonicalPath('drive-file', folderId, { isFolder: true }),
+        };
+      }
+      return null;
+    }
     const isFolderRoute =
       segments.length === 3 && (second === 'folders' || second === 'folder');
     const id =
@@ -573,6 +719,66 @@ function parseWorkspacePathOnly(
   }
 
   return null;
+}
+
+function parseWorkspaceAppPath(
+  rawPath: string,
+  options?: { readonly allowRoot?: boolean },
+): {
+  readonly appId: AppId;
+  readonly view?: WorkspaceLinkTarget['view'];
+  readonly canonicalPath: string;
+} | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith('/') || trimmed.includes('#') || /[\r\n]/.test(trimmed)) {
+    return null;
+  }
+  const queryIndex = trimmed.indexOf('?');
+  const pathOnly = queryIndex >= 0 ? trimmed.slice(0, queryIndex) : trimmed;
+  const queryPart = queryIndex >= 0 ? trimmed.slice(queryIndex + 1) : '';
+  const params = parseQueryString(queryPart);
+
+  const rawSegments = pathOnly.split('/').filter(Boolean);
+  if (rawSegments.length === 0) {
+    if (options?.allowRoot) {
+      return { appId: 'email', canonicalPath: '/mail' };
+    }
+    return null;
+  }
+  if (rawSegments.length !== 1) {
+    return null;
+  }
+  const head = safeDecode(rawSegments[0] ?? '')?.toLowerCase();
+  if (!head) {
+    return null;
+  }
+  switch (head) {
+    case 'mail':
+    case 'email': {
+      const rawView = params.get('view')?.trim().toLowerCase();
+      const view =
+        rawView === 'follow_ups' || rawView === 'trash' || rawView === 'archive'
+          ? rawView
+          : undefined;
+      return {
+        appId: 'email',
+        ...(view ? { view } : {}),
+        canonicalPath: view ? `/mail?view=${encodeURIComponent(view)}` : '/mail',
+      };
+    }
+    case 'contacts':
+      return { appId: 'contacts', canonicalPath: '/contacts' };
+    case 'calendar':
+      return { appId: 'calendar', canonicalPath: '/calendar' };
+    case 'tasks':
+      return { appId: 'tasks', canonicalPath: '/tasks' };
+    case 'notes':
+      return { appId: 'notes', canonicalPath: '/notes' };
+    case 'drive':
+      return { appId: 'drive', canonicalPath: '/drive' };
+    default:
+      return null;
+  }
 }
 
 /**
@@ -1023,33 +1229,58 @@ export function parseOutpostLink(
     };
   }
 
-  // Check canonical deep-link scheme `com.tumbleweedlabs.outpost(.dev)://open?path=...`
-  const unwrappedPath = unwrapOutpostOpenPath(trimmed);
-  if (unwrappedPath !== null) {
-    const target = parseWorkspacePath(unwrappedPath, options?.label);
-    if (!target) {
+  // Check canonical deep-link scheme `com.tumbleweedlabs.outpost(.dev)://open?path=...&instance=...`
+  const unwrapped = unwrapOutpostOpenLink(trimmed);
+  if (unwrapped !== null) {
+    if ('invalid' in unwrapped) {
       return null;
     }
-    return {
-      type: 'workspace-item',
-      target,
-      built: isBuiltLinkApp(target.appId),
-      rawUrl: trimmed,
-    };
+    const target = parseWorkspacePath(unwrapped.path, options?.label);
+    if (target) {
+      return {
+        type: 'workspace-item',
+        target,
+        built: isBuiltLinkApp(target.appId),
+        rawUrl: trimmed,
+        ...(unwrapped.instanceOrigin ? { instanceOrigin: unwrapped.instanceOrigin } : {}),
+      };
+    }
+    const appTarget = parseWorkspaceAppPath(unwrapped.path, { allowRoot: true });
+    if (appTarget) {
+      return {
+        type: 'workspace-app',
+        appId: appTarget.appId,
+        ...(appTarget.view ? { view: appTarget.view } : {}),
+        canonicalPath: appTarget.canonicalPath,
+        rawUrl: trimmed,
+        ...(unwrapped.instanceOrigin ? { instanceOrigin: unwrapped.instanceOrigin } : {}),
+      };
+    }
+    return null;
   }
 
-  // Relative Workspace path (e.g. `/mail/threads/thr_1`, `/contacts/cnt_2`).
+  // Relative Workspace path (e.g. `/mail/threads/thr_1`, `/contacts/cnt_2`, or App root `/calendar`).
   if (trimmed.startsWith('/')) {
     const target = parseWorkspacePath(trimmed, options?.label);
-    if (!target) {
-      return null;
+    if (target) {
+      return {
+        type: 'workspace-item',
+        target,
+        built: isBuiltLinkApp(target.appId),
+        rawUrl: trimmed,
+      };
     }
-    return {
-      type: 'workspace-item',
-      target,
-      built: isBuiltLinkApp(target.appId),
-      rawUrl: trimmed,
-    };
+    const appTarget = parseWorkspaceAppPath(trimmed);
+    if (appTarget) {
+      return {
+        type: 'workspace-app',
+        appId: appTarget.appId,
+        ...(appTarget.view ? { view: appTarget.view } : {}),
+        canonicalPath: appTarget.canonicalPath,
+        rawUrl: trimmed,
+      };
+    }
+    return null;
   }
 
   return null;
@@ -1077,15 +1308,24 @@ export function createNoteWikilinkTarget(
 }
 
 /**
- * Builds the canonical `com.tumbleweedlabs.outpost://open?path=...` deep link
+ * Builds the canonical `com.tumbleweedlabs.outpost://open?path=...&instance=...` deep link
  * for a `WorkspaceLinkTarget` or relative Workspace path.
  */
 export function buildOutpostOpenUrl(
   targetOrPath: WorkspaceLinkTarget | string,
-  options?: { readonly scheme?: string },
+  options?: {
+    readonly scheme?: string;
+    readonly instanceUrl?: string | null;
+    readonly instance?: string | null;
+  },
 ): string {
   const scheme = options?.scheme ?? DEFAULT_OUTPOST_LINK_SCHEME;
   const path = typeof targetOrPath === 'string' ? targetOrPath : targetOrPath.canonicalPath;
+  const rawInstance = options?.instanceUrl ?? options?.instance;
+  const origin = normalizeInstanceOrigin(rawInstance);
+  if (origin) {
+    return `${scheme}://open?path=${encodeURIComponent(path)}&instance=${encodeURIComponent(origin)}`;
+  }
   return `${scheme}://open?path=${encodeURIComponent(path)}`;
 }
 
@@ -1143,6 +1383,14 @@ export function openInAppLink(
     if (parsed.type === 'mailto') {
       openComposer(parsed.seed);
       return { handled: true, action: 'composer', seed: parsed.seed };
+    }
+    if (parsed.type === 'workspace-app') {
+      return {
+        handled: true,
+        action: 'app',
+        appId: parsed.appId,
+        ...(parsed.view ? { view: parsed.view } : {}),
+      };
     }
     return pushOverlayTarget(parsed.target, options);
   }

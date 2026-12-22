@@ -1,7 +1,6 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import * as Sharing from 'expo-sharing';
-import * as WebBrowser from 'expo-web-browser';
 import {
   Bell,
   Cake,
@@ -32,7 +31,6 @@ import {
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Linking,
   Pressable,
   StyleSheet,
   Switch,
@@ -80,7 +78,13 @@ import {
   useOptionalMobileRuntime,
 } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import { openComposer, openInAppLink, useOptionalShell } from '@/navigation';
+import {
+  openComposer,
+  openInAppLink,
+  openSystemBrowserUrl,
+  useOpenExternalLink,
+  useOptionalShell,
+} from '@/navigation';
 import {
   enqueueCalendarEventDelete,
   enqueueCalendarEventPatch,
@@ -237,13 +241,7 @@ function formatReminderMinutes(minutes: number): string {
   return formatAlarmOffset(minutes);
 }
 
-async function defaultOpenWebBrowser(url: string): Promise<void> {
-  try {
-    await WebBrowser.openBrowserAsync(url);
-  } catch {
-    await Linking.openURL(url);
-  }
-}
+const defaultOpenWebBrowser = openSystemBrowserUrl;
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) {
@@ -494,6 +492,10 @@ export function CalendarEventDetailPane({
       : null;
   const instanceUrl =
     explicitInstanceUrl !== undefined ? explicitInstanceUrl : sessionInstanceUrl;
+  const openExternal = useOpenExternalLink({
+    instanceUrl,
+    openBrowser: openWebBrowser,
+  });
 
   const resolvedEventId = explicitEventId ?? providedDocument?.id ?? item?.event.id ?? null;
   const resolvedRecurrenceId =
@@ -2288,7 +2290,7 @@ export function CalendarEventDetailPane({
                 testID="calendar-detail-conference-link"
                 accessibilityRole="link"
                 accessibilityLabel="Join meeting"
-                onPress={() => void openWebBrowser(safeConferenceUrl)}
+                onPress={() => void openExternal(safeConferenceUrl)}
                 style={({ pressed }) => [
                   styles.conferenceButton,
                   {
@@ -2329,7 +2331,7 @@ export function CalendarEventDetailPane({
                           testID={`calendar-detail-location-link-${linkIdx}`}
                           accessibilityRole="link"
                           accessibilityLabel={`Open link ${seg.href}`}
-                          onPress={() => void openWebBrowser(seg.href)}
+                          onPress={() => void openExternal(seg.href)}
                         >
                           <Text
                             style={[
@@ -2383,7 +2385,7 @@ export function CalendarEventDetailPane({
                 testID="calendar-detail-event-url-link"
                 accessibilityRole="link"
                 accessibilityLabel={`Open event link ${safeEventUrl}`}
-                onPress={() => void openWebBrowser(safeEventUrl)}
+                onPress={() => void openExternal(safeEventUrl)}
                 style={styles.metaRow}
               >
                 <Link2 size={15} color={colors.accentText} strokeWidth={1.9} style={styles.metaIcon} />

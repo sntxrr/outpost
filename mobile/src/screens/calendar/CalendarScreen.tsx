@@ -5,7 +5,6 @@ import {
   QueryClientProvider,
 } from '@tanstack/react-query';
 import * as Sharing from 'expo-sharing';
-import * as WebBrowser from 'expo-web-browser';
 import {
   AlertCircle,
   Cake,
@@ -37,7 +36,6 @@ import React, {
 import {
   AppState,
   BackHandler,
-  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -75,9 +73,11 @@ import {
   ShellHeaderNewButton,
   openComposer,
   openInAppLink,
+  openSystemBrowserUrl,
   useAppCreateRequest,
   resolveAppDrawerMode,
   useIsShellRouteActive,
+  useOpenExternalLink,
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -326,13 +326,7 @@ function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
   return set;
 }
 
-async function defaultOpenWebBrowser(url: string): Promise<void> {
-  try {
-    await WebBrowser.openBrowserAsync(url);
-  } catch {
-    await Linking.openURL(url);
-  }
-}
+const defaultOpenWebBrowser = openSystemBrowserUrl;
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) {
@@ -3072,14 +3066,19 @@ function CalendarScreenInner({
     [apiClient, isOffline, queryClient],
   );
 
+  const handleOpenExternalUrl = useOpenExternalLink({
+    instanceUrl,
+    openBrowser: openWebBrowser,
+  });
+
   const handleOpenSyncSettings = useCallback(
     (connectionId?: string) => {
       const targetUrl = buildCalendarSyncSettingsUrl(instanceUrl, connectionId);
       if (targetUrl) {
-        void openWebBrowser(targetUrl);
+        void handleOpenExternalUrl(targetUrl);
       }
     },
-    [instanceUrl, openWebBrowser],
+    [handleOpenExternalUrl, instanceUrl],
   );
 
   const handleOpenTrash = useCallback(() => {

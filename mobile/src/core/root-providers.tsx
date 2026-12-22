@@ -61,6 +61,12 @@ import { BottomChromeInsetProvider } from '../layout';
 import { getShellRouteDefinition, type AppId } from '../navigation/apps';
 import { resetComposerBus } from '../navigation/composer-bus';
 import {
+  createExternalIntentCoordinator,
+  type ExternalIntentCoordinator,
+  type ExternalIntentLinkingSource,
+  type ExternalIntentToast,
+} from '../navigation/external-intent-coordinator';
+import {
   clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
 } from '../navigation/link-router';
@@ -449,6 +455,12 @@ export interface LiveMobileRuntimeConfig {
   ) => void | Promise<void>;
   /** Optional custom toast handler when a tapped notification target is unavailable. */
   readonly onNotificationTapToast?: (toast: NotificationTapToast) => void;
+  /** Optional injectable OS Linking source for external deep-link / mailto: intents (#1238). */
+  readonly linking?: ExternalIntentLinkingSource | null;
+  /** Optional App Lock deferral predicate for external intents (#1238 / #1239). */
+  readonly isAppLocked?: () => boolean;
+  /** Optional custom toast handler for external-intent notices (mismatch / signed-out). */
+  readonly onExternalIntentToast?: (toast: ExternalIntentToast) => void;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
   readonly profileRetryInitialDelayMs?: number;
   /** Optional callback invoked when boot wipe recovery + pre-first-paint hydration complete. */
@@ -1042,6 +1054,8 @@ export function RootProviders({
     useState<WaitingMailReminderController | null>(null);
   const [livePushManager, setLivePushManager] = useState<PushManager | null>(null);
   const [liveTapRouter, setLiveTapRouter] = useState<NotificationTapRouter | null>(null);
+  const [liveExternalIntentCoordinator, setLiveExternalIntentCoordinator] =
+    useState<ExternalIntentCoordinator | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
   const [liveAppearanceCache, setLiveAppearanceCache] =
@@ -1068,6 +1082,7 @@ export function RootProviders({
   const liveCapabilitiesRef = useRef<MeCapabilities | null>(null);
   const livePushManagerRef = useRef<PushManager | null>(null);
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
+  const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
   const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
@@ -1377,6 +1392,7 @@ export function RootProviders({
             pushMgr?.dispose();
 
             liveTapRouterRef.current?.clearPendingTap();
+            liveExternalIntentCoordinatorRef.current?.clearPendingIntent();
           },
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
@@ -3295,6 +3311,81 @@ export function RootProviders({
     }
   }, [isLiveMode, liveTapRouter, liveReady, liveAuthState.status, liveStorage, wiredApiClient]);
 
+  // Wire unified external-intent coordinator (#1238): captures cold-launch initial URLs,
+  // warm background resume deep links (`com.tumbleweedlabs.outpost(.dev)://open?...`),
+  // Default Mail App `mailto:` links, and exposes lock-deferral + custom-handler hooks.
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const cfg = liveRuntimeConfigRef.current;
+    const coordinator = createExternalIntentCoordinator({
+      ...(cfg?.linking !== undefined ? { linking: cfg.linking } : {}),
+      getAuthState: () => {
+        const st = liveAuthStoreRef.current?.getState();
+        if (!st) {
+          return { status: 'loading' };
+        }
+        return st.status === 'signed_in'
+          ? { status: 'signed_in', instanceUrl: st.instanceUrl }
+          : { status: st.status };
+      },
+      isReady: () =>
+        liveReadyRef.current &&
+        liveAuthStoreRef.current?.getState().status === 'signed_in' &&
+        liveStorageRef.current !== null &&
+        wiredApiClientRef.current !== null,
+      isLocked: () => Boolean(liveRuntimeConfigRef.current?.isAppLocked?.()),
+      navigateToApp: (appId, opts) => {
+        const customNav = liveRuntimeConfigRef.current?.navigateToApp;
+        if (customNav) {
+          return customNav(appId, opts);
+        }
+        defaultNavigateToApp(appId);
+      },
+      ...(cfg?.onExternalIntentToast
+        ? {
+            showToast: (toast) => {
+              liveRuntimeConfigRef.current?.onExternalIntentToast?.(toast);
+            },
+          }
+        : {}),
+    });
+
+    liveExternalIntentCoordinatorRef.current = coordinator;
+    setLiveExternalIntentCoordinator(coordinator);
+    void coordinator.start().catch(() => undefined);
+
+    return () => {
+      if (liveExternalIntentCoordinatorRef.current === coordinator) {
+        liveExternalIntentCoordinatorRef.current = null;
+        setLiveExternalIntentCoordinator(null);
+      }
+      coordinator.dispose();
+    };
+  }, [isLiveMode]);
+
+  // Flush any queued cold-launch or deferred external intent when boot finishes
+  // (whether signed in + ready, or signed out to prompt sign-in via toast).
+  useEffect(() => {
+    if (!isLiveMode || !liveExternalIntentCoordinator || !liveReady) {
+      return;
+    }
+    if (
+      liveAuthState.status === 'signed_out' ||
+      (liveAuthState.status === 'signed_in' && liveStorage && wiredApiClient)
+    ) {
+      void liveExternalIntentCoordinator.flushPendingIntent().catch(() => undefined);
+    }
+  }, [
+    isLiveMode,
+    liveExternalIntentCoordinator,
+    liveReady,
+    liveAuthState.status,
+    liveStorage,
+    wiredApiClient,
+  ]);
+
   const mobileRuntimeValue = useMemo<MobileRuntimeContextValue>(
     () => ({
       ready: liveReady,
@@ -3316,6 +3407,7 @@ export function RootProviders({
       waitingMailReminder: liveWaitingMailReminder,
       pushManager: livePushManager,
       tapRouter: liveTapRouter,
+      externalIntentCoordinator: liveExternalIntentCoordinator,
       localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
       userProfile: liveUserProfile,
@@ -3342,6 +3434,7 @@ export function RootProviders({
       liveWaitingMailReminder,
       livePushManager,
       liveTapRouter,
+      liveExternalIntentCoordinator,
       liveLocalReminders,
       liveAppearanceCache,
       liveUserProfile,

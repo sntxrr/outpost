@@ -9,7 +9,6 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import * as Print from 'expo-print';
-import * as WebBrowser from 'expo-web-browser';
 import { Mail } from 'lucide-react-native';
 import React, {
   Suspense,
@@ -23,7 +22,6 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import {
-  Linking,
   Platform,
   StyleSheet,
   Text,
@@ -52,8 +50,10 @@ import {
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
   openComposer,
+  openSystemBrowserUrl,
   resolveAppDrawerMode,
   useIsShellRouteActive,
+  useOpenExternalLink,
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -152,13 +152,7 @@ const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
   appTooOldDetails: null,
 };
 
-async function defaultOpenWebBrowser(url: string): Promise<void> {
-  try {
-    await WebBrowser.openBrowserAsync(url);
-  } catch {
-    await Linking.openURL(url);
-  }
-}
+const defaultOpenWebBrowser = openSystemBrowserUrl;
 
 const LazyCalendarCreateEventSheet = React.lazy(async () => {
   try {
@@ -1649,6 +1643,11 @@ function EmailScreenInner({
     ? (snoozeCountsQuery.data?.conversation_count ?? 0)
     : (snoozeCountsQuery.data?.message_count ?? 0);
 
+  const handleOpenExternalUrl = useOpenExternalLink({
+    instanceUrl,
+    openBrowser: openWebBrowser,
+  });
+
   const drawerContent = (
     <EmailDrawerContent
       selection={activeSelection}
@@ -1697,7 +1696,7 @@ function EmailScreenInner({
         await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
       }}
       onOpenWebReconnect={(url) => {
-        void openWebBrowser(url);
+        void handleOpenExternalUrl(url);
       }}
     />
   );
@@ -1887,7 +1886,7 @@ function EmailScreenInner({
           .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
       }}
       onOpenWebReconnect={(url) => {
-        void openWebBrowser(url);
+        void handleOpenExternalUrl(url);
       }}
     />
   );
@@ -1947,6 +1946,7 @@ function EmailScreenInner({
               handleApplyViewOverride(viewId, action, msgIds)
             }
             onPrint={onPrint}
+            onOpenExternalUrl={openWebBrowser}
             now={now}
           />
         )
@@ -1974,6 +1974,7 @@ function EmailScreenInner({
             onApplyViewOverride={(viewId, action, msgIds) =>
               handleApplyViewOverride(viewId, action, msgIds)
             }
+            onOpenExternalUrl={openWebBrowser}
             now={now}
           />
         )
