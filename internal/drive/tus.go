@@ -372,7 +372,7 @@ func (s *Service) PatchTUSUpload(
 			Offset:    row.TotalBytes,
 			Completed: true,
 			Committed: UploadResult{
-				Item: Item{ID: row.CommittedItemID, Name: row.Name},
+				Item: Item{ID: row.CommittedItemID, Name: row.Name, WriteETag: row.CommittedEtag},
 				ETag: row.CommittedEtag,
 			},
 		}, nil
@@ -539,10 +539,14 @@ func (s *Service) PatchTUSUpload(
 
 	// Remove the private stage file when cross-device commit copied instead of renaming.
 	_ = staging.Remove(row.StageName)
+	item := firstItem(items)
+	if etag != "" {
+		item.WriteETag = etag
+	}
 	return TUSPatchResult{
 		Offset:    row.TotalBytes,
 		Completed: true,
-		Committed: UploadResult{Item: firstItem(items), ETag: etag},
+		Committed: UploadResult{Item: item, ETag: etag},
 	}, nil
 }
 

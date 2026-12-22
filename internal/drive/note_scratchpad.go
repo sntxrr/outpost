@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -26,6 +27,30 @@ const (
 	scratchpadResourceType = "scratchpad"
 	scratchpadResourceID   = "scratchpad"
 )
+
+// ErrEmptyScratchpadAppend is returned when appending empty text to Scratchpad.
+var ErrEmptyScratchpadAppend = errors.New("drive: scratchpad append text is required")
+
+// ScratchpadAppendOptions configures Service.AppendScratchpad.
+type ScratchpadAppendOptions struct {
+	// Separator, when non-nil, is inserted between non-empty existing content
+	// and the appended text. When nil, a single '\n' is inserted if existing
+	// content is non-empty and does not already end with '\n'.
+	Separator *string
+
+	// Authorize validates the caller's live session/permissions before reading
+	// and again inside the write transaction.
+	Authorize func(context.Context, *sqlcgen.Queries) error
+
+	// Before runs under the Workspace Scratchpad lock before reading or
+	// mutating the Scratchpad (and again inside WriteTx before persisting) to
+	// support transactional Idempotency-Key replay.
+	Before func(context.Context, *sqlcgen.Queries) (*ScratchpadDocument, error)
+
+	// Remember runs inside the same WriteTx as the Scratchpad upsert and sync
+	// change record so the idempotency record commits atomically.
+	Remember func(context.Context, *sqlcgen.Queries, ScratchpadDocument) error
+}
 
 // ScratchpadDocument is the Workspace's private Markdown Scratchpad stored
 // outside Drive at <data_dir>/scratchpads/<workspace_id>.md and mirrored in
@@ -312,13 +337,112 @@ func (s *Service) SaveScratchpad(
 		}
 	}
 
+	return s.persistScratchpadLocked(ctx, workspaceID, state, content, authorize, nil, nil)
+}
+
+// AppendScratchpad atomically appends UTF-8 Markdown text to the Workspace's
+// private Scratchpad under the per-Workspace Scratchpad lock, inserting a
+// clean newline separator (or explicit options.Separator) when existing content
+// is non-empty. Shared by the HTTP append endpoint and MCP append tool.
+func (s *Service) AppendScratchpad(
+	ctx context.Context,
+	workspaceID, text string,
+	options ScratchpadAppendOptions,
+) (ScratchpadDocument, error) {
+	if s.dataDir == "" {
+		return ScratchpadDocument{}, ErrUnavailable
+	}
+	if !IsSafeScratchpadWorkspaceID(workspaceID) {
+		return ScratchpadDocument{}, ErrInvalidName
+	}
+	if text == "" {
+		return ScratchpadDocument{}, ErrEmptyScratchpadAppend
+	}
+	if !utf8.ValidString(text) {
+		return ScratchpadDocument{}, ErrInvalidUTF8
+	}
+	if options.Separator != nil && !utf8.ValidString(*options.Separator) {
+		return ScratchpadDocument{}, ErrInvalidUTF8
+	}
+	if len(text) > MaxNoteBytes {
+		return ScratchpadDocument{}, ErrNoteTooLarge
+	}
+
+	unlock := s.lockScratchpad(workspaceID)
+	defer unlock()
+
+	if options.Authorize != nil || options.Before != nil {
+		var replayed *ScratchpadDocument
+		if err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			if options.Authorize != nil {
+				if err := options.Authorize(ctx, q); err != nil {
+					return err
+				}
+			}
+			if options.Before != nil {
+				doc, err := options.Before(ctx, q)
+				if err != nil {
+					return err
+				}
+				replayed = doc
+			}
+			return nil
+		}); err != nil {
+			return ScratchpadDocument{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
+
+	state, err := s.readScratchpadState(ctx, workspaceID)
+	if err != nil {
+		return ScratchpadDocument{}, err
+	}
+
+	next := joinScratchpadAppend(state.content, text, options.Separator)
+	if len(next) > MaxNoteBytes {
+		return ScratchpadDocument{}, ErrNoteTooLarge
+	}
+
+	return s.persistScratchpadLocked(ctx, workspaceID, state, []byte(next), options.Authorize, options.Before, options.Remember)
+}
+
+func joinScratchpadAppend(existing, addition string, separator *string) string {
+	if existing == "" {
+		return addition
+	}
+	if separator != nil {
+		return existing + *separator + addition
+	}
+	if strings.HasSuffix(existing, "\n") {
+		return existing + addition
+	}
+	return existing + "\n" + addition
+}
+
+func (s *Service) persistScratchpadLocked(
+	ctx context.Context,
+	workspaceID string,
+	state scratchpadState,
+	content []byte,
+	authorize func(context.Context, *sqlcgen.Queries) error,
+	before func(context.Context, *sqlcgen.Queries) (*ScratchpadDocument, error),
+	remember func(context.Context, *sqlcgen.Queries, ScratchpadDocument) error,
+) (ScratchpadDocument, error) {
 	nextRev := state.revision + 1
 	nextETag := scratchpadETag(nextRev, content)
 	now := s.clock.Now().UTC()
 	fileName := workspaceID + ".md"
+	doc := ScratchpadDocument{
+		Content:   string(content),
+		ETag:      nextETag,
+		UpdatedAt: &now,
+	}
 
 	var (
 		change      wsync.Change
+		replayed    *ScratchpadDocument
 		wroteToDisk bool
 	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -327,9 +451,19 @@ func (s *Service) SaveScratchpad(
 				return err
 			}
 		}
+		if before != nil {
+			existing, err := before(ctx, q)
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				replayed = existing
+				return nil
+			}
+		}
 		if err := q.UpsertNoteScratchpad(ctx, sqlcgen.UpsertNoteScratchpadParams{
 			WorkspaceID: workspaceID,
-			Content:     string(content),
+			Content:     doc.Content,
 			Revision:    nextRev,
 			Etag:        nextETag,
 			UpdatedAt:   db.FormatTime(now),
@@ -347,6 +481,11 @@ func (s *Service) SaveScratchpad(
 		})
 		if changeErr != nil {
 			return changeErr
+		}
+		if remember != nil {
+			if err := remember(ctx, q, doc); err != nil {
+				return err
+			}
 		}
 		if err := writeScratchpadFileAtomic(s.scratchpadDir(), fileName, content); err != nil {
 			return err
@@ -377,14 +516,13 @@ func (s *Service) SaveScratchpad(
 		return ScratchpadDocument{}, err
 	}
 
+	if replayed != nil {
+		return *replayed, nil
+	}
 	if s.sync != nil && change.Seq != 0 {
 		s.sync.NotifyChange(change)
 	}
-	return ScratchpadDocument{
-		Content:   string(content),
-		ETag:      nextETag,
-		UpdatedAt: &now,
-	}, nil
+	return doc, nil
 }
 
 // DeleteWorkspaceScratchpad removes a deleted Workspace's private Scratchpad

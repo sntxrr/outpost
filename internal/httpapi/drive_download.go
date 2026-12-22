@@ -81,6 +81,9 @@ func downloadDriveItem(w http.ResponseWriter, r *http.Request, deps Dependencies
 		return
 	}
 	setAttachmentHeaders(w, content.Name, "application/octet-stream")
+	if content.WriteETag != "" {
+		w.Header().Set("X-Outpost-Write-ETag", content.WriteETag)
+	}
 	serveByteContent(w, r, content)
 }
 
@@ -186,6 +189,7 @@ func (w *byteContentResponse) WriteHeader(status int) {
 	}
 	header := w.Header()
 	header.Del("Content-Disposition")
+	header.Del("X-Outpost-Write-ETag")
 	header.Set("Cache-Control", w.cache)
 	var problem *Problem
 	switch status {

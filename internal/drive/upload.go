@@ -110,7 +110,9 @@ func (s *Service) CommitFile(ctx context.Context, workspaceID, parentID, rawName
 		etag, err = m.commitStagedAt(ctx, staging, stage, stage, parentPath, name, options)
 		if etag != "" && options.Remember != nil {
 			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
-				return options.Remember(ctx, q, UploadResult{Item: firstItem(items), ETag: etag})
+				item := firstItem(items)
+				item.WriteETag = etag
+				return options.Remember(ctx, q, UploadResult{Item: item, ETag: etag})
 			}
 		}
 		return err
@@ -118,7 +120,11 @@ func (s *Service) CommitFile(ctx context.Context, workspaceID, parentID, rawName
 	if replay != nil {
 		return *replay, err
 	}
-	return UploadResult{Item: firstItem(items), ETag: etag}, err
+	item := firstItem(items)
+	if etag != "" {
+		item.WriteETag = etag
+	}
+	return UploadResult{Item: item, ETag: etag}, err
 }
 
 func liveUploadConflict(parent *os.Root, workspaceID, parentPath, name string, stale bool) (*UploadConflict, error) {
@@ -143,7 +149,11 @@ func liveUploadConflict(parent *os.Root, workspaceID, parentPath, name string, s
 }
 
 func uploadETag(workspaceID, rel string, info fs.FileInfo) string {
-	digest := sha256.Sum256([]byte(workspaceID + "\x00" + rel + "\x00" + selfWriteFingerprint(info)))
+	return uploadETagFromVersion(workspaceID, rel, selfWriteFingerprint(info))
+}
+
+func uploadETagFromVersion(workspaceID, rel, version string) string {
+	digest := sha256.Sum256([]byte(workspaceID + "\x00" + rel + "\x00" + version))
 	return fmt.Sprintf(`"%x"`, digest)
 }
 
