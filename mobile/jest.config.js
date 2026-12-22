@@ -28,6 +28,6 @@ module.exports = {
     '^lucide-react-native/icons/(.*)$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/icons/$1.js',
   },
   transformIgnorePatterns: [
-    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller|react-native-reanimated|react-native-gesture-handler|react-native-worklets|openapi-fetch|eventsource-parser|@tiptap/.*|prosemirror-.*|@codemirror/.*|@lezer/.*|unicode-case-folding|yaml|emojibase-data)',
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|lucide-react-native|react-native-keyboard-controller|react-native-reanimated|react-native-gesture-handler|react-native-worklets|openapi-fetch|eventsource-parser|@tiptap/.*|prosemirror-.*|@codemirror/.*|@lezer/.*|unicode-case-folding|yaml|emojibase-data|plist)',
   ],
 };
