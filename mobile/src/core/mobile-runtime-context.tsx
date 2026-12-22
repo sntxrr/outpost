@@ -5,6 +5,7 @@ import type {
   OutpostAuthStore,
   PreFirstPaintAppearanceStore,
 } from '../auth';
+import type { FilesProviderController } from '../files-provider';
 import type { DurableIntakeStore } from '../imports/intake-storage';
 import type { ExternalIntentCoordinator } from '../navigation/external-intent-coordinator';
 import type {
@@ -74,6 +75,7 @@ export interface MobileRuntimeContextValue {
   readonly intakeStore?: DurableIntakeStore | null;
   readonly driveFolderSnapshotPublisher?: DriveFolderSnapshotPublisher | null;
   readonly shareHandoffIngestor?: ShareHandoffIngestor | null;
+  readonly filesProvider?: FilesProviderController | null;
   readonly appLock?: AppLockController | null;
   readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;

@@ -6,8 +6,10 @@ import {
   type NativeRefreshOptions,
   type NativeSignInMarker,
   type SharedAppLockMetadata,
+  type SharedCapabilitiesMetadata,
   type SharedDriveFolderSnapshot,
 } from '../../modules/outpost-auth-store/src/types';
+import { normalizeCapabilities } from './capabilities';
 import type {
   AppTooOldDetails,
   AuthCredentialRecord,
@@ -41,6 +43,7 @@ export interface SignedInSessionMetadata {
   readonly isAdmin?: boolean;
   readonly protocolStatus?: SignedInProtocolStatus;
   readonly capabilities?: readonly string[];
+  readonly serverVersion?: string;
 }
 
 export interface RefreshSessionOptions {
@@ -95,6 +98,8 @@ export interface OutpostAuthStore extends AuthSessionProvider {
   getLastFreshInstallResult(): FreshInstallCheckResult | null;
   readStoredCredentials(): Promise<NativeCredentialReadResult>;
   getSignInMarker(): Promise<NativeSignInMarker>;
+  getSharedCapabilities?(): Promise<SharedCapabilitiesMetadata | null>;
+  setSharedCapabilities?(metadata: SharedCapabilitiesMetadata): Promise<void>;
   getSharedAppLock?(): Promise<SharedAppLockMetadata>;
   setSharedAppLock?(metadata: SharedAppLockMetadata): Promise<void>;
   getSharedDriveFolders?(): Promise<SharedDriveFolderSnapshot | null>;
@@ -523,12 +528,26 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       return currentState;
     }
 
+    let cachedCapabilities: readonly string[] = [];
+    try {
+      const sharedCaps = await bridge.getSharedCapabilities?.();
+      if (
+        sharedCaps &&
+        sharedCaps.instanceUrl.replace(/\/+$/, '') ===
+          read.record.instanceUrl.replace(/\/+$/, '')
+      ) {
+        cachedCapabilities = normalizeCapabilities(sharedCaps.capabilities);
+      }
+    } catch {
+      cachedCapabilities = [];
+    }
+
     setState({
       status: 'signed_in',
       instanceUrl: read.record.instanceUrl,
       familyId: read.record.familyId,
       protocolStatus: 'compatible',
-      capabilities: [],
+      capabilities: cachedCapabilities,
     });
     return currentState;
   }
@@ -594,6 +613,18 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     if (metadata.userId !== undefined) {
       await bridge.updateSignInMarkerUserId?.(metadata.userId).catch(() => undefined);
     }
+    const normalizedCapabilities =
+      metadata.capabilities !== undefined ? normalizeCapabilities(metadata.capabilities) : [];
+    if (metadata.capabilities !== undefined) {
+      await bridge
+        .setSharedCapabilities?.({
+          instanceUrl: record.instanceUrl,
+          capabilities: normalizedCapabilities,
+          ...(metadata.serverVersion ? { serverVersion: metadata.serverVersion } : {}),
+          updatedAt: new Date(now()).toISOString(),
+        })
+        .catch(() => undefined);
+    }
     setState({
       status: 'signed_in',
       instanceUrl: record.instanceUrl,
@@ -601,7 +632,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       ...(metadata.userId !== undefined ? { userId: metadata.userId } : {}),
       ...(metadata.isAdmin !== undefined ? { isAdmin: metadata.isAdmin } : {}),
       protocolStatus: metadata.protocolStatus ?? 'compatible',
-      capabilities: metadata.capabilities ? [...metadata.capabilities] : [],
+      capabilities: normalizedCapabilities,
     });
   }
 
@@ -612,12 +643,24 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     if (patch.userId !== undefined && patch.userId !== currentState.userId) {
       void bridge.updateSignInMarkerUserId?.(patch.userId).catch(() => undefined);
     }
+    const normalizedCapabilities =
+      patch.capabilities !== undefined ? normalizeCapabilities(patch.capabilities) : undefined;
+    if (normalizedCapabilities !== undefined) {
+      void bridge
+        .setSharedCapabilities?.({
+          instanceUrl: currentState.instanceUrl,
+          capabilities: normalizedCapabilities,
+          ...(patch.serverVersion ? { serverVersion: patch.serverVersion } : {}),
+          updatedAt: new Date(now()).toISOString(),
+        })
+        .catch(() => undefined);
+    }
     setState({
       ...currentState,
       ...(patch.userId !== undefined ? { userId: patch.userId } : {}),
       ...(patch.isAdmin !== undefined ? { isAdmin: patch.isAdmin } : {}),
       ...(patch.protocolStatus !== undefined ? { protocolStatus: patch.protocolStatus } : {}),
-      ...(patch.capabilities !== undefined ? { capabilities: [...patch.capabilities] } : {}),
+      ...(normalizedCapabilities !== undefined ? { capabilities: normalizedCapabilities } : {}),
     });
   }
 
@@ -677,6 +720,10 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     getLastFreshInstallResult: () => lastFreshInstallResult,
     readStoredCredentials: () => bridge.readCredentials(),
     getSignInMarker: () => bridge.getSignInMarker(),
+    getSharedCapabilities: async () => (await bridge.getSharedCapabilities?.()) ?? null,
+    setSharedCapabilities: async (metadata) => {
+      await bridge.setSharedCapabilities?.(metadata);
+    },
     getSharedAppLock: async () =>
       (await bridge.getSharedAppLock?.()) ?? { appLockEnabled: false },
     setSharedAppLock: async (metadata) => {

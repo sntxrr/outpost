@@ -210,6 +210,7 @@ export function applyProtocolCompatibilityToStore(
     ...(metadata.capabilities !== undefined
       ? { capabilities: normalizeCapabilities(metadata.capabilities) }
       : {}),
+    ...(compatibility.serverVersion ? { serverVersion: compatibility.serverVersion } : {}),
     ...(metadata.userId !== undefined ? { userId: metadata.userId } : {}),
     ...(metadata.isAdmin !== undefined ? { isAdmin: metadata.isAdmin } : {}),
   });
