@@ -45,6 +45,8 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(directImport).toHaveLength(1);
       expect(directImport[0]?.ruleId).toBe('outpost/no-raw-primitives');
       expect(directImport[0]?.messageId).toBe('disallowModal');
+      expect(directImport[0]?.message).toContain('WritableCalendarPickerSheet');
+      expect(directImport[0]?.message).toContain('WritableAddressBookPickerSheet');
 
       const aliasedImport = lintCode(
         `import { Modal as RNModal } from 'react-native'; export const X = () => <RNModal />;`,

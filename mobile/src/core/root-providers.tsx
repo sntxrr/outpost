@@ -59,6 +59,12 @@ import {
 } from '../auth';
 import { BottomChromeInsetProvider } from '../layout';
 import { getShellRouteDefinition, type AppId } from '../navigation/apps';
+import {
+  createDurableIntakeStore,
+  createOsImportExternalIntentHandler,
+  resetImportBus,
+  type DurableIntakeStore,
+} from '../imports';
 import { resetComposerBus } from '../navigation/composer-bus';
 import {
   createExternalIntentCoordinator,
@@ -156,6 +162,7 @@ import {
 import {
   ANDROID_NO_BACKUP_DIRNAME,
   HANDOFF_ROOT_NAMESPACE,
+  INTAKE_ROOT_NAMESPACE,
   SHARED_METADATA_NAMESPACE,
   SHARED_TRANSFER_STAGING_NAMESPACE,
   attachQueryCachePersistence,
@@ -272,14 +279,15 @@ export function resolveNativeTransferStorageDirs(
       dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-offline'));
     } else if (platform === 'android') {
       // Android TransferPaths.kt / OutpostAuthStoreProvider use noBackupFilesDir for transfers,
-      // offline files, durable Share hand-off, and non-auth shared metadata (never cacheDir).
+      // offline files, durable Share hand-off, durable intake, and non-auth shared metadata (never cacheDir).
       dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, SHARED_TRANSFER_STAGING_NAMESPACE));
       dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, 'outpost-offline'));
       dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, HANDOFF_ROOT_NAMESPACE));
+      dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, INTAKE_ROOT_NAMESPACE));
       dirs.add(joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME, SHARED_METADATA_NAMESPACE));
     }
   }
-  // Shared App Group (iOS) / no_backup (Android) extension transfer staging, hand-off, and metadata.
+  // Shared App Group (iOS) / no_backup (Android) extension transfer staging, hand-off, intake, and metadata.
   const namespaces = resolveStorageNamespaceRoots(roots);
   if (namespaces.sharedTransferStagingDir) {
     dirs.add(namespaces.sharedTransferStagingDir);
@@ -289,6 +297,9 @@ export function resolveNativeTransferStorageDirs(
   }
   if (namespaces.handoffNamespaceDir) {
     dirs.add(namespaces.handoffNamespaceDir);
+  }
+  if (namespaces.intakeNamespaceDir) {
+    dirs.add(namespaces.intakeNamespaceDir);
   }
   return [...dirs];
 }
@@ -1066,6 +1077,7 @@ export function RootProviders({
   const [liveTapRouter, setLiveTapRouter] = useState<NotificationTapRouter | null>(null);
   const [liveExternalIntentCoordinator, setLiveExternalIntentCoordinator] =
     useState<ExternalIntentCoordinator | null>(null);
+  const [liveIntakeStore, setLiveIntakeStore] = useState<DurableIntakeStore | null>(null);
   const [liveAppLock, setLiveAppLock] = useState<AppLockController | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
@@ -1094,6 +1106,7 @@ export function RootProviders({
   const livePushManagerRef = useRef<PushManager | null>(null);
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
   const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
+  const liveIntakeStoreRef = useRef<DurableIntakeStore | null>(null);
   const liveAppLockRef = useRef<AppLockController | null>(null);
   const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
@@ -1407,6 +1420,14 @@ export function RootProviders({
         });
         liveSignOutControllerRef.current = signOutController;
 
+        const intakeStore = createDurableIntakeStore({
+          intakeDir: resolveStorageNamespaceRoots(roots).intakeNamespaceDir,
+          filesystem,
+          textFiles: textFileStore,
+        });
+        liveIntakeStoreRef.current = intakeStore;
+        setLiveIntakeStore(intakeStore);
+
         unregisterWipe = registerDeviceWipeParticipants({
           wipeCoordinator: terminalWipe,
           roots,
@@ -1524,6 +1545,7 @@ export function RootProviders({
             clearAuthorizedImageCache();
             clearDraftImagePreviewCache();
             resetComposerBus();
+            resetImportBus();
             resetSessionDismissedUnsubscribes();
             clearDrivePickerMemory();
             liveDriveLimitsRef.current = null;
@@ -3444,9 +3466,23 @@ export function RootProviders({
 
     liveExternalIntentCoordinatorRef.current = coordinator;
     setLiveExternalIntentCoordinator(coordinator);
+    const unregisterImportHandler = coordinator.registerHandler(
+      createOsImportExternalIntentHandler({
+        getIntakeStore: () => liveIntakeStoreRef.current,
+        getUserId: () => liveStorageRef.current?.layout.scope.userId ?? null,
+        ...(cfg?.onExternalIntentToast
+          ? {
+              presentToast: (toast) => {
+                liveRuntimeConfigRef.current?.onExternalIntentToast?.(toast);
+              },
+            }
+          : {}),
+      }),
+    );
     void coordinator.start().catch(() => undefined);
 
     return () => {
+      unregisterImportHandler();
       if (liveExternalIntentCoordinatorRef.current === coordinator) {
         liveExternalIntentCoordinatorRef.current = null;
         setLiveExternalIntentCoordinator(null);
@@ -3498,6 +3534,7 @@ export function RootProviders({
       pushManager: livePushManager,
       tapRouter: liveTapRouter,
       externalIntentCoordinator: liveExternalIntentCoordinator,
+      intakeStore: liveIntakeStore,
       appLock: liveAppLock,
       localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
@@ -3526,6 +3563,7 @@ export function RootProviders({
       livePushManager,
       liveTapRouter,
       liveExternalIntentCoordinator,
+      liveIntakeStore,
       liveAppLock,
       liveLocalReminders,
       liveAppearanceCache,

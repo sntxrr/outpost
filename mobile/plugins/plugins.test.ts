@@ -13,11 +13,13 @@ import {
   ANDROID_FIREBASE_MESSAGING_ACTION,
   ANDROID_GOOGLE_SERVICES_CLASSPATH,
   ANDROID_GOOGLE_SERVICES_PLUGIN,
+  ANDROID_IMPORT_MIME_TYPES,
   ANDROID_MAILTO_INTENT_ACTIONS,
   ANDROID_PROGUARD_RULES_MARKER,
   ANDROID_PUSH_SERVICE_NAME,
   ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
+  ANDROID_WEBCAL_SCHEMES,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_EXTENSION_KEYS,
@@ -1728,5 +1730,105 @@ describe('Default Mail App mailto: intent-filter & Info.plist plugin (#1238)', (
         e.CFBundleURLSchemes?.includes('com.tumbleweedlabs.outpost'),
       ),
     ).toBe(true);
+  });
+});
+
+describe('OS .ics, .vcf, and webcal:// import/subscription plugin declarations (#1240)', () => {
+  it('declares iOS CFBundleDocumentTypes with LSHandlerRank=Alternate and keeps LSSupportsOpeningDocumentsInPlace=false idempotently', () => {
+    const manifest = loadIdentityManifest();
+    const prod = resolveIdentity(manifest, 'production', {});
+
+    const once = applyIosIdentityInfoPlist({}, prod, {});
+    expect(once.LSSupportsOpeningDocumentsInPlace).toBe(false);
+    const docTypes = (once.CFBundleDocumentTypes ?? []) as {
+      CFBundleTypeName?: string;
+      LSHandlerRank?: string;
+      LSItemContentTypes?: string[];
+    }[];
+    expect(docTypes).toHaveLength(2);
+
+    const icsEntry = docTypes.find((entry) =>
+      entry.LSItemContentTypes?.includes('public.calendar-event'),
+    );
+    expect(icsEntry).toBeDefined();
+    expect(icsEntry?.LSHandlerRank).toBe('Alternate');
+    expect(icsEntry?.LSItemContentTypes).toEqual(
+      expect.arrayContaining(['public.calendar-event', 'com.apple.ical.ics']),
+    );
+
+    const vcfEntry = docTypes.find((entry) =>
+      entry.LSItemContentTypes?.includes('public.vcard'),
+    );
+    expect(vcfEntry).toBeDefined();
+    expect(vcfEntry?.LSHandlerRank).toBe('Alternate');
+
+    // Re-applying stays idempotent and repairs any incorrect rank back to Alternate.
+    const twice = applyIosIdentityInfoPlist(
+      {
+        CFBundleDocumentTypes: [
+          {
+            CFBundleTypeName: 'iCalendar Event',
+            LSHandlerRank: 'Owner',
+            LSItemContentTypes: ['public.calendar-event'],
+          },
+        ],
+      },
+      prod,
+      {},
+    );
+    const repairedDocs = (twice.CFBundleDocumentTypes ?? []) as {
+      LSHandlerRank?: string;
+      LSItemContentTypes?: string[];
+    }[];
+    expect(repairedDocs).toHaveLength(2);
+    const repairedIcs = repairedDocs.find((entry) =>
+      entry.LSItemContentTypes?.includes('public.calendar-event'),
+    );
+    expect(repairedIcs?.LSHandlerRank).toBe('Alternate');
+    expect(repairedIcs?.LSItemContentTypes).toEqual(
+      expect.arrayContaining(['public.calendar-event', 'com.apple.ical.ics']),
+    );
+  });
+
+  it('registers Android ACTION_VIEW intent filters for text/calendar, text/vcard, text/x-vcard, webcal://, and webcals:// idempotently', () => {
+    const manifest = applyAndroidIdentityManifest(createEmptyAndroidManifest());
+    const mainActivity = manifest.manifest.application?.[0]?.activity?.find(
+      (act) => act.$['android:name'] === '.MainActivity',
+    );
+    const filters = mainActivity?.['intent-filter'] ?? [];
+
+    for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+      const matching = filters.filter(
+        (filter) =>
+          (filter.action ?? []).some((a) => a.$['android:name'] === 'android.intent.action.VIEW') &&
+          (filter.data ?? []).some((d) => d.$['android:mimeType'] === mimeType) &&
+          (filter.category ?? []).some(
+            (c) => c.$['android:name'] === 'android.intent.category.DEFAULT',
+          ),
+      );
+      expect(matching).toHaveLength(1);
+    }
+
+    for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+      const matching = filters.filter(
+        (filter) =>
+          (filter.action ?? []).some((a) => a.$['android:name'] === 'android.intent.action.VIEW') &&
+          (filter.data ?? []).some((d) => d.$['android:scheme'] === scheme) &&
+          (filter.category ?? []).some(
+            (c) => c.$['android:name'] === 'android.intent.category.DEFAULT',
+          ) &&
+          (filter.category ?? []).some(
+            (c) => c.$['android:name'] === 'android.intent.category.BROWSABLE',
+          ),
+      );
+      expect(matching).toHaveLength(1);
+    }
+
+    const twice = applyAndroidIdentityManifest(manifest);
+    const secondFilters =
+      twice.manifest.application?.[0]?.activity?.find(
+        (act) => act.$['android:name'] === '.MainActivity',
+      )?.['intent-filter'] ?? [];
+    expect(secondFilters).toHaveLength(filters.length);
   });
 });

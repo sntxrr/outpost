@@ -3,6 +3,7 @@ import { useCallback } from 'react';
 import { Linking } from 'react-native';
 
 import { useOptionalCoreRuntime } from '../core/root-providers';
+import { openImportSheet } from '../imports/import-bus';
 import { showToast } from '../surfaces/toast-store';
 import { getShellRouteDefinition, type AppId } from './apps';
 import { openComposer, parseMailtoUrl, type ComposerSeed } from './composer-bus';
@@ -52,6 +53,8 @@ export interface OpenExternalLinkOptions {
   ) => Promise<void> | void;
   /** Custom handler for `mailto:` links (defaults to `openComposer(seed)`). */
   readonly onComposeMailto?: (seed: ComposerSeed, rawUrl: string) => Promise<void> | void;
+  /** Custom handler for `webcal://` / `webcals://` links (defaults to `openImportSheet`). */
+  readonly onSubscribeCalendarFeed?: (url: string) => Promise<void> | void;
   /** Custom toast presenter (defaults to `showToast`). */
   readonly onToast?: (toast: OpenExternalLinkToast) => void;
 }
@@ -72,6 +75,11 @@ export type OpenExternalLinkResult =
       readonly handled: true;
       readonly action: 'composer';
       readonly seed: ComposerSeed;
+    }
+  | {
+      readonly handled: true;
+      readonly action: 'calendar_subscription';
+      readonly url: string;
     }
   | {
       readonly handled: true;
@@ -232,6 +240,25 @@ export async function openExternalLink(
     ((seed: ComposerSeed) => {
       openComposer(seed);
     });
+  const onSubscribeCalendarFeed =
+    options?.onSubscribeCalendarFeed ??
+    ((url: string) => {
+      openImportSheet({ kind: 'webcal', url });
+    });
+
+  if (/^webcals?:\/\//i.test(trimmed)) {
+    let parsedWebcal: URL;
+    try {
+      parsedWebcal = new URL(trimmed.replace(/^webcals?:\/\//i, 'https://'));
+    } catch {
+      return { handled: false, action: 'rejected' };
+    }
+    if (!parsedWebcal.hostname || parsedWebcal.username || parsedWebcal.password) {
+      return { handled: false, action: 'rejected' };
+    }
+    await onSubscribeCalendarFeed(trimmed);
+    return { handled: true, action: 'calendar_subscription', url: trimmed };
+  }
 
   if (/^mailto:/i.test(trimmed)) {
     const seed = parseMailtoUrl(trimmed);
@@ -344,6 +371,7 @@ export function useOpenExternalLink(
   const onOpenWorkspaceItem = options?.onOpenWorkspaceItem;
   const onNavigateToApp = options?.onNavigateToApp;
   const onComposeMailto = options?.onComposeMailto;
+  const onSubscribeCalendarFeed = options?.onSubscribeCalendarFeed;
   const onToast = options?.onToast;
 
   return useCallback(
@@ -355,6 +383,7 @@ export function useOpenExternalLink(
         ...(onOpenWorkspaceItem ? { onOpenWorkspaceItem } : {}),
         ...(onNavigateToApp ? { onNavigateToApp } : {}),
         ...(onComposeMailto ? { onComposeMailto } : {}),
+        ...(onSubscribeCalendarFeed ? { onSubscribeCalendarFeed } : {}),
         ...(onToast ? { onToast } : {}),
       }),
     [
@@ -362,6 +391,7 @@ export function useOpenExternalLink(
       onComposeMailto,
       onNavigateToApp,
       onOpenWorkspaceItem,
+      onSubscribeCalendarFeed,
       onToast,
       openBrowser,
       openUrl,

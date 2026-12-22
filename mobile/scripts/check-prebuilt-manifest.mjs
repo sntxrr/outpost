@@ -19,13 +19,16 @@ const {
   ANDROID_GOOGLE_SERVICES_CLASSPATH,
   ANDROID_GOOGLE_SERVICES_DEST_RELATIVE_PATH,
   ANDROID_GOOGLE_SERVICES_PLUGIN,
+  ANDROID_IMPORT_MIME_TYPES,
   ANDROID_MAILTO_INTENT_ACTIONS,
   ANDROID_PUSH_SERVICE_NAME,
   ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
+  ANDROID_WEBCAL_SCHEMES,
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_EXTENSION_KEYS,
+  IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   loadIdentityManifest,
@@ -414,6 +417,67 @@ export function validatePrebuiltAndroidManifestXml(
     }
   }
 
+  for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+    const hasMimeFilter = activities.some((activity) =>
+      activity.children
+        .filter((c) => c.tag === 'intent-filter')
+        .some(
+          (filter) =>
+            filter.children.some(
+              (child) =>
+                child.tag === 'action' &&
+                child.attrs['android:name'] === 'android.intent.action.VIEW',
+            ) &&
+            filter.children.some(
+              (child) => child.tag === 'data' && child.attrs['android:mimeType'] === mimeType,
+            ) &&
+            filter.children.some(
+              (child) =>
+                child.tag === 'category' &&
+                child.attrs['android:name'] === 'android.intent.category.DEFAULT',
+            ),
+        ),
+    );
+    if (!hasMimeFilter) {
+      errors.push(
+        `${variant} prebuilt AndroidManifest.xml must declare ACTION_VIEW intent-filter for MIME type "${mimeType}"`,
+      );
+    }
+  }
+
+  for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+    const hasWebcalFilter = activities.some((activity) =>
+      activity.children
+        .filter((c) => c.tag === 'intent-filter')
+        .some(
+          (filter) =>
+            filter.children.some(
+              (child) =>
+                child.tag === 'action' &&
+                child.attrs['android:name'] === 'android.intent.action.VIEW',
+            ) &&
+            filter.children.some(
+              (child) => child.tag === 'data' && child.attrs['android:scheme'] === scheme,
+            ) &&
+            filter.children.some(
+              (child) =>
+                child.tag === 'category' &&
+                child.attrs['android:name'] === 'android.intent.category.DEFAULT',
+            ) &&
+            filter.children.some(
+              (child) =>
+                child.tag === 'category' &&
+                child.attrs['android:name'] === 'android.intent.category.BROWSABLE',
+            ),
+        ),
+    );
+    if (!hasWebcalFilter) {
+      errors.push(
+        `${variant} prebuilt AndroidManifest.xml must declare ACTION_VIEW intent-filter for ${scheme}:// (DEFAULT + BROWSABLE)`,
+      );
+    }
+  }
+
   return errors;
 }
 
@@ -727,6 +791,34 @@ export function validatePrebuiltIosPlistAndEntitlements({
       errors.push(
         'production iOS main Info.plist must set NSAppTransportSecurity.NSAllowsArbitraryLoads = false',
       );
+    }
+    if (mainInfo.LSSupportsOpeningDocumentsInPlace === true) {
+      errors.push(
+        `${variant} iOS main Info.plist must keep LSSupportsOpeningDocumentsInPlace = false`,
+      );
+    }
+    const docTypes = Array.isArray(mainInfo.CFBundleDocumentTypes)
+      ? mainInfo.CFBundleDocumentTypes
+      : [];
+    for (const reqDocType of IOS_IMPORT_DOCUMENT_TYPES) {
+      for (const uti of reqDocType.LSItemContentTypes) {
+        const matched = docTypes.find(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            Array.isArray(entry.LSItemContentTypes) &&
+            entry.LSItemContentTypes.includes(uti),
+        );
+        if (!matched) {
+          errors.push(
+            `${variant} iOS main Info.plist CFBundleDocumentTypes is missing UTI "${uti}"`,
+          );
+        } else if (matched.LSHandlerRank !== reqDocType.LSHandlerRank) {
+          errors.push(
+            `${variant} iOS main Info.plist CFBundleDocumentTypes entry for "${uti}" must set LSHandlerRank = "${reqDocType.LSHandlerRank}", got "${String(matched.LSHandlerRank)}"`,
+          );
+        }
+      }
     }
   }
 

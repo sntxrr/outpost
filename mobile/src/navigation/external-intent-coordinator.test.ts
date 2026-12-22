@@ -1,4 +1,6 @@
 import { resetComposerBus, subscribeComposerRequests, type ComposerSeed } from './composer-bus';
+import { createOsImportExternalIntentHandler } from '../imports/external-import-handler';
+import { createDurableIntakeStore } from '../imports/intake-storage';
 import {
   createExternalIntentCoordinator,
   isExternalIntentPath,
@@ -314,5 +316,117 @@ describe('unified external-intent coordinator (#1238)', () => {
     expect(isExternalIntentPath('content://com.android.providers.downloads/document/42')).toBe(true);
     expect(isExternalIntentPath('/(tabs)/email')).toBe(false);
     expect(isExternalIntentPath('/')).toBe(false);
+  });
+
+  it('stages incoming .ics/.vcf files into durable intake BEFORE deferring behind App Lock so they survive an OS kill (#1240)', async () => {
+    const files = new Map<string, string>();
+    const fs = {
+      ensureDir: async () => undefined,
+      exists: async (p: string) => files.has(p),
+      remove: async (p: string) => {
+        files.delete(p);
+      },
+      removeIfEmptyDir: async () => undefined,
+      clearDirContents: async () => undefined,
+      sizeBytes: async (p: string) => files.get(p)?.length ?? 0,
+      listFiles: async (dir: string) => {
+        const prefix = `${dir.replace(/\/+$/, '')}/`;
+        return [...files.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
+      },
+    };
+    const textFiles = {
+      readText: async (p: string) => files.get(p) ?? null,
+      writeText: async (p: string, c: string) => {
+        files.set(p, c);
+      },
+      deleteFile: async (p: string) => {
+        files.delete(p);
+      },
+    };
+    const icsPayload = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n';
+    const intakeStore = createDurableIntakeStore({
+      intakeDir: 'file:///app/Documents/outpost-intake',
+      filesystem: fs,
+      textFiles,
+      readSourceText: async (uri) => (uri.includes('invite.ics') ? icsPayload : null),
+      generateId: () => 'intake_locked_1',
+    });
+
+    const openedRequests: unknown[] = [];
+    let locked = true;
+    const linking = createFakeLinking().source;
+    const coordinator = createExternalIntentCoordinator({
+      linking,
+      getAuthState: () => ({ status: 'signed_in', instanceUrl: 'https://outpost.example.com' }),
+      isReady: () => true,
+      isLocked: () => locked,
+      navigateToApp: () => undefined,
+      showToast: () => undefined,
+    });
+    const detach = coordinator.registerHandler(
+      createOsImportExternalIntentHandler({
+        getIntakeStore: () => intakeStore,
+        getUserId: () => 'usr_1',
+        openImport: (req) => openedRequests.push(req),
+      }),
+    );
+
+    try {
+      await coordinator.start();
+      const res = await coordinator.handleUrl('file:///app/Documents/Inbox/invite.ics');
+      expect(res).toEqual({ status: 'deferred', reason: 'locked' });
+      expect(openedRequests).toHaveLength(0);
+
+      // Even before unlocking, the file is ALREADY durably copied into outpost-intake/ so an OS kill cannot lose it.
+      const persisted = await intakeStore.listPendingIntakeFiles();
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0]?.id).toBe('intake_locked_1');
+      expect(coordinator.getPendingIntent()?.url).toBe('outpost-intake://intake_locked_1');
+
+      // Unlocking flushes the staged intake URI directly into openImport.
+      locked = false;
+      const flushed = await coordinator.flushPendingIntent();
+      expect(flushed).toEqual({ status: 'handled_custom', handlerId: 'os-import-webcal' });
+      expect(openedRequests).toEqual([
+        {
+          kind: 'ics',
+          intakeId: 'intake_locked_1',
+          filePath: 'file:///app/Documents/outpost-intake/intake_locked_1.ics',
+          originalName: 'invite.ics',
+        },
+      ]);
+    } finally {
+      detach();
+      coordinator.dispose();
+    }
+  });
+
+  it('shows specific signed-out notices for .ics/.vcf files and webcal:// links (#1240)', async () => {
+    const toasts: ExternalIntentToast[] = [];
+    const coordinator = createExternalIntentCoordinator({
+      linking: createFakeLinking().source,
+      getAuthState: () => ({ status: 'signed_out' }),
+      navigateToApp: () => undefined,
+      showToast: (t) => toasts.push(t),
+    });
+    const detach = coordinator.registerHandler(
+      createOsImportExternalIntentHandler({
+        getIntakeStore: () => null,
+      }),
+    );
+
+    try {
+      const icsRes = await coordinator.handleUrl('file:///tmp/meeting.ics');
+      const webcalRes = await coordinator.handleUrl('webcal://cal.example.com/team.ics');
+      expect(icsRes).toEqual({ status: 'signed_out' });
+      expect(webcalRes).toEqual({ status: 'signed_out' });
+      expect(toasts.map((t) => t.message)).toEqual([
+        'Sign in to Outpost to import this file.',
+        'Sign in to Outpost to subscribe to this calendar.',
+      ]);
+    } finally {
+      detach();
+      coordinator.dispose();
+    }
   });
 });

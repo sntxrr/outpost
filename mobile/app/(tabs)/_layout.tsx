@@ -18,6 +18,7 @@ import {
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
 import { registerContactsOverlayRenderer } from '../../src/screens/contacts/ContactDetailPane';
+import { OsImportSheetHost } from '../../src/imports';
 import { MailComposerHost } from '../../src/screens/email/composer';
 import { registerEmailOverlayDetailRenderers } from '../../src/screens/email/EmailThreadView';
 import {
@@ -77,6 +78,7 @@ const STABLE_SHELL_OVERLAY_HOSTS = (
   <>
     <UnifiedSearchHost />
     <MailComposerHost />
+    <OsImportSheetHost />
   </>
 );
 

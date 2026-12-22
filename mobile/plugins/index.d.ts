@@ -175,7 +175,14 @@ export const IOS_FILE_PROVIDER_PODFILE_MARKER: string;
 export const IOS_HELPER_PODFILE_MARKER: string;
 export const IOS_MAIL_CLIENT_ENTITLEMENT: 'com.apple.developer.mail-client';
 export const IOS_MAIL_CLIENT_ENV: string;
+export const ANDROID_IMPORT_MIME_TYPES: readonly string[];
 export const ANDROID_MAILTO_INTENT_ACTIONS: readonly string[];
+export const ANDROID_WEBCAL_SCHEMES: readonly string[];
+export const IOS_IMPORT_DOCUMENT_TYPES: readonly {
+  readonly CFBundleTypeName: string;
+  readonly LSHandlerRank: 'Alternate';
+  readonly LSItemContentTypes: readonly string[];
+}[];
 export const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER: string;
 export const IOS_NOTIFICATION_FILTERING_ENTITLEMENT: 'com.apple.developer.usernotifications.filtering';
 export const IOS_NOTIFICATION_FILTERING_ENV: string;

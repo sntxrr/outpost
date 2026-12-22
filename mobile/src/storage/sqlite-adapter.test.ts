@@ -276,6 +276,7 @@ describe('Expo SQLite adapter contract', () => {
         'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-transfers',
       sharedMetadataDir:
         'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-shared-meta',
+      intakeDir: 'file:///var/mobile/Containers/Data/Application/UUID/Documents/outpost-intake',
     });
 
     const androidRoots = await getDefaultExpoStorageRoots({
@@ -293,6 +294,7 @@ describe('Expo SQLite adapter contract', () => {
         'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-transfers',
       sharedMetadataDir:
         'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-shared-meta',
+      intakeDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake',
     });
     expect(androidRoots.handoffBaseDir).not.toContain('cache');
   });

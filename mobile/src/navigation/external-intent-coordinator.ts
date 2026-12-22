@@ -56,6 +56,19 @@ export interface ExternalIntentHandlerContext {
 export interface ExternalIntentHandler {
   readonly id: string;
   canHandle(url: string): boolean;
+  /**
+   * Optional hook invoked IMMEDIATELY when a signed-in intent must be deferred
+   * behind runtime boot or App Lock (#1240). Used by `.ics` / `.vcf` intake to
+   * copy incoming iOS `file://` or Android `content://` bytes into Outpost's
+   * durable backup-excluded intake folder before temporary URI grants expire or
+   * the OS kills the locked app. Returning a replacement URL (e.g.
+   * `outpost-intake://<id>`) updates the deferred intent; returning `null`
+   * drops the intent cleanly (e.g. if staging failed and already notified the user).
+   */
+  stageBeforeDefer?(
+    url: string,
+    context: ExternalIntentHandlerContext,
+  ): Promise<string | null> | string | null;
   handle(url: string, context: ExternalIntentHandlerContext): Promise<boolean> | boolean;
 }
 
@@ -318,24 +331,38 @@ export function createExternalIntentCoordinator(
 
     if (authState.status === 'signed_out') {
       pendingIntent = null;
-      const isMailto = /^mailto:/i.test(trimmed);
-      presentToast({
-        message: isMailto
-          ? 'Sign in to Outpost to compose an email.'
-          : 'Sign in to Outpost to open this link.',
-      });
+      const lower = trimmed.toLowerCase();
+      const message = lower.startsWith('mailto:')
+        ? 'Sign in to Outpost to compose an email.'
+        : lower.startsWith('webcal://') || lower.startsWith('webcals://')
+          ? 'Sign in to Outpost to subscribe to this calendar.'
+          : lower.startsWith('file://') || lower.startsWith('content://')
+            ? 'Sign in to Outpost to import this file.'
+            : 'Sign in to Outpost to open this link.';
+      presentToast({ message });
       return report({ status: 'signed_out' }, trimmed);
     }
 
-    // Signed in: wait for runtime readiness and App Lock unlock before routing.
-    if (!isReady()) {
-      pendingIntent = { url: trimmed, source };
-      return report({ status: 'deferred', reason: 'not_ready' }, trimmed);
-    }
+    const matchingCustomHandler = findMatchingCustomHandler(trimmed);
 
-    if (isCurrentlyLocked()) {
-      pendingIntent = { url: trimmed, source };
-      return report({ status: 'deferred', reason: 'locked' }, trimmed);
+    // Signed in: wait for runtime readiness and App Lock unlock before routing.
+    // Stage durable file intents (e.g. `.ics` / `.vcf`) onto disk BEFORE deferring
+    // so copied-in files survive temporary URI grant expiry and OS kills while App Lock is active.
+    if (!isReady() || isCurrentlyLocked()) {
+      const deferReason = !isReady() ? 'not_ready' : 'locked';
+      let urlToDefer = trimmed;
+      if (matchingCustomHandler?.stageBeforeDefer) {
+        const stagedUrl = await matchingCustomHandler.stageBeforeDefer(trimmed, {
+          source,
+          instanceUrl: authState.instanceUrl ?? null,
+        });
+        if (!stagedUrl) {
+          return report({ status: 'ignored', reason: 'unrecognized_url' }, trimmed);
+        }
+        urlToDefer = stagedUrl;
+      }
+      pendingIntent = { url: urlToDefer, source };
+      return report({ status: 'deferred', reason: deferReason }, urlToDefer);
     }
 
     // Clear pending intent before dispatching so a subsequent intent is never shadowed.
@@ -343,7 +370,7 @@ export function createExternalIntentCoordinator(
       pendingIntent = null;
     }
 
-    const customHandler = findMatchingCustomHandler(trimmed);
+    const customHandler = matchingCustomHandler;
     if (customHandler) {
       const handled = await customHandler.handle(trimmed, {
         source,
