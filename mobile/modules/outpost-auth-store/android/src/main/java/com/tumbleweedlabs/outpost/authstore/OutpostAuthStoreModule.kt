@@ -89,6 +89,106 @@ class OutpostAuthStoreModule : Module() {
       }
     }
 
+    AsyncFunction("updateSignInMarkerUserId") { userId: String?, promise: Promise ->
+      executor.execute {
+        try {
+          getOrCreateStore().updateSignInMarkerUserId(userId)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("UPDATE_SIGN_IN_MARKER_FAILED", t.message ?: "Failed to update sign-in marker userId", t)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedCapabilities") { promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(getOrCreateStore().getSharedCapabilities()?.toMap())
+        } catch (t: Throwable) {
+          promise.reject("READ_SHARED_METADATA_FAILED", t.message ?: "Failed to read shared capabilities", t)
+        }
+      }
+    }
+
+    AsyncFunction("setSharedCapabilities") { raw: Map<String, Any?>, promise: Promise ->
+      executor.execute {
+        val metadata = SharedCapabilitiesMetadata.fromMap(raw)
+        if (metadata == null) {
+          promise.reject("INVALID_SHARED_METADATA", "Shared capabilities payload is missing required fields", null)
+          return@execute
+        }
+        try {
+          getOrCreateStore().setSharedCapabilities(metadata)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", t.message ?: "Failed to write shared capabilities", t)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedAppLock") { promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(getOrCreateStore().getSharedAppLock().toMap())
+        } catch (t: Throwable) {
+          promise.reject("READ_SHARED_METADATA_FAILED", t.message ?: "Failed to read shared app lock", t)
+        }
+      }
+    }
+
+    AsyncFunction("setSharedAppLock") { raw: Map<String, Any?>, promise: Promise ->
+      executor.execute {
+        val metadata = SharedAppLockMetadata.fromMap(raw)
+        if (metadata == null) {
+          promise.reject("INVALID_SHARED_METADATA", "Shared app lock payload is missing appLockEnabled", null)
+          return@execute
+        }
+        try {
+          getOrCreateStore().setSharedAppLock(metadata)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", t.message ?: "Failed to write shared app lock", t)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedDriveFolders") { promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(getOrCreateStore().getSharedDriveFolderSnapshot()?.toMap())
+        } catch (t: Throwable) {
+          promise.reject("READ_SHARED_METADATA_FAILED", t.message ?: "Failed to read shared Drive folders", t)
+        }
+      }
+    }
+
+    AsyncFunction("setSharedDriveFolders") { raw: Map<String, Any?>, promise: Promise ->
+      executor.execute {
+        val snapshot = SharedDriveFolderSnapshot.fromMap(raw)
+        if (snapshot == null) {
+          promise.reject("INVALID_SHARED_METADATA", "Shared Drive folders payload is missing required fields", null)
+          return@execute
+        }
+        try {
+          getOrCreateStore().setSharedDriveFolderSnapshot(snapshot)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", t.message ?: "Failed to write shared Drive folders", t)
+        }
+      }
+    }
+
+    AsyncFunction("clearSharedMetadata") { promise: Promise ->
+      executor.execute {
+        try {
+          getOrCreateStore().clearSharedMetadata()
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("CLEAR_SHARED_METADATA_FAILED", t.message ?: "Failed to clear shared metadata", t)
+        }
+      }
+    }
+
     AsyncFunction("hasInstallMarker") { promise: Promise ->
       executor.execute {
         try {

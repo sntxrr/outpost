@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto';
 
 import {
+  SHARED_METADATA_NAMESPACE,
+  SHARED_TRANSFER_STAGING_NAMESPACE,
   buildStorageLayout,
   normalizeInstanceOrigin,
+  resolveAndroidNoBackupBaseDir,
+  resolveStorageNamespaceRoots,
   scopeDirectoryKey,
   type StorageRootPaths,
 } from './paths';
@@ -105,5 +109,25 @@ describe('mobile storage scoped path layout (ADR-0036)', () => {
     expect(layout.automaticCacheDir.startsWith('file:///var/mobile/Caches/')).toBe(true);
     expect(layout.automaticCacheDir.slice('file://'.length)).not.toContain('//');
     expect(layout.handoffDir.startsWith(layout.persistentScopeDir)).toBe(true);
+  });
+
+  it('resolves shared transfer staging, shared metadata, and Android no_backup hand-off roots (ADR-0036)', () => {
+    const namespaces = resolveStorageNamespaceRoots(TEST_ROOTS);
+    expect(namespaces.handoffNamespaceDir).toBe(
+      `${TEST_ROOTS.handoffBaseDir}/outpost-handoff`,
+    );
+    expect(namespaces.sharedTransferStagingDir).toBe(
+      `${TEST_ROOTS.handoffBaseDir}/${SHARED_TRANSFER_STAGING_NAMESPACE}`,
+    );
+    expect(namespaces.sharedMetadataDir).toBe(
+      `${TEST_ROOTS.handoffBaseDir}/${SHARED_METADATA_NAMESPACE}`,
+    );
+
+    expect(
+      resolveAndroidNoBackupBaseDir('file:///data/user/0/com.tumbleweedlabs.outpost/files/'),
+    ).toBe('file:///data/user/0/com.tumbleweedlabs.outpost/no_backup');
+    expect(
+      resolveAndroidNoBackupBaseDir('/data/user/0/com.tumbleweedlabs.outpost/files'),
+    ).toBe('/data/user/0/com.tumbleweedlabs.outpost/no_backup');
   });
 });

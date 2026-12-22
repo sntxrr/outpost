@@ -224,6 +224,9 @@ describe('iOS and Android backup-exclusion plugin (ADR-0036)', () => {
     expect(swift).toContain('.documentDirectory');
     expect(swift).toContain('.applicationSupportDirectory');
     expect(swift).toContain('group.com.tumbleweedlabs.outpost');
+    expect(swift).toContain('outpost-transfers');
+    expect(swift).toContain('outpost-handoff');
+    expect(swift).toContain('outpost-shared-meta');
 
     const expoAppDelegate = [
       'internal import Expo',

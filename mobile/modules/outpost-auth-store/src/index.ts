@@ -7,6 +7,10 @@ import type {
   NativeRefreshOptions,
   NativeRefreshResult,
   NativeSignInMarker,
+  SharedAppLockMetadata,
+  SharedCapabilitiesMetadata,
+  SharedDriveFolderEntry,
+  SharedDriveFolderSnapshot,
 } from './types';
 
 interface RawOutpostAuthStoreNativeModule {
@@ -15,8 +19,16 @@ interface RawOutpostAuthStoreNativeModule {
   clearCredentials(): Promise<void>;
   refresh(options: Record<string, unknown>): Promise<Record<string, unknown>>;
   getSignInMarker(): Promise<Record<string, unknown>>;
+  updateSignInMarkerUserId?(userId: string | null): Promise<void>;
   hasInstallMarker(): Promise<boolean>;
   writeInstallMarker(): Promise<void>;
+  getSharedCapabilities?(): Promise<Record<string, unknown> | null>;
+  setSharedCapabilities?(metadata: Record<string, unknown>): Promise<void>;
+  getSharedAppLock?(): Promise<Record<string, unknown>>;
+  setSharedAppLock?(metadata: Record<string, unknown>): Promise<void>;
+  getSharedDriveFolders?(): Promise<Record<string, unknown> | null>;
+  setSharedDriveFolders?(snapshot: Record<string, unknown>): Promise<void>;
+  clearSharedMetadata?(): Promise<void>;
 }
 
 function getNativeModule(): RawOutpostAuthStoreNativeModule | null {
@@ -161,11 +173,86 @@ function parseSignInMarker(raw: Record<string, unknown>): NativeSignInMarker {
   if (raw.signedIn !== true) {
     return { signedIn: false };
   }
+  const rawUserId = typeof raw.userId === 'string' ? raw.userId : typeof raw.user_id === 'string' ? raw.user_id : undefined;
+  const trimmedUserId = rawUserId?.trim();
   return {
     signedIn: true,
     instanceUrl: typeof raw.instanceUrl === 'string' ? raw.instanceUrl : undefined,
     familyId: typeof raw.familyId === 'string' ? raw.familyId : undefined,
+    ...(trimmedUserId ? { userId: trimmedUserId } : {}),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
+  };
+}
+
+function parseSharedCapabilities(raw: Record<string, unknown> | null | undefined): SharedCapabilitiesMetadata | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const instanceUrl = typeof raw.instanceUrl === 'string' ? raw.instanceUrl.trim() : '';
+  if (!instanceUrl) {
+    return null;
+  }
+  const rawCaps = Array.isArray(raw.capabilities) ? raw.capabilities : [];
+  const capabilities = [...new Set(rawCaps.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim()))].sort();
+  const serverVersion = typeof raw.serverVersion === 'string' && raw.serverVersion.trim() ? raw.serverVersion.trim() : undefined;
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : new Date().toISOString();
+  return {
+    instanceUrl,
+    capabilities,
+    ...(serverVersion ? { serverVersion } : {}),
+    updatedAt,
+  };
+}
+
+function parseSharedAppLock(raw: Record<string, unknown> | null | undefined): SharedAppLockMetadata {
+  if (!raw || typeof raw !== 'object') {
+    return { appLockEnabled: false };
+  }
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : undefined;
+  return {
+    appLockEnabled: raw.appLockEnabled === true,
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function parseSharedDriveFolders(raw: Record<string, unknown> | null | undefined): SharedDriveFolderSnapshot | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const instanceUrl = typeof raw.instanceUrl === 'string' ? raw.instanceUrl.trim() : '';
+  if (!instanceUrl) {
+    return null;
+  }
+  const rawFolders = Array.isArray(raw.folders) ? raw.folders : [];
+  const folders: SharedDriveFolderEntry[] = [];
+  for (const item of rawFolders) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== 'string' || !obj.id || typeof obj.name !== 'string' || !obj.name) continue;
+    folders.push({
+      id: obj.id,
+      name: obj.name,
+      ...(typeof obj.parentId === 'string' || obj.parentId === null ? { parentId: obj.parentId } : {}),
+      ...(typeof obj.path === 'string' || obj.path === null ? { path: obj.path } : {}),
+    });
+  }
+  const userId =
+    typeof raw.userId === 'string' && raw.userId.trim()
+      ? raw.userId.trim()
+      : typeof raw.user_id === 'string' && raw.user_id.trim()
+        ? raw.user_id.trim()
+        : undefined;
+  const lastUsedFolderId =
+    typeof raw.lastUsedFolderId === 'string' && raw.lastUsedFolderId.trim()
+      ? raw.lastUsedFolderId.trim()
+      : undefined;
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : new Date().toISOString();
+  return {
+    instanceUrl,
+    ...(userId ? { userId } : {}),
+    folders,
+    ...(lastUsedFolderId ? { lastUsedFolderId } : {}),
+    updatedAt,
   };
 }
 
@@ -216,11 +303,75 @@ export function createNativeAuthStoreBridge(): NativeAuthStoreBridge {
       const raw = await requireNativeModule().getSignInMarker();
       return parseSignInMarker(raw);
     },
+    async updateSignInMarkerUserId(userId: string | null): Promise<void> {
+      const mod = requireNativeModule();
+      if (typeof mod.updateSignInMarkerUserId === 'function') {
+        await mod.updateSignInMarkerUserId(userId);
+      }
+    },
     async hasInstallMarker(): Promise<boolean> {
       return requireNativeModule().hasInstallMarker();
     },
     async writeInstallMarker(): Promise<void> {
       await requireNativeModule().writeInstallMarker();
+    },
+    async getSharedCapabilities(): Promise<SharedCapabilitiesMetadata | null> {
+      const mod = requireNativeModule();
+      if (typeof mod.getSharedCapabilities !== 'function') return null;
+      return parseSharedCapabilities(await mod.getSharedCapabilities());
+    },
+    async setSharedCapabilities(metadata: SharedCapabilitiesMetadata): Promise<void> {
+      const mod = requireNativeModule();
+      if (typeof mod.setSharedCapabilities === 'function') {
+        await mod.setSharedCapabilities({
+          instanceUrl: metadata.instanceUrl,
+          capabilities: [...metadata.capabilities],
+          ...(metadata.serverVersion !== undefined ? { serverVersion: metadata.serverVersion } : {}),
+          updatedAt: metadata.updatedAt,
+        });
+      }
+    },
+    async getSharedAppLock(): Promise<SharedAppLockMetadata> {
+      const mod = requireNativeModule();
+      if (typeof mod.getSharedAppLock !== 'function') return { appLockEnabled: false };
+      return parseSharedAppLock(await mod.getSharedAppLock());
+    },
+    async setSharedAppLock(metadata: SharedAppLockMetadata): Promise<void> {
+      const mod = requireNativeModule();
+      if (typeof mod.setSharedAppLock === 'function') {
+        await mod.setSharedAppLock({
+          appLockEnabled: metadata.appLockEnabled,
+          ...(metadata.updatedAt !== undefined ? { updatedAt: metadata.updatedAt } : {}),
+        });
+      }
+    },
+    async getSharedDriveFolders(): Promise<SharedDriveFolderSnapshot | null> {
+      const mod = requireNativeModule();
+      if (typeof mod.getSharedDriveFolders !== 'function') return null;
+      return parseSharedDriveFolders(await mod.getSharedDriveFolders());
+    },
+    async setSharedDriveFolders(snapshot: SharedDriveFolderSnapshot): Promise<void> {
+      const mod = requireNativeModule();
+      if (typeof mod.setSharedDriveFolders === 'function') {
+        await mod.setSharedDriveFolders({
+          instanceUrl: snapshot.instanceUrl,
+          ...(snapshot.userId !== undefined ? { userId: snapshot.userId } : {}),
+          folders: snapshot.folders.map((f) => ({
+            id: f.id,
+            name: f.name,
+            ...(f.parentId !== undefined ? { parentId: f.parentId } : {}),
+            ...(f.path !== undefined ? { path: f.path } : {}),
+          })),
+          ...(snapshot.lastUsedFolderId !== undefined ? { lastUsedFolderId: snapshot.lastUsedFolderId } : {}),
+          updatedAt: snapshot.updatedAt,
+        });
+      }
+    },
+    async clearSharedMetadata(): Promise<void> {
+      const mod = requireNativeModule();
+      if (typeof mod.clearSharedMetadata === 'function') {
+        await mod.clearSharedMetadata();
+      }
     },
   };
 }
@@ -237,4 +388,8 @@ export type {
   NativeRefreshOptions,
   NativeRefreshResult,
   NativeSignInMarker,
+  SharedAppLockMetadata,
+  SharedCapabilitiesMetadata,
+  SharedDriveFolderEntry,
+  SharedDriveFolderSnapshot,
 } from './types';

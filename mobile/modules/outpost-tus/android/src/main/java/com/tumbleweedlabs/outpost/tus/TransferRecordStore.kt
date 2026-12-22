@@ -2,6 +2,7 @@ package com.tumbleweedlabs.outpost.tus
 
 import org.json.JSONArray
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Thread-safe JSON store of [TransferRecord]s in durable app-private storage
@@ -62,7 +63,12 @@ class TransferRecordStore(private val file: File) {
     val array = JSONArray()
     records.values.sortedBy { it.transferId }.forEach { array.put(it.toJson()) }
     val temp = File(file.parentFile, "${file.name}.tmp")
-    temp.writeText(array.toString())
+    val bytes = array.toString().toByteArray(Charsets.UTF_8)
+    FileOutputStream(temp).use { fos ->
+      fos.write(bytes)
+      fos.flush()
+      fos.fd.sync()
+    }
     if (!temp.renameTo(file)) {
       file.delete()
       temp.renameTo(file)

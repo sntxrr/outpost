@@ -54,6 +54,8 @@ data class TransferRecord(
   val totalBytes: Long = 0,
   val updatedAtMs: Long,
   val error: TransferErrorInfo? = null,
+  val ownerProcess: TransferProcess = TransferProcess.APP,
+  val signOutEpoch: Long = 0,
   // Uploads
   val fileName: String? = null,
   val parentId: String? = null,
@@ -75,8 +77,12 @@ data class TransferRecord(
     put("transferId", transferId)
     put("kind", kind.wire)
     put("state", state.wire)
+    put("ownerProcess", ownerProcess.wire)
+    put("instanceUrl", instanceUrl)
     put("bytesTransferred", bytesTransferred.toDouble())
     put("totalBytes", totalBytes.toDouble())
+    fileName?.let { put("fileName", it) }
+    parentId?.let { put("parentId", it) }
     error?.let { put("error", it.toMap()) }
     val result = buildMap<String, Any?> {
       itemId?.let { put("itemId", it) }
@@ -91,6 +97,8 @@ data class TransferRecord(
     put("transferId", transferId)
     put("kind", kind.wire)
     put("state", state.wire)
+    put("ownerProcess", ownerProcess.wire)
+    put("signOutEpoch", signOutEpoch)
     put("instanceUrl", instanceUrl)
     put("protocolRevision", protocolRevision)
     put("requiresUnmeteredNetwork", requiresUnmeteredNetwork)
@@ -127,6 +135,8 @@ data class TransferRecord(
       transferId = json.getString("transferId"),
       kind = TransferKind.fromWire(json.getString("kind")),
       state = TransferState.fromWire(json.getString("state")),
+      ownerProcess = TransferProcess.fromWire(json.optStringOrNull("ownerProcess")),
+      signOutEpoch = json.optLong("signOutEpoch", 0L),
       instanceUrl = json.getString("instanceUrl"),
       protocolRevision = json.optInt("protocolRevision", 1),
       requiresUnmeteredNetwork = json.optBoolean("requiresUnmeteredNetwork", false),

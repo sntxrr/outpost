@@ -12,6 +12,7 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
   public let credentialStorage: CredentialStorage
   public let signInMarkerStorage: SignInMarkerStorage
   public let installMarkerStorage: InstallMarkerStorage
+  public let sharedMetadataStorage: SharedMetadataStorage
   public let httpClient: AuthHttpClient
   public let backgroundActivityGuard: BackgroundActivityGuard
   private let clock: @Sendable () -> Date
@@ -23,6 +24,7 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
     credentialStorage: CredentialStorage,
     signInMarkerStorage: SignInMarkerStorage,
     installMarkerStorage: InstallMarkerStorage,
+    sharedMetadataStorage: SharedMetadataStorage = NoOpSharedMetadataStorage(),
     httpClient: AuthHttpClient = URLSessionAuthHttpClient(),
     backgroundActivityGuard: BackgroundActivityGuard = ProcessInfoExpiringActivityGuard(),
     clock: @escaping @Sendable () -> Date = { Date() },
@@ -33,6 +35,7 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
     self.credentialStorage = credentialStorage
     self.signInMarkerStorage = signInMarkerStorage
     self.installMarkerStorage = installMarkerStorage
+    self.sharedMetadataStorage = sharedMetadataStorage
     self.httpClient = httpClient
     self.backgroundActivityGuard = backgroundActivityGuard
     self.clock = clock
@@ -55,19 +58,27 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
       fileManager.temporaryDirectory
     let privateDir = appSupportBase.appendingPathComponent("outpost-auth-store", isDirectory: true)
 
+    let sharedContainerBase: URL
     let sharedContainerDir: URL
     if let appGroup, !appGroup.isEmpty,
        let groupURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
+      sharedContainerBase = groupURL
       sharedContainerDir = groupURL.appendingPathComponent("outpost-auth-store", isDirectory: true)
     } else {
+      sharedContainerBase = appSupportBase
       sharedContainerDir = privateDir
     }
+    let sharedMetadataDir = sharedContainerBase.appendingPathComponent(
+      FileSharedMetadataStorage.directoryName,
+      isDirectory: true
+    )
 
     return OutpostAuthStoreCore(
       lock: AppGroupFileLock(directoryURL: sharedContainerDir),
       credentialStorage: KeychainCredentialStorage(accessGroup: keychainAccessGroup),
       signInMarkerStorage: FileSignInMarkerStorage(directoryURL: sharedContainerDir),
-      installMarkerStorage: FileInstallMarkerStorage(directoryURL: privateDir)
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: privateDir),
+      sharedMetadataStorage: FileSharedMetadataStorage(directoryURL: sharedMetadataDir)
     )
   }
 
@@ -83,17 +94,57 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
     }
   }
 
-  public func saveCredentials(_ record: AuthCredentialRecord) throws {
+  public func saveCredentials(_ record: AuthCredentialRecord, userId: String? = nil) throws {
     guard record.isValid else {
       throw AuthStoreError.invalidRecord
     }
     try lock.withLock {
       try credentialStorage.save(record)
+      let existing = signInMarkerStorage.read()
+      let resolvedUserId: String?
+      if let userId, !userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        resolvedUserId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+      } else if existing.signedIn,
+                existing.instanceUrl == record.instanceUrl,
+                existing.familyId == record.familyId {
+        resolvedUserId = existing.userId
+      } else {
+        resolvedUserId = nil
+      }
       try signInMarkerStorage.write(
         SignInMarker(
           signedIn: true,
           instanceUrl: record.instanceUrl,
           familyId: record.familyId,
+          userId: resolvedUserId,
+          updatedAt: Self.formatISO8601(clock())
+        )
+      )
+    }
+  }
+
+  /// Updates the optional `user_id` field on an already-signed-in marker.
+  /// Safe no-op when signed out so metadata updates never mark a device signed in.
+  public func updateSignInMarkerUserId(_ userId: String?) throws {
+    try lock.withLock {
+      guard case .ok(let record) = credentialStorage.read() else {
+        return
+      }
+      let existing = signInMarkerStorage.read()
+      let trimmed = userId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let normalizedUserId = (trimmed?.isEmpty == false) ? trimmed : nil
+      if existing.signedIn,
+         existing.instanceUrl == record.instanceUrl,
+         existing.familyId == record.familyId,
+         existing.userId == normalizedUserId {
+        return
+      }
+      try signInMarkerStorage.write(
+        SignInMarker(
+          signedIn: true,
+          instanceUrl: record.instanceUrl,
+          familyId: record.familyId,
+          userId: normalizedUserId,
           updatedAt: Self.formatISO8601(clock())
         )
       )
@@ -115,6 +166,13 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
           firstError = error
         }
       }
+      do {
+        try sharedMetadataStorage.clearAll()
+      } catch {
+        if firstError == nil {
+          firstError = error
+        }
+      }
       if let firstError {
         throw firstError
       }
@@ -123,6 +181,34 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
 
   public func getSignInMarker() -> SignInMarker {
     (try? lock.withLock { signInMarkerStorage.read() }) ?? .signedOut
+  }
+
+  public func getSharedCapabilities() -> SharedCapabilitiesMetadata? {
+    sharedMetadataStorage.readCapabilities()
+  }
+
+  public func setSharedCapabilities(_ metadata: SharedCapabilitiesMetadata) throws {
+    try sharedMetadataStorage.writeCapabilities(metadata)
+  }
+
+  public func getSharedAppLock() -> SharedAppLockMetadata {
+    sharedMetadataStorage.readAppLock()
+  }
+
+  public func setSharedAppLock(_ metadata: SharedAppLockMetadata) throws {
+    try sharedMetadataStorage.writeAppLock(metadata)
+  }
+
+  public func getSharedDriveFolderSnapshot() -> SharedDriveFolderSnapshot? {
+    sharedMetadataStorage.readDriveFolderSnapshot()
+  }
+
+  public func setSharedDriveFolderSnapshot(_ snapshot: SharedDriveFolderSnapshot) throws {
+    try sharedMetadataStorage.writeDriveFolderSnapshot(snapshot)
+  }
+
+  public func clearSharedMetadata() throws {
+    try sharedMetadataStorage.clearAll()
   }
 
   public func hasInstallMarker() -> Bool {
@@ -341,11 +427,19 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
 
       do {
         try credentialStorage.save(updatedRecord)
+        let existingMarker = signInMarkerStorage.read()
+        let preservedUserId =
+          (existingMarker.signedIn &&
+            existingMarker.instanceUrl == updatedRecord.instanceUrl &&
+            existingMarker.familyId == familyId)
+          ? existingMarker.userId
+          : nil
         try? signInMarkerStorage.write(
           SignInMarker(
             signedIn: true,
             instanceUrl: updatedRecord.instanceUrl,
             familyId: familyId,
+            userId: preservedUserId,
             updatedAt: Self.formatISO8601(clock())
           )
         )
@@ -364,10 +458,11 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
       )
     }
 
-    // 3. Definitive OAuth rejection: clear stored credentials and sign-in marker.
+    // 3. Definitive OAuth rejection: clear stored credentials, sign-in marker, and shared metadata.
     if response.statusCode == 400, let errorField, Self.definitiveOAuthErrors.contains(errorField) {
       try? credentialStorage.clear()
       try? signInMarkerStorage.clear()
+      try? sharedMetadataStorage.clearAll()
       let description = (json?["error_description"] as? String) ?? "Refresh token rejected (\(errorField))"
       return .terminalRejected(
         reason: .refreshRejected,

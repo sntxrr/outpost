@@ -116,12 +116,14 @@ data class SignInMarker(
   val signedIn: Boolean,
   val instanceUrl: String? = null,
   val familyId: String? = null,
+  val userId: String? = null,
   val updatedAt: String? = null
 ) {
   fun toJson(): JSONObject = JSONObject().apply {
     put("signedIn", signedIn)
     if (instanceUrl != null) put("instanceUrl", instanceUrl)
     if (familyId != null) put("familyId", familyId)
+    if (!userId.isNullOrBlank()) put("user_id", userId.trim())
     if (updatedAt != null) put("updatedAt", updatedAt)
   }
 
@@ -129,6 +131,7 @@ data class SignInMarker(
     val map = mutableMapOf<String, Any?>("signedIn" to signedIn)
     if (instanceUrl != null) map["instanceUrl"] = instanceUrl
     if (familyId != null) map["familyId"] = familyId
+    if (!userId.isNullOrBlank()) map["userId"] = userId.trim()
     if (updatedAt != null) map["updatedAt"] = updatedAt
     return map
   }
@@ -140,10 +143,13 @@ data class SignInMarker(
       if (!json.optBoolean("signedIn", false)) {
         return SIGNED_OUT
       }
+      val userId = json.optString("user_id", "").trim().takeIf { it.isNotEmpty() }
+        ?: json.optString("userId", "").trim().takeIf { it.isNotEmpty() }
       return SignInMarker(
         signedIn = true,
         instanceUrl = json.optString("instanceUrl", "").takeIf { it.isNotEmpty() },
         familyId = json.optString("familyId", "").takeIf { it.isNotEmpty() },
+        userId = userId,
         updatedAt = json.optString("updatedAt", "").takeIf { it.isNotEmpty() }
       )
     }

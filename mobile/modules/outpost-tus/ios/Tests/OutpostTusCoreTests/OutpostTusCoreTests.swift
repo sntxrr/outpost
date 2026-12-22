@@ -251,4 +251,244 @@ final class OutpostTusCoreTests: XCTestCase {
     XCTAssertEqual(restored["NSURLSessionResumeBytesReceived"] as? Int, 63375)
     XCTAssertEqual(restored["NSURLSessionResumeEntityTag"] as? String, "\"etag\"")
   }
+
+  func testSubspecIsolationPodspecAndCoreTransfersHaveZeroExpoOrUIKitImports() throws {
+    let testFileURL = URL(fileURLWithPath: #filePath)
+    // .../mobile/modules/outpost-tus/ios/Tests/OutpostTusCoreTests/OutpostTusCoreTests.swift -> .../ios
+    let iosRoot = testFileURL
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let podspecURL = iosRoot.appendingPathComponent("OutpostTus.podspec")
+    let podspec = try String(contentsOf: podspecURL, encoding: .utf8)
+
+    XCTAssertTrue(podspec.contains("s.default_subspec"), "OutpostTus.podspec must declare default_subspec")
+    XCTAssertTrue(podspec.contains("s.subspec 'Core'"), "Missing Core subspec")
+    XCTAssertTrue(podspec.contains("s.subspec 'Transfers'"), "Missing Transfers subspec")
+    XCTAssertTrue(podspec.contains("s.subspec 'Expo'"), "Missing Expo subspec")
+
+    // Core and Transfers source files must never import ExpoModulesCore, React, or UIKit.
+    for subdir in ["Core", "Transfers"] {
+      let dirURL = iosRoot.appendingPathComponent(subdir, isDirectory: true)
+      let files = try FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "swift" }
+      XCTAssertFalse(files.isEmpty, "Expected Swift files in \(subdir)")
+      for file in files {
+        let source = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(source.contains("import ExpoModulesCore"), "\(file.lastPathComponent) must not import ExpoModulesCore")
+        XCTAssertFalse(source.contains("import React"), "\(file.lastPathComponent) must not import React")
+        XCTAssertFalse(source.contains("import UIKit"), "\(file.lastPathComponent) must not import UIKit")
+      }
+    }
+  }
+
+  func testAppGroupStagingPathsExcludeBackupAndSessionConfigurationsSetSharedContainerIdentifier() throws {
+    let appSupport = tempDir.appendingPathComponent("app-support", isDirectory: true)
+    let appGroup = tempDir.appendingPathComponent("app-group", isDirectory: true)
+    let groupId = "group.com.tumbleweedlabs.outpost"
+
+    let appPaths = TransferPaths(
+      applicationSupport: appSupport,
+      sharedContainer: appGroup,
+      appGroupIdentifier: groupId,
+      process: .app
+    )
+    let sharePaths = TransferPaths(
+      applicationSupport: appSupport,
+      sharedContainer: appGroup,
+      appGroupIdentifier: groupId,
+      process: .shareExtension
+    )
+    let fpPaths = TransferPaths(
+      applicationSupport: appSupport,
+      sharedContainer: appGroup,
+      appGroupIdentifier: groupId,
+      process: .fileProvider
+    )
+
+    try appPaths.ensureProcessDirectories()
+    try sharePaths.ensureProcessDirectories()
+    try fpPaths.ensureProcessDirectories()
+
+    // Each process has its own isolated records.json and tus storage folder.
+    XCTAssertNotEqual(appPaths.recordsFile, sharePaths.recordsFile)
+    XCTAssertNotEqual(sharePaths.recordsFile, fpPaths.recordsFile)
+    XCTAssertNotEqual(appPaths.tusStorage(bucket: "4m"), sharePaths.tusStorage(bucket: "4m"))
+    XCTAssertTrue(sharePaths.recordsFile.path.hasPrefix(appGroup.path))
+    XCTAssertTrue(fpPaths.recordsFile.path.hasPrefix(appGroup.path))
+
+    // App Group staging directories are excluded from iCloud backup.
+    for dir in [
+      try XCTUnwrap(sharePaths.sharedTransfersRoot),
+      sharePaths.processRoot(for: .shareExtension),
+      sharePaths.extensionStagingDir(for: .shareExtension),
+      fpPaths.processRoot(for: .fileProvider),
+    ] {
+      let values = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+      XCTAssertEqual(values.isExcludedFromBackup, true, "Expected backup exclusion for \(dir.path)")
+    }
+
+    // Session configurations partition identifiers per process and set sharedContainerIdentifier on extensions.
+    let baseId = TransferSessionConfigurationFactory.baseSessionIdentifier(
+      appGroupIdentifier: groupId,
+      bundleIdentifier: "com.tumbleweedlabs.outpost.share"
+    )
+    XCTAssertEqual(baseId, "com.tumbleweedlabs.outpost.outpost-tus")
+
+    let appFactory = TransferSessionConfigurationFactory(
+      baseIdentifier: baseId,
+      process: .app,
+      sharedContainerIdentifier: groupId
+    )
+    let shareFactory = TransferSessionConfigurationFactory(
+      baseIdentifier: baseId,
+      process: .shareExtension,
+      sharedContainerIdentifier: groupId
+    )
+    let fpFactory = TransferSessionConfigurationFactory(
+      baseIdentifier: baseId,
+      process: .fileProvider,
+      sharedContainerIdentifier: groupId
+    )
+
+    let appCfg = appFactory.makeUploadSessionConfiguration(bucketName: "4m", unmetered: false)
+    let shareCfg = shareFactory.makeUploadSessionConfiguration(bucketName: "4m", unmetered: false)
+    let fpCfg = fpFactory.makeUploadSessionConfiguration(bucketName: "4m", unmetered: true)
+
+    XCTAssertEqual(appCfg.identifier, "com.tumbleweedlabs.outpost.outpost-tus.upload-4m")
+    XCTAssertNil(appCfg.sharedContainerIdentifier)
+    XCTAssertEqual(shareCfg.identifier, "com.tumbleweedlabs.outpost.outpost-tus.share-extension.upload-4m")
+    XCTAssertEqual(shareCfg.sharedContainerIdentifier, groupId)
+    XCTAssertEqual(fpCfg.identifier, "com.tumbleweedlabs.outpost.outpost-tus.file-provider.upload-4m")
+    XCTAssertEqual(fpCfg.sharedContainerIdentifier, groupId)
+    XCTAssertFalse(fpCfg.allowsExpensiveNetworkAccess)
+
+    // Main app owns its own sessions AND adopts extension background session completion events.
+    XCTAssertEqual(appFactory.ownerProcess(for: appCfg.identifier!), .app)
+    XCTAssertEqual(appFactory.ownerProcess(for: shareCfg.identifier!), .shareExtension)
+    XCTAssertEqual(appFactory.ownerProcess(for: fpCfg.identifier!), .fileProvider)
+    XCTAssertTrue(appFactory.ownsSessionIdentifier(shareCfg.identifier!))
+    XCTAssertTrue(appFactory.ownsSessionIdentifier(fpCfg.identifier!))
+    XCTAssertFalse(shareFactory.ownsSessionIdentifier(fpCfg.identifier!))
+    XCTAssertFalse(appFactory.ownsSessionIdentifier("com.other.session"))
+  }
+
+  func testConcurrentTwoProcessUploadsKeepPartitionedRecordStoresUncorruptedAndSurfaceInApp() throws {
+    let appSupport = tempDir.appendingPathComponent("app-support", isDirectory: true)
+    let appGroup = tempDir.appendingPathComponent("app-group", isDirectory: true)
+    let groupId = "group.com.tumbleweedlabs.outpost"
+
+    let appCoordinator = TransferPartitionCoordinator(
+      paths: TransferPaths(applicationSupport: appSupport, sharedContainer: appGroup, appGroupIdentifier: groupId, process: .app)
+    )
+    let shareCoordinator = TransferPartitionCoordinator(
+      paths: TransferPaths(applicationSupport: appSupport, sharedContainer: appGroup, appGroupIdentifier: groupId, process: .shareExtension)
+    )
+    let fpCoordinator = TransferPartitionCoordinator(
+      paths: TransferPaths(applicationSupport: appSupport, sharedContainer: appGroup, appGroupIdentifier: groupId, process: .fileProvider)
+    )
+
+    let group = DispatchGroup()
+    let q1 = DispatchQueue(label: "test.proc.app", attributes: .concurrent)
+    let q2 = DispatchQueue(label: "test.proc.share", attributes: .concurrent)
+    let q3 = DispatchQueue(label: "test.proc.fp", attributes: .concurrent)
+
+    for i in 0..<25 {
+      group.enter()
+      q1.async {
+        var r = self.makeRecord("app-\(i)", state: .running)
+        r.ownerProcess = .app
+        r.fileName = "app-\(i).bin"
+        appCoordinator.ownStore.put(r)
+        group.leave()
+      }
+      group.enter()
+      q2.async {
+        var r = self.makeRecord("share-\(i)", state: .running)
+        r.ownerProcess = .shareExtension
+        r.fileName = "photo-\(i).jpg"
+        r.parentId = "fld_photos"
+        r.totalBytes = 1024 // Small file uses tus in background (ADR-0013)
+        shareCoordinator.ownStore.put(r)
+        group.leave()
+      }
+      group.enter()
+      q3.async {
+        var r = self.makeRecord("fp-\(i)", state: .completed)
+        r.ownerProcess = .fileProvider
+        r.fileName = "note-\(i).md"
+        r.totalBytes = 256
+        fpCoordinator.ownStore.put(r)
+        group.leave()
+      }
+    }
+    group.wait()
+
+    let merged = appCoordinator.allRecords()
+    XCTAssertEqual(merged.count, 75)
+    let shareSample = try XCTUnwrap(merged.first(where: { $0.transferId == "share-0" }))
+    XCTAssertEqual(shareSample.ownerProcess, .shareExtension)
+    let snapshot = shareSample.snapshot()
+    XCTAssertEqual(snapshot["ownerProcess"] as? String, "share-extension")
+    XCTAssertEqual(snapshot["fileName"] as? String, "photo-0.jpg")
+    XCTAssertEqual(snapshot["parentId"] as? String, "fld_photos")
+    XCTAssertEqual(snapshot["instanceUrl"] as? String, "https://outpost.example.com")
+  }
+
+  func testSignOutMidExtensionUploadCancelsAndCleansUpAllPartitionsAndFlagsExtensionAbort() throws {
+    let appSupport = tempDir.appendingPathComponent("app-support", isDirectory: true)
+    let appGroup = tempDir.appendingPathComponent("app-group", isDirectory: true)
+    let groupId = "group.com.tumbleweedlabs.outpost"
+
+    let appPaths = TransferPaths(applicationSupport: appSupport, sharedContainer: appGroup, appGroupIdentifier: groupId, process: .app)
+    let sharePaths = TransferPaths(applicationSupport: appSupport, sharedContainer: appGroup, appGroupIdentifier: groupId, process: .shareExtension)
+
+    let appCoordinator = TransferPartitionCoordinator(paths: appPaths)
+    let shareCoordinator = TransferPartitionCoordinator(paths: sharePaths)
+
+    let initialEpoch = shareCoordinator.currentSignOutEpoch()
+    var shareRecord = makeRecord("ext-upl-1", state: .running)
+    shareRecord.ownerProcess = .shareExtension
+    shareRecord.signOutEpoch = initialEpoch
+    shareRecord.fileName = "shared.pdf"
+    shareRecord.uploadUrl = "https://outpost.example.com/api/v1/uploads/ext-session-1"
+    shareCoordinator.ownStore.put(shareRecord)
+
+    // Stage bytes inside the extension's App Group staging + TUSKit bucket folder.
+    let stagedFile = sharePaths.extensionStagingDir(for: .shareExtension).appendingPathComponent("ext-upl-1.bin")
+    try TransferPaths.ensureDirectory(stagedFile.deletingLastPathComponent())
+    try Data("secret-bytes".utf8).write(to: stagedFile)
+    let tusBucketFile = sharePaths.tusStorage(bucket: "4m").appendingPathComponent("chunk.part")
+    try TransferPaths.ensureDirectory(tusBucketFile.deletingLastPathComponent())
+    try Data("tus-chunk".utf8).write(to: tusBucketFile)
+
+    var appRecord = makeRecord("app-upl-1", state: .running)
+    appRecord.ownerProcess = .app
+    appRecord.signOutEpoch = initialEpoch
+    appRecord.uploadUrl = "https://outpost.example.com/api/v1/uploads/app-session-1"
+    appCoordinator.ownStore.put(appRecord)
+
+    // Before sign-out, extension upload is NOT cancelled.
+    XCTAssertFalse(shareCoordinator.isCancelledBySignOut(shareRecord))
+
+    // Main app signs out while extension upload is mid-flight.
+    let summary = appCoordinator.cancelAllPartitions()
+    XCTAssertEqual(summary.cancelledTransferIds, ["app-upl-1", "ext-upl-1"])
+    XCTAssertEqual(
+      summary.remoteUploadsToDelete.map { $0.url.absoluteString }.sorted(),
+      [
+        "https://outpost.example.com/api/v1/uploads/app-session-1",
+        "https://outpost.example.com/api/v1/uploads/ext-session-1",
+      ]
+    )
+
+    // All staged bytes and partition records are gone.
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: tusBucketFile.path))
+    XCTAssertTrue(appCoordinator.allRecords().isEmpty)
+
+    // Active extension process checks sign-out epoch and immediately aborts its in-flight upload.
+    XCTAssertTrue(shareCoordinator.isCancelledBySignOut(shareRecord))
+    XCTAssertGreaterThan(shareCoordinator.currentSignOutEpoch(), initialEpoch)
+  }
 }

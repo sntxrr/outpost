@@ -111,6 +111,10 @@ export interface TransportTransferSnapshot {
   readonly transferId: string;
   readonly kind: 'upload' | 'download';
   readonly state: 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  readonly ownerProcess?: 'app' | 'share-extension' | 'file-provider';
+  readonly instanceUrl?: string;
+  readonly fileName?: string;
+  readonly parentId?: string | null;
   readonly bytesTransferred: number;
   readonly totalBytes: number;
   readonly error?: {
@@ -2171,6 +2175,39 @@ export function createDriveTransferManager(
       options.uploadJobsStore.listUploadJobs(),
       options.availableOfflineStore.listDownloadJobs(),
     ]);
+    const existingUploadIds = new Set(uploads.map((u) => u.id));
+    const normalizedInstance = options.instanceUrl.trim().replace(/\/+$/, '').toLowerCase();
+
+    // Adopt extension-initiated background tus uploads (Share Extension, File Provider)
+    // that match the active Instance so they surface in the main app's Transfers sheet.
+    for (const snap of nativeList) {
+      if (snap.kind !== 'upload' || existingUploadIds.has(snap.transferId)) {
+        continue;
+      }
+      if (snap.ownerProcess !== 'share-extension' && snap.ownerProcess !== 'file-provider') {
+        continue;
+      }
+      if (
+        snap.instanceUrl &&
+        snap.instanceUrl.trim().replace(/\/+$/, '').toLowerCase() !== normalizedInstance
+      ) {
+        continue;
+      }
+      const adopted = await options.uploadJobsStore.enqueueUploadJob({
+        id: snap.transferId,
+        localRelPath: `extension/${snap.ownerProcess}/${snap.transferId}`,
+        targetParentId: snap.parentId ?? null,
+        filename: snap.fileName?.trim() || 'Shared file',
+        byteSize: Math.max(0, Math.floor(snap.totalBytes)),
+        idempotencyKey: snap.transferId,
+        tier: 'tus',
+        status: 'queued',
+        collisionPolicy: 'keep_both',
+        interactive: false,
+      });
+      existingUploadIds.add(adopted.id);
+      uploads.push(adopted);
+    }
 
     for (const job of uploads) {
       const snap = nativeById.get(job.id);

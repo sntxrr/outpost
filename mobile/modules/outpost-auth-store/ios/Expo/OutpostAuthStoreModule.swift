@@ -67,6 +67,91 @@ public final class OutpostAuthStoreModule: Module {
       }
     }
 
+    AsyncFunction("updateSignInMarkerUserId") { (userId: String?, promise: Promise) in
+      self.workerQueue.async {
+        do {
+          try self.store.updateSignInMarkerUserId(userId)
+          promise.resolve(nil)
+        } catch {
+          promise.reject("UPDATE_SIGN_IN_MARKER_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedCapabilities") { (promise: Promise) in
+      self.workerQueue.async {
+        promise.resolve(self.store.getSharedCapabilities()?.toDictionary())
+      }
+    }
+
+    AsyncFunction("setSharedCapabilities") { (raw: [String: Any], promise: Promise) in
+      self.workerQueue.async {
+        guard let metadata = SharedCapabilitiesMetadata.fromDictionary(raw) else {
+          promise.reject("INVALID_SHARED_METADATA", "Shared capabilities payload is missing required fields")
+          return
+        }
+        do {
+          try self.store.setSharedCapabilities(metadata)
+          promise.resolve(nil)
+        } catch {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedAppLock") { (promise: Promise) in
+      self.workerQueue.async {
+        promise.resolve(self.store.getSharedAppLock().toDictionary())
+      }
+    }
+
+    AsyncFunction("setSharedAppLock") { (raw: [String: Any], promise: Promise) in
+      self.workerQueue.async {
+        guard let metadata = SharedAppLockMetadata.fromDictionary(raw) else {
+          promise.reject("INVALID_SHARED_METADATA", "Shared app lock payload is missing appLockEnabled")
+          return
+        }
+        do {
+          try self.store.setSharedAppLock(metadata)
+          promise.resolve(nil)
+        } catch {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("getSharedDriveFolders") { (promise: Promise) in
+      self.workerQueue.async {
+        promise.resolve(self.store.getSharedDriveFolderSnapshot()?.toDictionary())
+      }
+    }
+
+    AsyncFunction("setSharedDriveFolders") { (raw: [String: Any], promise: Promise) in
+      self.workerQueue.async {
+        guard let snapshot = SharedDriveFolderSnapshot.fromDictionary(raw) else {
+          promise.reject("INVALID_SHARED_METADATA", "Shared Drive folders payload is missing required fields")
+          return
+        }
+        do {
+          try self.store.setSharedDriveFolderSnapshot(snapshot)
+          promise.resolve(nil)
+        } catch {
+          promise.reject("WRITE_SHARED_METADATA_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("clearSharedMetadata") { (promise: Promise) in
+      self.workerQueue.async {
+        do {
+          try self.store.clearSharedMetadata()
+          promise.resolve(nil)
+        } catch {
+          promise.reject("CLEAR_SHARED_METADATA_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
     AsyncFunction("hasInstallMarker") { (promise: Promise) in
       self.workerQueue.async {
         promise.resolve(self.store.hasInstallMarker())

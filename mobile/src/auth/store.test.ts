@@ -787,4 +787,30 @@ describe('OutpostAuthStore', () => {
     expect(tokens).toEqual(Array(20).fill('at_initial'));
     expect(nativeReadCalls).toBe(1);
   });
+
+  it('propagates userId into the shared sign-in marker on sign-in and session metadata updates', async () => {
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      now: () => BASE_TIME_MS,
+    });
+    const store = createAuthStore({ bridge, now: () => BASE_TIME_MS });
+    await store.initialize();
+
+    await store.setSignedInCredentials(makeRecord({ familyId: 'oaf_UID' }), {
+      userId: 'usr_initial',
+    });
+    expect(await bridge.getSignInMarker()).toMatchObject({
+      signedIn: true,
+      familyId: 'oaf_UID',
+      userId: 'usr_initial',
+    });
+
+    store.updateSessionMetadata({ userId: 'usr_updated' });
+    await Promise.resolve();
+    expect(await bridge.getSignInMarker()).toMatchObject({
+      signedIn: true,
+      familyId: 'oaf_UID',
+      userId: 'usr_updated',
+    });
+  });
 });

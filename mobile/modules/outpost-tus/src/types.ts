@@ -6,6 +6,8 @@
 
 export type TransferKind = 'upload' | 'download';
 
+export type TransferProcess = 'app' | 'share-extension' | 'file-provider';
+
 export type TransferState =
   | 'queued'
   | 'running'
@@ -40,6 +42,8 @@ export interface StartTusUploadOptions {
   /** Hold the transfer until the device is on an unmetered network (Wi-Fi). */
   readonly requiresUnmeteredNetwork?: boolean;
   readonly protocolRevision?: number;
+  /** Process partition owning this upload (`app` by default). */
+  readonly ownerProcess?: TransferProcess;
 }
 
 export interface StartDownloadOptions {
@@ -79,6 +83,10 @@ export interface TransferSnapshot {
   readonly transferId: string;
   readonly kind: TransferKind;
   readonly state: TransferState;
+  readonly ownerProcess?: TransferProcess;
+  readonly instanceUrl?: string;
+  readonly fileName?: string;
+  readonly parentId?: string | null;
   readonly bytesTransferred: number;
   readonly totalBytes: number;
   readonly error?: TransferError;

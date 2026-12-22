@@ -151,14 +151,18 @@ export {
   type ExpoSqliteModuleLike,
 } from './expo-sqlite-adapter';
 export {
+  ANDROID_NO_BACKUP_DIRNAME,
   CACHE_DB_FILENAME,
   DURABLE_DB_FILENAME,
   HANDOFF_ROOT_NAMESPACE,
+  SHARED_METADATA_NAMESPACE,
+  SHARED_TRANSFER_STAGING_NAMESPACE,
   STORAGE_ROOT_NAMESPACE,
   buildStorageLayout,
   joinStoragePath,
   normalizeInstanceOrigin,
   normalizeStorageScope,
+  resolveAndroidNoBackupBaseDir,
   resolveStorageNamespaceRoots,
   scopeDirectoryKey,
   type NormalizedStorageScope,

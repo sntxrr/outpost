@@ -178,4 +178,122 @@ class OutpostTusCoreTest {
     }
     assertEquals("filename w5xuw69jb2RlLm1vdg==,collision a2VlcF9ib3Ro", header)
   }
+
+  @Test
+  fun partitionedProcessPathsKeepStagingDurableAndIsolatedPerProcess() {
+    val appPaths = TransferPaths(tmp.root, TransferProcess.APP)
+    val sharePaths = TransferPaths(tmp.root, TransferProcess.SHARE_EXTENSION)
+    val fpPaths = TransferPaths(tmp.root, TransferProcess.FILE_PROVIDER)
+
+    assertTrue(appPaths.recordsFile != sharePaths.recordsFile)
+    assertTrue(sharePaths.recordsFile != fpPaths.recordsFile)
+    assertTrue(appPaths.stagedUpload("t1") != sharePaths.stagedUpload("t1"))
+    assertTrue(sharePaths.stagedUpload("t1") != fpPaths.stagedUpload("t1"))
+    for (p in listOf(appPaths, sharePaths, fpPaths)) {
+      assertFalse(p.stagedUpload("t1").path.contains("cache"))
+      assertTrue(p.stagedUpload("t1").path.startsWith(tmp.root.path))
+    }
+    assertTrue(appPaths.handoffDir.path.startsWith(tmp.root.path))
+    assertFalse(appPaths.handoffDir.path.contains("cache"))
+  }
+
+  @Test
+  fun concurrentTwoProcessUploadsKeepPartitionedRecordStoresUncorruptedAndSurfaceInApp() {
+    val appCoordinator = TransferPartitionCoordinator(TransferPaths(tmp.root, TransferProcess.APP))
+    val shareCoordinator = TransferPartitionCoordinator(TransferPaths(tmp.root, TransferProcess.SHARE_EXTENSION))
+    val fpCoordinator = TransferPartitionCoordinator(TransferPaths(tmp.root, TransferProcess.FILE_PROVIDER))
+
+    val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
+    try {
+      val futures = (0 until 25).flatMap { i ->
+        listOf(
+          pool.submit {
+            appCoordinator.ownStore.put(
+              record("app-$i", TransferState.RUNNING).copy(
+                ownerProcess = TransferProcess.APP,
+                fileName = "app-$i.bin",
+                totalBytes = 100
+              )
+            )
+          },
+          pool.submit {
+            shareCoordinator.ownStore.put(
+              record("share-$i", TransferState.RUNNING).copy(
+                ownerProcess = TransferProcess.SHARE_EXTENSION,
+                fileName = "photo-$i.jpg",
+                parentId = "fld_photos",
+                totalBytes = 1024 // Small file uses tus in background (ADR-0013)
+              )
+            )
+          },
+          pool.submit {
+            fpCoordinator.ownStore.put(
+              record("fp-$i", TransferState.COMPLETED).copy(
+                ownerProcess = TransferProcess.FILE_PROVIDER,
+                fileName = "empty-$i.txt",
+                totalBytes = 0 // 0-byte background tus upload
+              )
+            )
+          }
+        )
+      }
+      futures.forEach { it.get() }
+    } finally {
+      pool.shutdownNow()
+    }
+
+    val merged = appCoordinator.allRecords()
+    assertEquals(75, merged.size)
+    val shareSample = merged.first { it.transferId == "share-0" }
+    assertEquals(TransferProcess.SHARE_EXTENSION, shareSample.ownerProcess)
+    val snapshot = shareSample.snapshot()
+    assertEquals("share-extension", snapshot["ownerProcess"])
+    assertEquals("photo-0.jpg", snapshot["fileName"])
+    assertEquals("fld_photos", snapshot["parentId"])
+    assertEquals("https://outpost.example.com", snapshot["instanceUrl"])
+  }
+
+  @Test
+  fun signOutMidExtensionUploadCancelsAndCleansUpAllPartitionsAndFlagsAbort() {
+    val appPaths = TransferPaths(tmp.root, TransferProcess.APP)
+    val sharePaths = TransferPaths(tmp.root, TransferProcess.SHARE_EXTENSION)
+    val appCoordinator = TransferPartitionCoordinator(appPaths)
+    val shareCoordinator = TransferPartitionCoordinator(sharePaths)
+
+    val initialEpoch = shareCoordinator.currentSignOutEpoch()
+    val stagedShare = sharePaths.stagedUpload("ext-upl-1")
+    stagedShare.parentFile!!.mkdirs()
+    stagedShare.writeText("secret-shared-bytes")
+
+    val shareRec = record("ext-upl-1", TransferState.RUNNING).copy(
+      ownerProcess = TransferProcess.SHARE_EXTENSION,
+      signOutEpoch = initialEpoch,
+      stagedPath = stagedShare.absolutePath,
+      uploadUrl = "https://outpost.example.com/api/v1/uploads/ext-1"
+    )
+    shareCoordinator.ownStore.put(shareRec)
+
+    val appRec = record("app-upl-1", TransferState.RUNNING).copy(
+      ownerProcess = TransferProcess.APP,
+      signOutEpoch = initialEpoch,
+      uploadUrl = "https://outpost.example.com/api/v1/uploads/app-1"
+    )
+    appCoordinator.ownStore.put(appRec)
+
+    assertFalse(shareCoordinator.isCancelledBySignOut(shareRec))
+
+    val summary = appCoordinator.cancelAllPartitions()
+    assertEquals(listOf("app-upl-1", "ext-upl-1"), summary.cancelledTransferIds)
+    assertEquals(
+      listOf(
+        "https://outpost.example.com/api/v1/uploads/app-1",
+        "https://outpost.example.com/api/v1/uploads/ext-1"
+      ),
+      summary.remoteUploadsToDelete.map { it.url }.sorted()
+    )
+    assertFalse(stagedShare.exists())
+    assertTrue(appCoordinator.allRecords().isEmpty())
+    assertTrue(shareCoordinator.isCancelledBySignOut(shareRec))
+    assertTrue(shareCoordinator.currentSignOutEpoch() > initialEpoch)
+  }
 }

@@ -304,5 +304,11 @@ export async function wipeAllMobileStorage(
   if (namespaces.handoffNamespaceDir) {
     targets.push(namespaces.handoffNamespaceDir);
   }
+  if (namespaces.sharedTransferStagingDir) {
+    targets.push(namespaces.sharedTransferStagingDir);
+  }
+  if (namespaces.sharedMetadataDir) {
+    targets.push(namespaces.sharedMetadataDir);
+  }
   await Promise.all(targets.map((target) => filesystem.remove(target)));
 }
