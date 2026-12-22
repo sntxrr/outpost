@@ -12,8 +12,7 @@ A self-hosted personal cloud for individuals, families, and small teams. Outpost
 
 **[User Guide (GitHub Wiki)](https://github.com/tumbleweedlabs/outpost/wiki)** · **[Install](https://github.com/tumbleweedlabs/outpost/wiki/Install)** · **[Changelog](CHANGELOG.md)** · **[Discussions](https://github.com/tumbleweedlabs/outpost/discussions)**
 
-> **Latest release:** [v1.0.2](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.2) — adds Inbox-only **Mail Views**, **Follow-up Reminders**, RFC 8058 **One-Click Unsubscribe** with hybrid DKIM verification, single-scroll auto-sized HTML mail reading, optimistic Mail delete & triage with a background FIFO queue, hybrid **Semantic Search** across Notes, Drive, and Mail, **Universal Workspace Tags**, and a built-in **MCP server** at `/mcp` with 53 Workspace tools and safety walls ([v1.0.2 release notes](docs/releases/v1.0.2.md)).
-> **Latest prerelease:** [v1.0.3-beta.1](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.3-beta.1) — adds a unified **Phone look** across all web screens (upright and sideways) with bottom sheets and auto-saving full-screen editors, full tablet/desktop **Surface style** parity (**Inset & Cards**, **Inset & Flat**, **Flat Architectural**), HTTPS-only server prep with opt-in `OUTPOST_HTTPS_ENFORCEMENT=enforce` and local-HTTPS quickstart `compose.yaml`, and an **Admin → Jobs** live-update fix ([v1.0.3-beta.1 release notes](docs/releases/v1.0.3-beta.1.md)).
+> **Latest release:** [v1.0.4](https://github.com/tumbleweedlabs/outpost/releases/tag/v1.0.4) — graduates the `v1.0.3-beta` cycle into the `1.0.4` server baseline for the native iOS & Android apps, adding a unified **Phone look** across every web screen, full desktop/tablet **Surface style** parity, zero-content **Mobile Push** via the standalone **Push Relay**, **Mobile Pairing** QR sign-in, **HTTPS-only** server prep (`OUTPOST_HTTPS_ENFORCEMENT=warn`/`enforce` + local-HTTPS quickstart `compose.yaml`), Calendar solo **Event** vs **Sent Invitation** handling with reminder unit pickers and continuous multi-day Month bars, a paged **Recent Notes** view, Web Tasks Styled Markdown formatting bar and Waiting-on-Email blockers, and a fixed icons-only **Navigation Rail** ([v1.0.4 release notes](docs/releases/v1.0.4.md)).
 
 ![Outpost workspace showing Notes alongside Mail, Calendar, Contacts, Tasks, and Drive](docs/images/outpost-workspace.png)
 
@@ -64,7 +63,7 @@ Outpost is built on open standards, fitting naturally into the world you already
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-calendar.png" alt="Outpost Calendar showing a multi-calendar Week view with Birthdays and Tasks overlays" />
-        <p>A native CalDAV server that syncs directly with Apple Calendar, DAVx⁵, and Thunderbird (including virtual Birthdays and Tasks calendars), and syncs two-way with Google, iCloud, Fastmail, and other DAV servers. Includes Day, Work Week, Week, Month, and Agenda views, video meeting links, single-occurrence RSVPs and counter-proposals, private Linked Emails, and 30-day Trash.</p>
+        <p>A native CalDAV server that syncs directly with Apple Calendar, DAVx⁵, and Thunderbird (including virtual Birthdays and Tasks calendars), and syncs two-way with Google, iCloud, Fastmail, and other DAV servers. Includes Day, Work Week, Week, Month (with continuous multi-day bars), and Agenda views, clean Event vs. Invitation handling, reminder unit pickers, video meeting links, single-occurrence RSVPs and counter-proposals, private Linked Emails, and 30-day Trash.</p>
       </td>
     </tr>
     <tr>
@@ -74,11 +73,11 @@ Outpost is built on open standards, fitting naturally into the world you already
     <tr>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-contacts.png" alt="Outpost Contacts showing Address Books, Contact Groups, and linked tasks" />
-        <p>A native CardDAV server and two-way sync hub for Google, iCloud, Fastmail, and standard CardDAV servers. Organize Address Books and Contact Groups, jump quickly with the A–Z rail, recover deleted contacts from 30-day Trash, merge duplicates, import or export vCards, and link contacts directly to tasks.</p>
+        <p>A native CardDAV server and two-way sync hub for Google, iCloud, Fastmail, and standard CardDAV servers. Organize color-coded Address Books and Contact Groups, jump quickly with the A–Z rail, recover deleted contacts from 30-day Trash, merge duplicates, import or export vCards, and link contacts directly to tasks.</p>
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-tasks.png" alt="Outpost Tasks showing Kanban Board columns, subtasks, tags, Waiting On blockers, and links" />
-        <p>A built-in Kanban board and list view with subtasks, due and start dates, recurrence, reminders, and Waiting On blockers. Link tasks across emails, events, contacts, files, and notes, and see due tasks right on your calendar.</p>
+        <p>A built-in Kanban board (organized into customizable Stages) and list view with one-level subtasks, Styled Markdown descriptions, due and start dates, recurrence, reminders, and Waiting On blockers (tasks, emails, contacts, tags, or notes). Link tasks across every app, and see due tasks right on your calendar.</p>
       </td>
     </tr>
     <tr>
@@ -92,7 +91,7 @@ Outpost is built on open standards, fitting naturally into the world you already
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-workspace.png" alt="Outpost Notes showing folders, note list, and Styled Markdown editor" />
-        <p>A native Markdown editor with Styled and Raw views that saves ordinary <code>.md</code> files right inside your Drive storage — compatible with Obsidian and any text editor. Includes wikilinks, <code>@</code> Item Links across apps, inline tables, <code>#tags</code> shared with Tasks and Drive, Pinned Notes, YAML properties, templates, and a private Scratchpad.</p>
+        <p>A native Markdown editor with Styled and Raw views that saves ordinary <code>.md</code> files right inside your Drive storage — compatible with Obsidian and any text editor. Includes Recent and Pinned views, wikilinks, <code>@</code> Item Links across apps, inline tables, <code>#tags</code> shared with Tasks and Drive, YAML properties, templates, and a private Scratchpad.</p>
       </td>
     </tr>
     <tr>
@@ -102,11 +101,11 @@ Outpost is built on open standards, fitting naturally into the world you already
     <tr>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-workbench.png" alt="Outpost Workbench right-edge drawer over Mail with Mini Calendar, Tasks tab, and private Scratchpad" />
-        <p>Press <code>Ctrl+]</code> from any app on desktop to open a resizable right-edge drawer that floats over your workspace — or pin it beside the active app on wide monitors (<code>≥1440px</code>). Keeps a Mini Calendar, grouped Tasks list, and private on-disk Markdown Scratchpad (with one-click <strong>Save as Note</strong>) within reach wherever you work.</p>
+        <p>Press <code>Ctrl+]</code> from any app on desktop or tablets to open a resizable right-edge drawer that floats over your workspace — or pin it beside the active app on wide monitors (<code>≥1440px</code>) and wide tablets. Keeps a Mini Calendar, grouped Tasks list, and private on-disk Markdown Scratchpad (with one-click <strong>Save as Note</strong>) within reach wherever you work.</p>
       </td>
       <td valign="top" width="50%">
         <img src="docs/images/outpost-themes.png" alt="User Settings Profile and Appearance rendered in the Tokyo Night dark theme" />
-        <p>Ships with 14 built-in themes (shown here in <strong>Tokyo Night</strong>), native Light, Dark, and System modes, three Surface styles (<em>Inset &amp; Cards</em>, <em>Inset &amp; Flat</em>, and <em>Flat Architectural</em>), and customizable keyboard shortcuts. Every app and tool across Outpost is natively theme-aware, built on clean CSS tokens you can extend with your own palettes.</p>
+        <p>Ships with 14 built-in themes (shown here in <strong>Tokyo Night</strong>), native Light, Dark, and System modes, three desktop/tablet Surface styles (<em>Inset &amp; Cards</em>, <em>Inset &amp; Flat</em>, and <em>Flat Architectural</em>) with optional cross-device sync, a unified edge-to-edge <strong>Phone look</strong> on narrow and sideways phone screens, and customizable keyboard shortcuts.</p>
       </td>
     </tr>
   </tbody>
@@ -116,8 +115,8 @@ Outpost is built on open standards, fitting naturally into the world you already
 
 - **Single binary & Docker image:** Ships as a static, pure-Go (`CGO_ENABLED=0`) binary with the React and TypeScript web app embedded, or as a multi-arch (`linux/amd64`, `linux/arm64`) non-root Docker image. No separate database server, Redis instance, or message broker required.
 - **SQLite + plain-file storage:** App state, durable background jobs, unified cross-app full-text search (FTS5), and optional hybrid Semantic Search (`sqlite-vec`, powered by a local `llama-server` helper or external OpenAI-compatible `/v1/embeddings` API) run on one SQLite database in WAL mode. Drive files and Notes stay ordinary files and Markdown on local disk or an S3-compatible bucket, watched and reconciled automatically so tools like Obsidian and Syncthing work cleanly alongside Outpost.
-- **Open protocols, real-time sync & MCP:** Built-in CalDAV and CardDAV server with revocable per-device App Passwords, two-way sync with Google, iCloud, Fastmail, Microsoft 365, and standard IMAP/POP3/SMTP/DAV servers, an opt-in built-in MCP server at `/mcp` (OAuth 2.1 + PKCE and scoped access tokens with server-enforced safety walls), live cross-tab updates over Server-Sent Events (SSE), and optional desktop notifications via Web Push.
-- **Security & privacy defaults:** Argon2id password hashing, TOTP two-step verification with recovery codes, optional OIDC single sign-on, revocable server-side sessions, OAuth 2.1 with PKCE, and envelope AEAD encryption rooted in a rotatable Instance Master Key for saved external credentials. All fonts, icons, and scripts are served by your Instance with zero external tracking, and remote email images stay blocked until you choose to load them.
+- **Open protocols, real-time sync & MCP:** Built-in CalDAV and CardDAV server with revocable per-device App Passwords, two-way sync with Google, iCloud, Fastmail, Microsoft 365, and standard IMAP/POP3/SMTP/DAV servers, an opt-in built-in MCP server at `/mcp` (OAuth 2.1 + PKCE and scoped access tokens with server-enforced safety walls), live cross-tab updates over Server-Sent Events (SSE), optional desktop notifications via Web Push, and opt-in zero-content Mobile Push via the standalone Push Relay.
+- **Security & privacy defaults:** Argon2id password hashing, TOTP two-step verification with recovery codes, optional OIDC single sign-on, Mobile Pairing QR sign-in, revocable server-side sessions, OAuth 2.1 with PKCE, HTTPS enforcement (`OUTPOST_HTTPS_ENFORCEMENT`) with local-HTTPS quickstart Compose, and envelope AEAD encryption rooted in a rotatable Instance Master Key for saved external credentials. All fonts, icons, and scripts are served by your Instance with zero external tracking, optional external lookups can be turned off Instance-wide or per User, and remote email images stay blocked until you choose to load them.
 - **Operations & backups:** Built-in scheduled atomic SQLite snapshots (`VACUUM INTO`) with integrity checks, `outpost doctor` diagnostics, an in-app Admin panel for system monitoring, background jobs, and audit logs, an optional Prometheus `/metrics` listener, and isolated media preview helpers (`ffmpeg`, `libvips`, `poppler`) bundled in the Docker image.
 
 ## Documentation
