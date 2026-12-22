@@ -316,13 +316,14 @@ jobs:
           swift test --package-path mobile/modules/outpost-push/ios
           swift test --package-path mobile/modules/outpost-tus/ios
           swift test --package-path mobile/modules/outpost-share/ios
-      - name: Prebuild Android and run Gradle JVM unit tests (outpost-auth-store, outpost-push, outpost-tus)
+      - name: Prebuild Android and run Gradle JVM unit tests (outpost-auth-store, outpost-push, outpost-tus, outpost-share)
         if: steps.changes.outputs.run_native == 'true'
         env:
           APP_VARIANT: production
         run: |
           (cd mobile && npx expo prebuild --platform android --clean)
-          (cd mobile/android && ./gradlew --no-daemon :outpost-auth-store:testDebugUnitTest :outpost-push:testDebugUnitTest :outpost-tus:testDebugUnitTest)
+          node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
+          (cd mobile/android && ./gradlew --no-daemon :outpost-auth-store:testDebugUnitTest :outpost-push:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest)
 
   # Required check for contract checks, mobile checks, and browser scenarios;
   # see the note on all-go.
