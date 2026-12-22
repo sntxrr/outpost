@@ -85,7 +85,7 @@ function renderIosBackupExclusionSwift(appGroup) {
     '    }',
     '    if let sharedContainerUrl = fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {',
     '      urls.append(sharedContainerUrl)',
-    '      for subdir in ["outpost-transfers", "outpost-handoff", "outpost-shared-meta"] {',
+    '      for subdir in ["outpost-transfers", "outpost-handoff", "outpost-shared-meta", "outpost-file-provider"] {',
     '        let subUrl = sharedContainerUrl.appendingPathComponent(subdir, isDirectory: true)',
     '        if fileManager.fileExists(atPath: subUrl.path) {',
     '          urls.append(subUrl)',

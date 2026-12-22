@@ -292,7 +292,7 @@ function validateManifestInvariants(manifest, options = {}) {
       },
       fileProviderExtension: {
         suffix: 'file-provider',
-        enabled: false,
+        enabled: true,
       },
     };
     for (const [extKey, extRule] of Object.entries(expectedExtensions)) {
@@ -1088,6 +1088,9 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (!enabledExtensions.some((ext) => ext.extensionKey === 'shareExtension')) {
         errors.push(`${variant} build must configure the Share Extension target`);
       }
+      if (!enabledExtensions.some((ext) => ext.extensionKey === 'fileProviderExtension')) {
+        errors.push(`${variant} build must configure the File Provider Extension target`);
+      }
       for (const ext of enabledExtensions) {
         const extDir = path.join(iosPlatformRoot, ext.targetName);
         const extEntPath = path.join(extDir, `${ext.targetName}.entitlements`);
@@ -1152,6 +1155,18 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
               errors.push(`${variant} iOS ${ext.targetName} Info.plist missing NSFaceIDUsageDescription`);
             }
           }
+          if (ext.extensionKey === 'fileProviderExtension') {
+            if (!extInfoPlist.includes('<key>NSExtensionFileProviderSupportsEnumeration</key>')) {
+              errors.push(
+                `${variant} iOS ${ext.targetName} Info.plist missing NSExtensionFileProviderSupportsEnumeration`,
+              );
+            }
+            if (extInfoPlist.includes('NSExtensionFileProviderDocumentGroup')) {
+              errors.push(
+                `${variant} iOS ${ext.targetName} Info.plist must omit legacy NSExtensionFileProviderDocumentGroup`,
+              );
+            }
+          }
         }
       }
     }
@@ -1185,6 +1200,17 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       }
       if (ext.extensionKey === 'shareExtension' && podfileResult) {
         for (const requiredPod of ["pod 'OutpostTus/Core'", "pod 'OutpostTus/Transfers'", "pod 'OutpostShare/Core'"]) {
+          if (!podfileResult.contents.includes(requiredPod)) {
+            errors.push(`${variant} ios.podfile mod must link ${requiredPod} into ${ext.targetName}`);
+          }
+        }
+      }
+      if (ext.extensionKey === 'fileProviderExtension' && podfileResult) {
+        for (const requiredPod of [
+          "pod 'OutpostTus/Core'",
+          "pod 'OutpostTus/Transfers'",
+          "pod 'OutpostFileProvider/Core'",
+        ]) {
           if (!podfileResult.contents.includes(requiredPod)) {
             errors.push(`${variant} ios.podfile mod must link ${requiredPod} into ${ext.targetName}`);
           }

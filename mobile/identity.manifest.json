@@ -59,7 +59,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           }
         }
       },
@@ -116,7 +116,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost.dev",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           }
         }
       },

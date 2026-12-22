@@ -264,12 +264,13 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - name: Install mobile dependencies
         run: npm --prefix mobile ci
-      - name: Run Swift native unit tests (outpost-push, outpost-auth-store, outpost-tus, and outpost-share)
+      - name: Run Swift native unit tests (outpost-push, outpost-auth-store, outpost-tus, outpost-share, and outpost-file-provider)
         run: |
           swift test --package-path mobile/modules/outpost-push/ios
           swift test --package-path mobile/modules/outpost-auth-store/ios
           swift test --package-path mobile/modules/outpost-tus/ios
           swift test --package-path mobile/modules/outpost-share/ios
+          swift test --package-path mobile/modules/outpost-file-provider/ios
       - name: Prebuild iOS native project and verify generated Info.plist and entitlements
         env:
           APP_VARIANT: production
