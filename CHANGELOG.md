@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## v1.0.4
+
+Stable release graduating `v1.0.3-beta.1` through `v1.0.3-beta.4` alongside
+**Mobile Wave 4** (zero-content mobile push, standalone Push Relay, native
+iOS/Android push hydration, local reminder fallback, and release pipeline, PR
+#1225 / #1226) and **Mobile & Cross-Platform Craft, Unified Primitives, and
+Fluid Motion** (PR #1227, #1189). Establishes the `1.0.4` server baseline for
+the native mobile clients under ADR-0037. Applies 8 additive migrations
+(`128 → 135`) when upgrading from `v1.0.2` (2 additive migrations `134 → 135`
+from `v1.0.3-beta.4`). See the
+[v1.0.4 release notes](docs/releases/v1.0.4.md) for full details and upgrade
+steps.
+
+- **Mobile & Cross-Platform Craft, Unified Primitives & Fluid Motion (#1191, PR #1227, #1189):**
+  Adds backend Calendar `is_self` / `has_guests` (`calendar_guest_status`) and
+  fail-closed MCP attendee gating, backend Notes `GET /api/v1/notes?view=recent`
+  (`notes_recent_view`), fixed icons-only Navigation Rail (`56px` / `56pt`),
+  unified `5s` / `8s` Trash/Undo toast copy across all six apps on Web and
+  Mobile, Web Tasks Styled Markdown formatting bar parity, Web and Mobile
+  Calendar Event ↔ Sent Invitation UI, reminder unit pickers, and continuous
+  multi-day Month bars, compile-time Tablet Flat Architectural lock with flush
+  Flat pinned Workbench, shared mobile `ToastHost`, `BulkActionBar`, sheets,
+  springs, unified Styled Markdown Editor + Notes attach pipeline, Android HTTP
+  scheduler & SQLite write serialization, Email contact photo fixes, and the
+  `outpost/no-raw-primitives` ESLint CI guardrail.
+- **Mobile Wave 4: Zero-Content Mobile Push, Push Relay & Release Pipeline (#1161, PR #1225, #1226):**
+  Ships standalone `cmd/outpost-push-relay` (APNs HTTP/2 + FCM HTTP v1
+  zero-content wake delivery), unified Web/Mobile push coordination
+  (`internal/pushcoord`, `internal/mobilepush`), native iOS NSE and Android
+  FCM push hydration (`mobile/modules/outpost-push`), local reminder fallback,
+  Admin and User notification controls, Apple Team ID manifest configuration
+  (#1162), internal mobile release pipeline, ADR-0037 two-edge compatibility
+  CI, and Wave 4 device QA fixes.
+- **Mobile Waves 0–3 (#1017, #1077, #1104, #1132, graduated from `v1.0.3-beta.2`–`beta.4`):**
+  Native iOS and Android client across all six Pillars and Workbench with OAuth
+  + QR pairing, durable/cache SQLite storage, offline Pending Changes replay,
+  offline FTS5 search, Drive LRU cache / Available Offline / tus uploads /
+  native previews, Notes hydration / templates / Scratchpad, and unified
+  `/api/v1/me/devices`.
+
 ## v1.0.3-beta.1
 
 First beta release for v1.0.3. Ships a unified **Phone look** across every web
