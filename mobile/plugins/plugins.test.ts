@@ -157,8 +157,12 @@ describe('Identity manifest loader and resolver', () => {
       enabled: true,
     });
     expect(prod.ios.targets.fileProviderExtension).toMatchObject({
+      name: 'OutpostFileProvider',
       bundleIdentifier: 'com.tumbleweedlabs.outpost.file-provider',
-      enabled: false,
+      appGroup: 'group.com.tumbleweedlabs.outpost',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost',
+      testOnly: false,
+      enabled: true,
     });
     expect(dev.ios.targets.shareExtension).toMatchObject({
       name: 'OutpostDevShareExtension',
@@ -169,8 +173,12 @@ describe('Identity manifest loader and resolver', () => {
       enabled: true,
     });
     expect(dev.ios.targets.fileProviderExtension).toMatchObject({
+      name: 'OutpostDevFileProvider',
       bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.file-provider',
-      enabled: false,
+      appGroup: 'group.com.tumbleweedlabs.outpost.dev',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev',
+      testOnly: false,
+      enabled: true,
     });
   });
 
@@ -316,6 +324,7 @@ describe('iOS and Android backup-exclusion plugin (ADR-0036)', () => {
     expect(swift).toContain('outpost-transfers');
     expect(swift).toContain('outpost-handoff');
     expect(swift).toContain('outpost-shared-meta');
+    expect(swift).toContain('outpost-file-provider');
 
     const expoAppDelegate = [
       'internal import Expo',
@@ -923,8 +932,8 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     const manifest = loadIdentityManifest();
     const prodDefault = resolveIdentity(manifest, 'production', {});
 
-    // On committed manifest notificationServiceExtension and shareExtension are enabled;
-    // fileProviderExtension remains disabled until #1244.
+    // On committed manifest all three iOS extensions (NSE, Share Extension, File Provider)
+    // are enabled.
     expect(IOS_EXTENSION_KEYS).toEqual([
       'notificationServiceExtension',
       'shareExtension',
@@ -933,11 +942,14 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     expect(buildEnabledIosExtensionTargetConfigs(prodDefault, {}).map((c) => c.extensionKey)).toEqual([
       'notificationServiceExtension',
       'shareExtension',
+      'fileProviderExtension',
     ]);
     expect(buildIosExtensionTargetConfig(prodDefault, 'shareExtension', {})?.targetName).toBe(
       'OutpostShareExtension',
     );
-    expect(buildIosExtensionTargetConfig(prodDefault, 'fileProviderExtension', {})).toBeNull();
+    expect(buildIosExtensionTargetConfig(prodDefault, 'fileProviderExtension', {})?.targetName).toBe(
+      'OutpostFileProvider',
+    );
 
     // Enable shareExtension and fileProviderExtension on a cloned manifest.
     const allEnabledManifest = JSON.parse(JSON.stringify(manifest)) as ReturnType<

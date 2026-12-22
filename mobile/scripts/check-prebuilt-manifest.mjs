@@ -1171,6 +1171,9 @@ export function validatePrebuiltIosDir({
   if (!enabledExtensions.some((ext) => ext.key === 'shareExtension')) {
     return [`${identity.variant} identity manifest is missing enabled shareExtension`];
   }
+  if (!enabledExtensions.some((ext) => ext.key === 'fileProviderExtension')) {
+    return [`${identity.variant} identity manifest is missing enabled fileProviderExtension`];
+  }
 
   if (identity.variant === 'production') {
     const forbiddenHelperDir = path.join(iosDir, 'OutpostAuthRefreshHelper');

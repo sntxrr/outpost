@@ -57,7 +57,7 @@ describe('check-manifest drift guard', () => {
     expect(validateStandaloneDependencies(mobileRoot)).toEqual([]);
   });
 
-  it('rejects missing pushRelay.url, disabled notificationServiceExtension, disabled shareExtension, enabled fileProviderExtension, or non-hyphenated extension bundle IDs', () => {
+  it('rejects missing pushRelay.url, disabled notificationServiceExtension, disabled shareExtension, disabled fileProviderExtension, or non-hyphenated extension bundle IDs', () => {
     const drifted = cloneManifest() as unknown as Record<string, unknown>;
     (drifted.pushRelay as Record<string, unknown>).url = null;
     const prodTargets = (
@@ -68,7 +68,7 @@ describe('check-manifest drift guard', () => {
     ).targets as Record<string, Record<string, unknown>>;
     prodTargets.notificationServiceExtension!.enabled = false;
     prodTargets.shareExtension!.enabled = false;
-    prodTargets.fileProviderExtension!.enabled = true;
+    prodTargets.fileProviderExtension!.enabled = false;
     prodTargets.fileProviderExtension!.bundleIdentifier =
       'com.tumbleweedlabs.outpost.fileProvider';
 

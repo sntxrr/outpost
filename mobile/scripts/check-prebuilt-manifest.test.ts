@@ -544,6 +544,10 @@ function buildValidShareExtensionsMap() {
       infoPlistXml: buildValidShareInfoPlistXml(),
       entitlementsXml: buildValidNseEntitlementsXml({ includeFiltering: false }),
     },
+    fileProviderExtension: {
+      infoPlistXml: buildValidFileProviderInfoPlistXml(),
+      entitlementsXml: buildValidNseEntitlementsXml({ includeFiltering: false }),
+    },
   };
 }
 
@@ -555,6 +559,7 @@ function writeValidPrebuiltDirs(
     googleServicesPackage?: string;
     includeFiltering?: boolean;
     omitShareExtension?: boolean;
+    omitFileProviderExtension?: boolean;
   },
 ): { iosDir: string; androidDir: string } {
   const iosDir = path.join(root, 'ios');
@@ -584,6 +589,17 @@ function writeValidPrebuiltDirs(
     );
     fs.writeFileSync(
       path.join(iosDir, 'OutpostShareExtension', 'OutpostShareExtension.entitlements'),
+      buildValidNseEntitlementsXml({ includeFiltering: false }),
+    );
+  }
+  if (!options?.omitFileProviderExtension) {
+    fs.mkdirSync(path.join(iosDir, 'OutpostFileProvider'), { recursive: true });
+    fs.writeFileSync(
+      path.join(iosDir, 'OutpostFileProvider', 'Info.plist'),
+      buildValidFileProviderInfoPlistXml(),
+    );
+    fs.writeFileSync(
+      path.join(iosDir, 'OutpostFileProvider', 'OutpostFileProvider.entitlements'),
       buildValidNseEntitlementsXml({ includeFiltering: false }),
     );
   }
@@ -1091,6 +1107,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       const { iosDir } = writeValidPrebuiltDirs(root, {
         teamId: 'AB12CD34EF',
         omitShareExtension: true,
+        omitFileProviderExtension: true,
       });
 
       // Missing Share and File Provider directories should fail.
