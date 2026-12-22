@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## v1.0.5-beta.1
+
+First beta release for `v1.0.5`, shipping **Mobile Wave 5** (OS integration,
+`App Lock`, real-server Showcase Maestro E2E, additive Drive/Scratchpad server
+APIs, web-to-app handoff, and canonical store/privacy docs, PR #1253) plus the
+Android sync catch-up memory fix and docked Workbench height fix (PR #1230). No
+database migrations since `v1.0.4` (schema stays at `135`). See the
+[v1.0.5-beta.1 release notes](docs/releases/v1.0.5-beta.1.md) for full details
+and upgrade steps.
+
+- **Additive Wave 5 Server APIs (#1234, PR #1253):** Exposes optional
+  `write_etag` and `mime_type` on Drive items plus `X-Outpost-Write-ETag` on
+  `GET`/`HEAD /api/v1/drive/items/{id}/download` (`drive_write_etag`), and adds
+  OAuth-capable `POST /api/v1/notes/scratchpad/append` with required
+  `Idempotency-Key` sharing `drive.Service.AppendScratchpad` with MCP
+  (`scratchpad_append`).
+- **Web-to-App Handoff & Store Links (#1235, PR #1253):** Injects iOS Safari
+  Smart App Banner (`<meta name="apple-itunes-app">`) on authenticated
+  Workspace HTML loads in `SPAHandler`, renders a dismissible Android Chrome
+  `intent://` "Open in Outpost" top bar, and adds App Store / Google Play
+  download links inside web **User Settings → Security → Connect mobile app**.
+- **Mobile Wave 5 OS Integration, `App Lock` & Maestro E2E (#1232, #1236–#1250, PR #1253):**
+  Ships extension-safe `outpost-tus` subspecs, pure-Swift `OutpostShareExtension`
+  and Kotlin `OutpostShareActivity`, pure-Swift `OutpostFileProvider` and Kotlin
+  `OutpostDocumentsProvider` wired to **User Settings → Storage → Drive in Files
+  app**, unified deep links / `mailto:` Default Mail App / `.ics` / `.vcf` /
+  `webcal://` shared `AsyncImportSheet` + `WritableAddressBookPicker` flows,
+  opt-in biometric/passcode `App Lock` with `FLAG_SECURE` privacy shield,
+  real-server Showcase Maestro E2E + PR native-test CI, and canonical
+  `docs/privacy-policy.md` and store-release docs.
+- **Android Sync & Workbench Fix (PR #1230):** Prevents Android thread OOM on
+  sync catch-up and fixes docked tablet Workbench height.
+
 ## v1.0.4
 
 Stable release graduating `v1.0.3-beta.1` through `v1.0.3-beta.4` alongside
