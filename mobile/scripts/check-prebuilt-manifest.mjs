@@ -65,6 +65,122 @@ export const ALLOWED_ANDROID_FOREGROUND_SERVICE_PERMISSIONS = Object.freeze([
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
 ]);
 
+export const ANDROID_SHARE_ACTIVITY_NAME =
+  'com.tumbleweedlabs.outpost.share.OutpostShareActivity';
+
+export const ANDROID_SHARE_INTENT_ACTIONS = Object.freeze([
+  'android.intent.action.SEND',
+  'android.intent.action.SEND_MULTIPLE',
+]);
+
+export const ANDROID_SHARE_REQUIRED_MIME_TYPES = Object.freeze([
+  'text/plain',
+  'image/*',
+  'video/*',
+  'text/calendar',
+  'text/vcard',
+  'text/x-vcard',
+  '*/*',
+]);
+
+function validateAndroidShareActivityInAppNode(appNode, contextLabel) {
+  const errors = [];
+  const activities = appNode.children.filter((c) => c.tag === 'activity');
+  const shareActivity = activities.find(
+    (activity) => activity.attrs['android:name'] === ANDROID_SHARE_ACTIVITY_NAME,
+  );
+  if (!shareActivity) {
+    errors.push(`${contextLabel} must declare ${ANDROID_SHARE_ACTIVITY_NAME}`);
+    return errors;
+  }
+
+  if (shareActivity.attrs['android:exported'] !== 'true') {
+    errors.push(
+      `${contextLabel} must declare ${ANDROID_SHARE_ACTIVITY_NAME} with android:exported="true"`,
+    );
+  }
+
+  const intentFilters = shareActivity.children.filter((c) => c.tag === 'intent-filter');
+  for (const actionName of ANDROID_SHARE_INTENT_ACTIONS) {
+    const matchingFilters = intentFilters.filter(
+      (filter) =>
+        filter.children.some(
+          (child) => child.tag === 'action' && child.attrs['android:name'] === actionName,
+        ) &&
+        filter.children.some(
+          (child) =>
+            child.tag === 'category' &&
+            child.attrs['android:name'] === 'android.intent.category.DEFAULT',
+        ),
+    );
+    if (matchingFilters.length === 0) {
+      errors.push(
+        `${contextLabel} ${ANDROID_SHARE_ACTIVITY_NAME} must declare ${actionName} intent-filter with android.intent.category.DEFAULT`,
+      );
+      continue;
+    }
+    const declaredMimes = new Set(
+      matchingFilters.flatMap((filter) =>
+        filter.children
+          .filter((child) => child.tag === 'data' && child.attrs['android:mimeType'])
+          .map((child) => child.attrs['android:mimeType']),
+      ),
+    );
+    for (const requiredMime of ANDROID_SHARE_REQUIRED_MIME_TYPES) {
+      if (!declaredMimes.has(requiredMime)) {
+        errors.push(
+          `${contextLabel} ${ANDROID_SHARE_ACTIVITY_NAME} ${actionName} intent-filter is missing MIME type "${requiredMime}"`,
+        );
+      }
+    }
+  }
+
+  return errors;
+}
+
+export function validateAndroidShareModuleManifestXml(
+  xml,
+  { variant = 'production' } = {},
+) {
+  const contextLabel = `${variant} outpost-share AndroidManifest.xml`;
+  let doc;
+  try {
+    doc = parseXmlDocument(xml);
+  } catch (error) {
+    return [
+      `${contextLabel} parse error: ${error instanceof Error ? error.message : String(error)}`,
+    ];
+  }
+
+  const manifestNode = doc.children.find((c) => c.tag === 'manifest');
+  if (!manifestNode) {
+    return [`${contextLabel} is missing <manifest> root element`];
+  }
+
+  const errors = [];
+  const blockedSet = new Set(ANDROID_BLOCKED_PERMISSIONS);
+  for (const child of manifestNode.children) {
+    if (child.tag !== 'uses-permission' && child.tag !== 'uses-permission-sdk-23') {
+      continue;
+    }
+    const name = child.attrs['android:name'] ?? '<unknown>';
+    if (blockedSet.has(name)) {
+      errors.push(`${contextLabel} must not request banned permission "${name}"`);
+    } else {
+      errors.push(`${contextLabel} must not declare unexpected permission "${name}"`);
+    }
+  }
+
+  const appNode = manifestNode.children.find((c) => c.tag === 'application');
+  if (!appNode) {
+    errors.push(`${contextLabel} is missing <application> element`);
+    return errors;
+  }
+
+  errors.push(...validateAndroidShareActivityInAppNode(appNode, contextLabel));
+  return errors;
+}
+
 function decodeXmlEntities(text) {
   return text.replace(
     /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g,
@@ -478,6 +594,15 @@ export function validatePrebuiltAndroidManifestXml(
     }
   }
 
+  if (isMergedManifest) {
+    errors.push(
+      ...validateAndroidShareActivityInAppNode(
+        appNode,
+        `${variant} merged AndroidManifest.xml`,
+      ),
+    );
+  }
+
   return errors;
 }
 
@@ -486,6 +611,7 @@ export function validatePrebuiltAndroidDir({
   identity,
   requireGoogleServices = false,
   mergedManifestPath,
+  shareModuleManifestPath,
 }) {
   const errors = [];
   const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
@@ -499,6 +625,19 @@ export function validatePrebuiltAndroidDir({
         isMergedManifest: false,
       }),
     );
+  }
+
+  if (shareModuleManifestPath) {
+    if (!fs.existsSync(shareModuleManifestPath)) {
+      errors.push(`Android outpost-share manifest not found at "${shareModuleManifestPath}"`);
+    } else {
+      const shareXml = fs.readFileSync(shareModuleManifestPath, 'utf8');
+      errors.push(
+        ...validateAndroidShareModuleManifestXml(shareXml, {
+          variant: identity.variant,
+        }),
+      );
+    }
   }
 
   if (mergedManifestPath) {
@@ -1139,6 +1278,15 @@ export function checkPrebuiltManifests({
         identity,
         requireGoogleServices: effectiveRequireGoogleServices,
         mergedManifestPath,
+        shareModuleManifestPath: path.join(
+          mobileRoot,
+          'modules',
+          'outpost-share',
+          'android',
+          'src',
+          'main',
+          'AndroidManifest.xml',
+        ),
       }),
     );
   }

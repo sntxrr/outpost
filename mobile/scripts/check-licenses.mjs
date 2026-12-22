@@ -65,6 +65,12 @@ export const NATIVE_DEPENDENCY_LICENSES = {
     versions: ['2.11.2'],
     source: 'https://dl.google.com/android/maven2/androidx/work/work-runtime/2.11.2/work-runtime-2.11.2.pom',
   },
+  'maven:androidx.biometric:biometric': {
+    license: 'Apache-2.0',
+    versions: ['1.2.0-alpha04'],
+    source:
+      'https://dl.google.com/android/maven2/androidx/biometric/biometric/1.2.0-alpha04/biometric-1.2.0-alpha04.pom',
+  },
 };
 
 // Pods that come from npm packages (already checked through the lockfile).

@@ -16,6 +16,7 @@ import {
 import {
   checkPrebuiltManifests,
   parsePlistXml,
+  validateAndroidShareModuleManifestXml,
   validatePrebuiltAndroidDir,
   validatePrebuiltAndroidManifestXml,
   validatePrebuiltIosDir,
@@ -52,6 +53,9 @@ function buildValidAndroidManifestXml(options?: {
   omitMailtoView?: boolean;
   omitImportMime?: string;
   omitWebcalScheme?: string;
+  includeShareActivity?: boolean;
+  shareActivityExported?: string;
+  omitShareMultiple?: boolean;
 }): string {
   const variant = options?.variant ?? 'production';
   const blockedRemovals = options?.omitBlockedRemovals
@@ -109,6 +113,38 @@ function buildValidAndroidManifestXml(options?: {
       </intent-filter>`,
     )
     .join('\n');
+  const shareActivity = options?.includeShareActivity
+    ? `    <activity
+      android:name="com.tumbleweedlabs.outpost.share.OutpostShareActivity"
+      android:exported="${options?.shareActivityExported ?? 'true'}">
+      <intent-filter>
+        <action android:name="android.intent.action.SEND" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="text/plain" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="text/calendar" />
+        <data android:mimeType="text/vcard" />
+        <data android:mimeType="text/x-vcard" />
+        <data android:mimeType="*/*" />
+      </intent-filter>
+${
+  options?.omitShareMultiple
+    ? ''
+    : `      <intent-filter>
+        <action android:name="android.intent.action.SEND_MULTIPLE" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="text/plain" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="video/*" />
+        <data android:mimeType="text/calendar" />
+        <data android:mimeType="text/vcard" />
+        <data android:mimeType="text/x-vcard" />
+        <data android:mimeType="*/*" />
+      </intent-filter>`
+}
+    </activity>`
+    : '';
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -132,6 +168,7 @@ ${viewFilter}
 ${importMimeFilters}
 ${webcalFilters}
     </activity>
+${shareActivity}
     <service
       android:name="expo.modules.audio.service.AudioControlsService"
       android:foregroundServiceType="mediaPlayback"
@@ -746,7 +783,10 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
     });
 
     it('validates a Gradle merged manifest without requiring tools:node="remove" directives', () => {
-      const mergedXml = buildValidAndroidManifestXml({ omitBlockedRemovals: true });
+      const mergedXml = buildValidAndroidManifestXml({
+        omitBlockedRemovals: true,
+        includeShareActivity: true,
+      });
       expect(
         validatePrebuiltAndroidManifestXml(mergedXml, {
           variant: 'production',
@@ -754,8 +794,20 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         }),
       ).toEqual([]);
 
+      const mergedWithoutShare = buildValidAndroidManifestXml({
+        omitBlockedRemovals: true,
+        includeShareActivity: false,
+      });
+      expect(
+        validatePrebuiltAndroidManifestXml(mergedWithoutShare, {
+          variant: 'production',
+          isMergedManifest: true,
+        }).some((e) => e.includes('OutpostShareActivity')),
+      ).toBe(true);
+
       const mergedWithBanned = buildValidAndroidManifestXml({
         omitBlockedRemovals: true,
+        includeShareActivity: true,
         extraPermissions: ['<uses-permission android:name="android.permission.CALL_PHONE" />'],
       });
       const errors = validatePrebuiltAndroidManifestXml(mergedWithBanned, {
@@ -763,6 +815,50 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         isMergedManifest: true,
       });
       expect(errors.some((e) => e.includes('CALL_PHONE'))).toBe(true);
+    });
+
+    it('validates outpost-share AndroidManifest.xml (OutpostShareActivity exported, ACTION_SEND/ACTION_SEND_MULTIPLE, zero banned permissions) (#1243)', () => {
+      const realShareManifest = fs.readFileSync(
+        path.join(
+          MOBILE_ROOT,
+          'modules',
+          'outpost-share',
+          'android',
+          'src',
+          'main',
+          'AndroidManifest.xml',
+        ),
+        'utf8',
+      );
+      expect(validateAndroidShareModuleManifestXml(realShareManifest)).toEqual([]);
+
+      const notExported = realShareManifest.replace(
+        'android:exported="true"',
+        'android:exported="false"',
+      );
+      expect(
+        validateAndroidShareModuleManifestXml(notExported).some((e) => e.includes('exported')),
+      ).toBe(true);
+
+      const missingMultiple = realShareManifest.replace(
+        'android.intent.action.SEND_MULTIPLE',
+        'android.intent.action.VIEW',
+      );
+      expect(
+        validateAndroidShareModuleManifestXml(missingMultiple).some((e) =>
+          e.includes('SEND_MULTIPLE'),
+        ),
+      ).toBe(true);
+
+      const withBannedPerm = realShareManifest.replace(
+        '<application>',
+        '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n  <application>',
+      );
+      expect(
+        validateAndroidShareModuleManifestXml(withBannedPerm).some((e) =>
+          e.includes('READ_EXTERNAL_STORAGE'),
+        ),
+      ).toBe(true);
     });
   });
 

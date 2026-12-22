@@ -2,8 +2,18 @@ import type { ResolvedOutpostIdentity } from '../plugins';
 
 export const EXPECTED_ANDROID_FOREGROUND_SERVICES: Readonly<Record<string, string>>;
 export const ALLOWED_ANDROID_FOREGROUND_SERVICE_PERMISSIONS: readonly string[];
+export const ANDROID_SHARE_ACTIVITY_NAME: string;
+export const ANDROID_SHARE_INTENT_ACTIONS: readonly string[];
+export const ANDROID_SHARE_REQUIRED_MIME_TYPES: readonly string[];
 
 export function parsePlistXml(xml: string): unknown;
+
+export function validateAndroidShareModuleManifestXml(
+  xml: string,
+  options?: {
+    readonly variant?: 'production' | 'development';
+  },
+): string[];
 
 export function validatePrebuiltAndroidManifestXml(
   xml: string,
@@ -18,6 +28,7 @@ export function validatePrebuiltAndroidDir(options: {
   readonly identity: ResolvedOutpostIdentity;
   readonly requireGoogleServices?: boolean;
   readonly mergedManifestPath?: string;
+  readonly shareModuleManifestPath?: string;
 }): string[];
 
 export interface PrebuiltIosExtensionXml {
