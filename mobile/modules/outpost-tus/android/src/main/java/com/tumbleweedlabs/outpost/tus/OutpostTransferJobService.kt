@@ -6,10 +6,16 @@ import android.os.Build
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Runs User-Initiated Data Transfer jobs (Android 14+) for uploads and offline downloads. */
 class OutpostTransferJobService : JobService() {
-  private val executor = Executors.newCachedThreadPool()
+  private val threadIndex = AtomicInteger(1)
+  private val executor = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "outpost-tus-job-${threadIndex.getAndIncrement()}").apply {
+      isDaemon = true
+    }
+  }
   private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
   override fun onStartJob(params: JobParameters): Boolean {

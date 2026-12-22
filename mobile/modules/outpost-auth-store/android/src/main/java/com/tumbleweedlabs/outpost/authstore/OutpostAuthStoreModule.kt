@@ -7,9 +7,17 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class OutpostAuthStoreModule : Module() {
-  private val executor: ExecutorService = Executors.newCachedThreadPool()
+  private val threadIndex = AtomicInteger(1)
+  // OutpostAuthStoreCore serializes credential reads/writes/refreshes behind one lock;
+  // bounding the pool prevents burst bridge traffic from spawning unbounded OS threads.
+  private val executor: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
+    Thread(runnable, "outpost-auth-store-${threadIndex.getAndIncrement()}").apply {
+      isDaemon = true
+    }
+  }
 
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()

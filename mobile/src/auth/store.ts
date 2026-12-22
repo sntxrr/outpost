@@ -230,6 +230,11 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   }
 
   let defaultLockTimeout: (() => number | undefined) | null = null;
+  let inFlightGetAccessToken: Promise<string | null> | null = null;
+
+  function invalidateInFlightAccessToken(): void {
+    inFlightGetAccessToken = null;
+  }
 
   function buildRefreshOptions(refreshOptions?: RefreshSessionOptions): NativeRefreshOptions {
     const deviceMeta = options.deviceMetadata?.();
@@ -249,6 +254,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   async function refreshSession(
     refreshOptions?: RefreshSessionOptions,
   ): Promise<RefreshTokenResult> {
+    invalidateInFlightAccessToken();
     const contextBefore = currentInstanceContext();
     let nativeResult;
     try {
@@ -373,7 +379,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     }
   }
 
-  async function getAccessToken(): Promise<string | null> {
+  async function readFreshAccessToken(): Promise<string | null> {
     let read: NativeCredentialReadResult;
     try {
       read = await bridge.readCredentials();
@@ -422,6 +428,19 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       return refreshed.accessToken;
     }
     return null;
+  }
+
+  function getAccessToken(): Promise<string | null> {
+    if (inFlightGetAccessToken) {
+      return inFlightGetAccessToken;
+    }
+    const run = readFreshAccessToken().finally(() => {
+      if (inFlightGetAccessToken === run) {
+        inFlightGetAccessToken = null;
+      }
+    });
+    inFlightGetAccessToken = run;
+    return run;
   }
 
   async function initialize(): Promise<AuthSessionState> {
@@ -501,6 +520,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   }
 
   async function signOut(): Promise<void> {
+    invalidateInFlightAccessToken();
     const context = currentInstanceContext();
     credentialsTemporarilyUnavailable = false;
     let record: AuthCredentialRecord | null = null;
@@ -551,6 +571,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     record: AuthCredentialRecord,
     metadata: SignedInSessionMetadata = {},
   ): Promise<void> {
+    invalidateInFlightAccessToken();
     if (options.onBeforeSaveCredentials) {
       await options.onBeforeSaveCredentials();
     }
@@ -593,6 +614,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   async function handleExternalRevocation(
     reason: Extract<TerminalWipeReason, 'auth_revoked' | 'refresh_rejected'>,
   ): Promise<void> {
+    invalidateInFlightAccessToken();
     const context = currentInstanceContext();
     credentialsTemporarilyUnavailable = false;
     const event: TerminalWipeEvent = {
@@ -615,6 +637,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
   }
 
   async function clearLocalCredentials(): Promise<void> {
+    invalidateInFlightAccessToken();
     await bridge.clearCredentials();
   }
 

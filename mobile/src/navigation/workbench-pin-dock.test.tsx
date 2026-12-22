@@ -98,6 +98,8 @@ describe('Workbench Pin-to-Dock (tablets >= 1024pt)', () => {
     const docked = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
     expect(docked.position).toBe('relative');
     expect(docked.width).toBe(320);
+    expect(docked.flex).toBe(1);
+    expect(docked.height).toBe('100%');
     expect(screen.getByTestId('workbench-pin-button').props.accessibilityState).toEqual(
       expect.objectContaining({ selected: true }),
     );

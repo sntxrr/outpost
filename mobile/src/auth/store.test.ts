@@ -752,4 +752,39 @@ describe('OutpostAuthStore', () => {
     });
     expect(refreshSpy.mock.calls.at(-1)?.[0]).not.toHaveProperty('lockTimeoutMs');
   });
+
+  it('coalesces concurrent getAccessToken calls into a single native readCredentials call', async () => {
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord(),
+      now: () => BASE_TIME_MS,
+    });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let gateReads = false;
+    let nativeReadCalls = 0;
+    const wrappedBridge = {
+      ...bridge,
+      async readCredentials() {
+        nativeReadCalls += 1;
+        if (gateReads) {
+          await readGate;
+        }
+        return bridge.readCredentials();
+      },
+    };
+    const store = createAuthStore({ bridge: wrappedBridge, now: () => BASE_TIME_MS });
+    await store.initialize();
+    nativeReadCalls = 0;
+    gateReads = true;
+
+    const pending = Promise.all(Array.from({ length: 20 }, () => store.getAccessToken()));
+    releaseRead();
+    const tokens = await pending;
+
+    expect(tokens).toEqual(Array(20).fill('at_initial'));
+    expect(nativeReadCalls).toBe(1);
+  });
 });

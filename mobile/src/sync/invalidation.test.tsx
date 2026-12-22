@@ -14,6 +14,7 @@ import {
   invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
+  type SyncPillarInvalidationRegistry,
 } from './invalidation';
 
 describe('Contacts SSE invalidation & AuthorizedImage cache busting (#1205)', () => {
@@ -211,6 +212,56 @@ describe('Contacts SSE invalidation & AuthorizedImage cache busting (#1205)', ()
       expect(queryClient.getQueryState(mailPhotoKey)?.isInvalidated).toBe(true);
       expect(queryClient.getQueryState(searchPhotoKey)?.isInvalidated).toBe(true);
     } finally {
+      queryClient.clear();
+    }
+  });
+
+  it('deduplicates queryClient.invalidateQueries across large catch-up batches even with custom pillar registries', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    const seenChangeIds: string[] = [];
+
+    const customRegistry: SyncPillarInvalidationRegistry = {
+      mail: (qc, change) => {
+        invalidateDefaultQueriesForChange(qc, change);
+        seenChangeIds.push(change.resource_id);
+      },
+      notes: (qc, change) => {
+        invalidateDefaultQueriesForChange(qc, change);
+        seenChangeIds.push(change.resource_id);
+      },
+    };
+
+    const changes = [
+      ...Array.from({ length: 150 }, (_, i) => ({
+        seq: i + 1,
+        pillar: 'mail',
+        resource_type: 'message',
+        resource_id: `msg_${i + 1}`,
+        op: 'upsert' as const,
+      })),
+      ...Array.from({ length: 50 }, (_, i) => ({
+        seq: 151 + i,
+        pillar: 'notes',
+        resource_type: 'note',
+        resource_id: `note_${i + 1}`,
+        op: 'upsert' as const,
+      })),
+    ];
+
+    try {
+      await invalidateQueriesForChanges(queryClient, changes, customRegistry);
+
+      // Every custom handler still observed every change in order.
+      expect(seenChangeIds).toHaveLength(200);
+      // Simple queryKey invalidations were coalesced to once per unique key:
+      // ['mail'], ['notes'], ['drive'], ['tags'].
+      const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);
+      expect(invalidatedKeys).toEqual([['mail'], ['notes'], ['drive'], ['tags']]);
+    } finally {
+      invalidateSpy.mockRestore();
       queryClient.clear();
     }
   });

@@ -205,10 +205,26 @@ export function composeInvalidationRegistries(
   return composed;
 }
 
+function isSimpleQueryKeyInvalidation(
+  filters: unknown,
+  options: unknown,
+): filters is { readonly queryKey: QueryKey } {
+  if (options !== undefined || !filters || typeof filters !== 'object') {
+    return false;
+  }
+  const keys = Object.keys(filters);
+  return keys.length === 1 && keys[0] === 'queryKey' && Array.isArray((filters as { queryKey?: unknown }).queryKey);
+}
+
 /**
  * Invalidates affected TanStack Query keys for a batch of ordered delta changes
  * (from `/api/v1/sync/changes` or SSE `item.changed`), and reconciles `cache.db`'s
  * offline FTS5 search index when `options.cacheStore` is supplied.
+ *
+ * Deduplicates simple `{ queryKey }` invalidations across the entire batch —
+ * including those triggered by `customRegistry` handlers — so a large catch-up
+ * page (e.g. 200 items) invalidates each affected query prefix once rather than
+ * aborting and re-firing active queries hundreds of times in a tight loop.
  *
  * Marks queries stale synchronously and triggers active refetches without awaiting
  * network refetch completion so slow or failing screens never block catch-up
@@ -224,7 +240,45 @@ export async function invalidateQueriesForChanges(
     return;
   }
 
-  const defaultKeysToInvalidate = new Map<string, QueryKey>();
+  const keysToInvalidate = new Map<string, QueryKey>();
+  const flushedKeys = new Set<string>();
+  const recordKey = (key: QueryKey) => {
+    const serialized = JSON.stringify(key);
+    if (!flushedKeys.has(serialized)) {
+      keysToInvalidate.set(serialized, key);
+    }
+  };
+  const flushRecordedKeys = () => {
+    for (const [serialized, queryKey] of keysToInvalidate.entries()) {
+      flushedKeys.add(serialized);
+      void queryClient.invalidateQueries({ queryKey });
+    }
+    keysToInvalidate.clear();
+  };
+
+  // Coalesce simple `{ queryKey }` invalidations invoked inside per-pillar
+  // custom handlers (e.g. `invalidateDefaultQueriesForChange`) across the batch.
+  const batchQueryClient: QueryClient = customRegistry
+    ? new Proxy(queryClient, {
+        get(target, prop, receiver) {
+          if (prop === 'invalidateQueries') {
+            return (
+              filters?: Parameters<QueryClient['invalidateQueries']>[0],
+              invalidateOptions?: Parameters<QueryClient['invalidateQueries']>[1],
+            ) => {
+              if (isSimpleQueryKeyInvalidation(filters, invalidateOptions)) {
+                recordKey(filters.queryKey);
+                return Promise.resolve();
+              }
+              return target.invalidateQueries(filters, invalidateOptions);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+    : queryClient;
+
   const customTasks: Promise<void>[] = [];
 
   for (const change of changes) {
@@ -232,19 +286,17 @@ export async function invalidateQueriesForChanges(
     const customHandler =
       customRegistry && Object.hasOwn(customRegistry, pillar) ? customRegistry[pillar] : undefined;
     if (customHandler) {
-      customTasks.push(Promise.resolve(customHandler(queryClient, change)));
+      customTasks.push(Promise.resolve(customHandler(batchQueryClient, change)));
       continue;
     }
 
     evictContactPhotoCacheForChange(change);
     for (const key of defaultQueryKeysForChange(change)) {
-      defaultKeysToInvalidate.set(JSON.stringify(key), key);
+      recordKey(key);
     }
   }
 
-  for (const queryKey of defaultKeysToInvalidate.values()) {
-    void queryClient.invalidateQueries({ queryKey });
-  }
+  flushRecordedKeys();
 
   if (options?.cacheStore) {
     await reconcileSearchIndexForSyncChanges(options.cacheStore, changes);
@@ -252,6 +304,7 @@ export async function invalidateQueriesForChanges(
 
   if (customTasks.length > 0) {
     await Promise.all(customTasks);
+    flushRecordedKeys();
   }
 }
 

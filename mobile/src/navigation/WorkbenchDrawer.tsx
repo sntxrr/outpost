@@ -3118,6 +3118,8 @@ const styles = StyleSheet.create({
   drawerDocked: {
     position: 'relative',
     width: WORKBENCH_DRAWER_WIDTH,
+    flex: 1,
+    height: '100%',
     flexShrink: 0,
     alignSelf: 'stretch',
     minHeight: 0,

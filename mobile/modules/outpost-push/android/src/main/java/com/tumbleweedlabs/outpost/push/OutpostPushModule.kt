@@ -11,6 +11,7 @@ import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Expo native module bridging `mobile/modules/outpost-push/src/index.ts` to
@@ -19,7 +20,12 @@ import java.util.concurrent.Executors
  * notification tap events, foreground push alert suppression, and sign-out wipe.
  */
 class OutpostPushModule : Module() {
-  private val executor: ExecutorService = Executors.newCachedThreadPool()
+  private val threadIndex = AtomicInteger(1)
+  private val executor: ExecutorService = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "outpost-push-${threadIndex.getAndIncrement()}").apply {
+      isDaemon = true
+    }
+  }
 
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
