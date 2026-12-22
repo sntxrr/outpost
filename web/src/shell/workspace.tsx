@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import { WifiOff } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
 import { forgetHiddenNotices } from '../admin/hidden-notices';
 import { AdminNotices } from '../admin/notices';
 import { StepUpProvider } from '../account/step-up';
@@ -11,6 +11,7 @@ import { CalendarReminderToasts } from '../calendar/reminder-toasts';
 import { applyServerAppearance, useAppearanceSyncEnabled } from '../appearance/use-appearance';
 import { DriveUploads } from '../drive/uploads';
 import { resolveTimeZone } from '../lib/date-time';
+import { isAndroidMobileBrowser } from '../lib/mobile-app';
 import { MailLiveHost, mailTabTitle } from '../mail/live-mail';
 import { MailDockedComposerMount, useMailShellSlots } from '../mail/shell-slots';
 import { clearNoteDrafts } from '../notes/note-recovery';
@@ -41,6 +42,10 @@ import { WorkspaceHeader } from './workspace-header';
 import type { components } from '../api/schema';
 
 type User = components['schemas']['UserProfileResponse'];
+
+const LazyMobileHandoffBar = lazy(() =>
+  import('./mobile-handoff-bar').then((m) => ({ default: m.MobileHandoffBar })),
+);
 
 export function Workspace() {
   const { data: user } = useQuery(profileQuery);
@@ -198,6 +203,11 @@ function WorkspaceChrome({ user }: { user: User }) {
                 <Rail userID={user.id} shortcuts={shortcuts} />
                 <form ref={signOutForm} method="post" action="/api/v1/auth/logout" hidden />
                 <main id="workspace-main" ref={mainRef} className="workspace-main" tabIndex={-1}>
+                  {isAndroidMobileBrowser() && (
+                    <Suspense fallback={null}>
+                      <LazyMobileHandoffBar />
+                    </Suspense>
+                  )}
                   {user.is_admin && <AdminNotices userID={user.id} />}
                   <Outlet />
                   {signOut.error && <p className="connection-notice" role="alert">{signOut.error.message}</p>}

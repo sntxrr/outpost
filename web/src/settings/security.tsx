@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ChevronRight, Clock, Monitor, RefreshCw, Smartphone } from 'lucide-react';
+import { ChevronRight, Clock, ExternalLink, Monitor, RefreshCw, Smartphone } from 'lucide-react';
 import { type RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { endSession, instanceQuery, profileQuery } from '../api/queries';
@@ -29,6 +29,7 @@ import {
 } from './devices';
 import { buildMobilePairingQR } from './mobile-pairing-qr';
 import { PrivacySettings } from './privacy';
+import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from '../lib/mobile-app';
 import { userMCPKey } from '../mcp/query-keys';
 import './security.css';
 
@@ -237,6 +238,32 @@ export function MobilePairingDialog({
             </p>
           </>
         )}
+      </div>
+
+      <div className="mobile-pairing-stores" data-testid="mobile-pairing-stores">
+        <span className="mobile-pairing-stores-label">Get the Outpost app</span>
+        <div className="mobile-pairing-store-links">
+          <a
+            href={IOS_APP_STORE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="secondary-button mobile-pairing-store-link"
+            data-testid="mobile-pairing-app-store"
+          >
+            App Store
+            <ExternalLink size={13} aria-hidden="true" />
+          </a>
+          <a
+            href={ANDROID_PLAY_STORE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="secondary-button mobile-pairing-store-link"
+            data-testid="mobile-pairing-google-play"
+          >
+            Google Play
+            <ExternalLink size={13} aria-hidden="true" />
+          </a>
+        </div>
       </div>
 
       <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
