@@ -361,3 +361,126 @@ func TestDriveDownloadsHonorBearerReadScope(t *testing.T) {
 		}
 	}
 }
+
+func TestDriveWriteETagMIMETypeAndDownloadHeaderLocal(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserDriveFixture(t)
+
+	folder := driveCreateFolder(t, f, "", "Docs", nil)
+	if folder.WriteETag != "" || folder.MIMEType != "" {
+		t.Fatalf("folder should omit write_etag and mime_type, got write_etag=%q mime_type=%q", folder.WriteETag, folder.MIMEType)
+	}
+
+	uploaded := successfulUpload(t, f, folder.ID, "plan.md", []byte("# Plan v1\n"), nil)
+	if uploaded.WriteETag == "" || uploaded.WriteETag != uploaded.ETag {
+		t.Fatalf("upload write_etag = %q, want non-empty matching ETag %q", uploaded.WriteETag, uploaded.ETag)
+	}
+	if uploaded.MIMEType != "text/markdown" {
+		t.Fatalf("upload mime_type = %q, want text/markdown", uploaded.MIMEType)
+	}
+
+	pdf := successfulUpload(t, f, folder.ID, "report.pdf", []byte("%PDF-1.7\n"), nil)
+	if pdf.MIMEType != "application/pdf" {
+		t.Fatalf("pdf mime_type = %q, want application/pdf", pdf.MIMEType)
+	}
+	unknown := successfulUpload(t, f, folder.ID, "blob.outposttestunknownext", []byte{0x01, 0x02}, nil)
+	if unknown.MIMEType != "application/octet-stream" {
+		t.Fatalf("unknown ext mime_type = %q, want application/octet-stream", unknown.MIMEType)
+	}
+
+	// Single-item GET returns write_etag and mime_type.
+	fetched := getDriveItem(t, f.TI, f.AliceCookie, uploaded.ID)
+	if fetched.WriteETag != uploaded.WriteETag || fetched.MIMEType != "text/markdown" {
+		t.Fatalf("GET item got write_etag=%q mime_type=%q, want %q / text/markdown", fetched.WriteETag, fetched.MIMEType, uploaded.WriteETag)
+	}
+
+	// Both default name-index List and non-name-sorted List derive write_etag and mime_type from SQLite.
+	for _, query := range []string{"?parent_id=" + folder.ID, "?parent_id=" + folder.ID + "&sort=modified"} {
+		items := listDrive(t, f.TI, f.AliceCookie, query).Items
+		listed := driveItemNamed(t, items, "plan.md")
+		if listed.WriteETag != uploaded.WriteETag || listed.MIMEType != "text/markdown" {
+			t.Fatalf("List(%s) got write_etag=%q mime_type=%q, want %q / text/markdown", query, listed.WriteETag, listed.MIMEType, uploaded.WriteETag)
+		}
+	}
+
+	// GET and HEAD /download emit X-Outpost-Write-ETag while keeping ETag (ContentETag) unchanged.
+	dlEndpoint := itemDownloadPath(uploaded.ID)
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodGet, dlEndpoint, nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	contentTag := res.Header.Get("ETag")
+	writeTag := res.Header.Get("X-Outpost-Write-ETag")
+	if contentTag == "" || writeTag != uploaded.WriteETag || contentTag == writeTag {
+		t.Fatalf("GET /download headers: ETag=%q X-Outpost-Write-ETag=%q (want distinct write_etag=%q)", contentTag, writeTag, uploaded.WriteETag)
+	}
+
+	// HEAD /download (200) emits both ETag and X-Outpost-Write-ETag.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodHead, dlEndpoint, nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+		t.Fatalf("HEAD /download headers: ETag=%q X-Outpost-Write-ETag=%q", res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+	}
+
+	// 206 Partial Content emits X-Outpost-Write-ETag.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodGet, dlEndpoint, nil, f.AliceCookie, map[string]string{"Range": "bytes=0-3"})
+	apiclient.AssertStatus(t, res, raw, http.StatusPartialContent, "")
+	if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+		t.Fatalf("206 /download headers: ETag=%q X-Outpost-Write-ETag=%q", res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+	}
+
+	// 304 Not Modified on GET and HEAD emits X-Outpost-Write-ETag.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		res, raw = apiclient.DoJSON(t, f.TI, method, dlEndpoint, nil, f.AliceCookie, map[string]string{"If-None-Match": contentTag})
+		apiclient.AssertStatus(t, res, raw, http.StatusNotModified, "")
+		if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+			t.Fatalf("304 %s /download headers: ETag=%q X-Outpost-Write-ETag=%q", method, res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+		}
+	}
+
+	// Folder ZIP, selection ZIP, and /content omit X-Outpost-Write-ETag.
+	for _, endpoint := range []string{itemDownloadPath(folder.ID), selectionDownloadPath(uploaded.ID), driveItemsPath + "/" + uploaded.ID + "/content"} {
+		res, raw = apiclient.DoJSON(t, f.TI, http.MethodGet, endpoint, nil, f.AliceCookie, nil)
+		apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+		if got := res.Header.Get("X-Outpost-Write-ETag"); got != "" {
+			t.Fatalf("%s unexpectedly emitted X-Outpost-Write-ETag=%q", endpoint, got)
+		}
+	}
+
+	// Edit-in-place round-trip: X-Outpost-Write-ETag succeeds with collision=replace If-Match; stale fails with 412.
+	replaceHeaders := apiclient.SameOriginHeaders(f.TI)
+	replaceHeaders["If-Match"] = writeTag
+	res, raw = uploadBytes(t, f.TI, uploadURL(folder.ID, "plan.md", "replace"), []byte("# Plan v2\n"), f.AliceCookie, replaceHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	replaced := apiclient.Decode[drive.UploadResult](t, raw)
+	if replaced.ID != uploaded.ID || replaced.WriteETag == "" || replaced.WriteETag != replaced.ETag || replaced.WriteETag == writeTag {
+		t.Fatalf("unexpected replace result: %+v (old write_etag=%q)", replaced, writeTag)
+	}
+
+	// Reusing the stale X-Outpost-Write-ETag fails with 412 version_conflict.
+	res, raw = uploadBytes(t, f.TI, uploadURL(folder.ID, "plan.md", "replace"), []byte("# Plan stale\n"), f.AliceCookie, replaceHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusPreconditionFailed, "version_conflict")
+
+	// Prove List never stats disk: externally edit the file on disk without rescanning.
+	// List continues returning the indexed write_etag, while single-item GET observes the live write_etag.
+	localPath := filepath.Join(f.TI.WorkspaceStoragePath(t, f.Alice.WorkspaceID), "Docs", "plan.md")
+	apiclient.WriteFixtureFile(t, localPath, []byte("# Plan v3 external\n"))
+	listedBeforeScan := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+folder.ID).Items, "plan.md")
+	if listedBeforeScan.WriteETag != replaced.WriteETag {
+		t.Fatalf("List unexpectedly statted disk: got write_etag=%q, want indexed %q", listedBeforeScan.WriteETag, replaced.WriteETag)
+	}
+	liveGet := getDriveItem(t, f.TI, f.AliceCookie, uploaded.ID)
+	if liveGet.WriteETag == "" || liveGet.WriteETag == replaced.WriteETag {
+		t.Fatalf("GET item did not observe live write_etag after external edit: got %q (old %q)", liveGet.WriteETag, replaced.WriteETag)
+	}
+
+	// Unknown SQLite version metadata omits write_etag in List rather than statting disk.
+	if _, err := f.TI.DB.Writer().ExecContext(t.Context(),
+		`UPDATE drive_items SET local_version = '', self_write = '' WHERE workspace_id = ? AND id = ?`,
+		f.Alice.WorkspaceID, uploaded.ID,
+	); err != nil {
+		t.Fatalf("clear local_version: %v", err)
+	}
+	listedUnknown := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+folder.ID).Items, "plan.md")
+	if listedUnknown.WriteETag != "" {
+		t.Fatalf("List with unknown local_version returned write_etag=%q, want empty", listedUnknown.WriteETag)
+	}
+}

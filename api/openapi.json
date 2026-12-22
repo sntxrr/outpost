@@ -1573,6 +1573,20 @@
         ],
         "type": "object"
       },
+      "AppendScratchpadInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "description": "Non-empty UTF-8 Markdown text to append to the Scratchpad.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
       "ApplyMailViewOverrideInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -6236,6 +6250,10 @@
             ],
             "type": "string"
           },
+          "mime_type": {
+            "description": "Best-effort MIME media type derived from the filename extension for files. Omitted for folders.",
+            "type": "string"
+          },
           "modified_at": {
             "description": "File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.",
             "format": "date-time",
@@ -6268,6 +6286,10 @@
               "array",
               "null"
             ]
+          },
+          "write_etag": {
+            "description": "Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata.",
+            "type": "string"
           }
         },
         "required": [
@@ -7571,6 +7593,10 @@
             ],
             "type": "string"
           },
+          "mime_type": {
+            "description": "Best-effort MIME media type derived from the filename extension for files. Omitted for folders.",
+            "type": "string"
+          },
           "modified_at": {
             "description": "File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.",
             "format": "date-time",
@@ -7603,6 +7629,10 @@
               "array",
               "null"
             ]
+          },
+          "write_etag": {
+            "description": "Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata.",
+            "type": "string"
           }
         },
         "required": [
@@ -13866,6 +13896,10 @@
             ],
             "type": "string"
           },
+          "mime_type": {
+            "description": "Best-effort MIME media type derived from the filename extension for files. Omitted for folders.",
+            "type": "string"
+          },
           "modified_at": {
             "description": "File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.",
             "format": "date-time",
@@ -13901,6 +13935,10 @@
           },
           "wiki_target": {
             "description": "Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax.",
+            "type": "string"
+          },
+          "write_etag": {
+            "description": "Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata.",
             "type": "string"
           }
         },
@@ -18186,6 +18224,10 @@
           "link_updates": {
             "$ref": "#/components/schemas/LinkUpdateSummary"
           },
+          "mime_type": {
+            "description": "Best-effort MIME media type derived from the filename extension for files. Omitted for folders.",
+            "type": "string"
+          },
           "modified_at": {
             "description": "File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.",
             "format": "date-time",
@@ -18218,6 +18260,10 @@
               "array",
               "null"
             ]
+          },
+          "write_etag": {
+            "description": "Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata.",
+            "type": "string"
           }
         },
         "required": [
@@ -42394,6 +42440,12 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Outpost-Write-ETag": {
+                "description": "Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs.",
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -42461,6 +42513,12 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Outpost-Write-ETag": {
+                "description": "Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs.",
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -42469,6 +42527,12 @@
             "headers": {
               "ETag": {
                 "description": "Strong validator for the live file version. Omitted for ZIPs.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Write-ETag": {
+                "description": "Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs.",
                 "schema": {
                   "type": "string"
                 }
@@ -42672,6 +42736,12 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Outpost-Write-ETag": {
+                "description": "Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs.",
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -42680,6 +42750,12 @@
             "headers": {
               "ETag": {
                 "description": "Strong validator for the live file version. Omitted for ZIPs.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Outpost-Write-ETag": {
+                "description": "Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs.",
                 "schema": {
                   "type": "string"
                 }
@@ -67845,6 +67921,133 @@
           }
         ],
         "summary": "Conditionally save the Workspace's private Scratchpad",
+        "tags": [
+          "Notes"
+        ]
+      }
+    },
+    "/api/v1/notes/scratchpad/append": {
+      "post": {
+        "description": "Atomically appends non-empty UTF-8 Markdown text to the Workspace's private Scratchpad under the server lock, inserting a newline separator when existing content is non-empty and does not end with a newline. Requires a UUID Idempotency-Key header retained for 24 hours.",
+        "operationId": "appendScratchpad",
+        "parameters": [
+          {
+            "description": "Required UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "description": "Required UUID retry key, retained for 24 hours.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppendScratchpadInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScratchpadDocument"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Append text to the Workspace's private Scratchpad",
         "tags": [
           "Notes"
         ]

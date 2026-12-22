@@ -487,9 +487,14 @@ func (s *Service) recordReadThroughUpdated(ctx context.Context, workspaceID stri
 }
 
 func makeS3Content(ctx context.Context, client *s3Client, target s3WorkspaceTarget, row sqlcgen.DriveItem, meta s3ObjectMeta) *Content {
+	etag := s3ContentETag(meta)
+	writeETag := ""
+	if meta.ETag != "" {
+		writeETag = etag
+	}
 	return &Content{
 		ID: row.ID, Name: row.Name, Path: row.RelPath, Size: meta.Size,
-		ModifiedAt: meta.LastModified, ETag: s3ContentETag(meta),
+		ModifiedAt: meta.LastModified, ETag: etag, WriteETag: writeETag,
 		thumbnailOrigin: target.bindingKey(), thumbnailS3Tag: meta.ETag,
 		Reader: newS3ContentReader(ctx, client, target.objectKey(row.RelPath), meta),
 	}

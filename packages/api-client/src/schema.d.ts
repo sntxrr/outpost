@@ -4876,6 +4876,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notes/scratchpad/append": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Append text to the Workspace's private Scratchpad
+         * @description Atomically appends non-empty UTF-8 Markdown text to the Workspace's private Scratchpad under the server lock, inserting a newline separator when existing content is non-empty and does not end with a newline. Requires a UUID Idempotency-Key header retained for 24 hours.
+         */
+        post: operations["appendScratchpad"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notes/search": {
         parameters: {
             query?: never;
@@ -7264,6 +7284,10 @@ export interface components {
             /** @enum {string} */
             scope: "dav";
         };
+        AppendScratchpadInputBody: {
+            /** @description Non-empty UTF-8 Markdown text to append to the Scratchpad. */
+            text: string;
+        };
         ApplyMailViewOverrideInputBody: {
             /**
              * @description Manual override action: manual_add, manual_remove, or clear (restores automatic classification).
@@ -8832,6 +8856,8 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
+            mime_type?: string;
             /**
              * Format: date-time
              * @description File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.
@@ -8847,6 +8873,8 @@ export interface components {
             starred: boolean;
             /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
             tags?: string[] | null;
+            /** @description Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata. */
+            write_etag?: string;
         };
         DuplicateCalendarEventRequest: {
             calendar_id: string;
@@ -9286,6 +9314,8 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
+            mime_type?: string;
             /**
              * Format: date-time
              * @description File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.
@@ -9301,6 +9331,8 @@ export interface components {
             starred: boolean;
             /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
             tags?: string[] | null;
+            /** @description Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata. */
+            write_etag?: string;
         };
         ItemLinkResolution: {
             /** @description Resolved Mail Account ID. */
@@ -11533,6 +11565,8 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
+            mime_type?: string;
             /**
              * Format: date-time
              * @description File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.
@@ -11550,6 +11584,8 @@ export interface components {
             tags?: string[] | null;
             /** @description Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax. */
             wiki_target?: string;
+            /** @description Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata. */
+            write_etag?: string;
         };
         NoteBatch: {
             /** @description Requested notes in request order, each with its full content. */
@@ -12957,6 +12993,8 @@ export interface components {
             /** @enum {string} */
             kind: "folder" | "file";
             link_updates?: components["schemas"]["LinkUpdateSummary"];
+            /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
+            mime_type?: string;
             /**
              * Format: date-time
              * @description File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time.
@@ -12972,6 +13010,8 @@ export interface components {
             starred: boolean;
             /** @description Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash. */
             tags?: string[] | null;
+            /** @description Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata. */
+            write_etag?: string;
         };
         RenewInviteInputBody: {
             /** @description Whether to email the renewed invite link when outbound SMTP is configured. Defaults to true when SMTP is configured. */
@@ -27295,6 +27335,8 @@ export interface operations {
                     ETag?: string;
                     /** @description nosniff. */
                     "X-Content-Type-Options"?: string;
+                    /** @description Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs. */
+                    "X-Outpost-Write-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -27326,6 +27368,8 @@ export interface operations {
                     ETag?: string;
                     /** @description nosniff. */
                     "X-Content-Type-Options"?: string;
+                    /** @description Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs. */
+                    "X-Outpost-Write-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -27338,6 +27382,8 @@ export interface operations {
                 headers: {
                     /** @description Strong validator for the live file version. Omitted for ZIPs. */
                     ETag?: string;
+                    /** @description Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs. */
+                    "X-Outpost-Write-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -27463,6 +27509,8 @@ export interface operations {
                     ETag?: string;
                     /** @description nosniff. */
                     "X-Content-Type-Options"?: string;
+                    /** @description Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs. */
+                    "X-Outpost-Write-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -27472,6 +27520,8 @@ export interface operations {
                 headers: {
                     /** @description Strong validator for the live file version. Omitted for ZIPs. */
                     ETag?: string;
+                    /** @description Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs. */
+                    "X-Outpost-Write-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -44834,6 +44884,89 @@ export interface operations {
             };
             /** @description Precondition Required */
             428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    appendScratchpad: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required UUID retry key, retained for 24 hours. */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppendScratchpadInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScratchpadDocument"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
