@@ -288,7 +288,7 @@ function validateManifestInvariants(manifest, options = {}) {
       },
       shareExtension: {
         suffix: 'share',
-        enabled: false,
+        enabled: true,
       },
       fileProviderExtension: {
         suffix: 'file-provider',
@@ -1085,6 +1085,9 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (!enabledExtensions.some((ext) => ext.extensionKey === 'notificationServiceExtension')) {
         errors.push(`${variant} build must configure the Notification Service Extension target`);
       }
+      if (!enabledExtensions.some((ext) => ext.extensionKey === 'shareExtension')) {
+        errors.push(`${variant} build must configure the Share Extension target`);
+      }
       for (const ext of enabledExtensions) {
         const extDir = path.join(iosPlatformRoot, ext.targetName);
         const extEntPath = path.join(extDir, `${ext.targetName}.entitlements`);
@@ -1135,6 +1138,20 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
           if (!extInfoPlist.includes(`<string>${ext.principalClass}</string>`)) {
             errors.push(`${variant} iOS ${ext.targetName} Info.plist missing ${ext.principalClass} principal class`);
           }
+          if (ext.extensionKey === 'shareExtension') {
+            if (!extInfoPlist.includes('<key>NSExtensionActivationRule</key>')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing NSExtensionActivationRule`);
+            }
+            if (extInfoPlist.includes('TRUEPREDICATE')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist must not use TRUEPREDICATE`);
+            }
+            if (!extInfoPlist.includes(`<string>${expected.oauth.scheme}</string>`)) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing OutpostOAuthScheme`);
+            }
+            if (!extInfoPlist.includes('<key>NSFaceIDUsageDescription</key>')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing NSFaceIDUsageDescription`);
+            }
+          }
         }
       }
     }
@@ -1165,6 +1182,13 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
         errors.push(
           `${variant} ios.podfile mod must add target ${ext.targetName} linked against OutpostAuthStore/Core`,
         );
+      }
+      if (ext.extensionKey === 'shareExtension' && podfileResult) {
+        for (const requiredPod of ["pod 'OutpostTus/Core'", "pod 'OutpostTus/Transfers'", "pod 'OutpostShare/Core'"]) {
+          if (!podfileResult.contents.includes(requiredPod)) {
+            errors.push(`${variant} ios.podfile mod must link ${requiredPod} into ${ext.targetName}`);
+          }
+        }
       }
     }
   } finally {

@@ -149,16 +149,24 @@ describe('Identity manifest loader and resolver', () => {
     });
 
     expect(prod.ios.targets.shareExtension).toMatchObject({
+      name: 'OutpostShareExtension',
       bundleIdentifier: 'com.tumbleweedlabs.outpost.share',
-      enabled: false,
+      appGroup: 'group.com.tumbleweedlabs.outpost',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost',
+      testOnly: false,
+      enabled: true,
     });
     expect(prod.ios.targets.fileProviderExtension).toMatchObject({
       bundleIdentifier: 'com.tumbleweedlabs.outpost.file-provider',
       enabled: false,
     });
     expect(dev.ios.targets.shareExtension).toMatchObject({
+      name: 'OutpostDevShareExtension',
       bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.share',
-      enabled: false,
+      appGroup: 'group.com.tumbleweedlabs.outpost.dev',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev',
+      testOnly: false,
+      enabled: true,
     });
     expect(dev.ios.targets.fileProviderExtension).toMatchObject({
       bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.file-provider',
@@ -915,7 +923,8 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     const manifest = loadIdentityManifest();
     const prodDefault = resolveIdentity(manifest, 'production', {});
 
-    // On committed manifest only notificationServiceExtension is enabled.
+    // On committed manifest notificationServiceExtension and shareExtension are enabled;
+    // fileProviderExtension remains disabled until #1244.
     expect(IOS_EXTENSION_KEYS).toEqual([
       'notificationServiceExtension',
       'shareExtension',
@@ -923,8 +932,11 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     ]);
     expect(buildEnabledIosExtensionTargetConfigs(prodDefault, {}).map((c) => c.extensionKey)).toEqual([
       'notificationServiceExtension',
+      'shareExtension',
     ]);
-    expect(buildIosExtensionTargetConfig(prodDefault, 'shareExtension', {})).toBeNull();
+    expect(buildIosExtensionTargetConfig(prodDefault, 'shareExtension', {})?.targetName).toBe(
+      'OutpostShareExtension',
+    );
     expect(buildIosExtensionTargetConfig(prodDefault, 'fileProviderExtension', {})).toBeNull();
 
     // Enable shareExtension and fileProviderExtension on a cloned manifest.
@@ -958,6 +970,7 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     expect(shareExt.bundleIdentifier).toBe('com.tumbleweedlabs.outpost.share');
     expect(shareExt.extensionPointIdentifier).toBe('com.apple.share-services');
     expect(shareExt.principalClass).toBe('$(PRODUCT_MODULE_NAME).ShareViewController');
+    expect(shareExt.systemFrameworks).toEqual(['UniformTypeIdentifiers', 'LocalAuthentication']);
 
     const sharePlist = renderIosExtensionInfoPlist(shareExt);
     expect(sharePlist).toContain('<key>CFBundleShortVersionString</key>\n  <string>$(MARKETING_VERSION)</string>');
@@ -1232,6 +1245,7 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
         'UniformTypeIdentifiers.framework',
       ]);
       expect(getLinkedFrameworks('OutpostDevShareExtension')).toEqual([
+        'LocalAuthentication.framework',
         'UniformTypeIdentifiers.framework',
       ]);
 
@@ -1293,7 +1307,7 @@ describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
 describe('iOS background mode and Android permission hygiene plugin', () => {
   it('configures iOS UIBackgroundModes, BGTaskSchedulerPermittedIdentifiers, Maps query schemes, and camera/photo/microphone usage strings idempotently', () => {
     const infoPlist = applyIosBackgroundAndPermissionInfoPlist({
-      UIBackgroundModes: [],
+      UIBackgroundModes: ['fetch'],
       BGTaskSchedulerPermittedIdentifiers: [],
       LSApplicationQueriesSchemes: ['comgooglemaps'],
       NSMicrophoneUsageDescription: 'stale microphone string',

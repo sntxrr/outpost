@@ -103,7 +103,13 @@ function mergeUniqueStrings(existing, required) {
 }
 
 function applyIosBackgroundAndPermissionInfoPlist(infoPlist) {
-  let backgroundModes = infoPlist.UIBackgroundModes;
+  // Strip any undeclared UIBackgroundModes added by third-party Expo plugins
+  // (such as legacy `fetch` from expo-task-manager) and keep strictly the
+  // modes Outpost declares and justifies for App Review.
+  const allowedModes = new Set(IOS_ALLOWED_BACKGROUND_MODES);
+  let backgroundModes = Array.isArray(infoPlist.UIBackgroundModes)
+    ? infoPlist.UIBackgroundModes.filter((mode) => typeof mode === 'string' && allowedModes.has(mode))
+    : [];
   for (const mode of IOS_ALLOWED_BACKGROUND_MODES) {
     backgroundModes = mergeUniqueStrings(backgroundModes, mode);
   }

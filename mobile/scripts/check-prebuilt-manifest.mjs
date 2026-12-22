@@ -933,6 +933,19 @@ export function validatePrebuiltIosPlistAndEntitlements({
             `${variant} iOS Share Extension Info.plist must not use TRUEPREDICATE in NSExtensionActivationRule`,
           );
         }
+        if (extInfo.OutpostOAuthScheme !== identity.oauth.scheme) {
+          errors.push(
+            `${variant} iOS Share Extension Info.plist OutpostOAuthScheme ("${String(extInfo.OutpostOAuthScheme)}") !== expected "${identity.oauth.scheme}"`,
+          );
+        }
+        if (
+          typeof extInfo.NSFaceIDUsageDescription !== 'string' ||
+          extInfo.NSFaceIDUsageDescription.trim() === ''
+        ) {
+          errors.push(
+            `${variant} iOS Share Extension Info.plist must set a non-empty NSFaceIDUsageDescription`,
+          );
+        }
       } else if (key === 'fileProviderExtension') {
         if (extInfo.NSExtension?.NSExtensionFileProviderSupportsEnumeration !== true) {
           errors.push(
@@ -1015,6 +1028,9 @@ export function validatePrebuiltIosDir({
   const enabledExtensions = getEnabledIosExtensions(identity);
   if (!enabledExtensions.some((ext) => ext.key === 'notificationServiceExtension')) {
     return [`${identity.variant} identity manifest is missing enabled notificationServiceExtension`];
+  }
+  if (!enabledExtensions.some((ext) => ext.key === 'shareExtension')) {
+    return [`${identity.variant} identity manifest is missing enabled shareExtension`];
   }
 
   if (identity.variant === 'production') {

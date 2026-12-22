@@ -351,11 +351,26 @@ function buildValidShareInfoPlistXml(options?: {
   bundleIdentifier?: string;
   appGroup?: string;
   keychainGroup?: string;
+  oauthScheme?: string | null;
+  faceIdUsageDescription?: string | null;
   activationRuleXml?: string;
 }): string {
   const bundleId = options?.bundleIdentifier ?? 'com.tumbleweedlabs.outpost.share';
   const appGroup = options?.appGroup ?? 'group.com.tumbleweedlabs.outpost';
   const keychainGroup = options?.keychainGroup ?? '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost';
+  const oauthSchemeBlock =
+    options?.oauthScheme === null
+      ? ''
+      : `  <key>OutpostOAuthScheme</key>\n  <string>${
+          options?.oauthScheme ?? 'com.tumbleweedlabs.outpost'
+        }</string>`;
+  const faceIdBlock =
+    options?.faceIdUsageDescription === null
+      ? ''
+      : `  <key>NSFaceIDUsageDescription</key>\n  <string>${
+          options?.faceIdUsageDescription ??
+          'Unlock Outpost to choose a Drive folder when sharing.'
+        }</string>`;
   const activationRule =
     options?.activationRuleXml ??
     `<dict>
@@ -393,6 +408,8 @@ function buildValidShareInfoPlistXml(options?: {
   <string>${appGroup}</string>
   <key>OutpostKeychainAccessGroup</key>
   <string>${keychainGroup}</string>
+${oauthSchemeBlock}
+${faceIdBlock}
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key>
@@ -484,6 +501,15 @@ ${filteringBlock}
 `;
 }
 
+function buildValidShareExtensionsMap() {
+  return {
+    shareExtension: {
+      infoPlistXml: buildValidShareInfoPlistXml(),
+      entitlementsXml: buildValidNseEntitlementsXml({ includeFiltering: false }),
+    },
+  };
+}
+
 function writeValidPrebuiltDirs(
   root: string,
   options?: {
@@ -491,6 +517,7 @@ function writeValidPrebuiltDirs(
     includeGoogleServices?: boolean;
     googleServicesPackage?: string;
     includeFiltering?: boolean;
+    omitShareExtension?: boolean;
   },
 ): { iosDir: string; androidDir: string } {
   const iosDir = path.join(root, 'ios');
@@ -512,6 +539,17 @@ function writeValidPrebuiltDirs(
     path.join(iosDir, 'OutpostNotificationService', 'OutpostNotificationService.entitlements'),
     buildValidNseEntitlementsXml({ includeFiltering: options?.includeFiltering }),
   );
+  if (!options?.omitShareExtension) {
+    fs.mkdirSync(path.join(iosDir, 'OutpostShareExtension'), { recursive: true });
+    fs.writeFileSync(
+      path.join(iosDir, 'OutpostShareExtension', 'Info.plist'),
+      buildValidShareInfoPlistXml(),
+    );
+    fs.writeFileSync(
+      path.join(iosDir, 'OutpostShareExtension', 'OutpostShareExtension.entitlements'),
+      buildValidNseEntitlementsXml({ includeFiltering: false }),
+    );
+  }
   if (options?.teamId) {
     fs.writeFileSync(
       path.join(iosDir, 'Outpost.xcodeproj', 'project.pbxproj'),
@@ -729,18 +767,40 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
   });
 
   describe('iOS Info.plist and entitlements validation', () => {
-    it('passes valid prebuilt production iOS main app + NSE plists and entitlements', () => {
+    it('passes valid prebuilt production iOS main app + NSE + Share Extension plists and entitlements', () => {
       const errors = validatePrebuiltIosPlistAndEntitlements({
         mainInfoPlistXml: buildValidMainInfoPlistXml(),
         mainEntitlementsXml: buildValidMainEntitlementsXml(),
         nseInfoPlistXml: buildValidNseInfoPlistXml(),
         nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        extensions: buildValidShareExtensionsMap(),
         identity: prodIdentityWithTeam,
         requireTeamId: true,
         expectNotificationFiltering: false,
         pbxprojContents: 'DEVELOPMENT_TEAM = AB12CD34EF;',
       });
       expect(errors).toEqual([]);
+    });
+
+    it('rejects missing OutpostOAuthScheme or NSFaceIDUsageDescription on OutpostShareExtension', () => {
+      const missingShareFields = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml(),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        extensions: {
+          shareExtension: {
+            infoPlistXml: buildValidShareInfoPlistXml({
+              oauthScheme: null,
+              faceIdUsageDescription: null,
+            }),
+            entitlementsXml: buildValidNseEntitlementsXml({ includeFiltering: false }),
+          },
+        },
+        identity: prodIdentityWithTeam,
+      });
+      expect(missingShareFields.some((e) => e.includes('OutpostOAuthScheme'))).toBe(true);
+      expect(missingShareFields.some((e) => e.includes('NSFaceIDUsageDescription'))).toBe(true);
     });
 
     it('enforces OUTPOST_REQUIRE_TEAM_ID=1 against identity and project.pbxproj', () => {
@@ -899,6 +959,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         mainEntitlementsXml: buildValidMainEntitlementsXml(),
         nseInfoPlistXml: buildValidNseInfoPlistXml({ filteringEnabled: true }),
         nseEntitlementsXml: buildValidNseEntitlementsXml({ includeFiltering: true }),
+        extensions: buildValidShareExtensionsMap(),
         identity: prodIdentityWithTeam,
         expectNotificationFiltering: true,
       });
@@ -931,7 +992,10 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       });
 
       const root = makeTempDir('outpost-prebuilt-ios-multi-');
-      const { iosDir } = writeValidPrebuiltDirs(root, { teamId: 'AB12CD34EF' });
+      const { iosDir } = writeValidPrebuiltDirs(root, {
+        teamId: 'AB12CD34EF',
+        omitShareExtension: true,
+      });
 
       // Missing Share and File Provider directories should fail.
       const missingDirs = validatePrebuiltIosDir({
