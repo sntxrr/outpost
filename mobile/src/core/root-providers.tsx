@@ -22,6 +22,8 @@ import {
   syncAppIconForTheme,
   useIsAppIconSyncDeferred,
 } from '../../modules/outpost-app-icon/src';
+import type { NativeDocumentsProviderBridge } from '../../modules/outpost-documents-provider/src';
+import type { NativeFileProviderBridge } from '../../modules/outpost-file-provider/src';
 import {
   createNativeOutpostPushBridge,
   type OutpostPushBridge,
@@ -57,6 +59,12 @@ import {
   type UserPhotoCacheStore,
   type WipeInProgressMarkerStore,
 } from '../auth';
+import {
+  createFilesProviderController,
+  teardownNativeFilesProviders,
+  type FilesProviderController,
+  type FilesProviderPlatform,
+} from '../files-provider';
 import { BottomChromeInsetProvider } from '../layout';
 import { getShellRouteDefinition, type AppId } from '../navigation/apps';
 import {
@@ -490,6 +498,12 @@ export interface LiveMobileRuntimeConfig {
   readonly appLockAuthenticator?: LocalAuthenticator;
   /** Optional injectable Android FLAG_SECURE adapter for App Lock (#1239). */
   readonly appLockScreenPrivacy?: ScreenPrivacyAdapter;
+  /** Optional platform override for the cross-platform Files provider controller (#1246). */
+  readonly filesProviderPlatform?: FilesProviderPlatform;
+  /** Optional injectable iOS File Provider bridge for tests (#1246). */
+  readonly fileProviderBridge?: NativeFileProviderBridge;
+  /** Optional injectable Android DocumentsProvider bridge for tests (#1246). */
+  readonly documentsProviderBridge?: NativeDocumentsProviderBridge;
   /** Optional custom toast handler for external-intent notices (mismatch / signed-out). */
   readonly onExternalIntentToast?: (toast: ExternalIntentToast) => void;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
@@ -1092,6 +1106,7 @@ export function RootProviders({
     useState<DriveFolderSnapshotPublisher | null>(null);
   const [liveShareHandoffIngestor, setLiveShareHandoffIngestor] =
     useState<ShareHandoffIngestor | null>(null);
+  const [liveFilesProvider, setLiveFilesProvider] = useState<FilesProviderController | null>(null);
   const [liveAppLock, setLiveAppLock] = useState<AppLockController | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
@@ -1124,6 +1139,7 @@ export function RootProviders({
   const liveDriveFolderSnapshotPublisherRef = useRef<DriveFolderSnapshotPublisher | null>(null);
   const liveShareHandoffIngestorRef = useRef<ShareHandoffIngestor | null>(null);
   const liveUploadJobsStoreRef = useRef<ReturnType<typeof createDurableUploadJobsStore> | null>(null);
+  const liveFilesProviderRef = useRef<FilesProviderController | null>(null);
   const liveAppLockRef = useRef<AppLockController | null>(null);
   const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
@@ -1204,6 +1220,31 @@ export function RootProviders({
       if (liveAppLockRef.current === appLock) {
         liveAppLockRef.current = null;
         setLiveAppLock(null);
+      }
+    };
+  }, [isLiveMode]);
+
+  // Initialize cross-platform Files app provider controller before boot() so
+  // startup reconciliation, Drive sync freshness signals, and crash-recovery
+  // terminal wipe teardown share one live instance (#1246).
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const cfg = liveRuntimeConfigRef.current;
+    const filesProvider = createFilesProviderController({
+      ...(cfg?.filesProviderPlatform ? { platform: cfg.filesProviderPlatform } : {}),
+      ...(cfg?.fileProviderBridge !== undefined ? { fileProvider: cfg.fileProviderBridge } : {}),
+      ...(cfg?.documentsProviderBridge !== undefined
+        ? { documentsProvider: cfg.documentsProviderBridge }
+        : {}),
+    });
+    liveFilesProviderRef.current = filesProvider;
+    setLiveFilesProvider(filesProvider);
+    return () => {
+      if (liveFilesProviderRef.current === filesProvider) {
+        liveFilesProviderRef.current = null;
+        setLiveFilesProvider(null);
       }
     };
   }, [isLiveMode]);
@@ -1607,6 +1648,13 @@ export function RootProviders({
           },
           clearNotificationsAndBadge: async () => {
             await pushBridgeRef.current.clearAllNotificationsAndBadge();
+          },
+          teardownFilesProvider: async () => {
+            if (liveFilesProviderRef.current) {
+              await liveFilesProviderRef.current.teardown();
+            } else {
+              await teardownNativeFilesProviders();
+            }
           },
           appearanceCacheStore: appearanceStore,
           sessionMetadataStore: sessionMetaStore,
@@ -2171,10 +2219,10 @@ export function RootProviders({
           capabilities: mergedCaps,
           ...(meData ? { userId: meData.id, isAdmin: Boolean(meData.is_admin) } : {}),
         });
-      } else if (meData || mergedCaps.length > 0) {
+      } else if (meData || capsRes?.response.ok || mergedCaps.length > 0) {
         liveAuthStore.updateSessionMetadata({
           ...(meData ? { userId: meData.id, isAdmin: Boolean(meData.is_admin) } : {}),
-          ...(mergedCaps.length > 0 ? { capabilities: mergedCaps } : {}),
+          ...(capsRes?.response.ok || mergedCaps.length > 0 ? { capabilities: mergedCaps } : {}),
         });
       }
 
@@ -2491,6 +2539,20 @@ export function RootProviders({
       openedStorage = storage;
       liveStorageRef.current = storage;
 
+      // Reconcile the persisted per-device "Drive in Files app" toggle before starting
+      // sync so the first Drive delta catch-up signals native Files when enabled (#1246).
+      if (liveFilesProviderRef.current) {
+        const deviceSettings = createDeviceSettingsStore({ durableStore: storage.durable });
+        await liveFilesProviderRef.current
+          .hydrateFromSettings(deviceSettings)
+          .catch(() => undefined);
+      }
+      if (cancelled) {
+        liveStorageRef.current = null;
+        await storage.close().catch(() => undefined);
+        return;
+      }
+
       automaticFileCache = createAutomaticFileCache({
         cacheStore: storage.cache,
         automaticCacheDir: storage.layout.automaticCacheDir,
@@ -2565,6 +2627,8 @@ export function RootProviders({
         if (isAvailableOfflineSyncChange(change)) {
           void liveDriveTransferManagerRef.current?.syncFromDriveChanges([change]).catch(() => undefined);
         }
+        // Signal iOS File Provider (.workingSet) / Android DocumentsProvider when enabled (#1246).
+        void liveFilesProviderRef.current?.notifyDriveChanges([change]).catch(() => undefined);
         if (change.pillar.trim().toLowerCase() === 'drive' && wiredApiClientRef.current) {
           const authState = liveAuthStore.getState();
           const userId = liveStorageRef.current?.layout.scope.userId ?? signedInUserId;
@@ -3668,6 +3732,7 @@ export function RootProviders({
       intakeStore: liveIntakeStore,
       driveFolderSnapshotPublisher: liveDriveFolderSnapshotPublisher,
       shareHandoffIngestor: liveShareHandoffIngestor,
+      filesProvider: liveFilesProvider,
       appLock: liveAppLock,
       localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
@@ -3699,6 +3764,7 @@ export function RootProviders({
       liveIntakeStore,
       liveDriveFolderSnapshotPublisher,
       liveShareHandoffIngestor,
+      liveFilesProvider,
       liveAppLock,
       liveLocalReminders,
       liveAppearanceCache,

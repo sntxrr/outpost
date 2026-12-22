@@ -8,6 +8,8 @@ import type { DurableStore } from './durable-db';
 export const DEVICE_SETTING_KEYS = {
   /** "Allow large transfers over cellular" (Drive uploads and offline downloads over 100 MiB). */
   allowCellularLargeTransfers: 'drive.allow_cellular_large_transfers',
+  /** "Drive in Files app" toggle exposing Outpost Drive to iOS Files / Android SAF (#1246). */
+  driveInFilesApp: 'drive.in_files_app',
   /** Opt-in biometric/passcode App Lock gate (off by default, #1239). */
   appLockEnabled: 'security.app_lock_enabled',
   /** App Lock background grace timeout in seconds (0 = Immediately, 60, 300, 900). */

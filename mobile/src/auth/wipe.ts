@@ -401,6 +401,12 @@ export interface RegisterDeviceWipeParticipantsOptions {
    * Defaults to calling `outpost-auth-store`'s `clearNativeShareHandoff()`.
    */
   readonly clearShareHandoff?: () => void | Promise<void>;
+  /**
+   * Tears down native iOS File Provider (`removeAllDomains()` + `clearState()`) and
+   * Android DocumentsProvider (`setEnabled(false)` + `clearState()` + `notifyRootsChanged()`)
+   * immediately on sign-out or revocation (#1246).
+   */
+  readonly teardownFilesProvider?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -483,6 +489,115 @@ async function clearDefaultNativeShareHandoff(): Promise<void> {
 }
 
 /**
+ * Lazily tears down native iOS `OutpostFileProvider` (`removeAllDomains()` +
+ * `clearState()`) and Android `OutpostDocumentsProvider` (`setEnabled(false)` +
+ * `clearState()` + `notifyRootsChanged()`) while remaining safe to import in
+ * pure Node.js tests where `expo-modules-core` is absent (#1246).
+ */
+async function teardownDefaultNativeFilesProvider(): Promise<void> {
+  const errors: unknown[] = [];
+
+  try {
+    let iosMod:
+      | {
+          readonly isNativeOutpostFileProviderAvailable?: () => boolean;
+          readonly createNativeFileProviderBridge?: () => {
+            removeAllDomains(): Promise<number>;
+            clearState(): Promise<void>;
+          };
+        }
+      | undefined;
+    try {
+      if (typeof require === 'function') {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        iosMod = require('../../modules/outpost-file-provider/src');
+      } else {
+        iosMod = await import('../../modules/outpost-file-provider/src');
+      }
+    } catch {
+      iosMod = undefined;
+    }
+
+    if (
+      iosMod &&
+      typeof iosMod.isNativeOutpostFileProviderAvailable === 'function' &&
+      iosMod.isNativeOutpostFileProviderAvailable() &&
+      typeof iosMod.createNativeFileProviderBridge === 'function'
+    ) {
+      const bridge = iosMod.createNativeFileProviderBridge();
+      try {
+        await bridge.removeAllDomains();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.clearState();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+
+  try {
+    let androidMod:
+      | {
+          readonly isNativeOutpostDocumentsProviderAvailable?: () => boolean;
+          readonly createNativeDocumentsProviderBridge?: () => {
+            setEnabled(enabled: boolean): Promise<boolean>;
+            clearState(): Promise<void>;
+            notifyRootsChanged(): Promise<boolean>;
+          };
+        }
+      | undefined;
+    try {
+      if (typeof require === 'function') {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        androidMod = require('../../modules/outpost-documents-provider/src');
+      } else {
+        androidMod = await import('../../modules/outpost-documents-provider/src');
+      }
+    } catch {
+      androidMod = undefined;
+    }
+
+    if (
+      androidMod &&
+      typeof androidMod.isNativeOutpostDocumentsProviderAvailable === 'function' &&
+      androidMod.isNativeOutpostDocumentsProviderAvailable() &&
+      typeof androidMod.createNativeDocumentsProviderBridge === 'function'
+    ) {
+      const bridge = androidMod.createNativeDocumentsProviderBridge();
+      try {
+        await bridge.setEnabled(false);
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.clearState();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.notifyRootsChanged();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+
+  if (errors.length === 1) {
+    throw errors[0];
+  }
+  if (errors.length > 1) {
+    throw new AggregateError(errors, 'Multiple errors during native Files provider teardown');
+  }
+}
+
+/**
  * Registers all four ordered terminal-wipe stages on `TerminalWipeCoordinator`:
  * 1. `credentials`: stop live sync/queue engines, clear Keychain/Keystore & shared sign-in marker.
  * 2. `storage`: dispose query persistence, remove the file tiers that hold the User's bytes
@@ -517,6 +632,7 @@ export function registerDeviceWipeParticipants(
     getTransferStagingDirs,
     clearDurableIntake = clearDefaultNativeDurableIntake,
     clearShareHandoff = clearDefaultNativeShareHandoff,
+    teardownFilesProvider = teardownDefaultNativeFilesProvider,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -553,6 +669,13 @@ export function registerDeviceWipeParticipants(
       if (authStore) {
         try {
           await authStore.clearLocalCredentials();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (teardownFilesProvider) {
+        try {
+          await teardownFilesProvider();
         } catch (error) {
           errors.push(error);
         }

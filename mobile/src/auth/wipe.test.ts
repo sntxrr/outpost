@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import { QueryClient } from '@tanstack/react-query';
 
+import * as outpostDocumentsProvider from '../../modules/outpost-documents-provider/src';
+import * as outpostFileProvider from '../../modules/outpost-file-provider/src';
 import * as outpostTus from '../../modules/outpost-tus/src';
 
 import type {
@@ -41,6 +43,18 @@ import {
 jest.mock('../../modules/outpost-tus/src', () => ({
   ...jest.requireActual('../../modules/outpost-tus/src'),
   cancelAllTransfers: jest.fn(async () => ({ cancelledTransferIds: [] })),
+}));
+
+jest.mock('../../modules/outpost-file-provider/src', () => ({
+  ...jest.requireActual('../../modules/outpost-file-provider/src'),
+  isNativeOutpostFileProviderAvailable: jest.fn(() => false),
+  createNativeFileProviderBridge: jest.fn(),
+}));
+
+jest.mock('../../modules/outpost-documents-provider/src', () => ({
+  ...jest.requireActual('../../modules/outpost-documents-provider/src'),
+  isNativeOutpostDocumentsProviderAvailable: jest.fn(() => false),
+  createNativeDocumentsProviderBridge: jest.fn(),
 }));
 
 const STAGE_ORDER: Readonly<Record<TerminalWipeStage, number>> = {
@@ -1087,6 +1101,103 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
 
       expect(clearShareHandoffSpy).toHaveBeenCalledTimes(2);
     } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('tears down iOS and Android Files providers immediately during sign-out and revocation (#1246)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const iosBridge = outpostFileProvider.createMemoryFileProviderBridge({
+      initialDomains: [{ id: 'outpost-drive', displayName: 'Outpost Drive' }],
+    });
+    const androidBridge = outpostDocumentsProvider.createMemoryDocumentsProviderBridge({
+      initialEnabled: true,
+    });
+    const removeAllDomainsSpy = jest.spyOn(iosBridge, 'removeAllDomains');
+    const iosClearStateSpy = jest.spyOn(iosBridge, 'clearState');
+    const androidSetEnabledSpy = jest.spyOn(androidBridge, 'setEnabled');
+    const androidClearStateSpy = jest.spyOn(androidBridge, 'clearState');
+    const androidNotifyRootsSpy = jest.spyOn(androidBridge, 'notifyRootsChanged');
+
+    const mockIosAvail = outpostFileProvider.isNativeOutpostFileProviderAvailable as jest.Mock;
+    const mockIosCreate = outpostFileProvider.createNativeFileProviderBridge as jest.Mock;
+    const mockAndroidAvail =
+      outpostDocumentsProvider.isNativeOutpostDocumentsProviderAvailable as jest.Mock;
+    const mockAndroidCreate =
+      outpostDocumentsProvider.createNativeDocumentsProviderBridge as jest.Mock;
+
+    try {
+      // iOS default teardown path
+      mockIosAvail.mockReturnValue(true);
+      mockIosCreate.mockReturnValue(iosBridge);
+      mockAndroidAvail.mockReturnValue(false);
+
+      const iosCoordinator = createTestWipeCoordinator();
+      const unregIos = registerDeviceWipeParticipants({
+        wipeCoordinator: iosCoordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await iosCoordinator.triggerWipe({ reason: 'user_sign_out' });
+      expect(removeAllDomainsSpy).toHaveBeenCalledTimes(1);
+      expect(iosClearStateSpy).toHaveBeenCalledTimes(1);
+      expect(await iosBridge.listDomains()).toEqual([]);
+      unregIos();
+
+      // Android default teardown path on revocation
+      mockIosAvail.mockReturnValue(false);
+      mockAndroidAvail.mockReturnValue(true);
+      mockAndroidCreate.mockReturnValue(androidBridge);
+
+      const androidCoordinator = createTestWipeCoordinator();
+      const unregAndroid = registerDeviceWipeParticipants({
+        wipeCoordinator: androidCoordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await androidCoordinator.triggerWipe({ reason: 'auth_revoked' });
+      expect(androidSetEnabledSpy).toHaveBeenCalledWith(false);
+      expect(androidClearStateSpy).toHaveBeenCalledTimes(1);
+      expect(androidNotifyRootsSpy).toHaveBeenCalledTimes(1);
+      expect(await androidBridge.isEnabled()).toBe(false);
+      unregAndroid();
+
+      // Custom teardownFilesProvider hook runs in credentials stage and isolates errors
+      const stageTrace: string[] = [];
+      const customCoordinator = createTestWipeCoordinator();
+      const bridge = createMemoryAuthStoreBridge({
+        initialInstallMarker: true,
+        initialRecord: makeRecord(),
+      });
+      const authStore = createAuthStore({ bridge });
+      await authStore.initialize();
+
+      const unregCustom = registerDeviceWipeParticipants({
+        wipeCoordinator: customCoordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        teardownFilesProvider: async () => {
+          stageTrace.push('files-provider-teardown');
+          throw new Error('transient provider error');
+        },
+        onWipeComplete: () => {
+          stageTrace.push('wipe-complete');
+        },
+      });
+
+      await expect(
+        customCoordinator.triggerWipe({ reason: 'refresh_rejected' }),
+      ).rejects.toThrow('transient provider error');
+      expect(stageTrace).toEqual(['files-provider-teardown', 'wipe-complete']);
+      expect(bridge.peekRecord()).toBeNull();
+      unregCustom();
+    } finally {
+      mockIosAvail.mockReturnValue(false);
+      mockAndroidAvail.mockReturnValue(false);
       await temp.cleanup();
     }
   });

@@ -813,4 +813,74 @@ describe('OutpostAuthStore', () => {
       userId: 'usr_updated',
     });
   });
+
+  it('mirrors server capabilities (including drive_write_etag) into SharedMetadataStorage on login, metadata updates, and cold boot', async () => {
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      now: () => BASE_TIME_MS,
+    });
+    const store = createAuthStore({ bridge, now: () => BASE_TIME_MS });
+    await store.initialize();
+
+    await store.setSignedInCredentials(makeRecord({ familyId: 'oaf_CAPS' }), {
+      userId: 'usr_caps',
+      capabilities: ['scratchpad_append', 'drive_write_etag'],
+      serverVersion: '1.0.5',
+    });
+
+    expect(await bridge.getSharedCapabilities?.()).toMatchObject({
+      instanceUrl: 'https://outpost.example.com',
+      capabilities: ['drive_write_etag', 'scratchpad_append'],
+      serverVersion: '1.0.5',
+    });
+
+    // Updating capabilities (including downgrading to an older server without drive_write_etag)
+    // refreshes the mirrored snapshot immediately for native extensions.
+    store.updateSessionMetadata({
+      capabilities: ['mobile_push'],
+      serverVersion: '1.0.4',
+    });
+    await Promise.resolve();
+
+    expect(await store.getSharedCapabilities?.()).toMatchObject({
+      instanceUrl: 'https://outpost.example.com',
+      capabilities: ['mobile_push'],
+      serverVersion: '1.0.4',
+    });
+
+    // Cold launch offline hydrates cached capabilities for the matching Instance.
+    const coldStore = createAuthStore({ bridge, now: () => BASE_TIME_MS });
+    const booted = await coldStore.initialize();
+    expect(booted).toMatchObject({
+      status: 'signed_in',
+      instanceUrl: 'https://outpost.example.com',
+      capabilities: ['mobile_push'],
+    });
+
+    // Sign-out wipes mirrored capabilities.
+    await coldStore.signOut();
+    expect(await bridge.getSharedCapabilities?.()).toBeNull();
+  });
+
+  it('ignores mirrored capabilities from a different Instance on cold launch', async () => {
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ instanceUrl: 'https://outpost.example.com' }),
+      now: () => BASE_TIME_MS,
+    });
+    await bridge.setSharedCapabilities?.({
+      instanceUrl: 'https://other.example.com',
+      capabilities: ['drive_write_etag'],
+      serverVersion: '1.0.5',
+      updatedAt: new Date(BASE_TIME_MS).toISOString(),
+    });
+
+    const store = createAuthStore({ bridge, now: () => BASE_TIME_MS });
+    const booted = await store.initialize();
+    expect(booted).toMatchObject({
+      status: 'signed_in',
+      instanceUrl: 'https://outpost.example.com',
+      capabilities: [],
+    });
+  });
 });
