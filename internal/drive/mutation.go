@@ -738,6 +738,9 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			if err := setDriveObservation(ctx, q, workspaceID, row.ID, found); err != nil {
 				return old, nil, false, err
 			}
+			row.LocalIdentity = found.localID
+			row.LocalVersion = found.version()
+			row.ContentHash = found.contentHash
 		}
 		if toTrash {
 			if i == 0 {

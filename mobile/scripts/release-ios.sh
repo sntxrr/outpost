@@ -11,7 +11,8 @@
 #      Keychain (deleted unconditionally via `trap` on exit).
 #   4. Runs `pod install`, `xcodebuild archive`, and `xcodebuild -exportArchive`
 #      with `-allowProvisioningUpdates` and App Store Connect API `.p8` auth,
-#      signing both the main app and OutpostNotificationService.
+#      signing the main app and every enabled extension target in
+#      mobile/identity.manifest.json.
 #   5. Uploads strictly to TestFlight Internal (or exports a local signed .ipa
 #      in `--dry-run` / `--skip-upload` mode). Never creates GitHub Releases.
 #
@@ -23,7 +24,8 @@
 #   OUTPOST_MOBILE_VERSION                    Marketing version (default: mobile/package.json version)
 #   OUTPOST_MOBILE_BUILD_NUMBER               Monotonic build number override (default: computed)
 #   OUTPOST_REQUIRE_TEAM_ID                   1 (default) | 0
-#   OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING 0 (default) | 1 (only after Apple approves entitlement)
+#   OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING Optional override (1 | 0); unset reads mobile/identity.manifest.json
+#   OUTPOST_ENABLE_IOS_MAIL_CLIENT            Optional override (1 | 0); unset reads mobile/identity.manifest.json
 #   APPLE_TEAM_ID                             10-char Apple Team ID (optional if set in identity.manifest.json)
 #   APPLE_DIST_CERT_P12_PATH                  Path to Apple Distribution .p12 (or set *_BASE64)
 #   APPLE_DIST_CERT_P12_BASE64                Base64-encoded Apple Distribution .p12
@@ -103,7 +105,6 @@ fi
 
 APP_VARIANT="${APP_VARIANT:-production}"
 OUTPOST_REQUIRE_TEAM_ID="${OUTPOST_REQUIRE_TEAM_ID:-1}"
-OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING="${OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING:-0}"
 
 if [[ -n "${OUTPOST_MOBILE_VERSION:-}" ]]; then
   APP_VERSION="$OUTPOST_MOBILE_VERSION"
@@ -130,24 +131,34 @@ IDENTITY_JSON="$(
   APP_VARIANT="$APP_VARIANT" \
   APPLE_TEAM_ID="${APPLE_TEAM_ID:-}" \
   node -e '
-    const { loadIdentityManifest, resolveIdentity, resolveVariantName } = require(process.argv[1]);
+    const { IOS_EXTENSION_KEYS, loadIdentityManifest, resolveIdentity, resolveVariantName } = require(process.argv[1]);
     const manifest = loadIdentityManifest();
     const variant = resolveVariantName(process.env.APP_VARIANT);
     const identity = resolveIdentity(manifest, variant, process.env);
-    const nse = identity.ios.targets.notificationServiceExtension;
+    const enabledExtensions = IOS_EXTENSION_KEYS
+      .map((key) => identity.ios.targets[key])
+      .filter((target) => target && target.enabled && !target.testOnly)
+      .map((target) => target.name);
     process.stdout.write(JSON.stringify({
       projectName: identity.displayName.replace(/\s+/g, ""),
       bundleIdentifier: identity.ios.bundleIdentifier,
-      nseTargetName: nse ? nse.name : "",
+      enabledExtensions,
       teamId: identity.iosTeamId || "",
+      iosNotificationFiltering: identity.entitlements.iosNotificationFiltering,
+      iosMailClient: identity.entitlements.iosMailClient,
     }));
-  ' "$MOBILE_DIR/plugins/identity-manifest.js"
+  ' "$MOBILE_DIR/plugins/index.js"
 )"
 
 PROJECT_NAME="$(node -e 'console.log(JSON.parse(process.argv[1]).projectName)' "$IDENTITY_JSON")"
 APP_BUNDLE_ID="$(node -e 'console.log(JSON.parse(process.argv[1]).bundleIdentifier)' "$IDENTITY_JSON")"
-NSE_TARGET_NAME="$(node -e 'console.log(JSON.parse(process.argv[1]).nseTargetName)' "$IDENTITY_JSON")"
 TEAM_ID="$(node -e 'console.log(JSON.parse(process.argv[1]).teamId)' "$IDENTITY_JSON")"
+EFFECTIVE_NOTIFICATION_FILTERING="$(node -e 'console.log(JSON.parse(process.argv[1]).iosNotificationFiltering)' "$IDENTITY_JSON")"
+EFFECTIVE_MAIL_CLIENT="$(node -e 'console.log(JSON.parse(process.argv[1]).iosMailClient)' "$IDENTITY_JSON")"
+ENABLED_EXTENSIONS=()
+while IFS= read -r ext_name; do
+  [[ -n "$ext_name" ]] && ENABLED_EXTENSIONS+=("$ext_name")
+done < <(node -e 'for (const name of JSON.parse(process.argv[1]).enabledExtensions) console.log(name);' "$IDENTITY_JSON")
 
 if [[ "$OUTPOST_REQUIRE_TEAM_ID" == "1" && -z "$TEAM_ID" ]]; then
   echo "release-ios.sh: Apple Team ID is required (set publisher.iosTeamId in mobile/identity.manifest.json or APPLE_TEAM_ID)." >&2
@@ -197,15 +208,14 @@ decode_base64_to_file() {
   )
 }
 
-printf 'Outpost iOS release: variant=%s bundle=%s version=%s marketing_version=%s build=%s team=%s dry_run=%s preflight_only=%s\n' \
-  "$APP_VARIANT" "$APP_BUNDLE_ID" "$APP_VERSION" "$IOS_MARKETING_VERSION" "$BUILD_NUMBER" "${TEAM_ID:-<unset>}" "$DRY_RUN" "$PREFLIGHT_ONLY"
+printf 'Outpost iOS release: variant=%s bundle=%s version=%s marketing_version=%s build=%s team=%s notification_filtering=%s mail_client=%s extensions=%s dry_run=%s preflight_only=%s\n' \
+  "$APP_VARIANT" "$APP_BUNDLE_ID" "$APP_VERSION" "$IOS_MARKETING_VERSION" "$BUILD_NUMBER" "${TEAM_ID:-<unset>}" "$EFFECTIVE_NOTIFICATION_FILTERING" "$EFFECTIVE_MAIL_CLIENT" "${ENABLED_EXTENSIONS[*]:-<none>}" "$DRY_RUN" "$PREFLIGHT_ONLY"
 
 if ((SKIP_PREBUILD == 0)); then
   (
     cd "$MOBILE_DIR"
     APP_VARIANT="$APP_VARIANT" \
     APPLE_TEAM_ID="$TEAM_ID" \
-    OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING="$OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING" \
     npx expo prebuild --platform ios --clean --no-install
   )
 fi
@@ -223,7 +233,6 @@ fi
 
 APPLE_TEAM_ID="$TEAM_ID" \
 OUTPOST_REQUIRE_TEAM_ID="$OUTPOST_REQUIRE_TEAM_ID" \
-OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING="$OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING" \
 node "$MOBILE_DIR/scripts/check-prebuilt-manifest.mjs" --platform ios --variant "$APP_VARIANT"
 
 if ((PREFLIGHT_ONLY == 1)); then
@@ -357,12 +366,26 @@ xcodebuild archive \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   "${ARCHIVE_EXTRA_ARGS[@]}"
 
-if [[ -n "$NSE_TARGET_NAME" ]]; then
-  EMBEDDED_NSE="$ARCHIVE_PATH/Products/Applications/${PROJECT_NAME}.app/PlugIns/${NSE_TARGET_NAME}.appex"
-  if [[ ! -d "$EMBEDDED_NSE" ]]; then
-    printf 'release-ios.sh: archive is missing embedded Notification Service Extension at %s\n' "$EMBEDDED_NSE" >&2
-    exit 1
-  fi
+if ((${#ENABLED_EXTENSIONS[@]} > 0)); then
+  for ext_name in "${ENABLED_EXTENSIONS[@]}"; do
+    EMBEDDED_EXT="$ARCHIVE_PATH/Products/Applications/${PROJECT_NAME}.app/PlugIns/${ext_name}.appex"
+    if [[ ! -d "$EMBEDDED_EXT" ]]; then
+      printf 'release-ios.sh: archive is missing embedded extension %s at %s\n' "$ext_name" "$EMBEDDED_EXT" >&2
+      exit 1
+    fi
+    EXT_INFO_PLIST="$EMBEDDED_EXT/Info.plist"
+    if [[ ! -f "$EXT_INFO_PLIST" ]]; then
+      printf 'release-ios.sh: embedded extension %s is missing Info.plist at %s\n' "$ext_name" "$EXT_INFO_PLIST" >&2
+      exit 1
+    fi
+    EXT_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$EXT_INFO_PLIST" 2>/dev/null || true)"
+    EXT_BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT_INFO_PLIST" 2>/dev/null || true)"
+    if [[ "$EXT_SHORT_VERSION" != "$IOS_MARKETING_VERSION" || "$EXT_BUNDLE_VERSION" != "$BUILD_NUMBER" ]]; then
+      printf 'release-ios.sh: embedded extension %s version mismatch (got %s (%s), expected %s (%s))\n' \
+        "$ext_name" "$EXT_SHORT_VERSION" "$EXT_BUNDLE_VERSION" "$IOS_MARKETING_VERSION" "$BUILD_NUMBER" >&2
+      exit 1
+    fi
+  done
 fi
 
 xcodebuild -exportArchive \

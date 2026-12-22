@@ -282,9 +282,24 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
     await expect(dialog.getByTestId('mobile-pairing-countdown')).toContainText(/Expires in [12]:\d{2}/);
     await expect(dialog.getByTestId('mobile-pairing-instance')).toContainText(firstPairing.instance_url);
 
+    // Direct App Store and Google Play download links sit beside the pairing QR code.
+    const appStoreLink = dialog.getByTestId('mobile-pairing-app-store');
+    const googlePlayLink = dialog.getByTestId('mobile-pairing-google-play');
+    await expect(appStoreLink).toBeVisible();
+    await expect(appStoreLink).toHaveText('App Store');
+    await expect(appStoreLink).toHaveAttribute('href', 'https://apps.apple.com/app/id6850414235');
+    await expect(appStoreLink).toHaveAttribute('target', '_blank');
+    await expect(appStoreLink).toHaveAttribute('rel', 'noopener noreferrer');
+    await expect(googlePlayLink).toBeVisible();
+    await expect(googlePlayLink).toHaveText('Google Play');
+    await expect(googlePlayLink).toHaveAttribute('href', 'https://play.google.com/store/apps/details?id=com.tumbleweedlabs.outpost');
+    await expect(googlePlayLink).toHaveAttribute('target', '_blank');
+    await expect(googlePlayLink).toHaveAttribute('rel', 'noopener noreferrer');
+
     // Verify all 3 Surface styles are visually distinct in Light & Dark modes on desktop,
     // while keeping the QR frame pure white in Dark mode.
     const desktopStageRadii = new Set<string>();
+    const desktopStoreRadii = new Set<string>();
     for (const surface of ['inset', 'hybrid', 'flat'] as const) {
       for (const mode of ['light', 'dark'] as const) {
         await page.evaluate(([s, m]) => {
@@ -292,17 +307,21 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
           document.documentElement.dataset.mode = m;
         }, [surface, mode] as const);
         await expect(qrSvg).toBeVisible();
+        await expect(appStoreLink).toBeVisible();
+        await expect(googlePlayLink).toBeVisible();
         const qrBg = await dialog.locator('.mobile-pairing-qr-frame').evaluate((el) => getComputedStyle(el).backgroundColor);
         expect(qrBg, `${surface}/${mode} QR frame stays white`).toBe('rgb(255, 255, 255)');
         if (mode === 'light') {
           const radius = await dialog.locator('.mobile-pairing-stage').evaluate((el) => getComputedStyle(el).borderRadius);
           desktopStageRadii.add(radius);
+          desktopStoreRadii.add(await appStoreLink.evaluate((el) => getComputedStyle(el).borderRadius));
         }
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         expect(overflow, `${surface}/${mode} pairing dialog overflow`).toBeLessThanOrEqual(0);
       }
     }
     expect(desktopStageRadii.size, 'inset, hybrid, and flat pairing stage styles are visually distinct').toBe(3);
+    expect(desktopStoreRadii.size, 'inset, hybrid, and flat store link styles are visually distinct').toBe(3);
 
     // Verify single phone look on narrow viewport: data-surface="phone" and hairline dividers (no card) identical across all 3 saved Surface styles.
     await page.setViewportSize({ width: 390, height: 844 });
@@ -314,6 +333,8 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
       }, surface);
       await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
       await expect(qrSvg).toBeVisible();
+      await expect(appStoreLink).toBeVisible();
+      await expect(googlePlayLink).toBeVisible();
       const stageStyle = await dialog.locator('.mobile-pairing-stage').evaluate((el) => {
         const cs = getComputedStyle(el);
         return { radius: cs.borderRadius, bg: cs.backgroundColor, borderLeft: cs.borderLeftWidth };

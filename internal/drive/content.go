@@ -70,6 +70,7 @@ type Content struct {
 	Size       int64
 	ModifiedAt time.Time
 	ETag       string
+	WriteETag  string
 	Reader     io.ReadSeekCloser
 
 	contentHash     string

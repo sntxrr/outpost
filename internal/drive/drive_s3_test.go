@@ -1885,3 +1885,119 @@ func TestDriveS3CopyClonesExplicitTagsAcrossFileFolderAndCheckpointResume(t *tes
 			slices.Equal(got.ContentTags, []string{"s3-note-boundary"})
 	})
 }
+
+func TestDriveWriteETagMIMETypeAndDownloadHeaderS3(t *testing.T) {
+	t.Parallel()
+	const bucket = "write-etag-s3-bucket"
+	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
+	s3.Put(bucket, "alice/Docs/spec.md", []byte("# S3 Spec s3specv1token\n"), time.Date(2026, 3, 7, 9, 0, 0, 0, time.UTC))
+	s3.Put(bucket, "alice/Docs/bundle.zip", []byte("PK\x05\x06"+strings.Repeat("\x00", 18)), time.Date(2026, 3, 7, 9, 0, 0, 0, time.UTC))
+
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()), testutil.WithStartTime(time.Date(2026, 3, 7, 9, 0, 0, 0, time.UTC)))
+	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "alice")
+
+	rootItems := listDrive(t, f.TI, f.AliceCookie, "").Items
+	docs := driveItemNamed(t, rootItems, "Docs")
+	if docs.WriteETag != "" || docs.MIMEType != "" {
+		t.Fatalf("S3 folder should omit write_etag and mime_type: %+v", docs)
+	}
+	spec := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+docs.ID).Items, "spec.md")
+	// Wait for background S3 body extraction to settle before asserting zero S3 HEAD calls during List.
+	waitForDriveBodyHit(t, f, "s3specv1token", spec.ID)
+
+	// Prove List derives write_etag and mime_type strictly from SQLite with zero S3 HEAD calls.
+	s3.ResetStats()
+	for _, query := range []string{"?parent_id=" + docs.ID, "?parent_id=" + docs.ID + "&sort=modified"} {
+		children := listDrive(t, f.TI, f.AliceCookie, query).Items
+		listedSpec := driveItemNamed(t, children, "spec.md")
+		bundle := driveItemNamed(t, children, "bundle.zip")
+		if listedSpec.WriteETag == "" || listedSpec.MIMEType != "text/markdown" {
+			t.Fatalf("S3 List(%s) spec.md = write_etag=%q mime_type=%q", query, listedSpec.WriteETag, listedSpec.MIMEType)
+		}
+		if bundle.WriteETag == "" || bundle.MIMEType != "application/zip" {
+			t.Fatalf("S3 List(%s) bundle.zip = write_etag=%q mime_type=%q", query, bundle.WriteETag, bundle.MIMEType)
+		}
+	}
+	if heads := s3.HeadCount(); heads != 0 {
+		t.Fatalf("S3 List triggered %d HEAD calls, want 0", heads)
+	}
+
+	// Single-item GET returns write_etag matching List and storage metadata.
+	fetched := getDriveItem(t, f.TI, f.AliceCookie, spec.ID)
+	if fetched.WriteETag != spec.WriteETag || fetched.MIMEType != "text/markdown" {
+		t.Fatalf("S3 GET item = write_etag=%q mime_type=%q, want %q / text/markdown", fetched.WriteETag, fetched.MIMEType, spec.WriteETag)
+	}
+
+	// GET /download (200), HEAD /download (200), 206 Partial Content, and 304 Not Modified emit X-Outpost-Write-ETag.
+	dlEndpoint := itemDownloadPath(spec.ID)
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodGet, dlEndpoint, nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	contentTag := res.Header.Get("ETag")
+	writeTag := res.Header.Get("X-Outpost-Write-ETag")
+	if contentTag == "" || writeTag != spec.WriteETag {
+		t.Fatalf("S3 GET /download headers: ETag=%q X-Outpost-Write-ETag=%q, want %q", contentTag, writeTag, spec.WriteETag)
+	}
+
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodHead, dlEndpoint, nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+		t.Fatalf("S3 HEAD /download headers: ETag=%q X-Outpost-Write-ETag=%q", res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+	}
+
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodGet, dlEndpoint, nil, f.AliceCookie, map[string]string{"Range": "bytes=0-3"})
+	apiclient.AssertStatus(t, res, raw, http.StatusPartialContent, "")
+	if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+		t.Fatalf("S3 206 /download headers: ETag=%q X-Outpost-Write-ETag=%q", res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		res, raw = apiclient.DoJSON(t, f.TI, method, dlEndpoint, nil, f.AliceCookie, map[string]string{"If-None-Match": contentTag})
+		apiclient.AssertStatus(t, res, raw, http.StatusNotModified, "")
+		if res.Header.Get("ETag") != contentTag || res.Header.Get("X-Outpost-Write-ETag") != writeTag {
+			t.Fatalf("S3 304 %s /download headers: ETag=%q X-Outpost-Write-ETag=%q", method, res.Header.Get("ETag"), res.Header.Get("X-Outpost-Write-ETag"))
+		}
+	}
+
+	// Folder ZIP omits X-Outpost-Write-ETag.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodGet, itemDownloadPath(docs.ID), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	if got := res.Header.Get("X-Outpost-Write-ETag"); got != "" {
+		t.Fatalf("S3 folder ZIP unexpectedly emitted X-Outpost-Write-ETag=%q", got)
+	}
+
+	// Round-trip edit-in-place: X-Outpost-Write-ETag succeeds with collision=replace If-Match; stale returns 412.
+	replaceHeaders := apiclient.SameOriginHeaders(f.TI)
+	replaceHeaders["If-Match"] = writeTag
+	res, raw = uploadBytes(t, f.TI, uploadURL(docs.ID, "spec.md", "replace"), []byte("# S3 Spec s3specv2token\n"), f.AliceCookie, replaceHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	replaced := apiclient.Decode[drive.UploadResult](t, raw)
+	if replaced.ID != spec.ID || replaced.WriteETag == "" || replaced.WriteETag != replaced.ETag || replaced.WriteETag == writeTag {
+		t.Fatalf("S3 replace result = %+v (old write_etag=%q)", replaced, writeTag)
+	}
+	if replaced.MIMEType != "text/markdown" {
+		t.Fatalf("S3 replace mime_type = %q, want text/markdown", replaced.MIMEType)
+	}
+
+	// Reusing stale X-Outpost-Write-ETag returns 412 version_conflict.
+	res, raw = uploadBytes(t, f.TI, uploadURL(docs.ID, "spec.md", "replace"), []byte("# S3 Spec stale\n"), f.AliceCookie, replaceHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusPreconditionFailed, "version_conflict")
+
+	// Wait for background S3 extraction of the replaced spec.md to finish before checking List HEAD count.
+	waitForDriveBodyHit(t, f, "s3specv2token", spec.ID)
+
+	// Unknown SQLite version metadata omits write_etag in List with zero S3 HEAD calls.
+	if _, err := f.TI.DB.Writer().ExecContext(t.Context(),
+		`UPDATE drive_items SET local_version = '' WHERE workspace_id = ? AND id = ?`,
+		f.Alice.WorkspaceID, spec.ID,
+	); err != nil {
+		t.Fatalf("clear S3 local_version: %v", err)
+	}
+	s3.ResetStats()
+	unknownListed := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+docs.ID).Items, "spec.md")
+	if unknownListed.WriteETag != "" {
+		t.Fatalf("S3 List with empty local_version returned write_etag=%q, want empty", unknownListed.WriteETag)
+	}
+	if heads := s3.HeadCount(); heads != 0 {
+		t.Fatalf("S3 List with empty local_version triggered %d HEAD calls, want 0", heads)
+	}
+}

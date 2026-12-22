@@ -193,6 +193,9 @@ func (s *Service) indexItemTx(ctx context.Context, q *sqlcgen.Queries, workspace
 	if err := setDriveObservation(ctx, q, workspaceID, row.ID, found); err != nil {
 		return row, nil, err
 	}
+	row.LocalIdentity = found.localID
+	row.LocalVersion = found.version()
+	row.ContentHash = found.contentHash
 	if !changed {
 		return row, nil, nil
 	}
