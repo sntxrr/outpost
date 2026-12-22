@@ -22,7 +22,9 @@ const {
   ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
   ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
   ANDROID_FIREBASE_MESSAGING_ACTION,
+  ANDROID_IMPORT_MIME_TYPES,
   ANDROID_MAILTO_INTENT_ACTIONS,
+  ANDROID_WEBCAL_SCHEMES,
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
@@ -32,6 +34,7 @@ const {
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAPS_QUERY_SCHEMES,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
   IOS_MAIL_CLIENT_ENTITLEMENT,
@@ -606,6 +609,41 @@ function validateAndroidManifestPermissions(androidManifest, variant) {
     }
   }
 
+  for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+    const hasMimeFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:mimeType'] === mimeType) &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT'),
+    );
+    if (!hasMimeFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ACTION_VIEW intent-filter for MIME type "${mimeType}"`,
+      );
+    }
+  }
+
+  for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+    const hasSchemeFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:scheme'] === scheme) &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+    );
+    if (!hasSchemeFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ACTION_VIEW intent-filter for ${scheme}:// (DEFAULT + BROWSABLE)`,
+      );
+    }
+  }
+
   return errors;
 }
 
@@ -861,6 +899,30 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       }
       if (variant === 'production' && infoPlist.NSAppTransportSecurity?.NSAllowsArbitraryLoads !== false) {
         errors.push('production iOS Info.plist must set NSAppTransportSecurity.NSAllowsArbitraryLoads = false');
+      }
+      if (infoPlist.LSSupportsOpeningDocumentsInPlace === true) {
+        errors.push(`${variant} iOS Info.plist must keep LSSupportsOpeningDocumentsInPlace = false`);
+      }
+      const docTypes = Array.isArray(infoPlist.CFBundleDocumentTypes)
+        ? infoPlist.CFBundleDocumentTypes
+        : [];
+      for (const reqDocType of IOS_IMPORT_DOCUMENT_TYPES) {
+        for (const uti of reqDocType.LSItemContentTypes) {
+          const matched = docTypes.find(
+            (entry) =>
+              entry &&
+              typeof entry === 'object' &&
+              Array.isArray(entry.LSItemContentTypes) &&
+              entry.LSItemContentTypes.includes(uti),
+          );
+          if (!matched) {
+            errors.push(`${variant} iOS Info.plist CFBundleDocumentTypes is missing UTI "${uti}"`);
+          } else if (matched.LSHandlerRank !== reqDocType.LSHandlerRank) {
+            errors.push(
+              `${variant} iOS Info.plist CFBundleDocumentTypes entry for "${uti}" must set LSHandlerRank = "${reqDocType.LSHandlerRank}", got "${String(matched.LSHandlerRank)}"`,
+            );
+          }
+        }
       }
       errors.push(...validateIosWave1InfoPlist(infoPlist, variant));
     }

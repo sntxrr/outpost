@@ -390,6 +390,11 @@ export interface RegisterDeviceWipeParticipantsOptions {
    * sign-out and revocation. Native transfers themselves are cancelled by `stopEngines`.
    */
   readonly getTransferStagingDirs?: () => readonly string[] | Promise<readonly string[]>;
+  /**
+   * Clears native durable `.ics` / `.vcf` intake storage on sign-out / revocation (#1240).
+   * Defaults to calling `outpost-auth-store`'s `clearNativeDurableIntake()`.
+   */
+  readonly clearDurableIntake?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -421,6 +426,32 @@ async function cancelDefaultOutpostTusTransfers(): Promise<void> {
   }
   if (typeof cancelAllTransfers === 'function') {
     await cancelAllTransfers();
+  }
+}
+
+/**
+ * Lazily invokes `outpost-auth-store`'s `clearNativeDurableIntake()` so Android's
+ * `noBackupFilesDir/outpost-intake` folder is wiped cleanly on sign-out/revocation
+ * while keeping `wipe.ts` safe to import in Node.js integration tests.
+ */
+async function clearDefaultNativeDurableIntake(): Promise<void> {
+  let clearFn: (() => Promise<void>) | undefined;
+  try {
+    if (typeof require === 'function') {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require('../../modules/outpost-auth-store/src') as {
+        readonly clearNativeDurableIntake?: () => Promise<void>;
+      };
+      clearFn = mod.clearNativeDurableIntake;
+    } else {
+      const mod = await import('../../modules/outpost-auth-store/src');
+      clearFn = mod.clearNativeDurableIntake;
+    }
+  } catch {
+    return;
+  }
+  if (typeof clearFn === 'function') {
+    await clearFn();
   }
 }
 
@@ -457,6 +488,7 @@ export function registerDeviceWipeParticipants(
     clearNotificationsAndBadge,
     wipeDevicePushKey,
     getTransferStagingDirs,
+    clearDurableIntake = clearDefaultNativeDurableIntake,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -569,12 +601,20 @@ export function registerDeviceWipeParticipants(
       }
 
       // Erase every Outpost storage namespace (persistent DBs + durable files,
-      // automatic cache tier, and App Group hand-off folder) so no stale scope or
-      // partially wiped leftover survives even when storage was not open.
+      // automatic cache tier, durable intake folder, and App Group hand-off folder)
+      // so no stale scope or partially wiped leftover survives even when storage was not open.
       try {
         await wipeAllMobileStorage(roots, filesystem);
       } catch (error) {
         errors.push(error);
+      }
+
+      if (clearDurableIntake) {
+        try {
+          await clearDurableIntake();
+        } catch (error) {
+          errors.push(error);
+        }
       }
 
       if (errors.length === 1) {
@@ -685,6 +725,7 @@ export async function hasLeftoverLocalData(
   const dirChecks = [
     filesystem.exists(namespaces.persistentNamespaceDir),
     filesystem.exists(namespaces.cacheNamespaceDir),
+    filesystem.exists(namespaces.intakeNamespaceDir),
   ];
   if (namespaces.handoffNamespaceDir) {
     dirChecks.push(filesystem.exists(namespaces.handoffNamespaceDir));

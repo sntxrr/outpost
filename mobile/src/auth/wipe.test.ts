@@ -960,4 +960,67 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       await temp.cleanup();
     }
   });
+
+  it('wipes durable intake directories on sign-out for both iOS and Android roots and detects leftovers (#1240)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      // iOS layout: durable intake under persistentBaseDir/outpost-intake
+      const iosIntakeDir = path.join(temp.roots.persistentBaseDir, 'outpost-intake');
+      const iosIntakeFile = path.join(iosIntakeDir, 'intake_1.ics');
+      await filesystem.ensureDir(iosIntakeDir);
+      await writeFile(iosIntakeFile, 'BEGIN:VCALENDAR\nEND:VCALENDAR');
+
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      const clearNativeSpy = jest.fn().mockResolvedValue(undefined);
+      const iosCoordinator = createTestWipeCoordinator();
+      const unregIos = registerDeviceWipeParticipants({
+        wipeCoordinator: iosCoordinator,
+        roots: temp.roots,
+        filesystem,
+        clearDurableIntake: clearNativeSpy,
+      });
+
+      await iosCoordinator.triggerWipe({ reason: 'user_sign_out' });
+
+      expect(await filesystem.exists(iosIntakeFile)).toBe(false);
+      expect(await filesystem.exists(iosIntakeDir)).toBe(false);
+      expect(clearNativeSpy).toHaveBeenCalledTimes(1);
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(false);
+      unregIos();
+
+      // Android layout: durable intake under no_backup/outpost-intake
+      const androidNoBackupIntake = path.join(temp.roots.handoffBaseDir!, 'outpost-intake');
+      const androidRoots = {
+        ...temp.roots,
+        intakeDir: androidNoBackupIntake,
+      };
+      const androidIntakeFile = path.join(androidNoBackupIntake, 'intake_2.vcf');
+      await filesystem.ensureDir(androidNoBackupIntake);
+      await writeFile(androidIntakeFile, 'BEGIN:VCARD\nEND:VCARD');
+
+      expect(await hasLeftoverLocalData(androidRoots, filesystem, textFiles)).toBe(true);
+
+      const androidCoordinator = createTestWipeCoordinator();
+      const unregAndroid = registerDeviceWipeParticipants({
+        wipeCoordinator: androidCoordinator,
+        roots: androidRoots,
+        filesystem,
+        clearDurableIntake: clearNativeSpy,
+      });
+
+      await androidCoordinator.triggerWipe({ reason: 'refresh_rejected' });
+
+      expect(await filesystem.exists(androidIntakeFile)).toBe(false);
+      expect(await filesystem.exists(androidNoBackupIntake)).toBe(false);
+      expect(clearNativeSpy).toHaveBeenCalledTimes(2);
+      expect(await hasLeftoverLocalData(androidRoots, filesystem, textFiles)).toBe(false);
+      unregAndroid();
+    } finally {
+      await temp.cleanup();
+    }
+  });
 });

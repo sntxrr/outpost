@@ -28,6 +28,24 @@ const ANDROID_MAILTO_INTENT_ACTIONS = Object.freeze([
   'android.intent.action.SENDTO',
   'android.intent.action.VIEW',
 ]);
+const ANDROID_IMPORT_MIME_TYPES = Object.freeze([
+  'text/calendar',
+  'text/vcard',
+  'text/x-vcard',
+]);
+const ANDROID_WEBCAL_SCHEMES = Object.freeze(['webcal', 'webcals']);
+const IOS_IMPORT_DOCUMENT_TYPES = Object.freeze([
+  Object.freeze({
+    CFBundleTypeName: 'iCalendar Event',
+    LSHandlerRank: 'Alternate',
+    LSItemContentTypes: Object.freeze(['public.calendar-event', 'com.apple.ical.ics']),
+  }),
+  Object.freeze({
+    CFBundleTypeName: 'vCard Contact',
+    LSHandlerRank: 'Alternate',
+    LSItemContentTypes: Object.freeze(['public.vcard']),
+  }),
+]);
 const IOS_EXTENSION_KEYS = Object.freeze([
   'notificationServiceExtension',
   'shareExtension',
@@ -140,9 +158,55 @@ function applyIosIdentityInfoPlist(infoPlist, identity, env = process.env) {
       .filter(Boolean);
   }
 
+  const existingDocTypes = Array.isArray(infoPlist.CFBundleDocumentTypes)
+    ? infoPlist.CFBundleDocumentTypes.map((entry) =>
+        entry && typeof entry === 'object'
+          ? {
+              ...entry,
+              ...(Array.isArray(entry.LSItemContentTypes)
+                ? { LSItemContentTypes: [...entry.LSItemContentTypes] }
+                : {}),
+            }
+          : entry,
+      )
+    : [];
+
+  for (const requiredDocType of IOS_IMPORT_DOCUMENT_TYPES) {
+    const existingIdx = existingDocTypes.findIndex(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        Array.isArray(entry.LSItemContentTypes) &&
+        requiredDocType.LSItemContentTypes.some((uti) => entry.LSItemContentTypes.includes(uti)),
+    );
+    if (existingIdx >= 0) {
+      const current = existingDocTypes[existingIdx];
+      const mergedUtis = [...current.LSItemContentTypes];
+      for (const uti of requiredDocType.LSItemContentTypes) {
+        if (!mergedUtis.includes(uti)) {
+          mergedUtis.push(uti);
+        }
+      }
+      existingDocTypes[existingIdx] = {
+        ...current,
+        CFBundleTypeName: current.CFBundleTypeName || requiredDocType.CFBundleTypeName,
+        LSHandlerRank: requiredDocType.LSHandlerRank,
+        LSItemContentTypes: mergedUtis,
+      };
+    } else {
+      existingDocTypes.push({
+        CFBundleTypeName: requiredDocType.CFBundleTypeName,
+        LSHandlerRank: requiredDocType.LSHandlerRank,
+        LSItemContentTypes: [...requiredDocType.LSItemContentTypes],
+      });
+    }
+  }
+
   const nextInfoPlist = {
     ...infoPlist,
     CFBundleURLTypes: finalUrlTypes,
+    CFBundleDocumentTypes: existingDocTypes,
+    LSSupportsOpeningDocumentsInPlace: false,
     OutpostIdentityVariant: identity.variant,
     OutpostOAuthClientId: identity.oauth.clientId,
     OutpostOAuthRedirectUri: identity.oauth.redirectUri,
@@ -1330,10 +1394,36 @@ function hasMailtoIntentFilter(intentFilters, actionName) {
   );
 }
 
+function hasViewMimeIntentFilter(intentFilters, mimeType) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:mimeType'] === mimeType) &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT'),
+  );
+}
+
+function hasViewSchemeIntentFilter(intentFilters, scheme) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:scheme'] === scheme) &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+  );
+}
+
 /**
  * Registers Android Default Mail App `mailto:` intent filters (`ACTION_SENDTO`
- * and `ACTION_VIEW`) idempotently on `.MainActivity` so Outpost appears in
- * Android's Default Mail App chooser and handles `mailto:` links across the OS.
+ * and `ACTION_VIEW`) and OS import/subscription `ACTION_VIEW` intent filters
+ * (`text/calendar`, `text/vcard`, `text/x-vcard`, `webcal://`, `webcals://`)
+ * idempotently on `.MainActivity`.
  */
 function applyAndroidIdentityManifest(androidManifest) {
   const mainActivity =
@@ -1359,6 +1449,36 @@ function applyAndroidIdentityManifest(androidManifest) {
           { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
         ],
         data: [{ $: { 'android:scheme': 'mailto' } }],
+      });
+    }
+  }
+
+  for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+    if (!hasViewMimeIntentFilter(intentFilters, mimeType)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [
+          { $: { 'android:scheme': 'content' } },
+          { $: { 'android:scheme': 'file' } },
+          { $: { 'android:mimeType': mimeType } },
+        ],
+      });
+    }
+  }
+
+  for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+    if (!hasViewSchemeIntentFilter(intentFilters, scheme)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [{ $: { 'android:scheme': scheme } }],
       });
     }
   }
@@ -1502,10 +1622,13 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
 }
 
 module.exports = {
+  ANDROID_IMPORT_MIME_TYPES,
   ANDROID_MAILTO_INTENT_ACTIONS,
+  ANDROID_WEBCAL_SCHEMES,
   IOS_EXTENSION_KEYS,
   IOS_FILE_PROVIDER_PODFILE_MARKER,
   IOS_HELPER_PODFILE_MARKER,
+  IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,

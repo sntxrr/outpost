@@ -26,6 +26,7 @@ import {
 } from 'react-native';
 
 import { useOptionalCoreRuntime } from '@/core';
+import { WritableAddressBookPicker } from '@/contacts-primitives';
 import { evictAuthorizedImageCache } from '@/core/AuthorizedImage';
 import { useResponsiveLayout } from '@/layout';
 import type { CacheStore } from '@/storage';
@@ -893,52 +894,22 @@ function ContactEditorSheetHost({
           </View>
         ) : null}
 
-        {/* Writable Address Book picker on Create */}
+        {/* Writable Address Book picker on Create (shared ADR-0038 primitive) */}
         {mode === 'create' ? (
-          <View testID="contact-editor-book-picker" style={{ gap: spacing.xs }}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Address Book
-            </Text>
-            <View style={styles.chipWrap}>
-              {writableBooks.map((book) => {
-                const selected = book.id === selectedBookId;
-                return (
-                  <Pressable
-                    key={book.id}
-                    testID={`contact-editor-book-${book.id}`}
-                    onPress={() => {
-                      setSelectedBookId(book.id);
-                      if (!book.photos_writable) {
-                        setPendingCrop(null);
-                        setPhoto(undefined);
-                      }
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={book.name}
-                    accessibilityState={{ selected }}
-                    style={[
-                      styles.bookChip,
-                      {
-                        borderRadius: radii.pill,
-                        borderColor: selected ? colors.selectionBorder : colors.borderHairline,
-                        backgroundColor: selected ? colors.selectionBg : colors.bgSubtle,
-                      },
-                    ]}
-                  >
-                    <View style={[styles.bookDot, { backgroundColor: book.color }]} />
-                    <Text
-                      style={[
-                        typography.caption,
-                        { color: selected ? colors.accentText : colors.textPrimary },
-                      ]}
-                    >
-                      {book.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
+          <WritableAddressBookPicker
+            testID="contact-editor-book-picker"
+            books={books}
+            value={selectedBookId}
+            defaultBookId={defaultBookId}
+            disabled={saving}
+            onChange={(bookId, book) => {
+              setSelectedBookId(bookId);
+              if (!book.photos_writable) {
+                setPendingCrop(null);
+                setPhoto(undefined);
+              }
+            }}
+          />
         ) : null}
 
         {/* Photo section & inline square cropper (<=512x512) */}

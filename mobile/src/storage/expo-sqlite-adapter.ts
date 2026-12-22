@@ -1,6 +1,7 @@
 import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 
 import {
+  INTAKE_ROOT_NAMESPACE,
   SHARED_METADATA_NAMESPACE,
   SHARED_TRANSFER_STAGING_NAMESPACE,
   joinStoragePath,
@@ -507,6 +508,10 @@ export async function getDefaultExpoStorageRoots(options?: {
     sharedMetadataDir: handoffBaseDir
       ? joinStoragePath(handoffBaseDir, SHARED_METADATA_NAMESPACE)
       : null,
+    intakeDir:
+      platform === 'android' && handoffBaseDir
+        ? joinStoragePath(handoffBaseDir, INTAKE_ROOT_NAMESPACE)
+        : joinStoragePath(paths.document.uri, INTAKE_ROOT_NAMESPACE),
   };
 }
 

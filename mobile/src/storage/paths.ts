@@ -10,6 +10,7 @@ import { sha256Hex } from '../core/sha256';
 
 export const STORAGE_ROOT_NAMESPACE = 'outpost-storage';
 export const HANDOFF_ROOT_NAMESPACE = 'outpost-handoff';
+export const INTAKE_ROOT_NAMESPACE = 'outpost-intake';
 export const SHARED_TRANSFER_STAGING_NAMESPACE = 'outpost-transfers';
 export const SHARED_METADATA_NAMESPACE = 'outpost-shared-meta';
 export const ANDROID_NO_BACKUP_DIRNAME = 'no_backup';
@@ -60,6 +61,12 @@ export interface StorageRootPaths {
    * `<handoffBaseDir>/outpost-shared-meta` when `handoffBaseDir` is present.
    */
   readonly sharedMetadataDir?: string | null;
+  /**
+   * Optional durable backup-excluded intake root for OS-opened `.ics` / `.vcf` files
+   * and active import job recovery (#1240). Defaults to `<persistentBaseDir>/outpost-intake`
+   * on iOS (or when `handoffBaseDir` is absent) and Android `no_backup/outpost-intake`.
+   */
+  readonly intakeDir?: string | null;
 }
 
 export interface StorageLayout {
@@ -88,6 +95,7 @@ export interface StorageNamespaceRoots {
   readonly handoffNamespaceDir: string | null;
   readonly sharedTransferStagingDir: string | null;
   readonly sharedMetadataDir: string | null;
+  readonly intakeNamespaceDir: string;
 }
 
 /**
@@ -198,6 +206,9 @@ export function resolveStorageNamespaceRoots(roots: StorageRootPaths): StorageNa
     : handoffBase
       ? joinStoragePath(handoffBase, SHARED_METADATA_NAMESPACE)
       : null;
+  const intakeNamespaceDir = roots.intakeDir?.trim()
+    ? stripTrailingSlashes(roots.intakeDir)
+    : joinStoragePath(persistentBase, INTAKE_ROOT_NAMESPACE);
 
   return {
     persistentNamespaceDir: joinStoragePath(persistentBase, STORAGE_ROOT_NAMESPACE),
@@ -205,6 +216,7 @@ export function resolveStorageNamespaceRoots(roots: StorageRootPaths): StorageNa
     handoffNamespaceDir: handoffBase ? joinStoragePath(handoffBase, HANDOFF_ROOT_NAMESPACE) : null,
     sharedTransferStagingDir,
     sharedMetadataDir,
+    intakeNamespaceDir,
   };
 }
 

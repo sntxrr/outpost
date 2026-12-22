@@ -30,6 +30,18 @@ interface RawOutpostAuthStoreNativeModule {
   setSharedDriveFolders?(snapshot: Record<string, unknown>): Promise<void>;
   clearSharedMetadata?(): Promise<void>;
   setScreenPrivacyEnabled?(enabled: boolean): Promise<void>;
+  copyContentUriToDurableIntake?(uri: string): Promise<Record<string, unknown>>;
+  clearDurableIntake?(): Promise<void>;
+}
+
+export interface NativeCopiedIntakeFile {
+  readonly id: string;
+  readonly kind: 'ics' | 'vcf';
+  readonly filePath: string;
+  readonly fileUri: string;
+  readonly originalName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
 }
 
 function getNativeModule(): RawOutpostAuthStoreNativeModule | null {
@@ -279,6 +291,56 @@ export async function setAndroidScreenPrivacyEnabled(enabled: boolean): Promise<
   const mod = getNativeModule();
   if (mod && typeof mod.setScreenPrivacyEnabled === 'function') {
     await mod.setScreenPrivacyEnabled(Boolean(enabled));
+  }
+}
+
+/**
+ * Copies an Android `content://` (or `file://`) `.ics` / `.vcf` URI into Outpost's
+ * backup-excluded durable intake folder (`noBackupFilesDir/outpost-intake`) via the
+ * native ContentResolver stream reader (#1240). Returns `null` when unavailable (e.g. iOS/Jest).
+ */
+export async function copyAndroidContentUriToDurableIntake(
+  uri: string,
+): Promise<NativeCopiedIntakeFile | null> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.copyContentUriToDurableIntake !== 'function') {
+    return null;
+  }
+  const raw = await mod.copyContentUriToDurableIntake(uri);
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const kind = raw.kind === 'ics' || raw.kind === 'vcf' ? raw.kind : null;
+  if (
+    !kind ||
+    typeof raw.id !== 'string' ||
+    typeof raw.filePath !== 'string' ||
+    typeof raw.fileUri !== 'string' ||
+    typeof raw.originalName !== 'string' ||
+    typeof raw.mimeType !== 'string' ||
+    typeof raw.sizeBytes !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    id: raw.id,
+    kind,
+    filePath: raw.filePath,
+    fileUri: raw.fileUri,
+    originalName: raw.originalName,
+    mimeType: raw.mimeType,
+    sizeBytes: raw.sizeBytes,
+  };
+}
+
+/**
+ * Clears Android's native durable intake directory (`noBackupFilesDir/outpost-intake`)
+ * on sign-out / terminal wipe (#1240). Safe no-op when unavailable.
+ */
+export async function clearNativeDurableIntake(): Promise<void> {
+  const mod = getNativeModule();
+  if (mod && typeof mod.clearDurableIntake === 'function') {
+    await mod.clearDurableIntake();
   }
 }
 

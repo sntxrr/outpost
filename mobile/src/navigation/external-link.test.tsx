@@ -359,4 +359,33 @@ describe('shared in-app external-link helper (#1238)', () => {
     await fireEvent.press(screen.getByTestId('calendar-detail-location-link-0'));
     expect(openBrowser).toHaveBeenCalledWith('https://outpost.example.com/s/pub_cal');
   });
+
+  it('routes in-app webcal:// and webcals:// links to the Subscribe to Calendar handler (#1240)', async () => {
+    const onSubscribeCalendarFeed = jest.fn();
+    const openBrowser = jest.fn();
+
+    const res1 = await openExternalLink('webcal://calendar.example.com/holidays.ics', {
+      instanceUrl: 'https://outpost.example.com',
+      openBrowser,
+      onSubscribeCalendarFeed,
+    });
+    const res2 = await openExternalLink('webcals://calendar.example.com/team.ics', {
+      instanceUrl: 'https://outpost.example.com',
+      openBrowser,
+      onSubscribeCalendarFeed,
+    });
+
+    expect(res1).toEqual({
+      handled: true,
+      action: 'calendar_subscription',
+      url: 'webcal://calendar.example.com/holidays.ics',
+    });
+    expect(res2).toEqual({
+      handled: true,
+      action: 'calendar_subscription',
+      url: 'webcals://calendar.example.com/team.ics',
+    });
+    expect(onSubscribeCalendarFeed).toHaveBeenCalledTimes(2);
+    expect(openBrowser).not.toHaveBeenCalled();
+  });
 });

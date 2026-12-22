@@ -195,6 +195,17 @@ export {
   type ResolveMonotonicProgressOptions,
 } from './AnimatedProgressBar';
 export {
+  AsyncImportSheet,
+  defaultFormatAsyncImportProgress,
+  type AsyncImportCommitErrorResolution,
+  type AsyncImportJobSnapshot,
+  type AsyncImportJobStatus,
+  type AsyncImportPreviewStatus,
+  type AsyncImportProgressDisplay,
+  type AsyncImportSheetProps,
+  type AsyncImportSubmitResult,
+} from './AsyncImportSheet';
+export {
   ConfirmSheet,
   type ConfirmSheetProps,
   type ConfirmSheetTone,

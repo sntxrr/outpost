@@ -50,6 +50,8 @@ function buildValidAndroidManifestXml(options?: {
   usesCleartextTraffic?: string;
   omitMailtoSendto?: boolean;
   omitMailtoView?: boolean;
+  omitImportMime?: string;
+  omitWebcalScheme?: string;
 }): string {
   const variant = options?.variant ?? 'production';
   const blockedRemovals = options?.omitBlockedRemovals
@@ -83,6 +85,30 @@ function buildValidAndroidManifestXml(options?: {
         <category android:name="android.intent.category.BROWSABLE" />
         <data android:scheme="mailto" />
       </intent-filter>`;
+  const importMimeFilters = ['text/calendar', 'text/vcard', 'text/x-vcard']
+    .filter((mime) => mime !== options?.omitImportMime)
+    .map(
+      (mime) => `      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="content" />
+        <data android:scheme="file" />
+        <data android:mimeType="${mime}" />
+      </intent-filter>`,
+    )
+    .join('\n');
+  const webcalFilters = ['webcal', 'webcals']
+    .filter((scheme) => scheme !== options?.omitWebcalScheme)
+    .map(
+      (scheme) => `      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="${scheme}" />
+      </intent-filter>`,
+    )
+    .join('\n');
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -103,6 +129,8 @@ ${extraPerms}
       </intent-filter>
 ${sendtoFilter}
 ${viewFilter}
+${importMimeFilters}
+${webcalFilters}
     </activity>
     <service
       android:name="expo.modules.audio.service.AudioControlsService"
@@ -130,6 +158,9 @@ function buildValidMainInfoPlistXml(options?: {
   allowsArbitraryLoads?: boolean;
   includeMailto?: boolean;
   faceIdUsageDescription?: string | null;
+  omitDocumentTypes?: boolean;
+  icsHandlerRank?: string;
+  supportsOpeningDocumentsInPlace?: boolean;
 }): string {
   const variant = options?.variant ?? 'production';
   const bundleId =
@@ -163,6 +194,34 @@ function buildValidMainInfoPlistXml(options?: {
     <${options?.allowsArbitraryLoads ? 'true' : 'false'}/>
   </dict>`
       : '';
+  const docTypesBlock = options?.omitDocumentTypes
+    ? ''
+    : `  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>iCalendar Event</string>
+      <key>LSHandlerRank</key>
+      <string>${options?.icsHandlerRank ?? 'Alternate'}</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.calendar-event</string>
+        <string>com.apple.ical.ics</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>vCard Contact</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.vcard</string>
+      </array>
+    </dict>
+  </array>`;
+  const inPlaceBlock = `  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <${options?.supportsOpeningDocumentsInPlace ? 'true' : 'false'}/>`;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -180,6 +239,8 @@ function buildValidMainInfoPlistXml(options?: {
     </dict>
 ${mailtoUrlType}
   </array>
+${docTypesBlock}
+${inPlaceBlock}
   <key>UIBackgroundModes</key>
   <array>
 ${modes.map((m) => `    <string>${m}</string>`).join('\n')}
@@ -1117,6 +1178,57 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       expect(missingView.some((e) => e.includes('android.intent.action.VIEW') && e.includes('mailto'))).toBe(
         true,
       );
+    });
+
+    it('rejects Android prebuilt manifests missing .ics/.vcf MIME or webcal:// intent filters (#1240)', () => {
+      for (const mime of ['text/calendar', 'text/vcard', 'text/x-vcard']) {
+        const errs = validatePrebuiltAndroidManifestXml(
+          buildValidAndroidManifestXml({ omitImportMime: mime }),
+          { variant: 'production' },
+        );
+        expect(errs.some((e) => e.includes(mime))).toBe(true);
+      }
+
+      for (const scheme of ['webcal', 'webcals']) {
+        const errs = validatePrebuiltAndroidManifestXml(
+          buildValidAndroidManifestXml({ omitWebcalScheme: scheme }),
+          { variant: 'production' },
+        );
+        expect(errs.some((e) => e.includes(`${scheme}://`))).toBe(true);
+      }
+    });
+
+    it('rejects iOS prebuilt Info.plist missing CFBundleDocumentTypes, wrong LSHandlerRank, or LSSupportsOpeningDocumentsInPlace=true (#1240)', () => {
+      const identity = resolveIdentity(loadIdentityManifest(), 'production', {});
+
+      const missingDocs = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({ omitDocumentTypes: true }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity,
+      });
+      expect(missingDocs.some((e) => e.includes('public.calendar-event'))).toBe(true);
+      expect(missingDocs.some((e) => e.includes('com.apple.ical.ics'))).toBe(true);
+      expect(missingDocs.some((e) => e.includes('public.vcard'))).toBe(true);
+
+      const wrongRank = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({ icsHandlerRank: 'Owner' }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity,
+      });
+      expect(wrongRank.some((e) => e.includes('LSHandlerRank') && e.includes('Alternate'))).toBe(true);
+
+      const inPlaceTrue = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({ supportsOpeningDocumentsInPlace: true }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity,
+      });
+      expect(inPlaceTrue.some((e) => e.includes('LSSupportsOpeningDocumentsInPlace'))).toBe(true);
     });
   });
 });

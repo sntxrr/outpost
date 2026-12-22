@@ -39,6 +39,11 @@ class OutpostAuthStoreModule : Module() {
 
   private fun getOrCreateStore(): OutpostAuthStoreCore = OutpostAuthStoreProvider.get(context)
 
+  private fun getIntakeCopier(): DurableIntakeCopier = DurableIntakeCopier(
+    intakeRootDir = DurableIntakeCopier.defaultIntakeDir(context),
+    source = AndroidContentResolverIntakeSource(context)
+  )
+
   private fun runOnActivityWindow(
     onWindow: (WindowFlagTarget?) -> Unit,
     onDone: (() -> Unit)? = null,
@@ -86,6 +91,36 @@ class OutpostAuthStoreModule : Module() {
           promise.reject("SET_SCREEN_PRIVACY_FAILED", t.message ?: "Failed to update FLAG_SECURE", t)
         }
       )
+    }
+
+    AsyncFunction("copyContentUriToDurableIntake") { uri: String, promise: Promise ->
+      executor.execute {
+        try {
+          val copied = getIntakeCopier().copyToDurableIntake(uri)
+          promise.resolve(copied.toMap())
+        } catch (t: Throwable) {
+          promise.reject(
+            "COPY_CONTENT_URI_FAILED",
+            t.message ?: "Failed to copy import file into durable intake storage",
+            t
+          )
+        }
+      }
+    }
+
+    AsyncFunction("clearDurableIntake") { promise: Promise ->
+      executor.execute {
+        try {
+          getIntakeCopier().clearIntakeDir()
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject(
+            "CLEAR_DURABLE_INTAKE_FAILED",
+            t.message ?: "Failed to clear durable intake storage",
+            t
+          )
+        }
+      }
     }
 
     AsyncFunction("readCredentials") { promise: Promise ->
