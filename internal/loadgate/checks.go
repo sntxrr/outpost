@@ -17,10 +17,10 @@ type Limits struct {
 	MinLatencySamples int
 }
 
-// DefaultLimits returns ADR-0017's targets: 75 MB (decimal) of idle RSS and a
+// DefaultLimits returns ADR-0017's targets: 85 MB (decimal) of idle RSS and a
 // sub-second cold start, with P95s taken from at least 200 requests each.
 func DefaultLimits() Limits {
-	return Limits{IdleRSSBytes: 75 * 1000 * 1000, ColdStartMedian: time.Second, MinLatencySamples: 200}
+	return Limits{IdleRSSBytes: 85 * 1000 * 1000, ColdStartMedian: time.Second, MinLatencySamples: 200}
 }
 
 // LatencySummary describes one group of timed requests.

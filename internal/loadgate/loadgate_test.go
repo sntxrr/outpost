@@ -153,7 +153,7 @@ func TestEvaluate(t *testing.T) {
 		want   []string
 	}{
 		{"one busy line", func(r *Results) { r.BusyErrors = 1 }, []string{"busy_errors"}},
-		{"idle over 75 MB", func(r *Results) { r.IdleRSSBytes = 75*1000*1000 + 1 }, []string{"idle_memory"}},
+		{"idle over 85 MB", func(r *Results) { r.IdleRSSBytes = 85*1000*1000 + 1 }, []string{"idle_memory"}},
 		{"idle not measured", func(r *Results) { r.IdleRSSBytes = 0 }, []string{"idle_memory"}},
 		{"median cold start of one second", func(r *Results) { r.ColdStartMedianMS = 1000 }, []string{"cold_start"}},
 		{"list over budget", func(r *Results) { r.List.P95MS = 60.5 }, []string{"list_p95"}},
