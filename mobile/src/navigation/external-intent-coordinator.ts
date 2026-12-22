@@ -7,6 +7,7 @@ import {
   OUTPOST_LINK_SCHEMES,
   closeAllOverlayDetails,
   emitOverlayOpenInApp,
+  formatInstanceMismatchMessage,
   parseOutpostLink,
   validateLinkInstanceOrigin,
   type WorkspaceLinkTarget,
@@ -215,15 +216,6 @@ export function isExternalIntentPath(rawPath: string): boolean {
   }
 
   return false;
-}
-
-function formatInstanceMismatchMessage(expectedOrigin: string): string {
-  try {
-    const parsed = new URL(expectedOrigin);
-    return `This link is for a different Outpost Instance (${parsed.host}).`;
-  } catch {
-    return 'This link is for a different Outpost Instance.';
-  }
 }
 
 function defaultReactNativeLinking(): ExternalIntentLinkingSource {

@@ -21,6 +21,12 @@ import {
   type AppLockController,
   type AppLockSnapshot,
 } from './app-lock';
+import {
+  AppLockOverlayContext,
+  useAppLockOverlayActive,
+} from './app-lock-overlay-context';
+
+export { useAppLockOverlayActive };
 
 const DEFAULT_APP_STATE_SOURCE = createReactNativeAppLockAppStateSource();
 
@@ -128,7 +134,9 @@ export function AppLockGate({
         accessibilityElementsHidden={activeOverlay}
         importantForAccessibility={activeOverlay ? 'no-hide-descendants' : 'auto'}
       >
-        {children}
+        <AppLockOverlayContext.Provider value={activeOverlay}>
+          {children}
+        </AppLockOverlayContext.Provider>
       </View>
 
       {activeOverlay ? (

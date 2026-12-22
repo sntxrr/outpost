@@ -4,6 +4,7 @@ import android.content.Context
 import com.tumbleweedlabs.outpost.authstore.OutpostAuthStoreCore
 import com.tumbleweedlabs.outpost.authstore.OutpostAuthStoreProvider
 import com.tumbleweedlabs.outpost.authstore.RefreshOptions
+import com.tumbleweedlabs.outpost.authstore.SharedDriveFolderSnapshot
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
 import java.io.File
@@ -170,6 +171,7 @@ class ShareActivityCoordinator(
         payload = payload
       )
     )
+    persistLastUsedFolderId(parentId, session, userId)
 
     val count = stagedHandles.size
     val message = if (count == 1) "Uploading to Drive…" else "Uploading $count files to Drive…"
@@ -485,6 +487,30 @@ class ShareActivityCoordinator(
       }
     }
     return false
+  }
+
+  private fun persistLastUsedFolderId(
+    parentId: String?,
+    session: ShareSession,
+    userId: String
+  ) {
+    val existing = authStore.getSharedDriveFolderSnapshot()
+    val matchingExisting = if (existing != null &&
+      ShareUrlClassifier.normalizeOrigin(existing.instanceUrl) == session.instanceUrl &&
+      (existing.userId == null || existing.userId == userId)
+    ) {
+      existing
+    } else {
+      null
+    }
+    val updated = SharedDriveFolderSnapshot(
+      instanceUrl = matchingExisting?.instanceUrl ?: session.instanceUrl,
+      userId = matchingExisting?.userId ?: userId,
+      folders = matchingExisting?.folders ?: emptyList(),
+      lastUsedFolderId = parentId,
+      updatedAt = OutpostAuthStoreCore.formatIso8601Utc(clock())
+    )
+    runCatching { authStore.setSharedDriveFolderSnapshot(updated) }
   }
 
   private fun requireUserId(session: ShareSession): String {

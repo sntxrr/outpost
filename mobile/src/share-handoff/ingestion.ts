@@ -2,6 +2,10 @@ import type { ImportSheetRequest } from '../imports/import-bus';
 import type { DurableIntakeStore } from '../imports/intake-storage';
 import type { ComposerSeed, ComposerSeedAttachment } from '../navigation/composer-bus';
 import {
+  OUTPOST_LINK_SCHEMES,
+  buildOutpostOpenUrl,
+} from '../navigation/link-router';
+import {
   LOCAL_NOTE_ID_PREFIX,
   enqueueNoteCreate,
   enqueueScratchpadAppend,
@@ -58,6 +62,13 @@ export interface CreateShareHandoffIngestorOptions {
   readonly openComposer: (seed: ComposerSeed) => void | Promise<void>;
   readonly openWorkspaceUrl: (url: string) => void | Promise<void>;
   readonly openImportSheet: (request: ImportSheetRequest) => void | Promise<void>;
+  /** Optional link scheme override for promoted `open_workspace_url` deep links. */
+  readonly linkScheme?: string;
+  /** Called after a Share Sheet Drive upload capture commits so `lastUsedFolderId` stays in sync. */
+  readonly onDriveUploadFolderUsed?: (
+    parentId: string | null,
+    scope: ActiveShareHandoffScope,
+  ) => void | Promise<void>;
   readonly onCaptureIngested?: (capture: ShareHandoffCapture) => void;
   readonly onError?: (error: unknown, entry: ShareHandoffCaptureEntry) => void;
 }
@@ -85,6 +96,55 @@ function capturePendingChangeId(captureId: string): string {
 
 function captureUploadJobId(captureId: string, index: number, total: number): string {
   return total === 1 ? `share_upl_${captureId}` : `share_upl_${captureId}_${index}`;
+}
+
+function isOutpostSchemeUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return OUTPOST_LINK_SCHEMES.some((scheme) => lower.startsWith(`${scheme}://`));
+}
+
+function stripFragment(rawPath: string): string {
+  const hashIdx = rawPath.indexOf('#');
+  return hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+}
+
+function resolveOpenWorkspaceDeepLink(
+  capture: Extract<ShareHandoffCapture, { readonly kind: 'open_workspace_url' }>,
+  linkScheme?: string,
+): string {
+  const rawUrl = capture.payload.url.trim();
+  if (isOutpostSchemeUrl(rawUrl)) {
+    return rawUrl;
+  }
+
+  let parsedOrigin: string | null = null;
+  let fallbackPath: string | null = null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      parsedOrigin = parsed.origin;
+      fallbackPath = `${parsed.pathname}${parsed.search}`;
+    }
+  } catch {
+    // Fall back to explicit path below if rawUrl isn't an absolute URL.
+  }
+
+  const explicitPath = capture.payload.path?.trim();
+  const resolvedPath =
+    explicitPath && explicitPath.startsWith('/')
+      ? stripFragment(explicitPath)
+      : fallbackPath && fallbackPath.startsWith('/')
+        ? stripFragment(fallbackPath)
+        : null;
+
+  if (!resolvedPath) {
+    return rawUrl;
+  }
+
+  return buildOutpostOpenUrl(resolvedPath, {
+    instanceUrl: parsedOrigin ?? capture.instanceUrl,
+    ...(linkScheme ? { scheme: linkScheme } : {}),
+  });
 }
 
 /**
@@ -215,6 +275,7 @@ export function createShareHandoffIngestor(
             interactive: false,
           });
         }
+        await options.onDriveUploadFolderUsed?.(capture.payload.parentId ?? null, activeScope);
         return true;
       }
 
@@ -272,7 +333,8 @@ export function createShareHandoffIngestor(
       }
 
       case 'open_workspace_url': {
-        await options.openWorkspaceUrl(capture.payload.url);
+        const canonicalDeepLink = resolveOpenWorkspaceDeepLink(capture, options.linkScheme);
+        await options.openWorkspaceUrl(canonicalDeepLink);
         return true;
       }
 

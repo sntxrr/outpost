@@ -37,6 +37,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { useResponsiveLayout } from '../layout';
+import { useAppLockOverlayActive } from '../security/app-lock-overlay-context';
 import { useTheme, type PaletteColors, type radii as RadiiTokens } from '../theme';
 import { MODAL_SUPPORTED_ORIENTATIONS } from './modal-orientations';
 import {
@@ -201,13 +202,16 @@ export function confirmDiscardChanges(options: ConfirmDiscardChangesOptions = {}
  * - Single phone look on phones; centered Flat Architectural card on tablets.
  */
 export function SwipeDismissSheet({ visible, ...props }: SwipeDismissSheetProps) {
+  const appLockOverlayActive = useAppLockOverlayActive();
   if (!visible) {
     return null;
   }
-  return <SwipeDismissSheetHost {...props} />;
+  return <SwipeDismissSheetHost {...props} modalVisible={!appLockOverlayActive} />;
 }
 
-type SwipeDismissSheetHostProps = Omit<SwipeDismissSheetProps, 'visible'>;
+type SwipeDismissSheetHostProps = Omit<SwipeDismissSheetProps, 'visible'> & {
+  readonly modalVisible: boolean;
+};
 
 function SwipeDismissSheetHost({
   onDismiss,
@@ -227,6 +231,7 @@ function SwipeDismissSheetHost({
   avoidKeyboard = true,
   reduceMotion,
   useModal = true,
+  modalVisible,
   backdropAccessibilityLabel = 'Close',
   sheetStyle,
   testID = 'swipe-dismiss-sheet',
@@ -776,7 +781,7 @@ function SwipeDismissSheetHost({
 
   return (
     <Modal
-      visible
+      visible={modalVisible}
       transparent
       animationType="none"
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}

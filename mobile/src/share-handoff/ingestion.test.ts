@@ -6,6 +6,9 @@ import type { AuthSessionState } from '../core/contracts';
 import { createDurableIntakeStore } from '../imports/intake-storage';
 import type { ImportSheetRequest } from '../imports/import-bus';
 import type { ComposerSeed } from '../navigation/composer-bus';
+import { createExternalIntentCoordinator } from '../navigation/external-intent-coordinator';
+import { buildOutpostOpenUrl, type WorkspaceLinkTarget } from '../navigation/link-router';
+import { createDriveFolderSnapshotPublisher } from './drive-folder-snapshot';
 import {
   NOTE_PENDING_ACTIONS,
   NOTE_QUEUE_ERROR_CODES,
@@ -557,8 +560,10 @@ describe('Share hand-off foreground ingestion (#1241)', () => {
       // Original handoff file was cleaned up!
       expect(await h.filesystem.exists(path.join(h.handoffRootDir, mailRel))).toBe(false);
 
-      // Promoted Workspace URL
-      expect(h.openedUrls).toEqual(['https://outpost.example.com/tasks/tsk_42']);
+      // Promoted Workspace URL -> canonical Outpost deep link
+      expect(h.openedUrls).toEqual([
+        buildOutpostOpenUrl('/tasks/tsk_42', { instanceUrl: ACTIVE_SCOPE.instanceUrl }),
+      ]);
 
       // Webcal + .ics + .vcf import sheets
       expect(h.importRequests).toHaveLength(3);
@@ -617,6 +622,214 @@ describe('Share hand-off foreground ingestion (#1241)', () => {
       expect(recoveryPass.failed).toBe(0);
       expect(await h.filesystem.exists(capturePath)).toBe(false);
       expect(await h.durableStore.listPendingChanges()).toHaveLength(1);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('routes promoted https:// open_workspace_url captures through a real ExternalIntentCoordinator into openTarget', async () => {
+    const h = await createIngestionHarness();
+    try {
+      const openedTargets: WorkspaceLinkTarget[] = [];
+      const navigatedApps: string[] = [];
+      const results: string[] = [];
+
+      const coordinator = createExternalIntentCoordinator({
+        linking: null,
+        getAuthState: () => ({
+          status: 'signed_in',
+          instanceUrl: ACTIVE_SCOPE.instanceUrl,
+        }),
+        navigateToApp: (appId) => {
+          navigatedApps.push(appId);
+        },
+        openTarget: (target) => {
+          openedTargets.push(target);
+        },
+        onResult: (result) => {
+          results.push(result.status);
+        },
+      });
+
+      const realWiredIngestor = createShareHandoffIngestor({
+        store: h.store,
+        filesystem: h.filesystem,
+        pendingUploadsDir: h.pendingUploadsDir,
+        getActiveScope: () => ACTIVE_SCOPE,
+        isLocked: () => false,
+        getDurableStore: () => h.durableStore,
+        getQueueEngine: () => h.queueEngine,
+        getNotesStagingStore: () => null,
+        getWave2StagingStore: () => null,
+        getUploadJobsStore: () => h.uploadJobsStore,
+        getDriveTransferManager: () => null,
+        getIntakeStore: () => h.intakeStore,
+        openComposer: () => undefined,
+        openWorkspaceUrl: async (url) => {
+          await coordinator.handleUrl(url, { source: 'manual' });
+        },
+        openImportSheet: () => undefined,
+      });
+
+      await h.store.writeCapture(
+        makeCapture({
+          schemaVersion: SHARE_HANDOFF_SCHEMA_VERSION,
+          captureId: 'cap_promoted_task',
+          ...ACTIVE_SCOPE,
+          createdAt: '2026-12-22T09:56:00.000Z',
+          idempotencyKey: '550e8400-e29b-41d4-a716-446655440301',
+          kind: 'open_workspace_url',
+          payload: {
+            url: 'https://outpost.example.com/tasks/T-01',
+            path: '/tasks/T-01',
+          },
+        }),
+      );
+
+      await h.store.writeCapture(
+        makeCapture({
+          schemaVersion: SHARE_HANDOFF_SCHEMA_VERSION,
+          captureId: 'cap_promoted_mail_no_path',
+          ...ACTIVE_SCOPE,
+          createdAt: '2026-12-22T09:57:00.000Z',
+          idempotencyKey: '550e8400-e29b-41d4-a716-446655440302',
+          kind: 'open_workspace_url',
+          payload: {
+            url: 'https://outpost.example.com/mail/threads/thr_99?account_id=acc_1#bottom',
+          },
+        }),
+      );
+
+      const summary = await realWiredIngestor.ingestPendingCaptures();
+      expect(summary.ingested).toBe(2);
+      expect(results).toEqual(['opened_item', 'opened_item']);
+      expect(openedTargets).toEqual([
+        expect.objectContaining({ kind: 'task', appId: 'tasks', id: 'T-01' }),
+        expect.objectContaining({
+          kind: 'email-thread',
+          appId: 'email',
+          id: 'thr_99',
+          accountId: 'acc_1',
+        }),
+      ]);
+      expect(navigatedApps).toEqual([]);
+      coordinator.dispose();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('persists lastUsedFolderId via onDriveUploadFolderUsed for both folder and root Share Sheet Drive uploads', async () => {
+    const h = await createIngestionHarness();
+    try {
+      let persistedSnapshot: {
+        instanceUrl: string;
+        userId?: string;
+        updatedAt: string;
+        lastUsedFolderId: string | null;
+        folders: { id: string; parentId: string | null; name: string }[];
+      } | null = {
+        instanceUrl: ACTIVE_SCOPE.instanceUrl,
+        userId: ACTIVE_SCOPE.userId,
+        updatedAt: '2026-12-22T09:00:00.000Z',
+        lastUsedFolderId: null,
+        folders: [{ id: 'fld_receipts', parentId: null, name: 'Receipts' }],
+      };
+
+      const publisher = createDriveFolderSnapshotPublisher({
+        readSnapshot: async () => persistedSnapshot,
+        writeSnapshot: async (next) => {
+          persistedSnapshot = next
+            ? {
+                instanceUrl: next.instanceUrl,
+                ...(next.userId !== undefined ? { userId: next.userId } : {}),
+                updatedAt: next.updatedAt,
+                lastUsedFolderId: next.lastUsedFolderId ?? null,
+                folders: next.folders.map((f) => ({
+                  id: f.id,
+                  parentId: f.parentId ?? null,
+                  name: f.name,
+                })),
+              }
+            : null;
+        },
+      });
+
+      const ingestorWithFolderTracking = createShareHandoffIngestor({
+        store: h.store,
+        filesystem: h.filesystem,
+        pendingUploadsDir: h.pendingUploadsDir,
+        getActiveScope: () => ACTIVE_SCOPE,
+        isLocked: () => false,
+        getDurableStore: () => h.durableStore,
+        getQueueEngine: () => h.queueEngine,
+        getNotesStagingStore: () => null,
+        getWave2StagingStore: () => null,
+        getUploadJobsStore: () => h.uploadJobsStore,
+        getDriveTransferManager: () => ({
+          enqueueUpload: jest.fn(async (input: EnqueueDriveUploadInput) =>
+            h.uploadJobsStore.enqueueUploadJob({
+              id: input.id ?? 'upl_folder_test',
+              localRelPath: 'upl.bin',
+              targetParentId: input.parentId ?? null,
+              filename: input.fileName,
+              mimeType: input.mimeType ?? null,
+              byteSize: input.byteSize ?? 0,
+              idempotencyKey: input.idempotencyKey ?? 'idem_1',
+              tier: 'tus',
+              status: 'queued',
+              collisionPolicy: 'keep_both',
+              interactive: false,
+            }),
+          ),
+          reconcileNativeTransfers: jest.fn(async () => undefined),
+        } as unknown as DriveTransferManager),
+        getIntakeStore: () => h.intakeStore,
+        openComposer: () => undefined,
+        openWorkspaceUrl: () => undefined,
+        openImportSheet: () => undefined,
+        onDriveUploadFolderUsed: async (parentId, scope) => {
+          await publisher.recordLastUsedFolderId(scope, parentId);
+        },
+      });
+
+      const fileA = await h.stageFile('cap_folder_set', 'invoice.pdf', 'pdf');
+      await h.store.writeCapture(
+        makeCapture({
+          schemaVersion: SHARE_HANDOFF_SCHEMA_VERSION,
+          captureId: 'cap_folder_set',
+          ...ACTIVE_SCOPE,
+          createdAt: '2026-12-22T09:58:00.000Z',
+          idempotencyKey: '550e8400-e29b-41d4-a716-446655440303',
+          kind: 'drive_upload',
+          payload: {
+            parentId: 'fld_receipts',
+            files: [{ relativePath: fileA, fileName: 'invoice.pdf', byteSize: 3 }],
+          },
+        }),
+      );
+
+      await ingestorWithFolderTracking.ingestPendingCaptures();
+      expect(persistedSnapshot?.lastUsedFolderId).toBe('fld_receipts');
+
+      const fileB = await h.stageFile('cap_folder_root', 'root.txt', 'txt');
+      await h.store.writeCapture(
+        makeCapture({
+          schemaVersion: SHARE_HANDOFF_SCHEMA_VERSION,
+          captureId: 'cap_folder_root',
+          ...ACTIVE_SCOPE,
+          createdAt: '2026-12-22T09:59:00.000Z',
+          idempotencyKey: '550e8400-e29b-41d4-a716-446655440304',
+          kind: 'drive_upload',
+          payload: {
+            parentId: null,
+            files: [{ relativePath: fileB, fileName: 'root.txt', byteSize: 3 }],
+          },
+        }),
+      );
+
+      await ingestorWithFolderTracking.ingestPendingCaptures();
+      expect(persistedSnapshot?.lastUsedFolderId).toBeNull();
     } finally {
       await h.cleanup();
     }

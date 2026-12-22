@@ -257,6 +257,7 @@ public final class ShareExtensionCoordinator: @unchecked Sendable {
       payload: payload
     )
     try handoffWriter.writeCapture(envelope)
+    persistLastUsedFolderId(parentId, session: session, userId: userId)
 
     let count = stagedHandles.count
     let message = count == 1 ? "Uploading to Drive…" : "Uploading \(count) files to Drive…"
@@ -596,6 +597,31 @@ public final class ShareExtensionCoordinator: @unchecked Sendable {
   private static func noteFileName(from title: String) -> String {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.lowercased().hasSuffix(".md") ? trimmed : "\(trimmed).md"
+  }
+
+  private func persistLastUsedFolderId(
+    _ parentId: String?,
+    session: ShareSession,
+    userId: String
+  ) {
+    let existing = authStore.getSharedDriveFolderSnapshot()
+    let matchingExisting: SharedDriveFolderSnapshot?
+    if let existing,
+       let existingOrigin = ShareURLClassifier.normalizeOrigin(existing.instanceUrl),
+       existingOrigin == session.instanceUrl,
+       existing.userId == nil || existing.userId == userId {
+      matchingExisting = existing
+    } else {
+      matchingExisting = nil
+    }
+    let updated = SharedDriveFolderSnapshot(
+      instanceUrl: matchingExisting?.instanceUrl ?? session.instanceUrl,
+      userId: matchingExisting?.userId ?? userId,
+      folders: matchingExisting?.folders ?? [],
+      lastUsedFolderId: parentId,
+      updatedAt: OutpostAuthStoreCore.formatISO8601(clock())
+    )
+    try? authStore.setSharedDriveFolderSnapshot(updated)
   }
 
   private func requireUserId(_ session: ShareSession) throws -> String {

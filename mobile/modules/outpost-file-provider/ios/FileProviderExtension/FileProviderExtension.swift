@@ -28,9 +28,22 @@ private final class OutpostTusFileProviderUploader: FileProviderBackgroundUpload
   private static let foregroundWaitTimeoutSeconds: TimeInterval = 20.0
 
   private let manager: OutpostTransferManager
+  private let dispatcher: FileProviderTusEventDispatcher
 
   init(bundle: Bundle = .main) {
-    self.manager = OutpostTransferManager.forExtension(process: .fileProvider, bundle: bundle)
+    let manager = OutpostTransferManager.forExtension(process: .fileProvider, bundle: bundle)
+    let dispatcher = FileProviderTusEventDispatcher(
+      stateChangeEventName: OutpostTransferManager.stateChangeEvent
+    )
+    self.manager = manager
+    self.dispatcher = dispatcher
+    manager.setEventSink { [weak dispatcher] eventName, body in
+      dispatcher?.handleEvent(eventName: eventName, body: body)
+    }
+  }
+
+  deinit {
+    manager.setEventSink(nil)
   }
 
   func uploadViaTus(_ request: FileProviderTusUploadRequest) throws -> FileProviderTusUploadOutcome {
@@ -49,68 +62,12 @@ private final class OutpostTusFileProviderUploader: FileProviderBackgroundUpload
       protocolRevision: request.protocolRevision
     )
 
-    let semaphore = DispatchSemaphore(value: 0)
-    let lock = NSLock()
-    var outcome: FileProviderTusUploadOutcome?
-    var signalled = false
-
-    let finish: (FileProviderTusUploadOutcome) -> Void = { resolved in
-      lock.lock()
-      let shouldSignal = !signalled
-      if shouldSignal {
-        signalled = true
-        outcome = resolved
-      }
-      lock.unlock()
-      if shouldSignal {
-        semaphore.signal()
-      }
+    return try dispatcher.executeUpload(
+      transferId: request.transferId,
+      timeoutSeconds: Self.foregroundWaitTimeoutSeconds
+    ) {
+      try manager.startUpload(tusRequest)
     }
-
-    manager.setEventSink { eventName, body in
-      guard eventName == OutpostTransferManager.stateChangeEvent,
-            let id = body["transferId"] as? String,
-            id == request.transferId,
-            let state = body["state"] as? String else {
-        return
-      }
-      if state == "completed" {
-        let result = body["result"] as? [String: Any]
-        let itemId = (result?["itemId"] as? String) ?? ""
-        let etag = result?["etag"] as? String
-        if !itemId.isEmpty {
-          finish(.completed(itemId: itemId, etag: etag))
-        } else {
-          finish(.scheduled(transferId: request.transferId))
-        }
-      } else if state == "failed" {
-        let errorInfo = body["error"] as? [String: Any]
-        let code = (errorInfo?["code"] as? String) ?? ""
-        let status = errorInfo?["httpStatus"] as? Int
-        let message = (errorInfo?["message"] as? String) ?? "Upload failed."
-        if status == 412 || code == "version_conflict" {
-          finish(.conflict(currentETag: nil))
-        } else if status == 401 || code == "unauthenticated" || code == "refresh_rejected" {
-          finish(.unauthenticated)
-        } else {
-          finish(.offline(message))
-        }
-      } else if state == "cancelled" {
-        finish(.unauthenticated)
-      }
-    }
-
-    defer {
-      manager.setEventSink(nil)
-    }
-
-    try manager.startUpload(tusRequest)
-    _ = semaphore.wait(timeout: .now() + Self.foregroundWaitTimeoutSeconds)
-
-    lock.lock()
-    let resolved = outcome
-    lock.unlock()
-    return resolved ?? .scheduled(transferId: request.transferId)
   }
 }
 #endif

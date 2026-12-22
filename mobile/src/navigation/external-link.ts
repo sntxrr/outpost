@@ -8,6 +8,7 @@ import { showToast } from '../surfaces/toast-store';
 import { getShellRouteDefinition, type AppId } from './apps';
 import { openComposer, parseMailtoUrl, type ComposerSeed } from './composer-bus';
 import {
+  formatInstanceMismatchMessage,
   normalizeInstanceOrigin,
   openInAppLink,
   parseOutpostLink,
@@ -121,12 +122,7 @@ function isExcludedInAppInstancePath(pathname: string): boolean {
  * different Instance origin than the currently signed-in Instance.
  */
 export function buildInstanceMismatchToastMessage(expectedOrigin: string): string {
-  try {
-    const parsed = new URL(expectedOrigin);
-    return `This link is for a different Outpost Instance (${parsed.host}).`;
-  } catch {
-    return 'This link is for a different Outpost Instance.';
-  }
+  return formatInstanceMismatchMessage(expectedOrigin);
 }
 
 /**
