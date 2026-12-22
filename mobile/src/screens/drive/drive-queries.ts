@@ -8,8 +8,8 @@ import {
   type UseQueryResult,
 } from '@tanstack/react-query';
 
-import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { upsertDriveItemsFromListing, type CacheStore } from '@/storage';
+import { useOptionalMobileRuntime } from '../../core/mobile-runtime-context';
+import { upsertDriveItemsFromListing, type CacheStore } from '../../storage';
 
 import {
   acceptedJobId,
@@ -203,7 +203,6 @@ export function useDriveListingQuery(
   options: UseDriveListingOptions,
 ): UseInfiniteQueryResult<InfiniteData<DriveListing>, Error> {
   const { apiClient, view, folderId, sort, order, showHidden, cacheStore } = options;
-  const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   return useInfiniteQuery<
     DriveListing,
@@ -231,15 +230,19 @@ export function useDriveListingQuery(
       });
       indexDriveItems(cacheStore, page.items ?? []);
       if (view === 'folder' && pageParam === null) {
-        const authState = coreRuntime?.authSession.state;
+        const authState = mobileRuntime?.authStore?.getState();
+        const storageScope = mobileRuntime?.storage?.layout.scope;
         const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
+        const instanceUrl =
+          storageScope?.instanceUrl ??
+          (authState?.status === 'signed_in' ? authState.instanceUrl : null);
         const userId =
-          mobileRuntime?.storage?.layout.scope.userId ??
+          storageScope?.userId ??
           (authState?.status === 'signed_in' ? authState.userId : null);
-        if (publisher && authState?.status === 'signed_in' && userId) {
+        if (publisher && instanceUrl && userId && authState?.status !== 'signed_out') {
           void publisher
             .publishFoldersFromItems(
-              { instanceUrl: authState.instanceUrl, userId },
+              { instanceUrl, userId },
               page.items ?? [],
               {
                 mode: 'merge',
@@ -263,7 +266,6 @@ export function useDriveFolderChildrenQuery(options: {
   readonly enabled?: boolean;
 }): UseQueryResult<DriveItem[], Error> {
   const { apiClient, parentId, showHidden } = options;
-  const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   return useQuery<DriveItem[], Error>({
     queryKey: driveQueryKeys.folders(parentId, showHidden),
@@ -292,15 +294,19 @@ export function useDriveFolderChildrenQuery(options: {
         }
         cursor = listing.next_cursor;
       }
-      const authState = coreRuntime?.authSession.state;
+      const authState = mobileRuntime?.authStore?.getState();
+      const storageScope = mobileRuntime?.storage?.layout.scope;
       const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
+      const instanceUrl =
+        storageScope?.instanceUrl ??
+        (authState?.status === 'signed_in' ? authState.instanceUrl : null);
       const userId =
-        mobileRuntime?.storage?.layout.scope.userId ??
+        storageScope?.userId ??
         (authState?.status === 'signed_in' ? authState.userId : null);
-      if (publisher && authState?.status === 'signed_in' && userId) {
+      if (publisher && instanceUrl && userId && authState?.status !== 'signed_out') {
         void publisher
           .publishFoldersFromItems(
-            { instanceUrl: authState.instanceUrl, userId },
+            { instanceUrl, userId },
             items,
             { mode: 'merge', refreshedParentId: parentId },
           )
