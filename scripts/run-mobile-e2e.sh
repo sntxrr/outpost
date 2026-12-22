@@ -476,10 +476,6 @@ prepare_android_device_and_app() {
 
     resolve_android_emulator
 
-    log_info "Forwarding tcp:${port} -> tcp:${port} via adb reverse on $device_id..."
-    adb -s "$device_id" reverse "tcp:${port}" "tcp:${port}"
-    android_reverse_added=1
-
     local ca_hash
     ca_hash=$(openssl x509 -inform PEM -subject_hash_old -in "$cert_dir/ca.crt" | head -n 1)
     [[ -n $ca_hash ]] || die "could not compute OpenSSL subject_hash_old for local CA"
@@ -492,6 +488,10 @@ prepare_android_device_and_app() {
     adb -s "$device_id" push "$cert_dir/ca.crt" "$android_ca_remote_path" >/dev/null
     adb -s "$device_id" shell "chmod 644 ${android_ca_remote_path}"
     adb -s "$device_id" shell "am broadcast -a android.security.action.TRUST_STORE_CHANGED" >/dev/null 2>&1 || true
+
+    log_info "Forwarding tcp:${port} -> tcp:${port} via adb reverse on $device_id..."
+    adb -s "$device_id" reverse "tcp:${port}" "tcp:${port}"
+    android_reverse_added=1
 
     # Suppress Chrome First Run Experience dialogs during Browser OAuth Custom Tabs
     # and pin our throwaway ECDSA leaf SPKI hash so Chrome Custom Tabs trusts the

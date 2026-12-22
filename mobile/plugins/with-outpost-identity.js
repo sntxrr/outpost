@@ -7,6 +7,7 @@ const {
   withDangerousMod,
   withEntitlementsPlist,
   withInfoPlist,
+  withMainActivity,
   withPodfile,
   withXcodeProject,
 } = require('@expo/config-plugins');
@@ -1544,6 +1545,60 @@ function applyAndroidIdentityManifest(androidManifest) {
   return androidManifest;
 }
 
+const ANDROID_MAILTO_MAIN_ACTIVITY_MARKER = '// [outpost-mailto-sendto]';
+
+/**
+ * Normalizes Android `Intent.ACTION_SENDTO` `mailto:` intents to `Intent.ACTION_VIEW`
+ * before React Native's `IntentModule` / `ReactHost.onNewIntent` inspects them, because
+ * React Native's `Linking` module only emits initial/warm URL events for `ACTION_VIEW`
+ * (and `ACTION_NDEF_DISCOVERED`) while Android Default Mail App callers (Contacts,
+ * Chrome, Dialer) dispatch `ACTION_SENDTO` (#1238 / #1250).
+ */
+function applyAndroidMainActivityMailtoSendTo(contents) {
+  if (typeof contents !== 'string' || contents.includes(ANDROID_MAILTO_MAIN_ACTIVITY_MARKER)) {
+    return contents;
+  }
+
+  let next = contents;
+  if (!/\bimport\s+android\.content\.Intent\b/.test(next)) {
+    next = next.replace(
+      /(import\s+android\.os\.Bundle\s*\n)/,
+      'import android.content.Intent\n$1',
+    );
+  }
+
+  const onCreateAnchor = /(\s*super\.onCreate\([^\n]*\))/;
+  if (onCreateAnchor.test(next)) {
+    next = next.replace(
+      onCreateAnchor,
+      `\n    ${ANDROID_MAILTO_MAIN_ACTIVITY_MARKER}\n    normalizeMailtoSendToIntent(intent)$1`,
+    );
+  }
+
+  const helperMethods = [
+    '',
+    `  ${ANDROID_MAILTO_MAIN_ACTIVITY_MARKER}`,
+    '  private fun normalizeMailtoSendToIntent(incoming: Intent?) {',
+    '    if (incoming?.action == Intent.ACTION_SENDTO &&',
+    '        incoming.data?.scheme.equals("mailto", ignoreCase = true)) {',
+    '      incoming.action = Intent.ACTION_VIEW',
+    '    }',
+    '  }',
+    '',
+    '  override fun onNewIntent(intent: Intent) {',
+    '    normalizeMailtoSendToIntent(intent)',
+    '    super.onNewIntent(intent)',
+    '  }',
+  ].join('\n');
+
+  const lastBrace = next.lastIndexOf('}');
+  if (lastBrace !== -1) {
+    next = `${next.slice(0, lastBrace)}${helperMethods}\n${next.slice(lastBrace)}`;
+  }
+
+  return next;
+}
+
 function withOutpostIdentity(config, { identity, env = process.env }) {
   let nextConfig = withEntitlementsPlist(config, (modConfig) => {
     modConfig.modResults = applyIosIdentityEntitlements(modConfig.modResults, identity, env);
@@ -1557,6 +1612,15 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
 
   nextConfig = withAndroidManifest(nextConfig, (modConfig) => {
     modConfig.modResults = applyAndroidIdentityManifest(modConfig.modResults);
+    return modConfig;
+  });
+
+  nextConfig = withMainActivity(nextConfig, (modConfig) => {
+    if (modConfig.modResults.language === 'kt') {
+      modConfig.modResults.contents = applyAndroidMainActivityMailtoSendTo(
+        modConfig.modResults.contents,
+      );
+    }
     return modConfig;
   });
 
@@ -1700,6 +1764,7 @@ module.exports = {
   addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
   applyAndroidIdentityManifest,
+  applyAndroidMainActivityMailtoSendTo,
   applyIosExtensionPodfileTarget,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,

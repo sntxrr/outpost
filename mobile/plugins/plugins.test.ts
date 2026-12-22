@@ -37,6 +37,7 @@ import {
   addIosNotificationServiceTargetToXcodeProject,
   applyAndroidBackupExclusionManifest,
   applyAndroidIdentityManifest,
+  applyAndroidMainActivityMailtoSendTo,
   applyAndroidNetworkSecurityManifest,
   applyAndroidPermissionHygieneManifest,
   applyAndroidProguardRules,
@@ -1731,6 +1732,39 @@ describe('Default Mail App mailto: intent-filter & Info.plist plugin (#1238)', (
         (filter.action ?? []).some((a) => a.$['android:name'] === 'android.intent.action.MAIN'),
       ),
     ).toBe(true);
+  });
+
+  it('normalizes Android MainActivity ACTION_SENDTO mailto: intents to ACTION_VIEW idempotently (#1250)', () => {
+    const sampleMainActivity = [
+      'package com.tumbleweedlabs.outpost',
+      '',
+      'import android.os.Build',
+      'import android.os.Bundle',
+      'import com.facebook.react.ReactActivity',
+      '',
+      'class MainActivity : ReactActivity() {',
+      '  override fun onCreate(savedInstanceState: Bundle?) {',
+      '    setTheme(R.style.AppTheme);',
+      '    super.onCreate(null)',
+      '  }',
+      '}',
+      '',
+    ].join('\n');
+
+    const once = applyAndroidMainActivityMailtoSendTo(sampleMainActivity);
+    expect(once).toContain('import android.content.Intent');
+    expect(once).toContain('normalizeMailtoSendToIntent(intent)');
+    expect(once).toContain('incoming?.action == Intent.ACTION_SENDTO');
+    expect(once).toContain('incoming.data?.scheme.equals("mailto", ignoreCase = true)');
+    expect(once).toContain('incoming.action = Intent.ACTION_VIEW');
+    expect(once).toContain('override fun onNewIntent(intent: Intent)');
+    // Cold-start normalization runs before super.onCreate(null)
+    expect(once.indexOf('normalizeMailtoSendToIntent(intent)')).toBeLessThan(
+      once.indexOf('super.onCreate(null)'),
+    );
+
+    // Idempotent on repeated prebuild runs
+    expect(applyAndroidMainActivityMailtoSendTo(once)).toBe(once);
   });
 
   it('strips stale mailto CFBundleURLTypes entry when iosMailClient is disabled', () => {

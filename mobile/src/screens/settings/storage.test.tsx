@@ -401,5 +401,10 @@ describe('Settings -> Storage', () => {
     });
     expect(screen.getByText('FileProvider denied')).toBeTruthy();
     expect(screen.getByTestId('storage-files-app-switch').props.value).toBe(false);
+
+    // Regression (#1250): Storage switches use explicit high-contrast colors instead of low-contrast border/bg tokens.
+    const filesSwitch = screen.getByTestId('storage-files-app-switch');
+    expect(filesSwitch.props.tintColor ?? filesSwitch.props.trackColor?.false).toBe('#94a3b8');
+    expect(filesSwitch.props.thumbTintColor ?? filesSwitch.props.thumbColor).toBe('#ffffff');
   });
 });

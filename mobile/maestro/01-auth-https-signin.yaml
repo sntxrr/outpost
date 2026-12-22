@@ -88,14 +88,27 @@ tags:
 - tapOn:
     text: "^Sign in$"
 
-# Dismiss iOS Safari "Save Password?" sheet when prompted
+# Dismiss iOS Safari "Save Password?" sheet when prompted (including iOS 27 async sheet)
 - runFlow:
     when:
       platform: iOS
     commands:
-      - tapOn:
-          text: "Not Now"
-          optional: true
+      - waitForAnimationToEnd:
+          timeout: 4000
+      - runFlow:
+          when:
+            notVisible: "^Allow$"
+          commands:
+            - tapOn:
+                text: "Not Now"
+                optional: true
+            - runFlow:
+                when:
+                  notVisible: "^Allow$"
+                commands:
+                  - tapOn:
+                      point: "50%,69%"
+                      optional: true
 
 # Web /oauth/consent screen for Outpost Mobile
 - extendedWaitUntil:

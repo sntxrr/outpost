@@ -132,7 +132,11 @@ export function SecurityScreen({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const { colorMode, colors, radii, spacing, surfaceMetrics, typography } = theme;
+  // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
+  const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
+  const switchTrackTrue = colors.accent;
+  const switchThumbColor = colorMode === 'dark' ? colors.textPrimary : '#ffffff';
 
   const queueEngine = mobileRuntime?.queueEngine ?? null;
   const subscribeQueue = useCallback(
@@ -584,8 +588,9 @@ export function SecurityScreen({
                     disabled: !appLock || appLockBusy || appLockState.authenticating,
                     busy: appLockBusy || appLockState.authenticating,
                   }}
-                  trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                  thumbColor={colors.bgElevated}
+                  trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                  ios_backgroundColor={switchTrackFalse}
+                  thumbColor={switchThumbColor}
                 />
               </View>
 
@@ -882,8 +887,9 @@ export function SecurityScreen({
                       disabled: !externalLookups.canChange,
                       busy: externalLookups.saving,
                     }}
-                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                    thumbColor={colors.bgElevated}
+                    trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                    ios_backgroundColor={switchTrackFalse}
+                    thumbColor={switchThumbColor}
                   />
                 )}
               </View>
