@@ -35,14 +35,21 @@ describe('check-manifest drift guard', () => {
     expect(output).toContain('mobile manifest check passed');
   });
 
-  it('exits non-zero when OUTPOST_REQUIRE_TEAM_ID=1 is set while iosTeamId is null', () => {
+  it('passes OUTPOST_REQUIRE_TEAM_ID=1 with iosTeamId configured and rejects null iosTeamId when required', () => {
     const scriptPath = path.resolve(__dirname, 'check-manifest.js');
     const result = spawnSync(process.execPath, [scriptPath], {
       encoding: 'utf8',
       env: { ...process.env, OUTPOST_REQUIRE_TEAM_ID: '1' },
     });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('iosTeamId');
+    expect(result.status).toBe(0);
+
+    const base = cloneManifest();
+    const drifted: IdentityManifest = {
+      ...base,
+      publisher: { ...base.publisher, iosTeamId: null },
+    };
+    const errors = validateManifestInvariants(drifted, { requireTeamId: true });
+    expect(errors.some((err: string) => err.includes('iosTeamId'))).toBe(true);
   });
 
   it('verifies standalone mobile dependency resolution without web/', () => {

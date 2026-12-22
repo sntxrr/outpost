@@ -325,10 +325,14 @@ function writeValidPrebuiltDirs(
 
 describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
   const manifest = loadIdentityManifest();
-  const prodIdentityWithTeam = resolveIdentity(manifest, 'production', {
+  const manifestWithoutTeam = {
+    ...manifest,
+    publisher: { ...manifest.publisher, iosTeamId: null },
+  };
+  const prodIdentityWithTeam = resolveIdentity(manifestWithoutTeam, 'production', {
     APPLE_TEAM_ID: 'AB12CD34EF',
   });
-  const prodIdentityNoTeam = resolveIdentity(manifest, 'production', {});
+  const prodIdentityNoTeam = resolveIdentity(manifestWithoutTeam, 'production', {});
 
   it('parses nested XML plists including comments, booleans, arrays, dicts, and XML entities', () => {
     const parsed = parsePlistXml(`<?xml version="1.0" encoding="UTF-8"?>
@@ -663,9 +667,10 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
 
   describe('CLI & end-to-end checkPrebuiltManifests', () => {
     it('passes and fails cleanly via CLI for iOS and Android prebuilt directories', () => {
+      const configuredTeamId = manifest.publisher.iosTeamId ?? 'AB12CD34EF';
       const root = makeTempDir('outpost-prebuilt-cli-');
       const { iosDir, androidDir } = writeValidPrebuiltDirs(root, {
-        teamId: 'AB12CD34EF',
+        teamId: configuredTeamId,
         includeGoogleServices: true,
       });
 
@@ -677,7 +682,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         variant: 'production',
         requireTeamId: true,
         requireGoogleServices: true,
-        env: { APPLE_TEAM_ID: 'AB12CD34EF' },
+        env: { APPLE_TEAM_ID: configuredTeamId },
       });
       expect(direct).toEqual({ ok: true, errors: [] });
 
@@ -698,7 +703,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
           encoding: 'utf8',
           env: {
             ...process.env,
-            APPLE_TEAM_ID: 'AB12CD34EF',
+            APPLE_TEAM_ID: configuredTeamId,
             OUTPOST_REQUIRE_TEAM_ID: '1',
             OUTPOST_REQUIRE_GOOGLE_SERVICES: '1',
           },
@@ -707,9 +712,7 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
       expect(cliOk.status).toBe(0);
       expect(cliOk.stdout).toContain('prebuilt native manifest check passed');
 
-      const envNoTeam: NodeJS.ProcessEnv = { ...process.env, OUTPOST_REQUIRE_TEAM_ID: '1' };
-      delete envNoTeam.APPLE_TEAM_ID;
-      const cliNoTeam = spawnSync(
+      const cliMismatchTeam = spawnSync(
         process.execPath,
         [
           SCRIPT_PATH,
@@ -722,11 +725,15 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         ],
         {
           encoding: 'utf8',
-          env: envNoTeam,
+          env: {
+            ...process.env,
+            APPLE_TEAM_ID: 'ZZZZZZZZZZ',
+            OUTPOST_REQUIRE_TEAM_ID: '1',
+          },
         },
       );
-      expect(cliNoTeam.status).toBe(1);
-      expect(cliNoTeam.stderr).toContain('Team ID');
+      expect(cliMismatchTeam.status).toBe(1);
+      expect(cliMismatchTeam.stderr).toContain('Team ID');
 
       const cliMissingFlagValue = spawnSync(process.execPath, [SCRIPT_PATH, '--platform'], {
         encoding: 'utf8',
