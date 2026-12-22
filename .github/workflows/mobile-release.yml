@@ -43,10 +43,23 @@ on:
         required: false
         type: string
       enable_ios_notification_filtering:
-        description: Set OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1 (enable only after Apple approves the filtering entitlement)
+        description: Override OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING ("manifest" reads mobile/identity.manifest.json)
         required: false
-        default: false
-        type: boolean
+        default: manifest
+        type: choice
+        options:
+          - manifest
+          - "true"
+          - "false"
+      enable_ios_mail_client:
+        description: Override OUTPOST_ENABLE_IOS_MAIL_CLIENT ("manifest" reads mobile/identity.manifest.json)
+        required: false
+        default: manifest
+        type: choice
+        options:
+          - manifest
+          - "true"
+          - "false"
       android_release_status:
         description: Google Play Internal release status (use "draft" only for the very first upload of a brand-new Play app)
         required: false
@@ -80,6 +93,7 @@ jobs:
       sign_only: ${{ steps.meta.outputs.sign_only }}
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       enable_ios_notification_filtering: ${{ steps.meta.outputs.enable_ios_notification_filtering }}
+      enable_ios_mail_client: ${{ steps.meta.outputs.enable_ios_mail_client }}
       android_release_status: ${{ steps.meta.outputs.android_release_status }}
     steps:
       - uses: actions/checkout@v7
@@ -99,6 +113,7 @@ jobs:
           INPUT_SIGN_ONLY: ${{ inputs.sign_only }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
           INPUT_ENABLE_FILTERING: ${{ inputs.enable_ios_notification_filtering }}
+          INPUT_ENABLE_MAIL_CLIENT: ${{ inputs.enable_ios_mail_client }}
           INPUT_ANDROID_RELEASE_STATUS: ${{ inputs.android_release_status }}
         run: |
           if [[ $EVENT_NAME == push ]]; then
@@ -158,9 +173,33 @@ jobs:
             build_number=$(node mobile/scripts/compute-build-number.mjs)
           fi
 
-          enable_filtering=0
-          if [[ $INPUT_ENABLE_FILTERING == true ]]; then
-            enable_filtering=1
+          # Leave entitlement overrides unset ("") on mobile-v* tag pushes and
+          # when workflow_dispatch leaves "manifest" selected so committed flags
+          # in mobile/identity.manifest.json are never masked by a default "0".
+          enable_filtering=""
+          if [[ $EVENT_NAME != push ]]; then
+            case "${INPUT_ENABLE_FILTERING:-manifest}" in
+              manifest | "") enable_filtering="" ;;
+              true) enable_filtering="1" ;;
+              false) enable_filtering="0" ;;
+              *)
+                echo "Invalid enable_ios_notification_filtering '$INPUT_ENABLE_FILTERING'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          enable_mail_client=""
+          if [[ $EVENT_NAME != push ]]; then
+            case "${INPUT_ENABLE_MAIL_CLIENT:-manifest}" in
+              manifest | "") enable_mail_client="" ;;
+              true) enable_mail_client="1" ;;
+              false) enable_mail_client="0" ;;
+              *)
+                echo "Invalid enable_ios_mail_client '$INPUT_ENABLE_MAIL_CLIENT'" >&2
+                exit 1
+                ;;
+            esac
           fi
 
           android_release_status=${INPUT_ANDROID_RELEASE_STATUS:-completed}
@@ -177,6 +216,7 @@ jobs:
             echo "sign_only=$sign_only"
             echo "checkout_ref=$checkout_ref"
             echo "enable_ios_notification_filtering=$enable_filtering"
+            echo "enable_ios_mail_client=$enable_mail_client"
             echo "android_release_status=$android_release_status"
           } >>"$GITHUB_OUTPUT"
 
@@ -224,16 +264,18 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - name: Install mobile dependencies
         run: npm --prefix mobile ci
-      - name: Run Swift native unit tests (outpost-push and outpost-auth-store)
+      - name: Run Swift native unit tests (outpost-push, outpost-auth-store, and outpost-tus)
         run: |
           swift test --package-path mobile/modules/outpost-push/ios
           swift test --package-path mobile/modules/outpost-auth-store/ios
+          swift test --package-path mobile/modules/outpost-tus/ios
       - name: Prebuild iOS native project and verify generated Info.plist and entitlements
         env:
           APP_VARIANT: production
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           OUTPOST_REQUIRE_TEAM_ID: "1"
           OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: ${{ needs.prepare.outputs.enable_ios_notification_filtering }}
+          OUTPOST_ENABLE_IOS_MAIL_CLIENT: ${{ needs.prepare.outputs.enable_ios_mail_client }}
         run: |
           (cd mobile && npx expo prebuild --platform ios --clean --no-install)
           node mobile/scripts/check-prebuilt-manifest.mjs --platform ios --variant production
@@ -266,10 +308,10 @@ jobs:
         run: |
           (cd mobile && npx expo prebuild --platform android --clean)
           node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
-      - name: Run Android Gradle JVM unit tests (:outpost-push and :outpost-auth-store)
+      - name: Run Android Gradle JVM unit tests (:outpost-push, :outpost-auth-store, and :outpost-tus)
         run: |
           cd mobile/android
-          ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest
+          ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest :outpost-tus:testDebugUnitTest
 
   mobile-integration:
     name: Mobile live TLS integration suite
@@ -361,6 +403,7 @@ jobs:
           OUTPOST_MOBILE_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           OUTPOST_REQUIRE_TEAM_ID: "1"
           OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: ${{ needs.prepare.outputs.enable_ios_notification_filtering }}
+          OUTPOST_ENABLE_IOS_MAIL_CLIENT: ${{ needs.prepare.outputs.enable_ios_mail_client }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
           APPLE_DIST_CERT_P12_PASSWORD: ${{ secrets.APPLE_DIST_CERT_P12_PASSWORD }}

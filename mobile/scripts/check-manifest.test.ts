@@ -78,6 +78,35 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('fileProviderExtension'))).toBe(true);
   });
 
+  it('validates committed boolean entitlement flags (iosNotificationFiltering and iosMailClient)', () => {
+    const enabled = cloneManifest();
+    const enabledCopy: IdentityManifest = {
+      ...enabled,
+      entitlements: {
+        iosNotificationFiltering: true,
+        iosMailClient: true,
+      },
+    };
+    expect(validateManifestInvariants(enabledCopy)).toEqual([]);
+
+    const missing = cloneManifest() as unknown as Record<string, unknown>;
+    delete missing.entitlements;
+    const missingErrors = validateManifestInvariants(missing as unknown as IdentityManifest);
+    expect(missingErrors.some((err: string) => err.includes('iosNotificationFiltering'))).toBe(
+      true,
+    );
+    expect(missingErrors.some((err: string) => err.includes('iosMailClient'))).toBe(true);
+
+    const nonBoolean = cloneManifest() as unknown as Record<string, unknown>;
+    nonBoolean.entitlements = {
+      iosNotificationFiltering: '1',
+      iosMailClient: 0,
+    };
+    const typeErrors = validateManifestInvariants(nonBoolean as unknown as IdentityManifest);
+    expect(typeErrors.some((err: string) => err.includes('iosNotificationFiltering'))).toBe(true);
+    expect(typeErrors.some((err: string) => err.includes('iosMailClient'))).toBe(true);
+  });
+
   it('enforces google-services.json when OUTPOST_REQUIRE_GOOGLE_SERVICES=1 and accepts a production-only file for production builds', () => {
     const manifest = loadIdentityManifest();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-check-gs-'));

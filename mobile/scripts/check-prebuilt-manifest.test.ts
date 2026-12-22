@@ -8,6 +8,7 @@ import {
   ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_REQUIRED_PERMISSIONS,
   IOS_ALLOWED_BACKGROUND_MODES,
+  IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   loadIdentityManifest,
   resolveIdentity,
@@ -101,6 +102,7 @@ function buildValidMainInfoPlistXml(options?: {
   keychainGroup?: string;
   scheme?: string;
   allowsArbitraryLoads?: boolean;
+  includeMailto?: boolean;
 }): string {
   const variant = options?.variant ?? 'production';
   const bundleId =
@@ -109,6 +111,16 @@ function buildValidMainInfoPlistXml(options?: {
   const appGroup = options?.appGroup ?? `group.${bundleId}`;
   const keychainGroup = options?.keychainGroup ?? `$(AppIdentifierPrefix)${bundleId}`;
   const scheme = options?.scheme ?? bundleId;
+  const mailtoUrlType = options?.includeMailto
+    ? `    <dict>
+      <key>CFBundleURLName</key>
+      <string>${bundleId}.mailto</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>mailto</string>
+      </array>
+    </dict>`
+    : '';
   const atsBlock =
     variant === 'production'
       ? `  <key>NSAppTransportSecurity</key>
@@ -132,6 +144,7 @@ function buildValidMainInfoPlistXml(options?: {
         <string>${scheme}</string>
       </array>
     </dict>
+${mailtoUrlType}
   </array>
   <key>UIBackgroundModes</key>
   <array>
@@ -145,6 +158,8 @@ ${modes.map((m) => `    <string>${m}</string>`).join('\n')}
   <string>${appGroup}</string>
   <key>OutpostKeychainAccessGroup</key>
   <string>${keychainGroup}</string>
+  <key>OutpostMailClientEnabled</key>
+  <${options?.includeMailto ? 'true' : 'false'}/>
 ${atsBlock}
 </dict>
 </plist>
@@ -155,12 +170,16 @@ function buildValidMainEntitlementsXml(options?: {
   appGroups?: string[];
   keychainGroups?: string[];
   apsEnvironment?: string;
+  includeMailClient?: boolean;
 }): string {
   const appGroups = options?.appGroups ?? ['group.com.tumbleweedlabs.outpost'];
   const keychainGroups = options?.keychainGroups ?? [
     '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost',
   ];
   const aps = options?.apsEnvironment ?? 'development';
+  const mailClientBlock = options?.includeMailClient
+    ? `  <key>${IOS_MAIL_CLIENT_ENTITLEMENT}</key>\n  <true/>`
+    : '';
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -176,6 +195,7 @@ ${appGroups.map((g) => `    <string>${g}</string>`).join('\n')}
   <array>
 ${keychainGroups.map((g) => `    <string>${g}</string>`).join('\n')}
   </array>
+${mailClientBlock}
 </dict>
 </plist>
 `;
@@ -187,10 +207,14 @@ function buildValidNseInfoPlistXml(options?: {
   keychainGroup?: string;
   filteringEnabled?: boolean;
   allowsArbitraryLoads?: boolean;
+  shortVersion?: string;
+  bundleVersion?: string;
 }): string {
   const bundleId = options?.bundleIdentifier ?? 'com.tumbleweedlabs.outpost.notification-service';
   const appGroup = options?.appGroup ?? 'group.com.tumbleweedlabs.outpost';
   const keychainGroup = options?.keychainGroup ?? '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost';
+  const shortVersion = options?.shortVersion ?? '$(MARKETING_VERSION)';
+  const bundleVersion = options?.bundleVersion ?? '$(CURRENT_PROJECT_VERSION)';
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -200,6 +224,10 @@ function buildValidNseInfoPlistXml(options?: {
   <string>${bundleId}</string>
   <key>CFBundlePackageType</key>
   <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${shortVersion}</string>
+  <key>CFBundleVersion</key>
+  <string>${bundleVersion}</string>
   <key>NSExtension</key>
   <dict>
     <key>NSExtensionPointIdentifier</key>
@@ -217,6 +245,112 @@ function buildValidNseInfoPlistXml(options?: {
   <dict>
     <key>NSAllowsArbitraryLoads</key>
     <${options?.allowsArbitraryLoads ? 'true' : 'false'}/>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function buildValidShareInfoPlistXml(options?: {
+  bundleIdentifier?: string;
+  appGroup?: string;
+  keychainGroup?: string;
+  activationRuleXml?: string;
+}): string {
+  const bundleId = options?.bundleIdentifier ?? 'com.tumbleweedlabs.outpost.share';
+  const appGroup = options?.appGroup ?? 'group.com.tumbleweedlabs.outpost';
+  const keychainGroup = options?.keychainGroup ?? '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost';
+  const activationRule =
+    options?.activationRuleXml ??
+    `<dict>
+        <key>NSExtensionActivationSupportsFileWithMaxCount</key>
+        <integer>20</integer>
+        <key>NSExtensionActivationSupportsText</key>
+        <true/>
+      </dict>`;
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${bundleId}</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key>
+  <string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <key>NSExtensionActivationRule</key>
+      ${activationRule}
+    </dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>$(PRODUCT_MODULE_NAME).ShareViewController</string>
+  </dict>
+  <key>OutpostAppGroup</key>
+  <string>${appGroup}</string>
+  <key>OutpostKeychainAccessGroup</key>
+  <string>${keychainGroup}</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <false/>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function buildValidFileProviderInfoPlistXml(options?: {
+  bundleIdentifier?: string;
+  appGroup?: string;
+  keychainGroup?: string;
+  supportsEnumeration?: boolean;
+  includeForbiddenDocGroup?: boolean;
+}): string {
+  const bundleId = options?.bundleIdentifier ?? 'com.tumbleweedlabs.outpost.file-provider';
+  const appGroup = options?.appGroup ?? 'group.com.tumbleweedlabs.outpost';
+  const keychainGroup = options?.keychainGroup ?? '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost';
+  const supportsEnum = options?.supportsEnumeration ?? true;
+  const docGroupLine = options?.includeForbiddenDocGroup
+    ? '    <key>NSExtensionFileProviderDocumentGroup</key>\n    <string>group.com.tumbleweedlabs.outpost</string>\n'
+    : '';
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${bundleId}</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key>
+  <string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionFileProviderSupportsEnumeration</key>
+    <${supportsEnum ? 'true' : 'false'}/>
+${docGroupLine}    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.fileprovider-nonui</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>$(PRODUCT_MODULE_NAME).FileProviderExtension</string>
+  </dict>
+  <key>OutpostAppGroup</key>
+  <string>${appGroup}</string>
+  <key>OutpostKeychainAccessGroup</key>
+  <string>${keychainGroup}</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <false/>
   </dict>
 </dict>
 </plist>
@@ -662,6 +796,172 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
         requireTeamId: true,
       });
       expect(errors.some((e) => e.includes('OutpostAuthRefreshHelper'))).toBe(true);
+    });
+
+    it('validates all enabled iOS extensions (NSE, Share Extension, File Provider) and rejects drift or invalid extension plists', () => {
+      const allEnabledManifest = JSON.parse(JSON.stringify(manifestWithoutTeam)) as typeof manifest;
+      const prodTargets = allEnabledManifest.variants.production.ios.targets as Record<
+        string,
+        { enabled: boolean }
+      >;
+      prodTargets.shareExtension!.enabled = true;
+      prodTargets.fileProviderExtension!.enabled = true;
+      const allEnabledIdentity = resolveIdentity(allEnabledManifest, 'production', {
+        APPLE_TEAM_ID: 'AB12CD34EF',
+      });
+
+      const root = makeTempDir('outpost-prebuilt-ios-multi-');
+      const { iosDir } = writeValidPrebuiltDirs(root, { teamId: 'AB12CD34EF' });
+
+      // Missing Share and File Provider directories should fail.
+      const missingDirs = validatePrebuiltIosDir({
+        iosDir,
+        identity: allEnabledIdentity,
+        requireTeamId: true,
+      });
+      expect(missingDirs.some((e) => e.includes('OutpostShareExtension'))).toBe(true);
+      expect(missingDirs.some((e) => e.includes('OutpostFileProvider'))).toBe(true);
+
+      // Write valid Share Extension + File Provider plists and entitlements + pbxproj team IDs.
+      fs.mkdirSync(path.join(iosDir, 'OutpostShareExtension'), { recursive: true });
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostShareExtension', 'Info.plist'),
+        buildValidShareInfoPlistXml(),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostShareExtension', 'OutpostShareExtension.entitlements'),
+        buildValidNseEntitlementsXml({ includeFiltering: false }),
+      );
+      fs.mkdirSync(path.join(iosDir, 'OutpostFileProvider'), { recursive: true });
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostFileProvider', 'Info.plist'),
+        buildValidFileProviderInfoPlistXml(),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostFileProvider', 'OutpostFileProvider.entitlements'),
+        buildValidNseEntitlementsXml({ includeFiltering: false }),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'Outpost.xcodeproj', 'project.pbxproj'),
+        `
+          buildSettings = { DEVELOPMENT_TEAM = AB12CD34EF; PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost"; };
+          buildSettings = { DEVELOPMENT_TEAM = AB12CD34EF; PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost.notification-service"; };
+          buildSettings = { DEVELOPMENT_TEAM = AB12CD34EF; PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost.share"; };
+          buildSettings = { DEVELOPMENT_TEAM = AB12CD34EF; PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost.file-provider"; };
+        `,
+      );
+
+      expect(
+        validatePrebuiltIosDir({
+          iosDir,
+          identity: allEnabledIdentity,
+          requireTeamId: true,
+        }),
+      ).toEqual([]);
+
+      // Reject TRUEPREDICATE on Share Extension and NSExtensionFileProviderDocumentGroup on File Provider.
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostShareExtension', 'Info.plist'),
+        buildValidShareInfoPlistXml({ activationRuleXml: '<string>TRUEPREDICATE</string>' }),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostFileProvider', 'Info.plist'),
+        buildValidFileProviderInfoPlistXml({ includeForbiddenDocGroup: true }),
+      );
+      const badExtErrors = validatePrebuiltIosDir({
+        iosDir,
+        identity: allEnabledIdentity,
+        requireTeamId: true,
+      });
+      expect(badExtErrors.some((e) => e.includes('TRUEPREDICATE'))).toBe(true);
+      expect(badExtErrors.some((e) => e.includes('NSExtensionFileProviderDocumentGroup'))).toBe(
+        true,
+      );
+    });
+
+    it('reads committed iosNotificationFiltering and iosMailClient manifest flags when env vars are unset', () => {
+      const root = makeTempDir('outpost-prebuilt-committed-flags-');
+      const mobileRootTmp = path.join(root, 'mobile');
+      fs.mkdirSync(mobileRootTmp, { recursive: true });
+      const committedTrueManifest = JSON.parse(JSON.stringify(manifest)) as typeof manifest;
+      (
+        committedTrueManifest.entitlements as {
+          iosNotificationFiltering: boolean;
+          iosMailClient: boolean;
+        }
+      ).iosNotificationFiltering = true;
+      (
+        committedTrueManifest.entitlements as {
+          iosNotificationFiltering: boolean;
+          iosMailClient: boolean;
+        }
+      ).iosMailClient = true;
+      fs.writeFileSync(
+        path.join(mobileRootTmp, 'identity.manifest.json'),
+        JSON.stringify(committedTrueManifest, null, 2),
+      );
+
+      const { iosDir } = writeValidPrebuiltDirs(root, {
+        teamId: manifest.publisher.iosTeamId ?? '89YC3TME7T',
+        includeFiltering: false,
+      });
+
+      // With NO env vars set, committed true flags must reject missing entitlements.
+      const failedResult = checkPrebuiltManifests({
+        mobileRoot: mobileRootTmp,
+        iosDir,
+        platform: 'ios',
+        variant: 'production',
+        requireTeamId: true,
+        env: {},
+      });
+      expect(failedResult.ok).toBe(false);
+      expect(
+        failedResult.errors.some((e) => e.includes(IOS_NOTIFICATION_FILTERING_ENTITLEMENT)),
+      ).toBe(true);
+      expect(failedResult.errors.some((e) => e.includes(IOS_MAIL_CLIENT_ENTITLEMENT))).toBe(true);
+
+      // Explicit env=0 overrides committed true flags for local dry runs.
+      const overriddenResult = checkPrebuiltManifests({
+        mobileRoot: mobileRootTmp,
+        iosDir,
+        platform: 'ios',
+        variant: 'production',
+        requireTeamId: true,
+        env: {
+          OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: '0',
+          OUTPOST_ENABLE_IOS_MAIL_CLIENT: '0',
+        },
+      });
+      expect(overriddenResult).toEqual({ ok: true, errors: [] });
+
+      // Writing both entitlements and mailto scheme passes with empty env (committed true honored).
+      fs.writeFileSync(
+        path.join(iosDir, 'Outpost', 'Info.plist'),
+        buildValidMainInfoPlistXml({ includeMailto: true }),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'Outpost', 'Outpost.entitlements'),
+        buildValidMainEntitlementsXml({ includeMailClient: true }),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostNotificationService', 'Info.plist'),
+        buildValidNseInfoPlistXml({ filteringEnabled: true }),
+      );
+      fs.writeFileSync(
+        path.join(iosDir, 'OutpostNotificationService', 'OutpostNotificationService.entitlements'),
+        buildValidNseEntitlementsXml({ includeFiltering: true }),
+      );
+
+      const passedResult = checkPrebuiltManifests({
+        mobileRoot: mobileRootTmp,
+        iosDir,
+        platform: 'ios',
+        variant: 'production',
+        requireTeamId: true,
+        env: {},
+      });
+      expect(passedResult).toEqual({ ok: true, errors: [] });
     });
   });
 
