@@ -595,10 +595,28 @@ func TestNoteEmbeddingsExplicitCleanupTrashLeaveFolderUnregisterRebindAndSweepOr
 	}())
 	bobRef := waitNoteEmbedded(t, f.TI, active.ID, f.Bob.WorkspaceID, bobNote.ID, "")
 	bobStorage := f.TI.WorkspaceStoragePath(t, f.Bob.WorkspaceID)
-	if err := os.Rename(filepath.Join(bobStorage, "Notes"), filepath.Join(bobStorage, "FormerNotes")); err != nil {
+	notesPath := filepath.Join(bobStorage, "Notes")
+	occupierPath := filepath.Join(bobStorage, ".notes-occupier")
+	if err := os.WriteFile(occupierPath, []byte("occupies Notes path"), 0o600); err != nil {
+		t.Fatalf("write Notes occupier file: %v", err)
+	}
+	if err := os.Rename(notesPath, filepath.Join(bobStorage, "FormerNotes")); err != nil {
 		t.Fatalf("rename Bob Notes folder: %v", err)
 	}
-	apiclient.WriteFixtureFile(t, filepath.Join(bobStorage, "Notes"), []byte("occupies Notes path"))
+	// A background scanner reacting to the rename can recreate an empty Notes/
+	// directory before the occupier file replaces it; retry removing an empty
+	// directory so the test deterministically leaves a regular file at Notes.
+	var replaceErr error
+	for range 8 {
+		replaceErr = os.Rename(occupierPath, notesPath)
+		if replaceErr == nil {
+			break
+		}
+		_ = os.Remove(notesPath)
+	}
+	if replaceErr != nil {
+		t.Fatalf("replace Bob Notes path with file: %v", replaceErr)
+	}
 	if err := f.TI.Instance.Drive().ScanExisting(ctx); err != nil {
 		t.Fatalf("ScanExisting after Bob Notes folder loss: %v", err)
 	}
