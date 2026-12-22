@@ -45,6 +45,7 @@ describe('SettingsScreen section persistence across phone rotation', () => {
     );
 
     expect(screen.getByTestId('appearance-screen')).toBeTruthy();
+    expect(screen.getByTestId('settings-nav-strip')).toBeTruthy();
 
     await fireEvent.press(screen.getByTestId('settings-nav-notifications'));
     expect(screen.getByTestId('notifications-settings-screen')).toBeTruthy();

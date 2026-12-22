@@ -282,6 +282,7 @@ export function SettingsScreen({
   if (layout.paneCount === 2) {
     const listPane = (
       <ScrollView
+        testID="settings-nav-list"
         contentContainerStyle={{ paddingBottom: spacing.sm }}
         showsVerticalScrollIndicator={false}
       >
@@ -344,6 +345,8 @@ export function SettingsScreen({
     <WorkSurface testID="settings-screen">
       <View style={styles.singlePaneRoot}>
         <ScrollView
+          testID="settings-nav-strip"
+          accessibilityRole="tablist"
           horizontal
           showsHorizontalScrollIndicator={false}
           style={[styles.tabStrip, { backgroundColor: colors.bgCanvas }]}

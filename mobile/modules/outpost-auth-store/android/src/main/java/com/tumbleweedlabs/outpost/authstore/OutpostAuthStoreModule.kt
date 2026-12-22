@@ -7,6 +7,8 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
+import java.net.URI
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -117,6 +119,45 @@ class OutpostAuthStoreModule : Module() {
           promise.reject(
             "CLEAR_DURABLE_INTAKE_FAILED",
             t.message ?: "Failed to clear durable intake storage",
+            t
+          )
+        }
+      }
+    }
+
+    AsyncFunction("ensureNoBackupDirectory") { rawPath: String, promise: Promise ->
+      executor.execute {
+        try {
+          val baseDir = (context.noBackupFilesDir ?: context.filesDir).canonicalFile
+          val resolvedPath = if (rawPath.startsWith("file://")) {
+            File(URI.create(rawPath)).canonicalFile
+          } else {
+            File(rawPath).canonicalFile
+          }
+          val basePrefix = baseDir.path.trimEnd(File.separatorChar)
+          val targetPath = resolvedPath.path
+          val insideBase = targetPath == basePrefix || targetPath.startsWith("$basePrefix${File.separator}")
+          if (!insideBase) {
+            promise.reject(
+              "INVALID_NO_BACKUP_PATH",
+              "Directory path must reside inside the app's noBackupFilesDir",
+              null
+            )
+            return@execute
+          }
+          if (!resolvedPath.exists() && !resolvedPath.mkdirs()) {
+            promise.reject(
+              "ENSURE_NO_BACKUP_DIR_FAILED",
+              "Failed to create directory: $targetPath",
+              null
+            )
+            return@execute
+          }
+          promise.resolve(true)
+        } catch (t: Throwable) {
+          promise.reject(
+            "ENSURE_NO_BACKUP_DIR_FAILED",
+            t.message ?: "Failed to create no_backup directory",
             t
           )
         }

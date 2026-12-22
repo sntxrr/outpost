@@ -1,0 +1,53 @@
+appId: ${OUTPOST_APP_ID}
+name: 02-six-app-navigation
+tags:
+  - showcase
+  - compat-smoke
+---
+# Smoke navigate all six Outpost Apps against live Showcase data
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-contacts"
+- extendedWaitUntil:
+    visible:
+      id: "contacts-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-calendar"
+- extendedWaitUntil:
+    visible:
+      id: "calendar-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-tasks"
+- extendedWaitUntil:
+    visible:
+      id: "tasks-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-notes"
+- extendedWaitUntil:
+    visible:
+      id: "notes-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-drive"
+- extendedWaitUntil:
+    visible:
+      id: "drive-screen"
+    timeout: 15000
+
+- tapOn:
+    id: "nav-tab-email"
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 15000

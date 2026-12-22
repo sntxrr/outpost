@@ -33,6 +33,7 @@ interface RawOutpostAuthStoreNativeModule {
   setScreenPrivacyEnabled?(enabled: boolean): Promise<void>;
   copyContentUriToDurableIntake?(uri: string): Promise<Record<string, unknown>>;
   clearDurableIntake?(): Promise<void>;
+  ensureNoBackupDirectory?(rawPath: string): Promise<boolean>;
 }
 
 export interface NativeCopiedIntakeFile {
@@ -293,6 +294,21 @@ export async function setAndroidScreenPrivacyEnabled(enabled: boolean): Promise<
   if (mod && typeof mod.setScreenPrivacyEnabled === 'function') {
     await mod.setScreenPrivacyEnabled(Boolean(enabled));
   }
+}
+
+/**
+ * Ensures a directory inside Android's `context.noBackupFilesDir` exists natively.
+ * Required because `expo-file-system`'s `FilePermissionService` only allows creating
+ * non-existent directories under `filesDir` and `cacheDir`, not `no_backup`.
+ * Returns `true` when created natively, `false` when unavailable (iOS/web/Jest).
+ */
+export async function ensureAndroidNoBackupDirectory(dirPath: string): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.ensureNoBackupDirectory !== 'function') {
+    return false;
+  }
+  await mod.ensureNoBackupDirectory(dirPath);
+  return true;
 }
 
 /**

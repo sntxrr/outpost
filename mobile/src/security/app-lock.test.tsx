@@ -261,6 +261,7 @@ describe('App Lock controller, timeout math, FLAG_SECURE, deferred routes & AppL
     // Cold launch while enabled: privacy shield is immediately visible and unlock prompt fires once.
     expect(screen.getByTestId('app-lock-privacy-shield')).toBeTruthy();
     expect(screen.getByTestId('app-lock-shield-mark')).toBeTruthy();
+    expect(screen.getByTestId('app-lock-locked-message')).toBeTruthy();
     await waitFor(() => expect(fakeAuth.calls).toHaveLength(1));
     expect(fakeAuth.calls[0]?.disableDeviceFallback).toBe(false);
 

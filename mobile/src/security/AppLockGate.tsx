@@ -156,6 +156,7 @@ export function AppLockGate({
                 <View style={[styles.lockedBadge, { gap: spacing.xs }]}>
                   <Lock size={15} color={colors.textSecondary} strokeWidth={2} />
                   <Text
+                    testID="app-lock-locked-message"
                     style={[
                       typography.secondary,
                       { color: colors.textSecondary, textAlign: 'center' },
