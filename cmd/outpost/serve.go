@@ -89,5 +89,11 @@ func serveInstance(ctx context.Context, env map[string]string, configPath string
 	if err := inst.Start(ctx); err != nil {
 		return err
 	}
+	// Release temporary startup allocations (migrations, OpenAPI route docs
+	// pruning, and SQLite startup cache) so idle RSS stays compact.
+	if store := inst.DB(); store != nil {
+		store.ShrinkMemory(ctx)
+	}
+	debug.FreeOSMemory()
 	return inst.Serve(ctx, tlsReload)
 }
