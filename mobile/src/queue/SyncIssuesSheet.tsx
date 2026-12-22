@@ -80,9 +80,11 @@ import { MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import {
   NOTE_PENDING_ACTIONS,
   NOTE_QUEUE_ERROR_CODES,
+  confirmExpiredScratchpadAppend,
   confirmNoteDeleteRevokesShares,
   copyNoteConflictText,
   isHeldNoteDeleteShareItem,
+  isHeldScratchpadAppend24hItem,
   isNoteSyncIssueNotFound,
   resolveNoteConflictOverwrite,
   resolveNoteConflictReloadLatest,
@@ -153,6 +155,7 @@ export type SyncIssueKind =
   | 'note_retitle_conflict'
   | 'note_name_collision'
   | 'note_delete_share_hold'
+  | 'scratchpad_append_24h_hold'
   | 'capability_required'
   | 'generic_conflict'
   | 'generic_waiting_user'
@@ -187,6 +190,9 @@ export function classifySyncIssueKind(record: PendingChangeRecord): SyncIssueKin
   }
   if (isHeldNoteDeleteShareItem(record) || isHeldDriveTrashShareItem(record)) {
     return 'note_delete_share_hold';
+  }
+  if (isHeldScratchpadAppend24hItem(record)) {
+    return 'scratchpad_append_24h_hold';
   }
   if (record.status === 'conflict' && record.entityType === 'scratchpad') {
     return 'scratchpad_content_conflict';
@@ -1686,6 +1692,10 @@ export function SyncIssuesSheet({
               heldShareCount === 1 ? 'that link' : 'those links'
             } from working.`}
           </Text>
+        ) : kind === 'scratchpad_append_24h_hold' ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            This Scratchpad append has been waiting for over 24 hours. Confirm to append it now, or discard it so duplicate text is not added.
+          </Text>
         ) : kind === 'capability_required' ? (
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {resolveCapabilityNotice(record)}
@@ -2160,6 +2170,36 @@ export function SyncIssuesSheet({
                 testID: `sync-issue-discard-${record.id}`,
                 label: 'Keep old name',
                 accessibilityLabel: `Discard rename of ${title}`,
+                variant: 'danger',
+                disabled: isBusy || !engine,
+                icon: <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />,
+                onPress: () => handleDiscard(record),
+              })}
+            </>
+          ) : kind === 'scratchpad_append_24h_hold' ? (
+            <>
+              {renderActionButton({
+                testID: `sync-issue-confirm-scratchpad-append-${record.id}`,
+                label: 'Append now',
+                accessibilityLabel: `Confirm ${title}`,
+                variant: 'primary',
+                disabled: isBusy || !engine,
+                busy: busyKey === 'confirm_scratchpad_append',
+                icon: <Check size={14} color={colors.accentFg} strokeWidth={2} />,
+                onPress: () => {
+                  if (!engine || busyIds[record.id]) {
+                    return;
+                  }
+                  void runItemAction(record.id, 'confirm_scratchpad_append', async () => {
+                    await confirmExpiredScratchpadAppend(engine, record.id);
+                    invalidateDomainQueries('note');
+                  });
+                },
+              })}
+              {renderActionButton({
+                testID: `sync-issue-discard-${record.id}`,
+                label: 'Discard',
+                accessibilityLabel: `Discard ${title}`,
                 variant: 'danger',
                 disabled: isBusy || !engine,
                 icon: <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />,

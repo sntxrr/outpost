@@ -1023,4 +1023,71 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       await temp.cleanup();
     }
   });
+
+  it('wipes iOS App Group and Android no_backup Share hand-off captures, staged files, and Drive folder snapshots on sign-out (#1241)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const clearShareHandoffSpy = jest.fn().mockResolvedValue(undefined);
+
+      for (const platformLabel of ['ios', 'android'] as const) {
+        const base = path.join(
+          path.dirname(temp.roots.persistentBaseDir),
+          `${platformLabel}-shared-base`,
+        );
+        const platformRoots = {
+          ...temp.roots,
+          handoffBaseDir: base,
+          sharedMetadataDir: path.join(base, 'outpost-shared-meta'),
+          sharedTransferStagingDir: path.join(base, 'outpost-transfers'),
+        };
+
+        const capturesDir = path.join(base, 'outpost-handoff', 'captures');
+        const filesDir = path.join(base, 'outpost-handoff', 'files', `cap_${platformLabel}_1`);
+        const metaDir = path.join(base, 'outpost-shared-meta');
+        await Promise.all([
+          filesystem.ensureDir(capturesDir),
+          filesystem.ensureDir(filesDir),
+          filesystem.ensureDir(metaDir),
+        ]);
+
+        const captureJson = path.join(capturesDir, `cap_${platformLabel}_1.json`);
+        const stagedPayload = path.join(filesDir, 'receipt.pdf');
+        const folderSnapshot = path.join(metaDir, 'drive-folders.json');
+        await Promise.all([
+          writeFile(captureJson, '{"schemaVersion":1,"kind":"drive_upload"}'),
+          writeFile(stagedPayload, 'pdf-bytes'),
+          writeFile(
+            folderSnapshot,
+            '{"instanceUrl":"https://outpost.example.com","folders":[{"id":"fld_1","name":"Receipts"}],"lastUsedFolderId":"fld_1"}',
+          ),
+        ]);
+
+        expect(await hasLeftoverLocalData(platformRoots, filesystem, textFiles)).toBe(true);
+
+        const coordinator = createTestWipeCoordinator();
+        const unregister = registerDeviceWipeParticipants({
+          wipeCoordinator: coordinator,
+          roots: platformRoots,
+          filesystem,
+          clearShareHandoff: clearShareHandoffSpy,
+        });
+
+        await coordinator.triggerWipe({ reason: 'user_sign_out' });
+
+        expect(await filesystem.exists(captureJson)).toBe(false);
+        expect(await filesystem.exists(stagedPayload)).toBe(false);
+        expect(await filesystem.exists(folderSnapshot)).toBe(false);
+        expect(await filesystem.exists(path.join(base, 'outpost-handoff'))).toBe(false);
+        expect(await hasLeftoverLocalData(platformRoots, filesystem, textFiles)).toBe(false);
+        unregister();
+      }
+
+      expect(clearShareHandoffSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await temp.cleanup();
+    }
+  });
 });

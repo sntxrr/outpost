@@ -623,4 +623,52 @@ class OutpostAuthStoreCoreTest {
     assertFalse(store.getSharedAppLock().appLockEnabled)
     assertNull(store.getSharedDriveFolderSnapshot())
   }
+
+  @Test
+  fun clearCredentialsAndClearShareHandoffWipeCapturesAndDriveFoldersSnapshot() {
+    val dir = File(tempDir, "share-handoff-wipe-android").apply { mkdirs() }
+    val metaDir = File(dir, FileSharedMetadataStorage.DIRECTORY_NAME)
+    val handoffDir = File(dir, FileSharedMetadataStorage.SHARE_HANDOFF_DIRECTORY_NAME)
+    val capturesDir = File(handoffDir, "captures").apply { mkdirs() }
+    val filesDir = File(handoffDir, "files/cap_android_1").apply { mkdirs() }
+    val captureFile = File(capturesDir, "cap_android_1.json").apply {
+      writeText("""{"schemaVersion":1,"captureId":"cap_android_1"}""")
+    }
+    val stagedFile = File(filesDir, "photo.jpg").apply { writeText("img-bytes") }
+
+    val sharedMeta = FileSharedMetadataStorage(
+      storageDir = metaDir,
+      shareHandoffDir = handoffDir
+    )
+    val store = OutpostAuthStoreCore(
+      credentialStorage = EncryptedCredentialStorage(dir, JvmAesGcmAuthCipher()),
+      signInMarkerStorage = FileSignInMarkerStorage(dir),
+      installMarkerStorage = FileInstallMarkerStorage(dir),
+      sharedMetadataStorage = sharedMeta
+    )
+
+    store.saveCredentials(makeRecord(expiresAtMs = baseTimeMs + 900_000L))
+    store.setSharedDriveFolderSnapshot(
+      SharedDriveFolderSnapshot(
+        instanceUrl = "https://outpost.example.com",
+        userId = "usr_alice",
+        folders = listOf(SharedDriveFolderEntry(id = "fld_1", name = "Receipts", parentId = null, path = "/Receipts")),
+        lastUsedFolderId = "fld_1",
+        updatedAt = "2026-12-22T09:00:00.000Z"
+      )
+    )
+
+    store.clearCredentials()
+
+    assertNull(store.getSharedDriveFolderSnapshot())
+    assertFalse(captureFile.exists())
+    assertFalse(stagedFile.exists())
+    assertFalse(handoffDir.exists())
+
+    // Direct clearShareHandoff() also wipes captures independently.
+    capturesDir.mkdirs()
+    captureFile.writeText("""{"schemaVersion":1,"captureId":"cap_android_2"}""")
+    store.clearShareHandoff()
+    assertFalse(handoffDir.exists())
+  }
 }

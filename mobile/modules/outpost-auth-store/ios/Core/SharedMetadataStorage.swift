@@ -188,6 +188,7 @@ public protocol SharedMetadataStorage: Sendable {
   func writeAppLock(_ metadata: SharedAppLockMetadata) throws
   func readDriveFolderSnapshot() -> SharedDriveFolderSnapshot?
   func writeDriveFolderSnapshot(_ snapshot: SharedDriveFolderSnapshot) throws
+  func clearShareHandoff() throws
   func clearAll() throws
 }
 
@@ -199,6 +200,7 @@ public final class NoOpSharedMetadataStorage: SharedMetadataStorage, @unchecked 
   public func writeAppLock(_ metadata: SharedAppLockMetadata) throws {}
   public func readDriveFolderSnapshot() -> SharedDriveFolderSnapshot? { nil }
   public func writeDriveFolderSnapshot(_ snapshot: SharedDriveFolderSnapshot) throws {}
+  public func clearShareHandoff() throws {}
   public func clearAll() throws {}
 }
 
@@ -207,11 +209,13 @@ public final class NoOpSharedMetadataStorage: SharedMetadataStorage, @unchecked 
 /// `outpost-signed-in-marker.json`; never determines sign-in state and wiped on sign-out.
 public final class FileSharedMetadataStorage: SharedMetadataStorage, @unchecked Sendable {
   public static let directoryName = "outpost-shared-meta"
+  public static let shareHandoffDirectoryName = "outpost-handoff"
   public static let capabilitiesFilename = "capabilities.json"
   public static let appLockFilename = "app-lock.json"
   public static let driveFoldersFilename = "drive-folders.json"
 
   public let directoryURL: URL
+  public let shareHandoffDirectoryURL: URL?
   public var capabilitiesFileURL: URL {
     directoryURL.appendingPathComponent(Self.capabilitiesFilename, isDirectory: false)
   }
@@ -226,8 +230,9 @@ public final class FileSharedMetadataStorage: SharedMetadataStorage, @unchecked 
   private let encoder: JSONEncoder
   private let decoder: JSONDecoder
 
-  public init(directoryURL: URL) {
+  public init(directoryURL: URL, shareHandoffDirectoryURL: URL? = nil) {
     self.directoryURL = directoryURL
+    self.shareHandoffDirectoryURL = shareHandoffDirectoryURL
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     self.encoder = encoder
@@ -270,6 +275,12 @@ public final class FileSharedMetadataStorage: SharedMetadataStorage, @unchecked 
     try writeJSON(snapshot, to: driveFoldersFileURL)
   }
 
+  public func clearShareHandoff() throws {
+    lock.lock()
+    defer { lock.unlock() }
+    try removeShareHandoffLocked()
+  }
+
   public func clearAll() throws {
     lock.lock()
     defer { lock.unlock() }
@@ -287,8 +298,26 @@ public final class FileSharedMetadataStorage: SharedMetadataStorage, @unchecked 
         }
       }
     }
+    do {
+      try removeShareHandoffLocked()
+    } catch {
+      if firstError == nil {
+        firstError = error
+      }
+    }
     if let firstError {
       throw firstError
+    }
+  }
+
+  private func removeShareHandoffLocked() throws {
+    guard let handoffURL = shareHandoffDirectoryURL else { return }
+    let fileManager = FileManager.default
+    guard fileManager.fileExists(atPath: handoffURL.path) else { return }
+    do {
+      try fileManager.removeItem(at: handoffURL)
+    } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+      return
     }
   }
 

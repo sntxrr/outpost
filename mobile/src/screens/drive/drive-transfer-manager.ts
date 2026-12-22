@@ -53,6 +53,10 @@ export type FolderOfflineSummaryCheck =
     };
 
 export interface EnqueueDriveUploadInput {
+  /** Optional explicit durable upload job ID (used by idempotent Share hand-off ingestion). */
+  readonly id?: string;
+  /** Optional explicit UUID Idempotency-Key (preserved from Share Extension capture). */
+  readonly idempotencyKey?: string;
   /** Local `file://` URI (or raw bytes for tests / in-memory sources). */
   readonly sourceUri?: string;
   readonly bytes?: Uint8Array;
@@ -2420,8 +2424,8 @@ export function createDriveTransferManager(
     },
 
     async enqueueUpload(input) {
-      const id = newIdempotencyKey();
-      const idempotencyKey = newIdempotencyKey();
+      const id = input.id?.trim() || newIdempotencyKey();
+      const idempotencyKey = input.idempotencyKey?.trim() || newIdempotencyKey();
       const localRelPath = `${id}.upload`;
       const stagedPath = joinStoragePath(options.tusStagingDir, localRelPath);
 

@@ -237,6 +237,7 @@ interface SharedMetadataStorage {
   fun writeAppLock(metadata: SharedAppLockMetadata)
   fun readDriveFolderSnapshot(): SharedDriveFolderSnapshot?
   fun writeDriveFolderSnapshot(snapshot: SharedDriveFolderSnapshot)
+  fun clearShareHandoff()
   fun clearAll()
 }
 
@@ -247,6 +248,7 @@ class NoOpSharedMetadataStorage : SharedMetadataStorage {
   override fun writeAppLock(metadata: SharedAppLockMetadata) {}
   override fun readDriveFolderSnapshot(): SharedDriveFolderSnapshot? = null
   override fun writeDriveFolderSnapshot(snapshot: SharedDriveFolderSnapshot) {}
+  override fun clearShareHandoff() {}
   override fun clearAll() {}
 }
 
@@ -256,7 +258,8 @@ class NoOpSharedMetadataStorage : SharedMetadataStorage {
  * never determines sign-in state and wiped on every sign-out/revocation.
  */
 class FileSharedMetadataStorage(
-  val storageDir: File
+  val storageDir: File,
+  val shareHandoffDir: File? = null
 ) : SharedMetadataStorage {
   private val lock = Any()
 
@@ -288,6 +291,10 @@ class FileSharedMetadataStorage(
     writeFileAtomically(driveFoldersFile, snapshot.toJson().toString().toByteArray(Charsets.UTF_8))
   }
 
+  override fun clearShareHandoff() = synchronized(lock) {
+    deleteShareHandoffLocked()
+  }
+
   override fun clearAll() = synchronized(lock) {
     var firstError: Throwable? = null
     for (file in listOf(
@@ -304,7 +311,20 @@ class FileSharedMetadataStorage(
         if (firstError == null) firstError = t
       }
     }
+    try {
+      deleteShareHandoffLocked()
+    } catch (t: Throwable) {
+      if (firstError == null) firstError = t
+    }
     if (firstError != null) throw firstError
+  }
+
+  private fun deleteShareHandoffLocked() {
+    val dir = shareHandoffDir ?: return
+    if (!dir.exists()) return
+    if (!dir.deleteRecursively() && dir.exists()) {
+      throw java.io.IOException("Failed to delete share hand-off directory: ${dir.absolutePath}")
+    }
   }
 
   private fun readJson(file: File): JSONObject? {
@@ -318,6 +338,7 @@ class FileSharedMetadataStorage(
 
   companion object {
     const val DIRECTORY_NAME = "outpost-shared-meta"
+    const val SHARE_HANDOFF_DIRECTORY_NAME = "outpost-handoff"
     const val CAPABILITIES_FILENAME = "capabilities.json"
     const val APP_LOCK_FILENAME = "app-lock.json"
     const val DRIVE_FOLDERS_FILENAME = "drive-folders.json"

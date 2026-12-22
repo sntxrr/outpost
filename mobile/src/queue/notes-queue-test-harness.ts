@@ -23,16 +23,23 @@ export interface RecordedRequest {
   readonly url: string;
   readonly method: string;
   readonly ifMatch: string | null;
+  readonly idempotencyKey: string | null;
   readonly body: unknown;
 }
 
 export type FetchHandler = (url: string, method: string) => Response | Promise<Response>;
+
+export interface NotesQueueHarnessOptions {
+  readonly capabilities?: readonly string[];
+}
 
 export interface NotesQueueHarness {
   readonly durableStore: DurableStore;
   readonly notesStagingStore: DurableNotesStagingStore;
   readonly engine: PendingChangesEngine;
   readonly requests: RecordedRequest[];
+  advanceMs: (ms: number) => void;
+  nowIso: () => string;
   setFetchHandler: (handler: FetchHandler) => void;
   cleanup: () => Promise<void>;
 }
@@ -51,7 +58,9 @@ export function problem(status: number, code: string): Response {
   return json({ type: 'about:blank', title: code, status, code }, status);
 }
 
-export async function createNotesQueueHarness(): Promise<NotesQueueHarness> {
+export async function createNotesQueueHarness(
+  options: NotesQueueHarnessOptions = {},
+): Promise<NotesQueueHarness> {
   let nowMs = Date.parse('2026-12-20T09:00:00.000Z');
   let nextTimer = 1;
   const clock: SyncClock = {
@@ -74,6 +83,7 @@ export async function createNotesQueueHarness(): Promise<NotesQueueHarness> {
   registerNoteReplayRules(registry, {
     stagingStore: notesStagingStore,
     durableStore,
+    ...(options.capabilities !== undefined ? { getCapabilities: () => options.capabilities } : {}),
   });
 
   const state: AuthSessionState = {
@@ -113,7 +123,13 @@ export async function createNotesQueueHarness(): Promise<NotesQueueHarness> {
       if (typeof init?.body === 'string' && init.body.length > 0) {
         body = JSON.parse(init.body);
       }
-      requests.push({ url, method, ifMatch: headers.get('If-Match'), body });
+      requests.push({
+        url,
+        method,
+        ifMatch: headers.get('If-Match'),
+        idempotencyKey: headers.get('Idempotency-Key'),
+        body,
+      });
       return handler(new URL(url).pathname, method);
     }) as typeof fetch,
   });
@@ -125,6 +141,10 @@ export async function createNotesQueueHarness(): Promise<NotesQueueHarness> {
     notesStagingStore,
     engine,
     requests,
+    advanceMs: (ms: number) => {
+      nowMs += ms;
+    },
+    nowIso: () => clock.nowIso(),
     setFetchHandler: (next) => {
       handler = next;
     },

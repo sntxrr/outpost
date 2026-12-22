@@ -29,6 +29,7 @@ interface RawOutpostAuthStoreNativeModule {
   getSharedDriveFolders?(): Promise<Record<string, unknown> | null>;
   setSharedDriveFolders?(snapshot: Record<string, unknown>): Promise<void>;
   clearSharedMetadata?(): Promise<void>;
+  clearShareHandoff?(): Promise<void>;
   setScreenPrivacyEnabled?(enabled: boolean): Promise<void>;
   copyContentUriToDurableIntake?(uri: string): Promise<Record<string, unknown>>;
   clearDurableIntake?(): Promise<void>;
@@ -341,6 +342,18 @@ export async function clearNativeDurableIntake(): Promise<void> {
   const mod = getNativeModule();
   if (mod && typeof mod.clearDurableIntake === 'function') {
     await mod.clearDurableIntake();
+  }
+}
+
+/**
+ * Clears the native Share hand-off directory (`<AppGroup>/outpost-handoff` on iOS,
+ * `noBackupFilesDir/outpost-handoff` on Android) on sign-out / terminal wipe (#1241).
+ * Safe no-op when unavailable.
+ */
+export async function clearNativeShareHandoff(): Promise<void> {
+  const mod = getNativeModule();
+  if (mod && typeof mod.clearShareHandoff === 'function') {
+    await mod.clearShareHandoff();
   }
 }
 

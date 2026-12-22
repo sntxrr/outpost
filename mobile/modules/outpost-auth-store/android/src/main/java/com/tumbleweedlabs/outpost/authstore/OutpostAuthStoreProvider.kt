@@ -20,6 +20,7 @@ object OutpostAuthStoreProvider {
       val baseDir = appContext.noBackupFilesDir ?: appContext.filesDir
       val storageDir = File(baseDir, "outpost-auth")
       val sharedMetadataDir = File(baseDir, FileSharedMetadataStorage.DIRECTORY_NAME)
+      val shareHandoffDir = File(baseDir, FileSharedMetadataStorage.SHARE_HANDOFF_DIRECTORY_NAME)
       val created = OutpostAuthStoreCore(
         credentialStorage = EncryptedCredentialStorage(
           storageDir = storageDir,
@@ -27,7 +28,10 @@ object OutpostAuthStoreProvider {
         ),
         signInMarkerStorage = FileSignInMarkerStorage(storageDir),
         installMarkerStorage = FileInstallMarkerStorage(storageDir),
-        sharedMetadataStorage = FileSharedMetadataStorage(sharedMetadataDir)
+        sharedMetadataStorage = FileSharedMetadataStorage(
+          storageDir = sharedMetadataDir,
+          shareHandoffDir = shareHandoffDir
+        )
       )
       instance = created
       return created

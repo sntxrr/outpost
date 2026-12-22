@@ -281,6 +281,17 @@ class OutpostAuthStoreModule : Module() {
       }
     }
 
+    AsyncFunction("clearShareHandoff") { promise: Promise ->
+      executor.execute {
+        try {
+          getOrCreateStore().clearShareHandoff()
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          promise.reject("CLEAR_SHARE_HANDOFF_FAILED", t.message ?: "Failed to clear share hand-off directory", t)
+        }
+      }
+    }
+
     AsyncFunction("hasInstallMarker") { promise: Promise ->
       executor.execute {
         try {

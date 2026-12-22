@@ -1,11 +1,16 @@
+import { MOBILE_CAPABILITIES } from '../auth/capabilities';
 import { createNotesQueueHarness, json, problem } from './notes-queue-test-harness';
 import {
   NOTE_QUEUE_ERROR_CODES,
+  SCRATCHPAD_APPEND_AUTO_REPLAY_WINDOW_MS,
+  confirmExpiredScratchpadAppend,
   enqueueNoteDelete,
   enqueueNotePin,
   enqueueNoteRetitle,
   enqueueNoteSave,
+  enqueueScratchpadAppend,
   enqueueScratchpadSave,
+  isHeldScratchpadAppend24hItem,
 } from './notes-replay-rules';
 
 describe('Notes replay rules', () => {
@@ -217,6 +222,109 @@ describe('Notes replay rules', () => {
       expect((await harness.engine.flush()).counts.total).toBe(0);
       expect(trashPosts).toBe(1);
       expect(jobPolls).toBe(2);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('replays a queued Scratchpad append within 24 hours with its persisted Idempotency-Key (#1241)', async () => {
+    const harness = await createNotesQueueHarness({
+      capabilities: [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND],
+    });
+    try {
+      harness.setFetchHandler((pathname, method) => {
+        if (pathname === '/api/v1/notes/scratchpad/append' && method === 'POST') {
+          return json({ content: 'Existing\nShared link', etag: '"sp2"' }, 200, { ETag: '"sp2"' });
+        }
+        return problem(500, 'unexpected_request');
+      });
+
+      const key = '550e8400-e29b-41d4-a716-446655440000';
+      await enqueueScratchpadAppend(harness.engine, {
+        text: 'Shared link',
+        idempotencyKey: key,
+      });
+
+      expect((await harness.engine.flush()).counts.total).toBe(0);
+      expect(harness.requests).toHaveLength(1);
+      expect(harness.requests[0]).toEqual(
+        expect.objectContaining({
+          method: 'POST',
+          idempotencyKey: key,
+          body: { text: 'Shared link' },
+        }),
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('enforces the 24-hour confirmation rule on queued Scratchpad appends and replays only after explicit user confirmation (#1241)', async () => {
+    const harness = await createNotesQueueHarness({
+      capabilities: [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND],
+    });
+    try {
+      harness.setFetchHandler((pathname, method) => {
+        if (pathname === '/api/v1/notes/scratchpad/append' && method === 'POST') {
+          return json({ content: 'Existing\nOld shared note', etag: '"sp3"' }, 200, { ETag: '"sp3"' });
+        }
+        return problem(500, 'unexpected_request');
+      });
+
+      // Case 1: Queued and then sits offline for >= 24 hours before flushing.
+      const agedInQueue = await enqueueScratchpadAppend(harness.engine, {
+        text: 'Old shared note',
+        idempotencyKey: '550e8400-e29b-41d4-a716-446655440001',
+      });
+      harness.advanceMs(SCRATCHPAD_APPEND_AUTO_REPLAY_WINDOW_MS);
+
+      const heldSnap = await harness.engine.flush();
+      expect(harness.requests).toHaveLength(0);
+      const heldRecord = heldSnap.items.find((row) => row.id === agedInQueue.id);
+      expect(heldRecord?.status).toBe('waiting_user');
+      expect(heldRecord?.lastErrorCode).toBe(NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_APPEND_EXPIRED_24H);
+      expect(heldRecord ? isHeldScratchpadAppend24hItem(heldRecord) : false).toBe(true);
+
+      // Explicit user confirmation allows replay immediately.
+      await confirmExpiredScratchpadAppend(harness.engine, agedInQueue.id, harness.nowIso());
+      const flushedSnap = await harness.engine.flush();
+      expect(flushedSnap.counts.total).toBe(0);
+      expect(harness.requests).toHaveLength(1);
+      expect(harness.requests[0]?.body).toEqual({ text: 'Old shared note' });
+
+      // Case 2: Captured in Share Extension >= 24h earlier before foreground ingestion.
+      const staleCapturedAt = new Date(
+        Date.parse(harness.nowIso()) - SCRATCHPAD_APPEND_AUTO_REPLAY_WINDOW_MS - 60_000,
+      ).toISOString();
+      const staleCapture = await enqueueScratchpadAppend(harness.engine, {
+        text: 'Stale share capture',
+        capturedAt: staleCapturedAt,
+        idempotencyKey: '550e8400-e29b-41d4-a716-446655440002',
+      });
+      const heldStaleSnap = await harness.engine.flush();
+      expect(harness.requests).toHaveLength(1);
+      const staleRow = heldStaleSnap.items.find((row) => row.id === staleCapture.id);
+      expect(staleRow?.status).toBe('waiting_user');
+      expect(staleRow?.lastErrorCode).toBe(NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_APPEND_EXPIRED_24H);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('holds Scratchpad append as capability_required when the server lacks scratchpad_append (#1241)', async () => {
+    const harness = await createNotesQueueHarness({
+      capabilities: [],
+    });
+    try {
+      const queued = await enqueueScratchpadAppend(harness.engine, {
+        text: 'Needs 1.0.5',
+      });
+      const snap = await harness.engine.flush();
+      expect(harness.requests).toHaveLength(0);
+      const item = snap.items.find((row) => row.id === queued.id);
+      expect(item?.status).toBe('waiting_user');
+      expect(item?.lastErrorCode).toBe(NOTE_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_SCRATCHPAD_APPEND);
+      expect(item?.lastError).toMatch(/1\.0\.5/);
     } finally {
       await harness.cleanup();
     }
