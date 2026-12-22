@@ -5,6 +5,9 @@ import type {
   OutpostAuthStore,
   PreFirstPaintAppearanceStore,
 } from '../auth';
+import type { FilesProviderController } from '../files-provider';
+import type { DurableIntakeStore } from '../imports/intake-storage';
+import type { ExternalIntentCoordinator } from '../navigation/external-intent-coordinator';
 import type {
   LocalRemindersControllerHandle,
   NotificationTapRouter,
@@ -24,6 +27,11 @@ import type {
   OfflineNotesHydrator,
 } from '../storage';
 import type { DriveTransferManager } from '../screens/drive/drive-transfer-manager';
+import type { AppLockController } from '../security/app-lock';
+import type {
+  DriveFolderSnapshotPublisher,
+  ShareHandoffIngestor,
+} from '../share-handoff';
 import type { MobileSyncEngine } from '../sync';
 import type { HostHttpScheduler } from './http';
 
@@ -63,6 +71,12 @@ export interface MobileRuntimeContextValue {
   readonly waitingMailReminder?: WaitingMailReminderController | null;
   readonly pushManager?: PushManager | null;
   readonly tapRouter?: NotificationTapRouter | null;
+  readonly externalIntentCoordinator?: ExternalIntentCoordinator | null;
+  readonly intakeStore?: DurableIntakeStore | null;
+  readonly driveFolderSnapshotPublisher?: DriveFolderSnapshotPublisher | null;
+  readonly shareHandoffIngestor?: ShareHandoffIngestor | null;
+  readonly filesProvider?: FilesProviderController | null;
+  readonly appLock?: AppLockController | null;
   readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;
   readonly userProfile: MobileUserProfile | null;

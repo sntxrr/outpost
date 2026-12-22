@@ -1,0 +1,48 @@
+export {
+  MAX_SHARED_DRIVE_FOLDERS,
+  createDriveFolderSnapshotPublisher,
+  type CreateDriveFolderSnapshotPublisherOptions,
+  type DriveFolderLikeItem,
+  type DriveFolderSnapshotPublisher,
+  type DriveFolderSnapshotScope,
+  type PublishDriveFoldersOptions,
+  type RefreshDriveFoldersApiOptions,
+} from './drive-folder-snapshot';
+export {
+  createShareHandoffIngestor,
+  type ActiveShareHandoffScope,
+  type CreateShareHandoffIngestorOptions,
+  type ShareHandoffIngestionResult,
+  type ShareHandoffIngestor,
+} from './ingestion';
+export {
+  SHARE_HANDOFF_CAPTURES_SUBDIR,
+  SHARE_HANDOFF_FILES_SUBDIR,
+  SHARE_HANDOFF_SCHEMA_VERSION,
+  listCaptureStagedFiles,
+  parseShareHandoffCapture,
+  resolveShareHandoffRootDir,
+  resolveStagedFileEntryPath,
+  resolveStagedHandoffFilePath,
+  serializeShareHandoffCapture,
+  type ParseShareHandoffResult,
+  type ShareHandoffCapture,
+  type ShareHandoffDriveUploadPayload,
+  type ShareHandoffEnvelopeBase,
+  type ShareHandoffImportFilePayload,
+  type ShareHandoffKind,
+  type ShareHandoffMailComposePayload,
+  type ShareHandoffNewNotePayload,
+  type ShareHandoffOpenWorkspaceUrlPayload,
+  type ShareHandoffQuickTaskPayload,
+  type ShareHandoffScratchpadAppendPayload,
+  type ShareHandoffSourcePlatform,
+  type ShareHandoffStagedFile,
+  type ShareHandoffWebcalSubscribePayload,
+} from './schema';
+export {
+  createShareHandoffStore,
+  type CreateShareHandoffStoreOptions,
+  type ShareHandoffCaptureEntry,
+  type ShareHandoffStore,
+} from './storage';

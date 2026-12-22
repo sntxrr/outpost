@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { HardDrive, RefreshCw, Trash2 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -11,14 +11,27 @@ import {
   View,
 } from 'react-native';
 
-import { useOptionalMobileRuntime } from '@/core';
+import {
+  formatCapabilityGateMessage,
+  hasCapability,
+  MOBILE_CAPABILITIES,
+  type CapabilitySource,
+} from '@/auth/capabilities';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import type { FilesProviderController, FilesProviderSnapshot } from '@/files-provider';
 import {
   createDeviceSettingsStore,
   DEVICE_SETTING_KEYS,
   type DeviceSettingsStore,
   type MobileStorage,
 } from '@/storage';
-import { ConfirmSheet, SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
+import {
+  ConfirmSheet,
+  InlineNoticeBanner,
+  SurfaceCard,
+  SurfaceSection,
+  WorkSurface,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import type { DriveTransferManager } from '../drive/drive-transfer-manager';
@@ -37,7 +50,20 @@ export interface StorageScreenProps {
     DriveTransferManager,
     'unmarkAvailableOffline' | 'getAllowCellularLargeTransfers' | 'setAllowCellularLargeTransfers'
   > | null;
+  /** Defaults to the signed-in runtime's cross-platform Files app provider controller (#1246). */
+  readonly filesProvider?: FilesProviderController | null;
+  /** Optional explicit server capability list override for tests (ADR-0037). */
+  readonly capabilities?: CapabilitySource;
 }
+
+const INERT_FILES_PROVIDER_SNAPSHOT: FilesProviderSnapshot = {
+  platform: 'unsupported',
+  supported: false,
+  hydrated: true,
+  enabled: false,
+  updating: false,
+  lastError: null,
+};
 
 function useOptionalQueryClient() {
   try {
@@ -69,11 +95,18 @@ function pluralize(count: number, one: string, many: string): string {
 export function StorageScreen({
   storage: explicitStorage,
   driveTransferManager: explicitTransferManager,
+  filesProvider: explicitFilesProvider,
+  capabilities: explicitCapabilities,
 }: StorageScreenProps) {
+  const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useOptionalQueryClient();
   const { theme } = useTheme();
-  const { colors, spacing, surfaceMetrics, typography } = theme;
+  const { colorMode, colors, spacing, surfaceMetrics, typography } = theme;
+  // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
+  const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
+  const switchTrackTrue = colors.accent;
+  const switchThumbColor = colorMode === 'dark' ? colors.textPrimary : '#ffffff';
 
   const storage =
     explicitStorage !== undefined ? explicitStorage : (mobileRuntime?.storage ?? null);
@@ -81,9 +114,39 @@ export function StorageScreen({
     explicitTransferManager !== undefined
       ? explicitTransferManager
       : (mobileRuntime?.driveTransferManager ?? null);
+  const filesProvider =
+    explicitFilesProvider !== undefined
+      ? explicitFilesProvider
+      : (mobileRuntime?.filesProvider ?? null);
   const deviceSettings = useMemo<DeviceSettingsStore | null>(
     () => (storage ? createDeviceSettingsStore({ durableStore: storage.durable }) : null),
     [storage],
+  );
+
+  const subscribeFilesProvider = useCallback(
+    (listener: () => void) => (filesProvider ? filesProvider.subscribe(listener) : () => undefined),
+    [filesProvider],
+  );
+  const getFilesProviderSnapshot = useCallback(
+    () => (filesProvider ? filesProvider.getSnapshot() : INERT_FILES_PROVIDER_SNAPSHOT),
+    [filesProvider],
+  );
+  const filesProviderState = useSyncExternalStore(
+    subscribeFilesProvider,
+    getFilesProviderSnapshot,
+    getFilesProviderSnapshot,
+  );
+  const [filesProviderError, setFilesProviderError] = useState<string | null>(null);
+
+  const sessionCapabilities =
+    coreRuntime?.authSession.state.status === 'signed_in'
+      ? coreRuntime.authSession.state.capabilities
+      : undefined;
+  const effectiveCapabilities =
+    explicitCapabilities !== undefined ? explicitCapabilities : sessionCapabilities;
+  const hasDriveWriteEtag = hasCapability(
+    effectiveCapabilities,
+    MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
   );
 
   const [breakdown, setBreakdown] = useState<StorageBreakdown | null>(null);
@@ -164,6 +227,34 @@ export function StorageScreen({
       cancelled = true;
     };
   }, [deviceSettings]);
+
+  useEffect(() => {
+    if (!deviceSettings || !filesProvider) {
+      return;
+    }
+    if (!filesProvider.getSnapshot().hydrated) {
+      void filesProvider.hydrateFromSettings(deviceSettings).catch(() => undefined);
+    }
+  }, [deviceSettings, filesProvider]);
+
+  const handleToggleFilesApp = useCallback(
+    async (next: boolean) => {
+      if (!filesProvider || !deviceSettings || filesProviderState.updating) {
+        return;
+      }
+      setFilesProviderError(null);
+      const result = await filesProvider.setEnabled(next, deviceSettings);
+      if (!result.ok) {
+        setFilesProviderError(
+          result.error ??
+            (next
+              ? 'Could not enable Drive in the Files app.'
+              : 'Could not disable Drive in the Files app.'),
+        );
+      }
+    },
+    [filesProvider, deviceSettings, filesProviderState.updating],
+  );
 
   const handleClearCache = useCallback(async () => {
     if (!storage || clearing) {
@@ -491,9 +582,89 @@ export function StorageScreen({
                   disabled={savingCellular || !deviceSettings || !cellularLoaded}
                   onValueChange={(next) => void handleToggleCellular(next)}
                   accessibilityLabel="Allow large transfers over cellular"
-                  trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                  thumbColor={colors.bgElevated}
+                  trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                  ios_backgroundColor={switchTrackFalse}
+                  thumbColor={switchThumbColor}
                 />
+              </View>
+            </SurfaceCard>
+          </SurfaceSection>
+        ) : null}
+
+        {storage ? (
+          <SurfaceSection
+            title="Files app"
+            description="Access your Outpost Drive directly from your device's native Files app."
+            grouped
+          >
+            <SurfaceCard testID="storage-files-app-card" isLast>
+              <View style={{ gap: spacing.sm }}>
+                <View style={styles.switchRow}>
+                  <View style={styles.metricCopy}>
+                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                      Drive in Files app
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                      {hasDriveWriteEtag
+                        ? 'Browse, open, edit, and save Drive files on this device.'
+                        : 'Browse and open Drive files read-only on this device.'}
+                    </Text>
+                  </View>
+                  <Switch
+                    testID="storage-files-app-switch"
+                    value={filesProviderState.enabled}
+                    disabled={
+                      !filesProvider ||
+                      !filesProviderState.supported ||
+                      !filesProviderState.hydrated ||
+                      filesProviderState.updating ||
+                      !deviceSettings
+                    }
+                    onValueChange={(next) => void handleToggleFilesApp(next)}
+                    accessibilityLabel="Drive in Files app"
+                    accessibilityState={{
+                      disabled:
+                        !filesProvider ||
+                        !filesProviderState.supported ||
+                        !filesProviderState.hydrated ||
+                        filesProviderState.updating ||
+                        !deviceSettings,
+                      busy: filesProviderState.updating,
+                    }}
+                    trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                    ios_backgroundColor={switchTrackFalse}
+                    thumbColor={switchThumbColor}
+                  />
+                </View>
+
+                {!hasDriveWriteEtag ? (
+                  <InlineNoticeBanner
+                    testID="storage-files-app-capability-notice"
+                    tone="info"
+                    compact
+                    title={formatCapabilityGateMessage(MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG)}
+                    message="Drive in Files app is read-only on this Instance. Editing, renaming, moving, and deleting from Files requires Outpost server 1.0.5 or later."
+                  />
+                ) : null}
+
+                {filesProvider && !filesProviderState.supported ? (
+                  <InlineNoticeBanner
+                    testID="storage-files-app-unsupported-notice"
+                    tone="info"
+                    compact
+                    message="Files app integration is not available on this device."
+                  />
+                ) : null}
+
+                {filesProviderError ? (
+                  <InlineNoticeBanner
+                    testID="storage-files-app-error-notice"
+                    tone="error"
+                    compact
+                    message={filesProviderError}
+                    onDismiss={() => setFilesProviderError(null)}
+                  />
+                ) : null}
               </View>
             </SurfaceCard>
           </SurfaceSection>

@@ -1333,19 +1333,21 @@ describe('ContactEditorSheet', () => {
     );
 
     try {
-      // Writable Address Book picker lists only writable books (not read-only ab_ro).
-      expect(screen.getByTestId('contact-editor-book-ab_personal')).toBeTruthy();
-      expect(screen.getByTestId('contact-editor-book-ab_google')).toBeTruthy();
-      expect(screen.queryByTestId('contact-editor-book-ab_ro')).toBeNull();
+      // Shared WritableAddressBookPicker lists only writable books (not read-only ab_ro).
+      await fireEvent.press(screen.getByTestId('contact-editor-book-picker-trigger'));
+      expect(screen.getByTestId('contact-editor-book-picker-option-ab_personal')).toBeTruthy();
+      expect(screen.getByTestId('contact-editor-book-picker-option-ab_google')).toBeTruthy();
+      expect(screen.queryByTestId('contact-editor-book-picker-option-ab_ro')).toBeNull();
 
       // Switching to Google Contacts (photos_writable: false) disables photo editing with inline note.
-      await fireEvent.press(screen.getByTestId('contact-editor-book-ab_google'));
+      await fireEvent.press(screen.getByTestId('contact-editor-book-picker-option-ab_google'));
       expect(screen.getByTestId('contact-editor-photos-disabled-note')).toBeTruthy();
       expect(screen.getByText(PHOTOS_NOT_WRITABLE_NOTE)).toBeTruthy();
       expect(screen.queryByTestId('contact-editor-photo-pick')).toBeNull();
 
       // Switch back to Personal (photos_writable: true) and crop a square photo <=512x512.
-      await fireEvent.press(screen.getByTestId('contact-editor-book-ab_personal'));
+      await fireEvent.press(screen.getByTestId('contact-editor-book-picker-trigger'));
+      await fireEvent.press(screen.getByTestId('contact-editor-book-picker-option-ab_personal'));
       expect(screen.queryByTestId('contact-editor-photos-disabled-note')).toBeNull();
       await fireEvent.press(screen.getByTestId('contact-editor-photo-pick'));
       await waitFor(() => {

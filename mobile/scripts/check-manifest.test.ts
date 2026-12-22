@@ -57,7 +57,7 @@ describe('check-manifest drift guard', () => {
     expect(validateStandaloneDependencies(mobileRoot)).toEqual([]);
   });
 
-  it('rejects missing pushRelay.url, disabled notificationServiceExtension, enabled Wave 5 extensions, or non-hyphenated extension bundle IDs', () => {
+  it('rejects missing pushRelay.url, disabled notificationServiceExtension, disabled shareExtension, disabled fileProviderExtension, or non-hyphenated extension bundle IDs', () => {
     const drifted = cloneManifest() as unknown as Record<string, unknown>;
     (drifted.pushRelay as Record<string, unknown>).url = null;
     const prodTargets = (
@@ -67,7 +67,8 @@ describe('check-manifest drift guard', () => {
       >
     ).targets as Record<string, Record<string, unknown>>;
     prodTargets.notificationServiceExtension!.enabled = false;
-    prodTargets.shareExtension!.enabled = true;
+    prodTargets.shareExtension!.enabled = false;
+    prodTargets.fileProviderExtension!.enabled = false;
     prodTargets.fileProviderExtension!.bundleIdentifier =
       'com.tumbleweedlabs.outpost.fileProvider';
 
@@ -75,7 +76,39 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('pushRelay.url'))).toBe(true);
     expect(errors.some((err: string) => err.includes('notificationServiceExtension'))).toBe(true);
     expect(errors.some((err: string) => err.includes('shareExtension'))).toBe(true);
-    expect(errors.some((err: string) => err.includes('fileProviderExtension'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fileProviderExtension.enabled'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fileProviderExtension.bundleIdentifier'))).toBe(
+      true,
+    );
+  });
+
+  it('validates committed boolean entitlement flags (iosNotificationFiltering and iosMailClient)', () => {
+    const enabled = cloneManifest();
+    const enabledCopy: IdentityManifest = {
+      ...enabled,
+      entitlements: {
+        iosNotificationFiltering: true,
+        iosMailClient: true,
+      },
+    };
+    expect(validateManifestInvariants(enabledCopy)).toEqual([]);
+
+    const missing = cloneManifest() as unknown as Record<string, unknown>;
+    delete missing.entitlements;
+    const missingErrors = validateManifestInvariants(missing as unknown as IdentityManifest);
+    expect(missingErrors.some((err: string) => err.includes('iosNotificationFiltering'))).toBe(
+      true,
+    );
+    expect(missingErrors.some((err: string) => err.includes('iosMailClient'))).toBe(true);
+
+    const nonBoolean = cloneManifest() as unknown as Record<string, unknown>;
+    nonBoolean.entitlements = {
+      iosNotificationFiltering: '1',
+      iosMailClient: 0,
+    };
+    const typeErrors = validateManifestInvariants(nonBoolean as unknown as IdentityManifest);
+    expect(typeErrors.some((err: string) => err.includes('iosNotificationFiltering'))).toBe(true);
+    expect(typeErrors.some((err: string) => err.includes('iosMailClient'))).toBe(true);
   });
 
   it('enforces google-services.json when OUTPOST_REQUIRE_GOOGLE_SERVICES=1 and accepts a production-only file for production builds', () => {
@@ -248,20 +281,23 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('NSCameraUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSPhotoLibraryUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSMicrophoneUsageDescription'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('NSFaceIDUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('comgooglemaps'))).toBe(true);
     expect(errors.some((err: string) => err.includes('waze'))).toBe(true);
   });
 
-  it('rejects a generic microphone string and accepts the plugin output', () => {
+  it('rejects a generic microphone or Face ID string and accepts the plugin output', () => {
     const generic = validateIosWave1InfoPlist(
       {
         ...applyIosBackgroundAndPermissionInfoPlist({}),
         NSMicrophoneUsageDescription: 'Allow $(PRODUCT_NAME) to access your microphone',
+        NSFaceIDUsageDescription: 'Allow $(PRODUCT_NAME) to use Face ID',
       },
       'production',
     );
     expect(generic).toEqual([
       expect.stringContaining('NSMicrophoneUsageDescription must explain Drive video capture'),
+      expect.stringContaining('NSFaceIDUsageDescription must explain App Lock'),
     ]);
 
     expect(validateIosWave1InfoPlist(applyIosBackgroundAndPermissionInfoPlist({}), 'production')).toEqual(

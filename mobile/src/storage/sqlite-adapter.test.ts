@@ -6,7 +6,13 @@ import {
   createNodeSqliteDriver,
   createNodeStorageFilesystem,
 } from './node-sqlite-adapter';
-import { createExpoSqliteDriver, type ExpoSqliteModuleLike } from './expo-sqlite-adapter';
+import {
+  createExpoSqliteDriver,
+  createExpoStorageFilesystem,
+  getDefaultExpoStorageRoots,
+  type ExpoSqliteModuleLike,
+} from './expo-sqlite-adapter';
+import * as authStoreModule from '../../modules/outpost-auth-store/src';
 
 describe('Node SQLite adapter (node:sqlite)', () => {
   let tempDir: string;
@@ -248,5 +254,68 @@ describe('Expo SQLite adapter contract', () => {
     );
     await expect(driver.deleteFile(dbPath)).resolves.toBeUndefined();
     expect(removedPaths).toEqual([`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]);
+  });
+
+  it('resolves backup-excluded App Group staging on iOS and no_backup hand-off/staging roots on Android', async () => {
+    const iosRoots = await getDefaultExpoStorageRoots({
+      appGroup: 'group.com.tumbleweedlabs.outpost',
+      platform: 'ios',
+      pathsProvider: {
+        document: { uri: 'file:///var/mobile/Containers/Data/Application/UUID/Documents/' },
+        cache: { uri: 'file:///var/mobile/Containers/Data/Application/UUID/Library/Caches/' },
+        appleSharedContainers: {
+          'group.com.tumbleweedlabs.outpost': {
+            uri: 'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/',
+          },
+        },
+      },
+    });
+    expect(iosRoots).toEqual({
+      persistentBaseDir: 'file:///var/mobile/Containers/Data/Application/UUID/Documents/',
+      cacheBaseDir: 'file:///var/mobile/Containers/Data/Application/UUID/Library/Caches/',
+      handoffBaseDir: 'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/',
+      sharedTransferStagingDir:
+        'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-transfers',
+      sharedMetadataDir:
+        'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-shared-meta',
+      intakeDir: 'file:///var/mobile/Containers/Data/Application/UUID/Documents/outpost-intake',
+    });
+
+    const androidRoots = await getDefaultExpoStorageRoots({
+      platform: 'android',
+      pathsProvider: {
+        document: { uri: 'file:///data/user/0/com.tumbleweedlabs.outpost/files/' },
+        cache: { uri: 'file:///data/user/0/com.tumbleweedlabs.outpost/cache/' },
+      },
+    });
+    expect(androidRoots).toEqual({
+      persistentBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/files/',
+      cacheBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/cache/',
+      handoffBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup',
+      sharedTransferStagingDir:
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-transfers',
+      sharedMetadataDir:
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-shared-meta',
+      intakeDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake',
+    });
+    expect(androidRoots.handoffBaseDir).not.toContain('cache');
+  });
+
+  it('delegates Android no_backup directory creation to the native auth-store helper', async () => {
+    const spy = jest
+      .spyOn(authStoreModule, 'ensureAndroidNoBackupDirectory')
+      .mockResolvedValueOnce(true);
+
+    try {
+      const fsAdapter = createExpoStorageFilesystem();
+      await fsAdapter.ensureDir(
+        'file:///data/user/0/com.tumbleweedlabs.outpost.dev/no_backup/outpost-transfers',
+      );
+      expect(spy).toHaveBeenCalledWith(
+        'file:///data/user/0/com.tumbleweedlabs.outpost.dev/no_backup/outpost-transfers',
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

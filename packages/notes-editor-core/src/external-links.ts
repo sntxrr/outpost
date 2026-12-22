@@ -41,9 +41,10 @@ export interface ExternalLinkCandidate {
 
 const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/;
 const HTTP_SCHEME_RE = /^https?:\/\/[^/\s?#]/i;
+const WEBCAL_SCHEME_RE = /^webcals?:\/\/[^/\s?#]/i;
 const MAILTO_SCHEME_RE = /^mailto:[^\s<>?#]+/i;
 const MAILTO_RECIPIENT_RE = /^[^\s@<>]+@[^\s@<>]+$/;
-const BARE_URL_RE = /(?:https?:\/\/|mailto:)[^\s<>"'`]+/gi;
+const BARE_URL_RE = /(?:https?:\/\/|webcals?:\/\/|mailto:)[^\s<>"'`]+/gi;
 const BARE_URL_BOUNDARY_BEFORE_RE = /[\s([{'"«“‘]/;
 const BARE_URL_TRAILING_PUNCT_RE = /[.,;:!?'"”’»]/;
 
@@ -111,13 +112,29 @@ export function parseSafeExternalURL(
   }
 
   const isHttp = HTTP_SCHEME_RE.test(candidate);
-  const isMailto = !isHttp && MAILTO_SCHEME_RE.test(candidate);
-  if (!isHttp && !isMailto) return null;
+  const isWebcal = !isHttp && WEBCAL_SCHEME_RE.test(candidate);
+  const isMailto = !isHttp && !isWebcal && MAILTO_SCHEME_RE.test(candidate);
+  if (!isHttp && !isWebcal && !isMailto) return null;
 
   if (options.unescapeMarkdown && candidate.includes('&')) {
     candidate = decodeHtmlEntities(candidate);
     if (!candidate || ASCII_CONTROL_RE.test(candidate)) return null;
-    if (!(HTTP_SCHEME_RE.test(candidate) || MAILTO_SCHEME_RE.test(candidate))) return null;
+    if (!(HTTP_SCHEME_RE.test(candidate) || WEBCAL_SCHEME_RE.test(candidate) || MAILTO_SCHEME_RE.test(candidate))) {
+      return null;
+    }
+  }
+
+  if (isWebcal) {
+    const schemeMatch = /^(webcals?):\/\//i.exec(candidate);
+    if (!schemeMatch) return null;
+    const scheme = schemeMatch[1]!.toLowerCase();
+    try {
+      const parsedWebcal = new URL(candidate.replace(/^webcals?:\/\//i, 'https://'));
+      if (!parsedWebcal.hostname) return null;
+      return `${scheme}://${parsedWebcal.href.slice('https://'.length)}`;
+    } catch {
+      return null;
+    }
   }
 
   let parsed: URL;

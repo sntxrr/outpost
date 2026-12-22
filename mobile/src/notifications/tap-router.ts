@@ -207,6 +207,8 @@ export interface CreateNotificationTapRouterOptions {
   readonly getApiClient: () => OutpostApiClient | null | undefined;
   readonly isOffline?: () => boolean;
   readonly isReady?: () => boolean;
+  /** Lock-deferral predicate for App Lock (#1239). Defaults to unlocked (`false`). */
+  readonly isLocked?: () => boolean;
   readonly getAuthStatus?: () => NotificationAuthStatus;
   readonly getSessionContext?: () => {
     readonly instanceUrl?: string | null;
@@ -240,6 +242,8 @@ export interface NotificationTapRouter {
   flushPendingTap(): Promise<NotificationTapResult | null>;
   getPendingTap(): NotificationTapEvent | null;
   clearPendingTap(): void;
+  /** Registers/replaces the App Lock deferral predicate (#1239). Returns a detach function. */
+  setLockGuard(guard: (() => boolean) | null): () => void;
   dispose(): void;
 }
 
@@ -601,6 +605,7 @@ export function createNotificationTapRouter(
     getApiClient,
     isOffline = () => false,
     isReady = () => true,
+    isLocked: initialIsLocked = () => false,
     getAuthStatus = () => 'signed_in',
     getSessionContext,
     terminalWipe = null,
@@ -620,10 +625,18 @@ export function createNotificationTapRouter(
   let routeSeq = 0;
   let activeAbortController: AbortController | null = null;
   let pendingTap: NotificationTapEvent | null = null;
+  let customLockGuard: (() => boolean) | null = null;
   let coldLaunchDedupe: ColdLaunchDedupeMatcher | null = null;
   let initializing = false;
   let bufferedListenerEvents: NotificationTapEvent[] = [];
   const subscriptions: PushEventSubscription[] = [];
+
+  function isCurrentlyLocked(): boolean {
+    if (customLockGuard) {
+      return Boolean(customLockGuard());
+    }
+    return Boolean(initialIsLocked());
+  }
 
   function reportResult(
     result: NotificationTapResult,
@@ -869,7 +882,7 @@ export function createNotificationTapRouter(
     if (authStatus === 'app_too_old') {
       return reportResult({ status: 'deferred_app_too_old', launchMode }, event);
     }
-    if (authStatus === 'loading' || !isReady()) {
+    if (authStatus === 'loading' || !isReady() || isCurrentlyLocked()) {
       pendingTap = event;
       return reportResult({ status: 'queued', launchMode }, event);
     }
@@ -1319,6 +1332,15 @@ export function createNotificationTapRouter(
     coldLaunchDedupe = null;
   }
 
+  function setLockGuard(guard: (() => boolean) | null): () => void {
+    customLockGuard = guard;
+    return () => {
+      if (customLockGuard === guard) {
+        customLockGuard = null;
+      }
+    };
+  }
+
   function dispose(): void {
     disposed = true;
     initializing = false;
@@ -1339,6 +1361,7 @@ export function createNotificationTapRouter(
     flushPendingTap,
     getPendingTap,
     clearPendingTap,
+    setLockGuard,
     dispose,
   };
 }

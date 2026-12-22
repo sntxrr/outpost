@@ -64,4 +64,51 @@ describe('device settings store (durable.db, per signed-in scope)', () => {
       await durable.close();
     }
   });
+
+  it('persists numeric settings across durable.db reopen and rejects non-finite numbers', async () => {
+    const dbPath = path.join(tempDir, 'durable.db');
+    const driver = createNodeSqliteDriver();
+    const timeoutKey = DEVICE_SETTING_KEYS.appLockTimeoutSeconds;
+
+    const first = await openDurableDatabase({ dbPath, driver });
+    try {
+      const settings = createDeviceSettingsStore({ durableStore: first });
+      expect(await settings.getNumber(timeoutKey, 0)).toBe(0);
+      await settings.setNumber(timeoutKey, 300);
+      expect(await settings.getNumber(timeoutKey, 0)).toBe(300);
+      await expect(settings.setNumber(timeoutKey, Number.NaN)).rejects.toThrow(/finite/i);
+      await expect(settings.setNumber(timeoutKey, Number.POSITIVE_INFINITY)).rejects.toThrow(
+        /finite/i,
+      );
+    } finally {
+      await first.close();
+    }
+
+    const reopened = await openDurableDatabase({ dbPath, driver });
+    try {
+      const settings = createDeviceSettingsStore({ durableStore: reopened });
+      expect(await settings.getNumber(timeoutKey, 0)).toBe(300);
+      await settings.setNumber(timeoutKey, 0);
+      expect(await settings.getNumber(timeoutKey, 60)).toBe(0);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('falls back to the default when a stored numeric setting is not a finite number', async () => {
+    const durable = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    try {
+      await durable.db.run(
+        `INSERT INTO device_settings (key, value_json, updated_at) VALUES (?, ?, ?)`,
+        [DEVICE_SETTING_KEYS.appLockTimeoutSeconds, '"300"', '2026-12-20T00:00:00.000Z'],
+      );
+      const settings = createDeviceSettingsStore({ durableStore: durable });
+      expect(await settings.getNumber(DEVICE_SETTING_KEYS.appLockTimeoutSeconds, 60)).toBe(60);
+    } finally {
+      await durable.close();
+    }
+  });
 });

@@ -7,6 +7,9 @@ import {
   type NativeRefreshOptions,
   type NativeRefreshResult,
   type NativeSignInMarker,
+  type SharedAppLockMetadata,
+  type SharedCapabilitiesMetadata,
+  type SharedDriveFolderSnapshot,
 } from './types';
 
 export interface MemoryAuthStoreBridgeOptions {
@@ -140,6 +143,9 @@ export function createMemoryAuthStoreBridge(
         }
       : { signedIn: false });
   let installMarker = options.initialInstallMarker ?? false;
+  let sharedCapabilities: SharedCapabilitiesMetadata | null = null;
+  let sharedAppLock: SharedAppLockMetadata = { appLockEnabled: false };
+  let sharedDriveFolders: SharedDriveFolderSnapshot | null = null;
 
   // Strict FIFO async lock mirroring iOS flock + NSLock / Android ReentrantLock.
   let lockChain: Promise<void> = Promise.resolve();
@@ -224,11 +230,18 @@ export function createMemoryAuthStoreBridge(
       return withLock(async () => {
         unreadableError = null;
         temporarilyUnavailableError = null;
+        const preservedUserId =
+          signInMarker.signedIn &&
+          signInMarker.instanceUrl === record.instanceUrl &&
+          signInMarker.familyId === record.familyId
+            ? signInMarker.userId
+            : undefined;
         storedRecord = { ...record };
         signInMarker = {
           signedIn: true,
           instanceUrl: record.instanceUrl,
           familyId: record.familyId,
+          ...(preservedUserId ? { userId: preservedUserId } : {}),
           updatedAt: new Date(now()).toISOString(),
         };
       });
@@ -239,11 +252,30 @@ export function createMemoryAuthStoreBridge(
         unreadableError = null;
         storedRecord = null;
         signInMarker = { signedIn: false };
+        sharedCapabilities = null;
+        sharedAppLock = { appLockEnabled: false };
+        sharedDriveFolders = null;
       });
     },
 
     async getSignInMarker(): Promise<NativeSignInMarker> {
       return withLock(async () => ({ ...signInMarker }));
+    },
+
+    async updateSignInMarkerUserId(userId: string | null): Promise<void> {
+      return withLock(async () => {
+        if (!storedRecord) {
+          return;
+        }
+        const trimmed = userId?.trim();
+        signInMarker = {
+          signedIn: true,
+          instanceUrl: storedRecord.instanceUrl,
+          familyId: storedRecord.familyId,
+          ...(trimmed ? { userId: trimmed } : {}),
+          updatedAt: new Date(now()).toISOString(),
+        };
+      });
     },
 
     async hasInstallMarker(): Promise<boolean> {
@@ -252,6 +284,46 @@ export function createMemoryAuthStoreBridge(
 
     async writeInstallMarker(): Promise<void> {
       installMarker = true;
+    },
+
+    async getSharedCapabilities(): Promise<SharedCapabilitiesMetadata | null> {
+      return sharedCapabilities
+        ? { ...sharedCapabilities, capabilities: [...sharedCapabilities.capabilities] }
+        : null;
+    },
+
+    async setSharedCapabilities(metadata: SharedCapabilitiesMetadata): Promise<void> {
+      sharedCapabilities = {
+        ...metadata,
+        capabilities: [...new Set(metadata.capabilities)].sort(),
+      };
+    },
+
+    async getSharedAppLock(): Promise<SharedAppLockMetadata> {
+      return { ...sharedAppLock };
+    },
+
+    async setSharedAppLock(metadata: SharedAppLockMetadata): Promise<void> {
+      sharedAppLock = { ...metadata };
+    },
+
+    async getSharedDriveFolders(): Promise<SharedDriveFolderSnapshot | null> {
+      return sharedDriveFolders
+        ? { ...sharedDriveFolders, folders: sharedDriveFolders.folders.map((f) => ({ ...f })) }
+        : null;
+    },
+
+    async setSharedDriveFolders(snapshot: SharedDriveFolderSnapshot): Promise<void> {
+      sharedDriveFolders = {
+        ...snapshot,
+        folders: snapshot.folders.map((f) => ({ ...f })),
+      };
+    },
+
+    async clearSharedMetadata(): Promise<void> {
+      sharedCapabilities = null;
+      sharedAppLock = { appLockEnabled: false };
+      sharedDriveFolders = null;
     },
 
     async refresh(refreshOptions: NativeRefreshOptions = {}): Promise<NativeRefreshResult> {
@@ -418,6 +490,12 @@ export function createMemoryAuthStoreBridge(
               : storedRecord.familyId;
           const accessExpiresAt = new Date(requestStartedMs + expiresIn * 1000).toISOString();
 
+          const preservedUserId =
+            signInMarker.signedIn &&
+            signInMarker.instanceUrl === storedRecord.instanceUrl &&
+            signInMarker.familyId === familyId
+              ? signInMarker.userId
+              : undefined;
           storedRecord = {
             ...storedRecord,
             familyId,
@@ -430,6 +508,7 @@ export function createMemoryAuthStoreBridge(
             signedIn: true,
             instanceUrl: storedRecord.instanceUrl,
             familyId,
+            ...(preservedUserId ? { userId: preservedUserId } : {}),
             updatedAt: new Date(now()).toISOString(),
           };
 
@@ -445,6 +524,9 @@ export function createMemoryAuthStoreBridge(
         if (response.status === 400 && errorField && DEFINITIVE_OAUTH_ERRORS.has(errorField)) {
           storedRecord = null;
           signInMarker = { signedIn: false };
+          sharedCapabilities = null;
+          sharedAppLock = { appLockEnabled: false };
+          sharedDriveFolders = null;
           return {
             status: 'terminal_rejected',
             reason: 'refresh_rejected',

@@ -193,6 +193,7 @@ func (b *localStorageBackend) OpenRead(_ context.Context, relPath string, opts s
 	if opts.LocalVersion != "" && opts.LocalVersion == version {
 		hash = opts.ContentHash
 	}
+	writeETag := uploadETag(b.workspaceID, relPath, info)
 	content := &Content{
 		ID:          opts.ItemID,
 		Name:        name,
@@ -200,12 +201,13 @@ func (b *localStorageBackend) OpenRead(_ context.Context, relPath string, opts s
 		Size:        info.Size(),
 		ModifiedAt:  info.ModTime().UTC(),
 		ETag:        contentETag(version),
+		WriteETag:   writeETag,
 		contentHash: hash,
 		Reader:      &contentReader{section: io.NewSectionReader(file, 0, info.Size()), file: file, version: version},
 	}
 	return storageReadResult{
 		Content:   content,
-		WriteETag: uploadETag(b.workspaceID, relPath, info),
+		WriteETag: writeETag,
 	}, nil
 }
 

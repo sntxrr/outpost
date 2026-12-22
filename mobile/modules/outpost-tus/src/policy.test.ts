@@ -40,11 +40,15 @@ function expectValidationCode(run: () => unknown, code: string): void {
 }
 
 describe('outpost-tus upload policy', () => {
-  it('routes exactly 5 MiB to simple upload and anything larger to tus', () => {
+  it('routes foreground <= 5 MiB to simple upload, > 5 MiB to tus, and all background uploads to tus regardless of size', () => {
     expect(SIMPLE_UPLOAD_MAX_BYTES).toBe(5 * 1024 * 1024);
     expect(planUploadTier(0)).toBe('simple');
     expect(planUploadTier(SIMPLE_UPLOAD_MAX_BYTES)).toBe('simple');
     expect(planUploadTier(SIMPLE_UPLOAD_MAX_BYTES + 1)).toBe('tus');
+    expect(planUploadTier(0, { background: true })).toBe('tus');
+    expect(planUploadTier(1024, { background: true })).toBe('tus');
+    expect(planUploadTier(SIMPLE_UPLOAD_MAX_BYTES, { background: true })).toBe('tus');
+    expect(planUploadTier(SIMPLE_UPLOAD_MAX_BYTES + 1, { background: true })).toBe('tus');
     expectValidationCode(() => planUploadTier(-1), 'invalid_byte_size');
     expectValidationCode(() => planUploadTier(1.5), 'invalid_byte_size');
   });
@@ -82,11 +86,15 @@ describe('validateStartTusUploadOptions', () => {
     });
   });
 
-  it('refuses files that belong on the simple upload path', () => {
-    expectValidationCode(
-      () => validateStartTusUploadOptions(uploadOptions({ byteSize: SIMPLE_UPLOAD_MAX_BYTES })),
-      'use_simple_upload',
+  it('accepts background tus uploads of any non-negative size regardless of 5 MiB foreground threshold (ADR-0013)', () => {
+    expect(validateStartTusUploadOptions(uploadOptions({ byteSize: 0 })).byteSize).toBe(0);
+    expect(validateStartTusUploadOptions(uploadOptions({ byteSize: 1024 })).byteSize).toBe(1024);
+    expect(validateStartTusUploadOptions(uploadOptions({ byteSize: SIMPLE_UPLOAD_MAX_BYTES })).byteSize).toBe(
+      SIMPLE_UPLOAD_MAX_BYTES,
     );
+    expect(
+      validateStartTusUploadOptions(uploadOptions({ byteSize: 2048, ownerProcess: 'share-extension' })).ownerProcess,
+    ).toBe('share-extension');
   });
 
   it('only accepts the cellular and Wi-Fi chunk sizes', () => {

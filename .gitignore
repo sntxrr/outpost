@@ -3,6 +3,7 @@
 /outpost-fakemail
 /outpost-push-relay
 /outpost-fakepush
+/outpost-fakes3
 /bin/
 *.exe
 *.test

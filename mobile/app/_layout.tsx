@@ -9,6 +9,7 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthGate, RootProviders, useOptionalMobileRuntime } from '../src/core';
+import { AppLockGate } from '../src/security';
 import { useOutpostFonts, useTheme } from '../src/theme';
 
 void SplashScreen.preventAutoHideAsync().catch(() => undefined);
@@ -80,7 +81,13 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
   return (
     <>
       <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} animated={false} />
-      {isDevHarnessRoute ? stack : <AuthGate>{stack}</AuthGate>}
+      {isDevHarnessRoute ? (
+        stack
+      ) : (
+        <AppLockGate>
+          <AuthGate>{stack}</AuthGate>
+        </AppLockGate>
+      )}
     </>
   );
 }

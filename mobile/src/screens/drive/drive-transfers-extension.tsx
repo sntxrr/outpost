@@ -1,6 +1,8 @@
 import { Camera, FileUp, Image as ImageIcon } from 'lucide-react-native';
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+
 import {
   DriveCollisionPromptSheet,
   DriveOfflineConfirmSheet,
@@ -41,6 +43,10 @@ export function DriveTransfersHost({
   pickers,
   onError,
 }: DriveTransfersHostProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const coreRuntimeRef = useRef(coreRuntime);
+  const mobileRuntimeRef = useRef(mobileRuntime);
   const [transfersOpen, setTransfersOpen] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<DriveOfflineConfirmRequest | null>(null);
   const [dismissedCollisionId, setDismissedCollisionId] = useState<string | null>(null);
@@ -50,10 +56,12 @@ export function DriveTransfersHost({
   const onErrorRef = useRef(onError);
 
   useEffect(() => {
+    coreRuntimeRef.current = coreRuntime;
+    mobileRuntimeRef.current = mobileRuntime;
     showHiddenRef.current = showHidden;
     pickersRef.current = pickers;
     onErrorRef.current = onError;
-  }, [onError, pickers, showHidden]);
+  }, [coreRuntime, mobileRuntime, onError, pickers, showHidden]);
 
   const snapshot = useSyncExternalStore(
     (listener) => manager.subscribe(listener),
@@ -79,6 +87,18 @@ export function DriveTransfersHost({
     ) => {
       try {
         const assets = await runPicker();
+        if (assets.length > 0) {
+          const authState = coreRuntimeRef.current?.authSession.state;
+          const publisher = mobileRuntimeRef.current?.driveFolderSnapshotPublisher;
+          const userId =
+            mobileRuntimeRef.current?.storage?.layout.scope.userId ??
+            (authState?.status === 'signed_in' ? authState.userId : null);
+          if (publisher && authState?.status === 'signed_in' && userId) {
+            void publisher
+              .recordLastUsedFolderId({ instanceUrl: authState.instanceUrl, userId }, folderId)
+              .catch(() => undefined);
+          }
+        }
         for (const asset of assets) {
           await manager.enqueueUpload({
             sourceUri: asset.uri,

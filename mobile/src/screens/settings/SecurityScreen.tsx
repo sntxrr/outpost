@@ -2,6 +2,8 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import * as WebBrowser from 'expo-web-browser';
 import {
   AlertTriangle,
+  Check,
+  ChevronRight,
   ExternalLink,
   Globe,
   LogOut,
@@ -31,8 +33,24 @@ import {
 } from '@/core';
 import { formatCapabilityGateMessage, MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import { useResponsiveLayout } from '@/layout';
+import {
+  APP_LOCK_FILES_DISCLOSURE,
+  APP_LOCK_TIMEOUT_OPTIONS,
+  DEFAULT_APP_LOCK_TIMEOUT_SECONDS,
+  formatAppLockTimeout,
+  type AppLockController,
+  type AppLockSnapshot,
+  type AppLockTimeoutSeconds,
+} from '@/security';
 import { useExternalLookupsSetting } from '@/settings/external-lookups';
-import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
+import { createDeviceSettingsStore, type DeviceSettingsStore } from '@/storage';
+import {
+  InlineNoticeBanner,
+  SurfaceCard,
+  SurfaceSection,
+  SwipeDismissSheet,
+  WorkSurface,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -53,11 +71,26 @@ export interface SecurityScreenProps {
   readonly authSession?: AuthSessionProvider;
   readonly apiClient?: OutpostApiClient | null;
   readonly userProfile?: MobileUserProfile | null;
+  /** Optional explicit App Lock controller override for tests (defaults to live runtime `appLock`). */
+  readonly appLock?: AppLockController | null;
+  /** Optional explicit device settings store override for tests (defaults to live `storage.durable`). */
+  readonly deviceSettings?: DeviceSettingsStore | null;
   /** Optional explicit pending changes count override for tests (defaults to live `queueEngine`). */
   readonly pendingChangesCount?: number;
   /** Injectable browser opener for tests (defaults to `expo-web-browser` with `Linking` fallback). */
   readonly openWebBrowser?: (url: string) => Promise<void>;
 }
+
+const INERT_APP_LOCK_SNAPSHOT: AppLockSnapshot = {
+  hydrated: true,
+  enabled: false,
+  timeoutSeconds: DEFAULT_APP_LOCK_TIMEOUT_SECONDS,
+  locked: false,
+  shieldVisible: false,
+  authenticating: false,
+  promptDismissed: false,
+  lastError: null,
+};
 
 async function defaultOpenWebBrowser(url: string): Promise<void> {
   try {
@@ -90,6 +123,8 @@ export function SecurityScreen({
   authSession: explicitAuthSession,
   apiClient: explicitApiClient,
   userProfile: explicitUserProfile,
+  appLock: explicitAppLock,
+  deviceSettings: explicitDeviceSettings,
   pendingChangesCount: explicitPendingChangesCount,
   openWebBrowser = defaultOpenWebBrowser,
 }: SecurityScreenProps) {
@@ -97,7 +132,11 @@ export function SecurityScreen({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const { colorMode, colors, radii, spacing, surfaceMetrics, typography } = theme;
+  // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
+  const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
+  const switchTrackTrue = colors.accent;
+  const switchThumbColor = colorMode === 'dark' ? colors.textPrimary : '#ffffff';
 
   const queueEngine = mobileRuntime?.queueEngine ?? null;
   const subscribeQueue = useCallback(
@@ -125,6 +164,81 @@ export function SecurityScreen({
   const apiClient = explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
   const userProfile =
     explicitUserProfile !== undefined ? explicitUserProfile : (mobileRuntime?.userProfile ?? null);
+  const appLock =
+    explicitAppLock !== undefined ? explicitAppLock : (mobileRuntime?.appLock ?? null);
+  const runtimeStorage = mobileRuntime?.storage ?? null;
+  const deviceSettings = useMemo<DeviceSettingsStore | null>(() => {
+    if (explicitDeviceSettings !== undefined) {
+      return explicitDeviceSettings;
+    }
+    return runtimeStorage
+      ? createDeviceSettingsStore({ durableStore: runtimeStorage.durable })
+      : null;
+  }, [explicitDeviceSettings, runtimeStorage]);
+
+  const subscribeAppLock = useCallback(
+    (listener: () => void) => (appLock ? appLock.subscribe(listener) : () => undefined),
+    [appLock],
+  );
+  const getAppLockSnapshot = useCallback(
+    () => (appLock ? appLock.getSnapshot() : INERT_APP_LOCK_SNAPSHOT),
+    [appLock],
+  );
+  const appLockState = useSyncExternalStore(
+    subscribeAppLock,
+    getAppLockSnapshot,
+    getAppLockSnapshot,
+  );
+  const [appLockBusy, setAppLockBusy] = useState(false);
+  const [appLockNotice, setAppLockNotice] = useState<string | null>(null);
+  const [timeoutSheetVisible, setTimeoutSheetVisible] = useState(false);
+
+  const handleToggleAppLock = useCallback(
+    async (nextEnabled: boolean) => {
+      if (!appLock || appLockBusy) {
+        return;
+      }
+      setAppLockBusy(true);
+      setAppLockNotice(null);
+      try {
+        const result = await appLock.setEnabled(nextEnabled, deviceSettings);
+        if (!result.ok) {
+          setAppLockNotice(
+            result.error ?? 'Could not verify your identity. App Lock was not enabled.',
+          );
+        }
+      } catch (error) {
+        setAppLockNotice(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not update App Lock.',
+        );
+      } finally {
+        setAppLockBusy(false);
+      }
+    },
+    [appLock, appLockBusy, deviceSettings],
+  );
+
+  const handleSelectTimeout = useCallback(
+    async (seconds: AppLockTimeoutSeconds) => {
+      if (!appLock) {
+        setTimeoutSheetVisible(false);
+        return;
+      }
+      setTimeoutSheetVisible(false);
+      try {
+        await appLock.setTimeoutSeconds(seconds, deviceSettings);
+      } catch (error) {
+        setAppLockNotice(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not save lock timeout.',
+        );
+      }
+    },
+    [appLock, deviceSettings],
+  );
 
   const sessionState = authSession?.state;
   const instanceUrl =
@@ -271,6 +385,7 @@ export function SecurityScreen({
   return (
     <WorkSurface testID="security-screen">
       <ScrollView
+        testID="security-scroll"
         alwaysBounceVertical
         refreshControl={refreshControl}
         contentContainerStyle={{
@@ -445,6 +560,92 @@ export function SecurityScreen({
               </Text>
             </View>
           </SurfaceCard>
+        </SurfaceSection>
+
+        <SurfaceSection
+          title="App Lock"
+          description="Require Face ID, Touch ID, biometrics, or your device passcode on this device."
+          grouped
+        >
+          <SurfaceCard testID="security-app-lock-card" isLast={!appLockState.enabled}>
+            <View style={{ gap: spacing.sm }}>
+              <View style={styles.switchRow}>
+                <View style={styles.switchCopy}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    App Lock
+                  </Text>
+                  <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                    Lock Outpost when you leave the app and hide it in the app switcher.
+                  </Text>
+                </View>
+                <Switch
+                  testID="security-app-lock-switch"
+                  value={appLockState.enabled}
+                  disabled={!appLock || appLockBusy || appLockState.authenticating}
+                  onValueChange={(next) => void handleToggleAppLock(next)}
+                  accessibilityLabel="App Lock"
+                  accessibilityState={{
+                    disabled: !appLock || appLockBusy || appLockState.authenticating,
+                    busy: appLockBusy || appLockState.authenticating,
+                  }}
+                  trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                  ios_backgroundColor={switchTrackFalse}
+                  thumbColor={switchThumbColor}
+                />
+              </View>
+
+              <Text
+                testID="security-app-lock-disclosure"
+                style={[typography.caption, { color: colors.textSecondary }]}
+              >
+                {APP_LOCK_FILES_DISCLOSURE}
+              </Text>
+
+              {appLockNotice ? (
+                <InlineNoticeBanner
+                  testID="security-app-lock-notice"
+                  tone="warning"
+                  compact
+                  message={appLockNotice}
+                  onDismiss={() => setAppLockNotice(null)}
+                />
+              ) : null}
+            </View>
+          </SurfaceCard>
+
+          {appLockState.enabled ? (
+            <SurfaceCard testID="security-app-lock-timeout-card" isLast>
+              <Pressable
+                testID="security-app-lock-timeout-row"
+                onPress={() => setTimeoutSheetVisible(true)}
+                disabled={appLockBusy}
+                accessibilityRole="button"
+                accessibilityLabel={`Lock timeout: ${formatAppLockTimeout(appLockState.timeoutSeconds)}`}
+                style={({ pressed }) => [
+                  styles.pickerRow,
+                  { opacity: pressed ? 0.72 : 1 },
+                ]}
+              >
+                <View style={styles.switchCopy}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    Lock timeout
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Require unlock after leaving Outpost
+                  </Text>
+                </View>
+                <View style={styles.pickerValueCluster}>
+                  <Text
+                    testID="security-app-lock-timeout-value"
+                    style={[typography.secondary, { color: colors.textSecondary }]}
+                  >
+                    {formatAppLockTimeout(appLockState.timeoutSeconds)}
+                  </Text>
+                  <ChevronRight size={16} color={colors.textMuted} strokeWidth={2} />
+                </View>
+              </Pressable>
+            </SurfaceCard>
+          ) : null}
         </SurfaceSection>
 
         <SurfaceSection
@@ -686,8 +887,9 @@ export function SecurityScreen({
                       disabled: !externalLookups.canChange,
                       busy: externalLookups.saving,
                     }}
-                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                    thumbColor={colors.bgElevated}
+                    trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                    ios_backgroundColor={switchTrackFalse}
+                    thumbColor={switchThumbColor}
                   />
                 )}
               </View>
@@ -753,6 +955,55 @@ export function SecurityScreen({
           </SurfaceCard>
         </SurfaceSection>
       </ScrollView>
+
+      <SwipeDismissSheet
+        visible={timeoutSheetVisible}
+        onDismiss={() => setTimeoutSheetVisible(false)}
+        testID="security-app-lock-timeout-sheet"
+      >
+        <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.lg, gap: spacing.sm }}>
+          <Text style={[typography.heading, { color: colors.textPrimary }]}>Lock timeout</Text>
+          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+            Choose how soon Outpost locks after you switch to another app.
+          </Text>
+          <View style={{ marginTop: spacing.xs }}>
+            {APP_LOCK_TIMEOUT_OPTIONS.map((option, idx) => {
+              const selected = option.seconds === appLockState.timeoutSeconds;
+              const isLastOption = idx === APP_LOCK_TIMEOUT_OPTIONS.length - 1;
+              return (
+                <Pressable
+                  key={option.seconds}
+                  testID={`security-app-lock-timeout-option-${option.seconds}`}
+                  onPress={() => void handleSelectTimeout(option.seconds)}
+                  accessibilityRole="radio"
+                  accessibilityLabel={option.label}
+                  accessibilityState={{ checked: selected }}
+                  style={({ pressed }) => [
+                    styles.timeoutOptionRow,
+                    {
+                      borderBottomWidth: isLastOption ? 0 : StyleSheet.hairlineWidth,
+                      borderBottomColor: colors.borderHairline,
+                      backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      selected ? typography.bodySemibold : typography.body,
+                      { color: selected ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                  {selected ? (
+                    <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      </SwipeDismissSheet>
     </WorkSurface>
   );
 }
@@ -877,5 +1128,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 10,
+  },
+  pickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    minHeight: 36,
+  },
+  pickerValueCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  timeoutOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 48,
+    paddingHorizontal: 4,
   },
 });

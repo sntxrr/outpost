@@ -188,6 +188,7 @@ export interface EmailThreadViewProps {
     action: 'manual_add' | 'manual_remove',
     messageIds: readonly string[],
   ) => Promise<void> | void;
+  readonly onOpenExternalUrl?: (url: string) => Promise<void> | void;
   readonly onPrint?: (html: string) => Promise<void> | void;
   readonly onOverlayStatus?: (resolution: OverlayTargetResolution) => void;
   readonly onClose?: () => void;
@@ -233,6 +234,7 @@ export function EmailThreadView({
   isOffline: explicitIsOffline,
   onTriageAction,
   onApplyViewOverride,
+  onOpenExternalUrl,
   onPrint,
   onOverlayStatus,
   onClose,
@@ -1670,6 +1672,7 @@ export function EmailThreadView({
                 capabilities={capabilities}
                 isOffline={isOffline}
                 onPressPerson={setActivePerson}
+                onOpenExternalUrl={onOpenExternalUrl}
                 onFollowUpChanged={() => {
                   void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.followUps });
                   void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.followUpCounts });

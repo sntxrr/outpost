@@ -31,7 +31,9 @@ Every recurring UI chrome pattern has **one** owned shared primitive; screens co
   - `ActionSheet` — standardized item and overflow action menus.
   - `ConfirmSheet` — standardized destructive and irreversible confirmations.
   - `ConflictCompareSheet` — standardized `412` Markdown version-conflict resolution UI.
-  - `EmptyState`, `InlineNoticeBanner`, `AnimatedProgressBar` (monotonic progress), `SingleLineSearchInput` (vertically centered placeholder and input on iOS and Android), and `WritableCalendarPicker`.
+  - `EmptyState`, `InlineNoticeBanner`, `AnimatedProgressBar` (monotonic progress), `SingleLineSearchInput` (vertically centered placeholder and input on iOS and Android), `WritableCalendarPicker`, `WritableAddressBookPicker`, and `AsyncImportSheet`:
+    - `WritableAddressBookPicker` mirrors `WritableCalendarPicker` on `SwipeDismissSheet` + `SwipeDismissSheetFlatList`, shared by `.vcf` Contact import and `ContactEditorSheet` (zero bespoke Address Book pickers).
+    - `AsyncImportSheet` is the single shared preview-and-import scaffold built on `SwipeDismissSheet` + `AnimatedProgressBar` + `InlineNoticeBanner` + `showToast()`, handling preview, destination/duplicate-policy form, `202 Accepted` async job progress polling, failure/retry, and app-closed resilience across `.ics` Calendar import, `.vcf` Contacts import, and `webcal://`/`webcals://` Calendar feed subscription.
 - **Automated ESLint CI guardrail (`mobile/eslint-rules/`, enforced by `make ci-mobile-checks`):**
   - A custom ESLint rule across all of `mobile/src/` bans:
     - direct `Modal` and `ActionSheetIOS` imports from `react-native`,

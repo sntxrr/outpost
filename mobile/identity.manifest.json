@@ -17,6 +17,10 @@
   "pushRelay": {
     "url": "https://push.outpost.tumbleweedlabs.com"
   },
+  "entitlements": {
+    "iosNotificationFiltering": false,
+    "iosMailClient": false
+  },
   "variants": {
     "production": {
       "displayName": "Outpost",
@@ -47,7 +51,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           },
           "fileProviderExtension": {
             "name": "OutpostFileProvider",
@@ -55,7 +59,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           }
         }
       },
@@ -104,7 +108,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost.dev",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           },
           "fileProviderExtension": {
             "name": "OutpostDevFileProvider",
@@ -112,7 +116,7 @@
             "appGroup": "group.com.tumbleweedlabs.outpost.dev",
             "keychainAccessGroup": "$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev",
             "testOnly": false,
-            "enabled": false
+            "enabled": true
           }
         }
       },

@@ -1,6 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import * as WebBrowser from 'expo-web-browser';
 import {
   AlarmClock,
   ChevronDown,
@@ -16,7 +15,7 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { CapabilitySource } from '@/auth/capabilities';
 import type { CalendarDateTimePreferences, CalendarResource } from '@/calendar-primitives';
@@ -28,7 +27,7 @@ import {
   type MailMessageHtmlResource,
   type PreparedMailHtml,
 } from '@/mail';
-import { openComposer, parseMailtoUrl } from '@/navigation';
+import { openComposer, parseMailtoUrl, useOpenExternalLink } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore } from '@/storage';
 import {
@@ -439,20 +438,10 @@ export function MessageReaderCard({
       !pendingUnsubscribe,
   );
 
-  const openExternal = useCallback(
-    async (url: string) => {
-      if (onOpenExternalUrl) {
-        await onOpenExternalUrl(url);
-        return;
-      }
-      try {
-        await WebBrowser.openBrowserAsync(url);
-      } catch {
-        await Linking.openURL(url);
-      }
-    },
-    [onOpenExternalUrl],
-  );
+  const openExternal = useOpenExternalLink({
+    instanceUrl,
+    ...(onOpenExternalUrl ? { openBrowser: onOpenExternalUrl } : {}),
+  });
 
   const handleComposeReply = useCallback(
     (mode: 'reply' | 'reply_all' | 'forward') => {

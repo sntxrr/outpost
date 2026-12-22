@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import { QueryClient } from '@tanstack/react-query';
 
+import * as outpostDocumentsProvider from '../../modules/outpost-documents-provider/src';
+import * as outpostFileProvider from '../../modules/outpost-file-provider/src';
 import * as outpostTus from '../../modules/outpost-tus/src';
 
 import type {
@@ -41,6 +43,18 @@ import {
 jest.mock('../../modules/outpost-tus/src', () => ({
   ...jest.requireActual('../../modules/outpost-tus/src'),
   cancelAllTransfers: jest.fn(async () => ({ cancelledTransferIds: [] })),
+}));
+
+jest.mock('../../modules/outpost-file-provider/src', () => ({
+  ...jest.requireActual('../../modules/outpost-file-provider/src'),
+  isNativeOutpostFileProviderAvailable: jest.fn(() => false),
+  createNativeFileProviderBridge: jest.fn(),
+}));
+
+jest.mock('../../modules/outpost-documents-provider/src', () => ({
+  ...jest.requireActual('../../modules/outpost-documents-provider/src'),
+  isNativeOutpostDocumentsProviderAvailable: jest.fn(() => false),
+  createNativeDocumentsProviderBridge: jest.fn(),
 }));
 
 const STAGE_ORDER: Readonly<Record<TerminalWipeStage, number>> = {
@@ -899,6 +913,291 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
     } finally {
       cancelAllMock.mockReset();
       cancelAllMock.mockResolvedValue({ cancelledTransferIds: [] });
+      await temp.cleanup();
+    }
+  });
+
+  it('wipes shared App Group / Android no_backup staging, metadata, and hand-off directories and detects leftovers (#1236)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const sharedStagingDir = path.join(temp.roots.handoffBaseDir!, 'outpost-transfers');
+      const sharedMetaDir = path.join(temp.roots.handoffBaseDir!, 'outpost-shared-meta');
+      const handoffDir = path.join(temp.roots.handoffBaseDir!, 'outpost-handoff');
+
+      await filesystem.ensureDir(path.join(sharedStagingDir, 'processes', 'share-extension'));
+      await filesystem.ensureDir(sharedMetaDir);
+      await filesystem.ensureDir(handoffDir);
+
+      const stagedExtFile = path.join(sharedStagingDir, 'processes', 'share-extension', 'ext-1.upload');
+      const metaFile = path.join(sharedMetaDir, 'drive-folders.json');
+      const handoffFile = path.join(handoffDir, 'capture-1.json');
+      await Promise.all([
+        writeFile(stagedExtFile, 'staged-bytes'),
+        writeFile(metaFile, '{"folders":[]}'),
+        writeFile(handoffFile, '{"kind":"scratchpad"}'),
+      ]);
+
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      const coordinator = createTestWipeCoordinator();
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await coordinator.triggerWipe({ reason: 'user_sign_out' });
+
+      expect(await filesystem.exists(stagedExtFile)).toBe(false);
+      expect(await filesystem.exists(sharedStagingDir)).toBe(false);
+      expect(await filesystem.exists(metaFile)).toBe(false);
+      expect(await filesystem.exists(sharedMetaDir)).toBe(false);
+      expect(await filesystem.exists(handoffFile)).toBe(false);
+      expect(await filesystem.exists(handoffDir)).toBe(false);
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(false);
+
+      // Leftover strictly in sharedTransferStagingDir or sharedMetadataDir is detected cleanly.
+      await filesystem.ensureDir(sharedStagingDir);
+      await writeFile(path.join(sharedStagingDir, 'leftover.part'), 'bytes');
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+      await filesystem.remove(sharedStagingDir);
+
+      await filesystem.ensureDir(sharedMetaDir);
+      await writeFile(path.join(sharedMetaDir, 'app-lock.json'), '{"appLockEnabled":true}');
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      unregister();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('wipes durable intake directories on sign-out for both iOS and Android roots and detects leftovers (#1240)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      // iOS layout: durable intake under persistentBaseDir/outpost-intake
+      const iosIntakeDir = path.join(temp.roots.persistentBaseDir, 'outpost-intake');
+      const iosIntakeFile = path.join(iosIntakeDir, 'intake_1.ics');
+      await filesystem.ensureDir(iosIntakeDir);
+      await writeFile(iosIntakeFile, 'BEGIN:VCALENDAR\nEND:VCALENDAR');
+
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(true);
+
+      const clearNativeSpy = jest.fn().mockResolvedValue(undefined);
+      const iosCoordinator = createTestWipeCoordinator();
+      const unregIos = registerDeviceWipeParticipants({
+        wipeCoordinator: iosCoordinator,
+        roots: temp.roots,
+        filesystem,
+        clearDurableIntake: clearNativeSpy,
+      });
+
+      await iosCoordinator.triggerWipe({ reason: 'user_sign_out' });
+
+      expect(await filesystem.exists(iosIntakeFile)).toBe(false);
+      expect(await filesystem.exists(iosIntakeDir)).toBe(false);
+      expect(clearNativeSpy).toHaveBeenCalledTimes(1);
+      expect(await hasLeftoverLocalData(temp.roots, filesystem, textFiles)).toBe(false);
+      unregIos();
+
+      // Android layout: durable intake under no_backup/outpost-intake
+      const androidNoBackupIntake = path.join(temp.roots.handoffBaseDir!, 'outpost-intake');
+      const androidRoots = {
+        ...temp.roots,
+        intakeDir: androidNoBackupIntake,
+      };
+      const androidIntakeFile = path.join(androidNoBackupIntake, 'intake_2.vcf');
+      await filesystem.ensureDir(androidNoBackupIntake);
+      await writeFile(androidIntakeFile, 'BEGIN:VCARD\nEND:VCARD');
+
+      expect(await hasLeftoverLocalData(androidRoots, filesystem, textFiles)).toBe(true);
+
+      const androidCoordinator = createTestWipeCoordinator();
+      const unregAndroid = registerDeviceWipeParticipants({
+        wipeCoordinator: androidCoordinator,
+        roots: androidRoots,
+        filesystem,
+        clearDurableIntake: clearNativeSpy,
+      });
+
+      await androidCoordinator.triggerWipe({ reason: 'refresh_rejected' });
+
+      expect(await filesystem.exists(androidIntakeFile)).toBe(false);
+      expect(await filesystem.exists(androidNoBackupIntake)).toBe(false);
+      expect(clearNativeSpy).toHaveBeenCalledTimes(2);
+      expect(await hasLeftoverLocalData(androidRoots, filesystem, textFiles)).toBe(false);
+      unregAndroid();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('wipes iOS App Group and Android no_backup Share hand-off captures, staged files, and Drive folder snapshots on sign-out (#1241)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+
+    try {
+      const clearShareHandoffSpy = jest.fn().mockResolvedValue(undefined);
+
+      for (const platformLabel of ['ios', 'android'] as const) {
+        const base = path.join(
+          path.dirname(temp.roots.persistentBaseDir),
+          `${platformLabel}-shared-base`,
+        );
+        const platformRoots = {
+          ...temp.roots,
+          handoffBaseDir: base,
+          sharedMetadataDir: path.join(base, 'outpost-shared-meta'),
+          sharedTransferStagingDir: path.join(base, 'outpost-transfers'),
+        };
+
+        const capturesDir = path.join(base, 'outpost-handoff', 'captures');
+        const filesDir = path.join(base, 'outpost-handoff', 'files', `cap_${platformLabel}_1`);
+        const metaDir = path.join(base, 'outpost-shared-meta');
+        await Promise.all([
+          filesystem.ensureDir(capturesDir),
+          filesystem.ensureDir(filesDir),
+          filesystem.ensureDir(metaDir),
+        ]);
+
+        const captureJson = path.join(capturesDir, `cap_${platformLabel}_1.json`);
+        const stagedPayload = path.join(filesDir, 'receipt.pdf');
+        const folderSnapshot = path.join(metaDir, 'drive-folders.json');
+        await Promise.all([
+          writeFile(captureJson, '{"schemaVersion":1,"kind":"drive_upload"}'),
+          writeFile(stagedPayload, 'pdf-bytes'),
+          writeFile(
+            folderSnapshot,
+            '{"instanceUrl":"https://outpost.example.com","folders":[{"id":"fld_1","name":"Receipts"}],"lastUsedFolderId":"fld_1"}',
+          ),
+        ]);
+
+        expect(await hasLeftoverLocalData(platformRoots, filesystem, textFiles)).toBe(true);
+
+        const coordinator = createTestWipeCoordinator();
+        const unregister = registerDeviceWipeParticipants({
+          wipeCoordinator: coordinator,
+          roots: platformRoots,
+          filesystem,
+          clearShareHandoff: clearShareHandoffSpy,
+        });
+
+        await coordinator.triggerWipe({ reason: 'user_sign_out' });
+
+        expect(await filesystem.exists(captureJson)).toBe(false);
+        expect(await filesystem.exists(stagedPayload)).toBe(false);
+        expect(await filesystem.exists(folderSnapshot)).toBe(false);
+        expect(await filesystem.exists(path.join(base, 'outpost-handoff'))).toBe(false);
+        expect(await hasLeftoverLocalData(platformRoots, filesystem, textFiles)).toBe(false);
+        unregister();
+      }
+
+      expect(clearShareHandoffSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('tears down iOS and Android Files providers immediately during sign-out and revocation (#1246)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const iosBridge = outpostFileProvider.createMemoryFileProviderBridge({
+      initialDomains: [{ id: 'outpost-drive', displayName: 'Outpost Drive' }],
+    });
+    const androidBridge = outpostDocumentsProvider.createMemoryDocumentsProviderBridge({
+      initialEnabled: true,
+    });
+    const removeAllDomainsSpy = jest.spyOn(iosBridge, 'removeAllDomains');
+    const iosClearStateSpy = jest.spyOn(iosBridge, 'clearState');
+    const androidSetEnabledSpy = jest.spyOn(androidBridge, 'setEnabled');
+    const androidClearStateSpy = jest.spyOn(androidBridge, 'clearState');
+    const androidNotifyRootsSpy = jest.spyOn(androidBridge, 'notifyRootsChanged');
+
+    const mockIosAvail = outpostFileProvider.isNativeOutpostFileProviderAvailable as jest.Mock;
+    const mockIosCreate = outpostFileProvider.createNativeFileProviderBridge as jest.Mock;
+    const mockAndroidAvail =
+      outpostDocumentsProvider.isNativeOutpostDocumentsProviderAvailable as jest.Mock;
+    const mockAndroidCreate =
+      outpostDocumentsProvider.createNativeDocumentsProviderBridge as jest.Mock;
+
+    try {
+      // iOS default teardown path
+      mockIosAvail.mockReturnValue(true);
+      mockIosCreate.mockReturnValue(iosBridge);
+      mockAndroidAvail.mockReturnValue(false);
+
+      const iosCoordinator = createTestWipeCoordinator();
+      const unregIos = registerDeviceWipeParticipants({
+        wipeCoordinator: iosCoordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await iosCoordinator.triggerWipe({ reason: 'user_sign_out' });
+      expect(removeAllDomainsSpy).toHaveBeenCalledTimes(1);
+      expect(iosClearStateSpy).toHaveBeenCalledTimes(1);
+      expect(await iosBridge.listDomains()).toEqual([]);
+      unregIos();
+
+      // Android default teardown path on revocation
+      mockIosAvail.mockReturnValue(false);
+      mockAndroidAvail.mockReturnValue(true);
+      mockAndroidCreate.mockReturnValue(androidBridge);
+
+      const androidCoordinator = createTestWipeCoordinator();
+      const unregAndroid = registerDeviceWipeParticipants({
+        wipeCoordinator: androidCoordinator,
+        roots: temp.roots,
+        filesystem,
+      });
+
+      await androidCoordinator.triggerWipe({ reason: 'auth_revoked' });
+      expect(androidSetEnabledSpy).toHaveBeenCalledWith(false);
+      expect(androidClearStateSpy).toHaveBeenCalledTimes(1);
+      expect(androidNotifyRootsSpy).toHaveBeenCalledTimes(1);
+      expect(await androidBridge.isEnabled()).toBe(false);
+      unregAndroid();
+
+      // Custom teardownFilesProvider hook runs in credentials stage and isolates errors
+      const stageTrace: string[] = [];
+      const customCoordinator = createTestWipeCoordinator();
+      const bridge = createMemoryAuthStoreBridge({
+        initialInstallMarker: true,
+        initialRecord: makeRecord(),
+      });
+      const authStore = createAuthStore({ bridge });
+      await authStore.initialize();
+
+      const unregCustom = registerDeviceWipeParticipants({
+        wipeCoordinator: customCoordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        teardownFilesProvider: async () => {
+          stageTrace.push('files-provider-teardown');
+          throw new Error('transient provider error');
+        },
+        onWipeComplete: () => {
+          stageTrace.push('wipe-complete');
+        },
+      });
+
+      await expect(
+        customCoordinator.triggerWipe({ reason: 'refresh_rejected' }),
+      ).rejects.toThrow('transient provider error');
+      expect(stageTrace).toEqual(['files-provider-teardown', 'wipe-complete']);
+      expect(bridge.peekRecord()).toBeNull();
+      unregCustom();
+    } finally {
+      mockIosAvail.mockReturnValue(false);
+      mockAndroidAvail.mockReturnValue(false);
       await temp.cleanup();
     }
   });

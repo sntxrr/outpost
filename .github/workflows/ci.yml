@@ -233,25 +233,106 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - run: npm --prefix mobile ci
       - run: make ci-mobile-checks
-      - name: Build Outpost server, fakemail, push relay, and fakepush for mobile integration tests
+      - name: Build Outpost server, fakemail, push relay, fakepush, and fakes3 for mobile integration tests
         run: |
           go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
           go build -o "${RUNNER_TEMP}/outpost-fakemail" ./cmd/outpost-fakemail
           go build -o "${RUNNER_TEMP}/outpost-push-relay" ./cmd/outpost-push-relay
           go build -o "${RUNNER_TEMP}/outpost-fakepush" ./cmd/outpost-fakepush
+          go build -o "${RUNNER_TEMP}/outpost-fakes3" ./cmd/outpost-fakes3
       - name: Run mobile integration tests against live TLS Outpost
         env:
           OUTPOST_BIN: ${{ runner.temp }}/outpost
           OUTPOST_FAKEMAIL_BIN: ${{ runner.temp }}/outpost-fakemail
           OUTPOST_PUSH_RELAY_BIN: ${{ runner.temp }}/outpost-push-relay
           OUTPOST_FAKEPUSH_BIN: ${{ runner.temp }}/outpost-fakepush
+          OUTPOST_FAKES3_BIN: ${{ runner.temp }}/outpost-fakes3
         run: npm --prefix mobile run test:integration
+
+  # Always-running PR native-test gate integrated into all-contract. Exits early
+  # cleanly when neither mobile/modules/ nor mobile/plugins/ changed; otherwise
+  # runs Swift and Android Gradle JVM unit tests across native modules.
+  mobile-native-tests:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect mobile native module or plugin changes
+        id: changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "run_native=true" >> "$GITHUB_OUTPUT"
+            echo "Manual workflow_dispatch: running mobile native tests."
+            exit 0
+          fi
+
+          base=""
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(git rev-parse HEAD^1)"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != 0000000000000000000000000000000000000000 ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              base="$BEFORE_SHA"
+            elif git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              base="$(git rev-parse HEAD^1)"
+            fi
+          fi
+
+          if [ -z "$base" ]; then
+            echo "run_native=true" >> "$GITHUB_OUTPUT"
+            echo "Unable to determine base commit: running mobile native tests."
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$base" HEAD -- mobile/modules/ mobile/plugins/)"
+          if [ -n "$changed" ]; then
+            echo "run_native=true" >> "$GITHUB_OUTPUT"
+            echo "Detected changes in mobile/modules/ or mobile/plugins/:"
+            printf '%s\n' "$changed"
+          else
+            echo "run_native=false" >> "$GITHUB_OUTPUT"
+            echo "No changes in mobile/modules/ or mobile/plugins/; exiting early."
+          fi
+      - uses: actions/setup-node@v6
+        if: steps.changes.outputs.run_native == 'true'
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        if: steps.changes.outputs.run_native == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Install mobile dependencies
+        if: steps.changes.outputs.run_native == 'true'
+        run: npm --prefix mobile ci
+      - name: Run Swift native unit tests (outpost-auth-store, outpost-push, outpost-tus, outpost-share, outpost-file-provider)
+        if: steps.changes.outputs.run_native == 'true'
+        run: |
+          swift test --package-path mobile/modules/outpost-auth-store/ios
+          swift test --package-path mobile/modules/outpost-push/ios
+          swift test --package-path mobile/modules/outpost-tus/ios
+          swift test --package-path mobile/modules/outpost-share/ios
+          swift test --package-path mobile/modules/outpost-file-provider/ios
+      - name: Prebuild Android and run Gradle JVM unit tests (outpost-auth-store, outpost-push, outpost-tus, outpost-share, outpost-documents-provider)
+        if: steps.changes.outputs.run_native == 'true'
+        env:
+          APP_VARIANT: production
+        run: |
+          (cd mobile && npx expo prebuild --platform android --clean)
+          node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
+          (cd mobile/android && ./gradlew --no-daemon :outpost-auth-store:testDebugUnitTest :outpost-push:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest :outpost-documents-provider:testDebugUnitTest)
 
   # Required check for contract checks, mobile checks, and browser scenarios;
   # see the note on all-go.
   all-contract:
     if: ${{ always() }}
-    needs: [contract-checks, mobile-checks, e2e]
+    needs: [contract-checks, mobile-checks, mobile-native-tests, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -261,12 +342,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
-          PATTERN: '^(contract-checks$|mobile-checks$|e2e )'
-          # contract-checks, mobile-checks, and the ten e2e slices. Change it
-          # when the e2e matrix gains or loses a slice.
-          EXPECTED: 12
+          PATTERN: '^(contract-checks$|mobile-checks$|mobile-native-tests$|e2e )'
+          # contract-checks, mobile-checks, mobile-native-tests, and the ten e2e
+          # slices. Change it when the e2e matrix gains or loses a slice.
+          EXPECTED: 13
         run: |
-          echo "contract-checks, mobile-checks, e2e: $RESULTS"
+          echo "contract-checks, mobile-checks, mobile-native-tests, e2e: $RESULTS"
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done

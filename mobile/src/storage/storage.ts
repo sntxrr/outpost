@@ -300,9 +300,19 @@ export async function wipeAllMobileStorage(
   filesystem: StorageFilesystem,
 ): Promise<void> {
   const namespaces = resolveStorageNamespaceRoots(roots);
-  const targets = [namespaces.persistentNamespaceDir, namespaces.cacheNamespaceDir];
+  const targets = [
+    namespaces.persistentNamespaceDir,
+    namespaces.cacheNamespaceDir,
+    namespaces.intakeNamespaceDir,
+  ];
   if (namespaces.handoffNamespaceDir) {
     targets.push(namespaces.handoffNamespaceDir);
   }
-  await Promise.all(targets.map((target) => filesystem.remove(target)));
+  if (namespaces.sharedTransferStagingDir) {
+    targets.push(namespaces.sharedTransferStagingDir);
+  }
+  if (namespaces.sharedMetadataDir) {
+    targets.push(namespaces.sharedMetadataDir);
+  }
+  await Promise.all([...new Set(targets)].map((target) => filesystem.remove(target)));
 }

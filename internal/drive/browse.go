@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"mime"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -21,6 +24,8 @@ type Item struct {
 	SizeBytes     int64      `json:"size_bytes"`
 	ModifiedAt    *time.Time `json:"modified_at,omitempty" doc:"File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time."`
 	Path          string     `json:"path" doc:"Workspace-relative item path."`
+	MIMEType      string     `json:"mime_type,omitempty" doc:"Best-effort MIME media type derived from the filename extension for files. Omitted for folders."`
+	WriteETag     string     `json:"write_etag,omitempty" doc:"Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata."`
 	Starred       bool       `json:"starred"`
 	Hidden        bool       `json:"hidden" doc:"Item is shown only when hidden files are included."`
 	Tags          []string   `json:"tags,omitempty" doc:"Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash."`
@@ -52,8 +57,131 @@ func itemView(row sqlcgen.DriveItem) Item {
 	if row.Kind == "file" {
 		modified := time.Unix(0, row.ModifiedNs).UTC()
 		item.ModifiedAt = &modified
+		item.MIMEType = itemMIMEType(row.Name)
+		item.WriteETag = indexedWriteETag(row)
 	}
 	return item
+}
+
+// indexedWriteETag derives the strong write ETag strictly from already-indexed
+// SQLite columns without performing any filesystem stat or S3 HEAD call.
+// Returns "" when the indexed version metadata is missing or unrecognized.
+func indexedWriteETag(row sqlcgen.DriveItem) string {
+	if row.Kind != "file" {
+		return ""
+	}
+	version := row.LocalVersion
+	if version == "" && strings.HasPrefix(row.SelfWrite, "v1:") {
+		version = row.SelfWrite
+	}
+	switch {
+	case strings.HasPrefix(version, "v1:"):
+		if row.WorkspaceID == "" || row.RelPath == "" {
+			return ""
+		}
+		return uploadETagFromVersion(row.WorkspaceID, row.RelPath, version)
+	case strings.HasPrefix(version, "s3:"):
+		parts := strings.SplitN(version, ":", 4)
+		if len(parts) != 4 || parts[3] == "" {
+			return ""
+		}
+		return contentETag(version)
+	default:
+		return ""
+	}
+}
+
+func itemMIMEType(name string) string {
+	ext := strings.ToLower(path.Ext(name))
+	if ext == "" {
+		return "application/octet-stream"
+	}
+	if mt := officeExtensionMIME(ext); mt != "" {
+		return mt
+	}
+	if mt := archiveExtensionMIME(ext); mt != "" {
+		return mt
+	}
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".txt", ".log":
+		return "text/plain"
+	case ".csv":
+		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
+	case ".json", ".jsonc":
+		return "application/json"
+	case ".xml":
+		return "application/xml"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".toml":
+		return "application/toml"
+	case ".html", ".htm":
+		return "text/html"
+	case ".css":
+		return "text/css"
+	case ".js", ".mjs", ".cjs":
+		return "text/javascript"
+	case ".ts", ".mts", ".cts":
+		return "text/typescript"
+	case ".pdf":
+		return "application/pdf"
+	case ".ics":
+		return "text/calendar"
+	case ".vcf":
+		return "text/vcard"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".svg":
+		return "image/svg+xml"
+	case ".bmp":
+		return "image/bmp"
+	case ".tif", ".tiff":
+		return "image/tiff"
+	case ".heic":
+		return "image/heic"
+	case ".heif":
+		return "image/heif"
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
+	case ".webm":
+		return "video/webm"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".avi":
+		return "video/x-msvideo"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".wav":
+		return "audio/wav"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg":
+		return "audio/ogg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		if media, _, err := mime.ParseMediaType(ct); err == nil && media != "" {
+			return media
+		}
+	}
+	return "application/octet-stream"
 }
 
 func itemWithStar(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.DriveItem) (Item, error) {
@@ -115,13 +243,26 @@ func (s *Service) GetBrowsable(ctx context.Context, workspaceID, itemID string, 
 		return item, err
 	}
 	target, isS3, rerr := s.resolveS3WorkspaceForRead(ctx, workspaceID)
-	unlock()
 	if rerr != nil {
+		unlock()
 		return Item{}, rerr
 	}
 	if !isS3 {
+		backend, berr := s.openReadBackend(ctx, s.store.Queries(), workspaceID)
+		if berr == nil {
+			entry, serr := backend.Stat(ctx, row.RelPath, storageStatOptions{Kind: "file", MetadataOnly: true})
+			_ = backend.Close()
+			switch {
+			case serr == nil:
+				item.WriteETag = entry.WriteETag
+			case errors.Is(serr, ErrNotFound), errors.Is(serr, ErrUnsafePath):
+				item.WriteETag = ""
+			}
+		}
+		unlock()
 		return item, nil
 	}
+	unlock()
 	entry, verr := s.newS3ReadBackend(target).Stat(ctx, row.RelPath, storageStatOptions{Kind: "file"})
 	fresh := s.reconcileS3ReadStat(ctx, workspaceID, row, entry, verr)
 	if verr != nil {
@@ -130,6 +271,7 @@ func (s *Service) GetBrowsable(ctx context.Context, workspaceID, itemID string, 
 	starred := item.Starred
 	tags, explicitTags, contentTags := item.Tags, item.ExplicitTags, item.ContentTags
 	item = itemView(fresh)
+	item.WriteETag = entry.WriteETag
 	item.Starred = starred
 	item.Tags, item.ExplicitTags, item.ContentTags = tags, explicitTags, contentTags
 	item.LatestSeq = latestSeq

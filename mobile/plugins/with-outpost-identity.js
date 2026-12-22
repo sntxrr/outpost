@@ -2,17 +2,66 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  AndroidConfig,
+  withAndroidManifest,
   withDangerousMod,
   withEntitlementsPlist,
   withInfoPlist,
+  withMainActivity,
   withPodfile,
   withXcodeProject,
 } = require('@expo/config-plugins');
 
+const {
+  IOS_MAIL_CLIENT_ENV,
+  IOS_NOTIFICATION_FILTERING_ENV,
+  resolveBooleanEntitlementFlag,
+} = require('./identity-manifest');
+
 const IOS_HELPER_PODFILE_MARKER = '# [outpost-auth-refresh-helper]';
 const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER = '# [outpost-notification-service]';
+const IOS_SHARE_EXTENSION_PODFILE_MARKER = '# [outpost-share-extension]';
+const IOS_FILE_PROVIDER_PODFILE_MARKER = '# [outpost-file-provider]';
 const IOS_NOTIFICATION_FILTERING_ENTITLEMENT = 'com.apple.developer.usernotifications.filtering';
 const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG = 'OUTPOST_NOTIFICATION_FILTERING';
+const IOS_MAIL_CLIENT_ENTITLEMENT = 'com.apple.developer.mail-client';
+const ANDROID_MAILTO_INTENT_ACTIONS = Object.freeze([
+  'android.intent.action.SENDTO',
+  'android.intent.action.VIEW',
+]);
+const ANDROID_IMPORT_MIME_TYPES = Object.freeze([
+  'text/calendar',
+  'text/vcard',
+  'text/x-vcard',
+]);
+const ANDROID_WEBCAL_SCHEMES = Object.freeze(['webcal', 'webcals']);
+const IOS_IMPORT_DOCUMENT_TYPES = Object.freeze([
+  Object.freeze({
+    CFBundleTypeName: 'iCalendar Event',
+    LSHandlerRank: 'Alternate',
+    LSItemContentTypes: Object.freeze(['public.calendar-event', 'com.apple.ical.ics']),
+  }),
+  Object.freeze({
+    CFBundleTypeName: 'vCard Contact',
+    LSHandlerRank: 'Alternate',
+    LSItemContentTypes: Object.freeze(['public.vcard']),
+  }),
+]);
+const IOS_EXTENSION_KEYS = Object.freeze([
+  'notificationServiceExtension',
+  'shareExtension',
+  'fileProviderExtension',
+]);
+
+function resolveIosNotificationFilteringEnabled(identity, env = process.env) {
+  const baseFlag = Boolean(identity?.entitlements?.iosNotificationFiltering);
+  return resolveBooleanEntitlementFlag(baseFlag, env, IOS_NOTIFICATION_FILTERING_ENV);
+}
+
+function resolveIosMailClientEnabled(identity, env = process.env) {
+  const baseFlag = Boolean(identity?.entitlements?.iosMailClient);
+  return resolveBooleanEntitlementFlag(baseFlag, env, IOS_MAIL_CLIENT_ENV);
+}
 
 function escapeXml(value) {
   return String(value)
@@ -31,8 +80,9 @@ function mergeUniqueStrings(existing, required) {
   return list;
 }
 
-function applyIosIdentityEntitlements(entitlements, identity) {
-  return {
+function applyIosIdentityEntitlements(entitlements, identity, env = process.env) {
+  const enableMailClient = resolveIosMailClientEnabled(identity, env);
+  const nextEntitlements = {
     ...entitlements,
     'com.apple.security.application-groups': mergeUniqueStrings(
       entitlements['com.apple.security.application-groups'],
@@ -43,11 +93,29 @@ function applyIosIdentityEntitlements(entitlements, identity) {
       identity.ios.keychainAccessGroup,
     ),
   };
+
+  if (enableMailClient) {
+    nextEntitlements[IOS_MAIL_CLIENT_ENTITLEMENT] = true;
+  } else {
+    delete nextEntitlements[IOS_MAIL_CLIENT_ENTITLEMENT];
+  }
+
+  return nextEntitlements;
 }
 
-function applyIosIdentityInfoPlist(infoPlist, identity) {
+function applyIosIdentityInfoPlist(infoPlist, identity, env = process.env) {
+  const enableMailClient = resolveIosMailClientEnabled(identity, env);
   const existingUrlTypes = Array.isArray(infoPlist.CFBundleURLTypes)
-    ? [...infoPlist.CFBundleURLTypes]
+    ? infoPlist.CFBundleURLTypes.map((entry) =>
+        entry && typeof entry === 'object'
+          ? {
+              ...entry,
+              ...(Array.isArray(entry.CFBundleURLSchemes)
+                ? { CFBundleURLSchemes: [...entry.CFBundleURLSchemes] }
+                : {}),
+            }
+          : entry,
+      )
     : [];
   const hasScheme = existingUrlTypes.some(
     (entry) =>
@@ -62,14 +130,90 @@ function applyIosIdentityInfoPlist(infoPlist, identity) {
     });
   }
 
+  let finalUrlTypes = existingUrlTypes;
+  if (enableMailClient) {
+    const hasMailtoScheme = finalUrlTypes.some(
+      (entry) =>
+        Array.isArray(entry.CFBundleURLSchemes) && entry.CFBundleURLSchemes.includes('mailto'),
+    );
+    if (!hasMailtoScheme) {
+      finalUrlTypes.push({
+        CFBundleURLName: `${identity.ios.bundleIdentifier}.mailto`,
+        CFBundleURLSchemes: ['mailto'],
+      });
+    }
+  } else {
+    finalUrlTypes = finalUrlTypes
+      .map((entry) => {
+        if (!entry || !Array.isArray(entry.CFBundleURLSchemes)) {
+          return entry;
+        }
+        const filteredSchemes = entry.CFBundleURLSchemes.filter(
+          (scheme) => typeof scheme === 'string' && scheme.toLowerCase() !== 'mailto',
+        );
+        if (filteredSchemes.length === 0) {
+          return null;
+        }
+        return { ...entry, CFBundleURLSchemes: filteredSchemes };
+      })
+      .filter(Boolean);
+  }
+
+  const existingDocTypes = Array.isArray(infoPlist.CFBundleDocumentTypes)
+    ? infoPlist.CFBundleDocumentTypes.map((entry) =>
+        entry && typeof entry === 'object'
+          ? {
+              ...entry,
+              ...(Array.isArray(entry.LSItemContentTypes)
+                ? { LSItemContentTypes: [...entry.LSItemContentTypes] }
+                : {}),
+            }
+          : entry,
+      )
+    : [];
+
+  for (const requiredDocType of IOS_IMPORT_DOCUMENT_TYPES) {
+    const existingIdx = existingDocTypes.findIndex(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        Array.isArray(entry.LSItemContentTypes) &&
+        requiredDocType.LSItemContentTypes.some((uti) => entry.LSItemContentTypes.includes(uti)),
+    );
+    if (existingIdx >= 0) {
+      const current = existingDocTypes[existingIdx];
+      const mergedUtis = [...current.LSItemContentTypes];
+      for (const uti of requiredDocType.LSItemContentTypes) {
+        if (!mergedUtis.includes(uti)) {
+          mergedUtis.push(uti);
+        }
+      }
+      existingDocTypes[existingIdx] = {
+        ...current,
+        CFBundleTypeName: current.CFBundleTypeName || requiredDocType.CFBundleTypeName,
+        LSHandlerRank: requiredDocType.LSHandlerRank,
+        LSItemContentTypes: mergedUtis,
+      };
+    } else {
+      existingDocTypes.push({
+        CFBundleTypeName: requiredDocType.CFBundleTypeName,
+        LSHandlerRank: requiredDocType.LSHandlerRank,
+        LSItemContentTypes: [...requiredDocType.LSItemContentTypes],
+      });
+    }
+  }
+
   const nextInfoPlist = {
     ...infoPlist,
-    CFBundleURLTypes: existingUrlTypes,
+    CFBundleURLTypes: finalUrlTypes,
+    CFBundleDocumentTypes: existingDocTypes,
+    LSSupportsOpeningDocumentsInPlace: false,
     OutpostIdentityVariant: identity.variant,
     OutpostOAuthClientId: identity.oauth.clientId,
     OutpostOAuthRedirectUri: identity.oauth.redirectUri,
     OutpostAppGroup: identity.ios.appGroup,
     OutpostKeychainAccessGroup: identity.ios.keychainAccessGroup,
+    OutpostMailClientEnabled: enableMailClient,
   };
 
   if (identity.variant === 'production') {
@@ -386,138 +530,305 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
   }
 }
 
+const IOS_EXTENSION_DEFINITIONS = Object.freeze({
+  notificationServiceExtension: {
+    extensionPointIdentifier: 'com.apple.usernotifications.service',
+    principalClass: '$(PRODUCT_MODULE_NAME).NotificationService',
+    podfileMarker: IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
+    sourceDirParts: ['modules', 'outpost-push', 'ios', 'NotificationService'],
+    defaultStubFilename: 'NotificationService.swift',
+    systemFrameworks: [],
+    pods: [
+      {
+        varName: 'auth_store_podspec',
+        podspecRelativePath: '../modules/outpost-auth-store/ios/OutpostAuthStore.podspec',
+        podPath: '../modules/outpost-auth-store/ios',
+        podNames: ['OutpostAuthStore/Core'],
+      },
+      {
+        varName: 'push_podspec',
+        podspecRelativePath: '../modules/outpost-push/ios/OutpostPush.podspec',
+        podPath: '../modules/outpost-push/ios',
+        podNames: ['OutpostPush/Core'],
+      },
+    ],
+  },
+  shareExtension: {
+    extensionPointIdentifier: 'com.apple.share-services',
+    principalClass: '$(PRODUCT_MODULE_NAME).ShareViewController',
+    podfileMarker: IOS_SHARE_EXTENSION_PODFILE_MARKER,
+    sourceDirParts: ['modules', 'outpost-share', 'ios', 'ShareExtension'],
+    defaultStubFilename: 'ShareViewController.swift',
+    systemFrameworks: ['UniformTypeIdentifiers', 'LocalAuthentication'],
+    pods: [
+      {
+        varName: 'auth_store_podspec',
+        podspecRelativePath: '../modules/outpost-auth-store/ios/OutpostAuthStore.podspec',
+        podPath: '../modules/outpost-auth-store/ios',
+        podNames: ['OutpostAuthStore/Core'],
+      },
+      {
+        varName: 'tus_podspec',
+        podspecRelativePath: '../modules/outpost-tus/ios/OutpostTus.podspec',
+        podPath: '../modules/outpost-tus/ios',
+        podNames: ['OutpostTus/Core', 'OutpostTus/Transfers'],
+      },
+      {
+        varName: 'share_podspec',
+        podspecRelativePath: '../modules/outpost-share/ios/OutpostShare.podspec',
+        podPath: '../modules/outpost-share/ios',
+        podNames: ['OutpostShare/Core'],
+      },
+    ],
+  },
+  fileProviderExtension: {
+    extensionPointIdentifier: 'com.apple.fileprovider-nonui',
+    principalClass: '$(PRODUCT_MODULE_NAME).FileProviderExtension',
+    podfileMarker: IOS_FILE_PROVIDER_PODFILE_MARKER,
+    sourceDirParts: ['modules', 'outpost-file-provider', 'ios', 'FileProviderExtension'],
+    defaultStubFilename: 'FileProviderExtension.swift',
+    systemFrameworks: ['FileProvider', 'UniformTypeIdentifiers'],
+    pods: [
+      {
+        varName: 'auth_store_podspec',
+        podspecRelativePath: '../modules/outpost-auth-store/ios/OutpostAuthStore.podspec',
+        podPath: '../modules/outpost-auth-store/ios',
+        podNames: ['OutpostAuthStore/Core'],
+      },
+      {
+        varName: 'tus_podspec',
+        podspecRelativePath: '../modules/outpost-tus/ios/OutpostTus.podspec',
+        podPath: '../modules/outpost-tus/ios',
+        podNames: ['OutpostTus/Core', 'OutpostTus/Transfers'],
+      },
+      {
+        varName: 'file_provider_podspec',
+        podspecRelativePath: '../modules/outpost-file-provider/ios/OutpostFileProvider.podspec',
+        podPath: '../modules/outpost-file-provider/ios',
+        podNames: ['OutpostFileProvider/Core'],
+      },
+    ],
+  },
+});
+
+function renderPlistValueLines(value, indent) {
+  if (typeof value === 'boolean') {
+    return [`${indent}<${value ? 'true' : 'false'}/>`];
+  }
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    return [`${indent}<integer>${String(value)}</integer>`];
+  }
+  if (typeof value === 'string') {
+    return [`${indent}<string>${escapeXml(value)}</string>`];
+  }
+  if (Array.isArray(value)) {
+    const lines = [`${indent}<array>`];
+    for (const item of value) {
+      lines.push(...renderPlistValueLines(item, `${indent}  `));
+    }
+    lines.push(`${indent}</array>`);
+    return lines;
+  }
+  if (value && typeof value === 'object') {
+    const lines = [`${indent}<dict>`];
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      lines.push(`${indent}  <key>${escapeXml(k)}</key>`);
+      lines.push(...renderPlistValueLines(v, `${indent}  `));
+    }
+    lines.push(`${indent}</dict>`);
+    return lines;
+  }
+  throw new Error(`Unsupported plist value: ${String(value)}`);
+}
+
+/**
+ * Builds the configuration for a pure-Swift iOS app extension target
+ * (`notificationServiceExtension`, `shareExtension`, or `fileProviderExtension`)
+ * from `mobile/identity.manifest.json`.
+ *
+ * Returns null if the target is missing or disabled (`enabled: false`).
+ */
+function buildIosExtensionTargetConfig(identity, extensionKey, env = process.env) {
+  const definition = IOS_EXTENSION_DEFINITIONS[extensionKey];
+  if (!definition) {
+    throw new Error(
+      `Unsupported iOS extension key "${String(extensionKey)}". Expected one of: ${IOS_EXTENSION_KEYS.join(', ')}.`,
+    );
+  }
+
+  const target = identity.ios.targets?.[extensionKey];
+  if (!target || !target.enabled) {
+    return null;
+  }
+
+  const enableNotificationFiltering =
+    extensionKey === 'notificationServiceExtension'
+      ? resolveIosNotificationFilteringEnabled(identity, env)
+      : false;
+
+  const entitlements = {
+    'com.apple.security.application-groups': [target.appGroup],
+    'keychain-access-groups': [target.keychainAccessGroup],
+    ...(enableNotificationFiltering ? { [IOS_NOTIFICATION_FILTERING_ENTITLEMENT]: true } : {}),
+  };
+
+  let nsExtension;
+  const extraInfoPlist = {};
+  if (extensionKey === 'notificationServiceExtension') {
+    nsExtension = {
+      NSExtensionPointIdentifier: definition.extensionPointIdentifier,
+      NSExtensionPrincipalClass: definition.principalClass,
+    };
+    extraInfoPlist.OutpostNotificationFilteringEnabled = enableNotificationFiltering;
+  } else if (extensionKey === 'shareExtension') {
+    nsExtension = {
+      NSExtensionAttributes: {
+        NSExtensionActivationRule: {
+          NSExtensionActivationSupportsAttachmentsWithMaxCount: 20,
+          NSExtensionActivationSupportsFileWithMaxCount: 20,
+          NSExtensionActivationSupportsImageWithMaxCount: 20,
+          NSExtensionActivationSupportsMovieWithMaxCount: 10,
+          NSExtensionActivationSupportsText: true,
+          NSExtensionActivationSupportsWebURLWithMaxCount: 1,
+        },
+      },
+      NSExtensionPointIdentifier: definition.extensionPointIdentifier,
+      NSExtensionPrincipalClass: definition.principalClass,
+    };
+    extraInfoPlist.OutpostOAuthScheme = identity.oauth.scheme;
+    extraInfoPlist.NSFaceIDUsageDescription =
+      'Unlock Outpost to choose a Drive folder when sharing.';
+  } else if (extensionKey === 'fileProviderExtension') {
+    // Replicated File Provider extension (iOS 16+): NSExtensionFileProviderDocumentGroup
+    // must be omitted.
+    nsExtension = {
+      NSExtensionFileProviderSupportsEnumeration: true,
+      NSExtensionPointIdentifier: definition.extensionPointIdentifier,
+      NSExtensionPrincipalClass: definition.principalClass,
+    };
+  }
+
+  const swiftCompilationFlags = enableNotificationFiltering
+    ? [IOS_NOTIFICATION_FILTERING_SWIFT_FLAG]
+    : [];
+
+  return {
+    extensionKey,
+    targetName: target.name,
+    bundleIdentifier: target.bundleIdentifier,
+    variant: identity.variant,
+    appGroup: target.appGroup,
+    keychainAccessGroup: target.keychainAccessGroup,
+    extensionPointIdentifier: definition.extensionPointIdentifier,
+    principalClass: definition.principalClass,
+    podfileMarker: definition.podfileMarker,
+    sourceDirParts: definition.sourceDirParts,
+    defaultStubFilename: definition.defaultStubFilename,
+    systemFrameworks: definition.systemFrameworks,
+    pods: definition.pods,
+    swiftCompilationFlags,
+    enableNotificationFiltering,
+    entitlements,
+    infoPlist: {
+      CFBundleDisplayName: target.name,
+      CFBundleIdentifier: target.bundleIdentifier,
+      CFBundleName: target.name,
+      NSExtension: nsExtension,
+      OutpostAppGroup: target.appGroup,
+      OutpostKeychainAccessGroup: target.keychainAccessGroup,
+      OutpostOAuthClientId: identity.oauth.clientId,
+      OutpostIdentityVariant: identity.variant,
+      ...extraInfoPlist,
+    },
+  };
+}
+
+function buildEnabledIosExtensionTargetConfigs(identity, env = process.env) {
+  const configs = [];
+  for (const key of IOS_EXTENSION_KEYS) {
+    const config = buildIosExtensionTargetConfig(identity, key, env);
+    if (config) {
+      configs.push(config);
+    }
+  }
+  return configs;
+}
+
 /**
  * Builds the configuration for the pure-Swift iOS Notification Service Extension
  * target (`OutpostNotificationService` / `OutpostDevNotificationService`) that
  * hydrates zero-content push alerts natively using `OutpostAuthStore/Core`
  * without booting React Native (ADR-0026 / #1165).
  *
- * Set `OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1` once Apple approves
- * `com.apple.developer.usernotifications.filtering` to compile in silent drops
- * of already-resolved notifications.
+ * Reads `entitlements.iosNotificationFiltering` from `mobile/identity.manifest.json`
+ * when `OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING` is unset, and honors explicit
+ * env overrides (`1`/`0`/`true`/`false`) for local dry runs.
  */
 function buildIosNotificationServiceTargetConfig(identity, env = process.env) {
-  const nse = identity.ios.targets.notificationServiceExtension;
-  if (!nse || !nse.enabled) {
-    return null;
-  }
+  return buildIosExtensionTargetConfig(identity, 'notificationServiceExtension', env);
+}
 
-  const enableNotificationFiltering = env.OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING === '1';
-
-  return {
-    targetName: nse.name,
-    bundleIdentifier: nse.bundleIdentifier,
-    variant: identity.variant,
-    appGroup: nse.appGroup,
-    keychainAccessGroup: nse.keychainAccessGroup,
-    enableNotificationFiltering,
-    entitlements: {
-      'com.apple.security.application-groups': [nse.appGroup],
-      'keychain-access-groups': [nse.keychainAccessGroup],
-      ...(enableNotificationFiltering ? { [IOS_NOTIFICATION_FILTERING_ENTITLEMENT]: true } : {}),
-    },
-    infoPlist: {
-      CFBundleDisplayName: nse.name,
-      CFBundleIdentifier: nse.bundleIdentifier,
-      CFBundleName: nse.name,
-      OutpostAppGroup: nse.appGroup,
-      OutpostKeychainAccessGroup: nse.keychainAccessGroup,
-      OutpostOAuthClientId: identity.oauth.clientId,
-      OutpostIdentityVariant: identity.variant,
-      OutpostNotificationFilteringEnabled: enableNotificationFiltering,
-    },
-  };
+function renderIosExtensionEntitlementsPlist(ext) {
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    ...renderPlistValueLines(ext.entitlements, ''),
+    '</plist>',
+    '',
+  ];
+  return lines.join('\n');
 }
 
 function renderIosNotificationServiceEntitlementsPlist(nse) {
-  const appGroups = nse.entitlements['com.apple.security.application-groups']
-    .map((group) => `    <string>${escapeXml(group)}</string>`)
-    .join('\n');
-  const keychainGroups = nse.entitlements['keychain-access-groups']
-    .map((group) => `    <string>${escapeXml(group)}</string>`)
-    .join('\n');
+  return renderIosExtensionEntitlementsPlist(nse);
+}
+
+function renderIosExtensionInfoPlist(ext) {
+  const orderedEntries = {
+    CFBundleDevelopmentRegion: '$(DEVELOPMENT_LANGUAGE)',
+    CFBundleDisplayName: ext.infoPlist.CFBundleDisplayName,
+    CFBundleExecutable: '$(EXECUTABLE_NAME)',
+    CFBundleIdentifier: ext.infoPlist.CFBundleIdentifier,
+    CFBundleInfoDictionaryVersion: '6.0',
+    CFBundleName: ext.infoPlist.CFBundleName,
+    CFBundlePackageType: 'XPC!',
+    CFBundleShortVersionString: '$(MARKETING_VERSION)',
+    CFBundleVersion: '$(CURRENT_PROJECT_VERSION)',
+    NSExtension: ext.infoPlist.NSExtension,
+    OutpostAppGroup: ext.infoPlist.OutpostAppGroup,
+    OutpostKeychainAccessGroup: ext.infoPlist.OutpostKeychainAccessGroup,
+    OutpostOAuthClientId: ext.infoPlist.OutpostOAuthClientId,
+    OutpostIdentityVariant: ext.infoPlist.OutpostIdentityVariant,
+  };
+
+  for (const [key, value] of Object.entries(ext.infoPlist)) {
+    if (Object.prototype.hasOwnProperty.call(orderedEntries, key)) {
+      continue;
+    }
+    orderedEntries[key] = value;
+  }
+
+  if (ext.variant === 'production') {
+    orderedEntries.NSAppTransportSecurity = {
+      NSAllowsArbitraryLoads: false,
+    };
+  }
 
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
-    '<dict>',
-    '  <key>com.apple.security.application-groups</key>',
-    '  <array>',
-    appGroups,
-    '  </array>',
-    '  <key>keychain-access-groups</key>',
-    '  <array>',
-    keychainGroups,
-    '  </array>',
+    ...renderPlistValueLines(orderedEntries, ''),
+    '</plist>',
+    '',
   ];
-
-  if (nse.enableNotificationFiltering) {
-    lines.push(
-      `  <key>${IOS_NOTIFICATION_FILTERING_ENTITLEMENT}</key>`,
-      '  <true/>',
-    );
-  }
-
-  lines.push('</dict>', '</plist>', '');
   return lines.join('\n');
 }
 
 function renderIosNotificationServiceInfoPlist(nse) {
-  const lines = [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>CFBundleDevelopmentRegion</key>',
-    '  <string>$(DEVELOPMENT_LANGUAGE)</string>',
-    '  <key>CFBundleDisplayName</key>',
-    `  <string>${escapeXml(nse.infoPlist.CFBundleDisplayName)}</string>`,
-    '  <key>CFBundleExecutable</key>',
-    '  <string>$(EXECUTABLE_NAME)</string>',
-    '  <key>CFBundleIdentifier</key>',
-    `  <string>${escapeXml(nse.infoPlist.CFBundleIdentifier)}</string>`,
-    '  <key>CFBundleInfoDictionaryVersion</key>',
-    '  <string>6.0</string>',
-    '  <key>CFBundleName</key>',
-    `  <string>${escapeXml(nse.infoPlist.CFBundleName)}</string>`,
-    '  <key>CFBundlePackageType</key>',
-    '  <string>XPC!</string>',
-    '  <key>CFBundleShortVersionString</key>',
-    '  <string>$(MARKETING_VERSION)</string>',
-    '  <key>CFBundleVersion</key>',
-    '  <string>$(CURRENT_PROJECT_VERSION)</string>',
-    '  <key>NSExtension</key>',
-    '  <dict>',
-    '    <key>NSExtensionPointIdentifier</key>',
-    '    <string>com.apple.usernotifications.service</string>',
-    '    <key>NSExtensionPrincipalClass</key>',
-    '    <string>$(PRODUCT_MODULE_NAME).NotificationService</string>',
-    '  </dict>',
-    '  <key>OutpostAppGroup</key>',
-    `  <string>${escapeXml(nse.infoPlist.OutpostAppGroup)}</string>`,
-    '  <key>OutpostKeychainAccessGroup</key>',
-    `  <string>${escapeXml(nse.infoPlist.OutpostKeychainAccessGroup)}</string>`,
-    '  <key>OutpostOAuthClientId</key>',
-    `  <string>${escapeXml(nse.infoPlist.OutpostOAuthClientId)}</string>`,
-    '  <key>OutpostIdentityVariant</key>',
-    `  <string>${escapeXml(nse.infoPlist.OutpostIdentityVariant)}</string>`,
-    '  <key>OutpostNotificationFilteringEnabled</key>',
-    nse.infoPlist.OutpostNotificationFilteringEnabled ? '  <true/>' : '  <false/>',
-  ];
-
-  if (nse.variant === 'production') {
-    lines.push(
-      '  <key>NSAppTransportSecurity</key>',
-      '  <dict>',
-      '    <key>NSAllowsArbitraryLoads</key>',
-      '    <false/>',
-      '  </dict>',
-    );
-  }
-
-  lines.push('</dict>', '</plist>', '');
-  return lines.join('\n');
+  return renderIosExtensionInfoPlist(nse);
 }
 
 function renderIosNotificationServiceStubSwift(nse) {
@@ -555,35 +866,188 @@ function renderIosNotificationServiceStubSwift(nse) {
   ].join('\n');
 }
 
+function renderIosShareExtensionStubSwift(ext) {
+  return [
+    'import Foundation',
+    'import UIKit',
+    'import UniformTypeIdentifiers',
+    '',
+    '/// Pure-Swift Share Extension scaffolded from mobile/identity.manifest.json.',
+    '/// Replaced automatically when modules/outpost-share/ios/ShareExtension/ShareViewController.swift exists.',
+    'final class ShareViewController: UIViewController {',
+    `  static let bundleIdentifier = "${ext.bundleIdentifier}"`,
+    `  static let appGroup = "${ext.appGroup}"`,
+    `  static let keychainAccessGroup = "${ext.keychainAccessGroup}"`,
+    '',
+    '  override func viewDidLoad() {',
+    '    super.viewDidLoad()',
+    '    extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+}
+
+function renderIosFileProviderStubSwift(ext) {
+  return [
+    'import FileProvider',
+    'import Foundation',
+    'import UniformTypeIdentifiers',
+    '',
+    '/// Pure-Swift Replicated File Provider Extension scaffolded from mobile/identity.manifest.json.',
+    '/// Replaced automatically when modules/outpost-file-provider/ios/FileProviderExtension/FileProviderExtension.swift exists.',
+    'final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {',
+    `  static let bundleIdentifier = "${ext.bundleIdentifier}"`,
+    `  static let appGroup = "${ext.appGroup}"`,
+    `  static let keychainAccessGroup = "${ext.keychainAccessGroup}"`,
+    '',
+    '  let domain: NSFileProviderDomain',
+    '',
+    '  required init(domain: NSFileProviderDomain) {',
+    '    self.domain = domain',
+    '    super.init()',
+    '  }',
+    '',
+    '  func invalidate() {}',
+    '',
+    '  func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {',
+    '    completionHandler(nil, NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.noSuchItem.rawValue))',
+    '    return Progress()',
+    '  }',
+    '',
+    '  func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?, request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {',
+    '    completionHandler(nil, nil, NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.noSuchItem.rawValue))',
+    '    return Progress()',
+    '  }',
+    '',
+    '  func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?, options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {',
+    '    completionHandler(nil, [], false, NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.notAuthenticated.rawValue))',
+    '    return Progress()',
+    '  }',
+    '',
+    '  func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields, contents newContents: URL?, options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {',
+    '    completionHandler(nil, [], false, NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.notAuthenticated.rawValue))',
+    '    return Progress()',
+    '  }',
+    '',
+    '  func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion, options: NSFileProviderDeleteItemOptions, request: NSFileProviderRequest, completionHandler: @escaping (Error?) -> Void) -> Progress {',
+    '    completionHandler(NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.notAuthenticated.rawValue))',
+    '    return Progress()',
+    '  }',
+    '',
+    '  func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {',
+    '    throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.notAuthenticated.rawValue)',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+}
+
+function renderIosExtensionStubSwift(ext) {
+  switch (ext.extensionKey) {
+    case 'notificationServiceExtension':
+      return renderIosNotificationServiceStubSwift(ext);
+    case 'shareExtension':
+      return renderIosShareExtensionStubSwift(ext);
+    case 'fileProviderExtension':
+      return renderIosFileProviderStubSwift(ext);
+    default:
+      throw new Error(`Unsupported iOS extension key "${String(ext.extensionKey)}".`);
+  }
+}
+
 /**
- * Adds a CocoaPods target block for the pure-Swift Notification Service Extension
- * linked against `OutpostAuthStore/Core` (and `OutpostPush/Core` once present),
- * without pulling in React Native or ExpoModulesCore.
+ * Adds a CocoaPods target block for a pure-Swift iOS extension linked strictly
+ * against shared Swift subspecs (never `use_expo_modules!` or `ExpoModulesCore`).
  */
-function applyIosNotificationServicePodfileTarget(podfileContents, nse) {
-  if (podfileContents.includes(IOS_NOTIFICATION_SERVICE_PODFILE_MARKER)) {
+function applyIosExtensionPodfileTarget(podfileContents, ext) {
+  if (podfileContents.includes(ext.podfileMarker)) {
     return podfileContents;
   }
 
-  const block = [
+  const lines = [
     '',
-    IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
-    `target '${nse.targetName}' do`,
+    ext.podfileMarker,
+    `target '${ext.targetName}' do`,
     "  use_frameworks! :linkage => podfile_properties['ios.useFrameworks'].to_sym if podfile_properties['ios.useFrameworks']",
     "  use_frameworks! :linkage => ENV['USE_FRAMEWORKS'].to_sym if ENV['USE_FRAMEWORKS']",
-    "  auth_store_podspec = File.expand_path('../modules/outpost-auth-store/ios/OutpostAuthStore.podspec', __dir__)",
-    '  if File.exist?(auth_store_podspec)',
-    "    pod 'OutpostAuthStore/Core', :path => '../modules/outpost-auth-store/ios'",
-    '  end',
-    "  push_podspec = File.expand_path('../modules/outpost-push/ios/OutpostPush.podspec', __dir__)",
-    '  if File.exist?(push_podspec)',
-    "    pod 'OutpostPush/Core', :path => '../modules/outpost-push/ios'",
+  ];
+
+  for (const podGroup of ext.pods) {
+    lines.push(
+      `  ${podGroup.varName} = File.expand_path('${podGroup.podspecRelativePath}', __dir__)`,
+      `  if File.exist?(${podGroup.varName})`,
+    );
+    for (const podName of podGroup.podNames) {
+      lines.push(`    pod '${podName}', :path => '${podGroup.podPath}'`);
+    }
+    lines.push('  end');
+  }
+
+  lines.push('end', '');
+  return `${podfileContents.trimEnd()}\n${lines.join('\n')}`;
+}
+
+const IOS_SPM_SUBSPEC_PODFILE_MARKER = '# [outpost-spm-subspec-support]';
+
+function applyIosSpmSubspecSupportToPodfile(podfileContents) {
+  if (podfileContents.includes(IOS_SPM_SUBSPEC_PODFILE_MARKER)) {
+    return podfileContents;
+  }
+  const snippet = [
+    '',
+    IOS_SPM_SUBSPEC_PODFILE_MARKER,
+    '# When a pod declaring spm_dependency (e.g. OutpostTus) is consumed with different',
+    '# subspecs across the main app and iOS extensions, CocoaPods splits it into suffixed',
+    '# targets such as OutpostTus.default-Core-Transfers and OutpostTus-Core-Transfers.',
+    '# Expand exact pod names to every matching split target before RN post_install runs,',
+    '# and keep split targets in their per-target CONFIGURATION_BUILD_DIR so they do not',
+    '# collide on the shared OutpostTus.swiftmodule / OutpostTus.modulemap outputs.',
+    'if defined?(::SPMManager) && !::SPMManager.method_defined?(:outpost_orig_apply_on_post_install)',
+    '  ::SPMManager.class_eval do',
+    '    alias_method :outpost_orig_apply_on_post_install, :apply_on_post_install',
+    '    def apply_on_post_install(installer)',
+    '      project = installer.pods_project',
+    '      expanded = {}',
+    '      split_targets = []',
+    '      @dependencies_by_pod.each do |pod_name, deps|',
+    '        matching = project.targets.select { |t| t.name == pod_name || t.name.start_with?("#{pod_name}-", "#{pod_name}.") }',
+    '        if matching.empty?',
+    '          expanded[pod_name] = deps',
+    '        else',
+    '          split_targets.concat(matching) if matching.length > 1',
+    '          matching.each { |t| expanded[t.name] = deps }',
+    '        end',
+    '      end',
+    '      @dependencies_by_pod = expanded',
+    '      outpost_orig_apply_on_post_install(installer)',
+    '      split_names = split_targets.map(&:name)',
+    '      unless split_names.empty?',
+    '        search_path = \'${SYMROOT}/${CONFIGURATION}${EFFECTIVE_PLATFORM_NAME}/\'',
+    '        project.targets.each do |target|',
+    '          is_split = split_names.include?(target.name)',
+    '          depends_on_split = target.dependencies.any? { |dep| split_names.include?(dep.target&.name || dep.name) }',
+    '          next unless is_split || depends_on_split',
+    '          target.build_configurations.each do |config|',
+    '            settings = target.build_settings(config.name)',
+    '            settings.delete(\'CONFIGURATION_BUILD_DIR\') if is_split',
+    '            settings[\'SWIFT_INCLUDE_PATHS\'] ||= [\'$(inherited)\']',
+    '            unless settings[\'SWIFT_INCLUDE_PATHS\'].include?(search_path)',
+    '              settings[\'SWIFT_INCLUDE_PATHS\'].push(search_path)',
+    '            end',
+    '          end',
+    '        end',
+    '      end',
+    '    end',
     '  end',
     'end',
     '',
   ].join('\n');
+  return `${podfileContents.trimEnd()}\n${snippet}`;
+}
 
-  return `${podfileContents.trimEnd()}\n${block}`;
+function applyIosNotificationServicePodfileTarget(podfileContents, nse) {
+  return applyIosExtensionPodfileTarget(podfileContents, nse);
 }
 
 function unquotePbxValue(value) {
@@ -678,62 +1142,234 @@ function ensureHostTargetDependency(project, nse, extensionTargetUuid, excludedT
   });
 }
 
-function addIosNotificationServiceTargetToXcodeProject(
+function consolidateHostExtensionCopyFilesPhase(project, excludedTargetNames, productBuildFileUuids) {
+  const objs = project.hash?.project?.objects;
+  if (!objs || typeof objs !== 'object') {
+    return;
+  }
+
+  const host = findMainApplicationTarget(project, excludedTargetNames);
+  if (!host || !Array.isArray(host.target.buildPhases)) {
+    return;
+  }
+
+  const copyPhasesSection = objs.PBXCopyFilesBuildPhase;
+  if (!copyPhasesSection || typeof copyPhasesSection !== 'object') {
+    return;
+  }
+
+  // Collect all PlugIns (dstSubfolderSpec === 13) / "Copy Files" phases across the host target
+  // so multiple addTarget(..., 'app_extension', ...) calls consolidate into a single clean phase
+  // instead of leaving behind empty duplicate PBXCopyFilesBuildPhase entries.
+  const hostCopyPhaseUuids = [];
+  for (const phaseEntry of host.target.buildPhases) {
+    const phaseUuid = typeof phaseEntry === 'string' ? phaseEntry : phaseEntry?.value;
+    if (!phaseUuid) continue;
+    const phase = copyPhasesSection[phaseUuid];
+    if (!phase || typeof phase !== 'object') continue;
+    const dstSpec = Number(phase.dstSubfolderSpec);
+    const phaseName = unquotePbxValue(phase.name);
+    if (dstSpec === 13 || phaseName === 'Copy Files') {
+      hostCopyPhaseUuids.push(phaseUuid);
+    }
+  }
+
+  if (hostCopyPhaseUuids.length === 0) {
+    return;
+  }
+
+  const primaryUuid = hostCopyPhaseUuids[0];
+  const primaryPhase = copyPhasesSection[primaryUuid];
+  if (!Array.isArray(primaryPhase.files)) {
+    primaryPhase.files = [];
+  }
+
+  const seenBuildFileUuids = new Set(
+    primaryPhase.files.map((entry) => (typeof entry === 'string' ? entry : entry?.value)).filter(Boolean),
+  );
+
+  for (const duplicateUuid of hostCopyPhaseUuids.slice(1)) {
+    const dupPhase = copyPhasesSection[duplicateUuid];
+    if (dupPhase && Array.isArray(dupPhase.files)) {
+      for (const entry of dupPhase.files) {
+        const bfUuid = typeof entry === 'string' ? entry : entry?.value;
+        if (bfUuid && !seenBuildFileUuids.has(bfUuid)) {
+          primaryPhase.files.push(entry);
+          seenBuildFileUuids.add(bfUuid);
+        }
+      }
+    }
+    delete copyPhasesSection[duplicateUuid];
+    delete copyPhasesSection[`${duplicateUuid}_comment`];
+  }
+
+  const removedSet = new Set(hostCopyPhaseUuids.slice(1));
+  if (removedSet.size > 0) {
+    host.target.buildPhases = host.target.buildPhases.filter((entry) => {
+      const phaseUuid = typeof entry === 'string' ? entry : entry?.value;
+      return !removedSet.has(phaseUuid);
+    });
+  }
+
+  for (const bfUuid of productBuildFileUuids) {
+    if (!seenBuildFileUuids.has(bfUuid)) {
+      primaryPhase.files.push({
+        value: bfUuid,
+        comment: 'in Copy Files',
+      });
+      seenBuildFileUuids.add(bfUuid);
+    }
+  }
+}
+
+function addSystemFrameworkToTarget(project, frameworkName, targetUuid, frameworksPhaseUuid) {
+  const objs = project.hash?.project?.objects;
+  if (!objs || typeof objs !== 'object') {
+    return;
+  }
+
+  const fullName = frameworkName.endsWith('.framework')
+    ? frameworkName
+    : `${frameworkName}.framework`;
+  const sdkPath = `System/Library/Frameworks/${fullName}`;
+
+  if (!objs.PBXFileReference || typeof objs.PBXFileReference !== 'object') {
+    objs.PBXFileReference = {};
+  }
+  if (!objs.PBXBuildFile || typeof objs.PBXBuildFile !== 'object') {
+    objs.PBXBuildFile = {};
+  }
+
+  let fileRefUuid = null;
+  for (const [uuid, entry] of Object.entries(objs.PBXFileReference)) {
+    if (uuid.endsWith('_comment') || !entry || typeof entry !== 'object') continue;
+    const entryPath = unquotePbxValue(entry.path);
+    const entryName = unquotePbxValue(entry.name);
+    if (entryPath === sdkPath || entryName === fullName) {
+      fileRefUuid = uuid;
+      break;
+    }
+  }
+
+  if (!fileRefUuid) {
+    fileRefUuid = project.generateUuid();
+    objs.PBXFileReference[fileRefUuid] = {
+      isa: 'PBXFileReference',
+      lastKnownFileType: 'wrapper.framework',
+      name: `"${fullName}"`,
+      path: `"${sdkPath}"`,
+      sourceTree: 'SDKROOT',
+    };
+    objs.PBXFileReference[`${fileRefUuid}_comment`] = fullName;
+  }
+
+  let fwPhase = frameworksPhaseUuid ? objs.PBXFrameworksBuildPhase?.[frameworksPhaseUuid] : null;
+  if (!fwPhase) {
+    const targetObj = objs.PBXNativeTarget?.[targetUuid];
+    const phaseRefs = Array.isArray(targetObj?.buildPhases) ? targetObj.buildPhases : [];
+    for (const ref of phaseRefs) {
+      const uuid = typeof ref === 'string' ? ref : ref?.value;
+      if (uuid && objs.PBXFrameworksBuildPhase?.[uuid]) {
+        fwPhase = objs.PBXFrameworksBuildPhase[uuid];
+        break;
+      }
+    }
+  }
+  if (!fwPhase) {
+    return;
+  }
+  if (!Array.isArray(fwPhase.files)) {
+    fwPhase.files = [];
+  }
+
+  const alreadyLinked = fwPhase.files.some((entry) => {
+    const bfUuid = typeof entry === 'string' ? entry : entry?.value;
+    const bf = bfUuid ? objs.PBXBuildFile[bfUuid] : null;
+    return Boolean(bf && bf.fileRef === fileRefUuid);
+  });
+  if (alreadyLinked) {
+    return;
+  }
+
+  const buildFileUuid = project.generateUuid();
+  objs.PBXBuildFile[buildFileUuid] = {
+    isa: 'PBXBuildFile',
+    fileRef: fileRefUuid,
+    fileRef_comment: fullName,
+  };
+  objs.PBXBuildFile[`${buildFileUuid}_comment`] = `${fullName} in Frameworks`;
+
+  fwPhase.files.push({
+    value: buildFileUuid,
+    comment: `${fullName} in Frameworks`,
+  });
+}
+
+function addIosExtensionTargetToXcodeProject(
   project,
-  nse,
+  ext,
   iosTeamId,
   options = {},
 ) {
-  if (hasTargetByName(project, nse.targetName)) {
+  if (hasTargetByName(project, ext.targetName)) {
     return;
   }
 
   const target = project.addTarget(
-    nse.targetName,
+    ext.targetName,
     'app_extension',
-    nse.targetName,
-    nse.bundleIdentifier,
+    ext.targetName,
+    ext.bundleIdentifier,
   );
 
   // node-xcode's addTargetDependency silently no-ops on clean Expo prebuilds
   // where PBXTargetDependency / PBXContainerItemProxy sections are not yet
   // initialized, causing CocoaPods to abort with "Unable to find host target(s)".
   // Explicitly wire the host app target dependency here.
-  const excludedTargetNames = new Set(['OutpostAuthRefreshHelper', nse.targetName]);
+  const excludedTargetNames = new Set(['OutpostAuthRefreshHelper', ext.targetName]);
   if (typeof options.helperTargetName === 'string' && options.helperTargetName.length > 0) {
     excludedTargetNames.add(options.helperTargetName);
   }
-  ensureHostTargetDependency(project, nse, target.uuid, excludedTargetNames);
+  ensureHostTargetDependency(project, ext, target.uuid, excludedTargetNames);
 
   // Mark the embedded .appex Copy Files build entry with RemoveHeadersOnCopy so
-  // Xcode archiving cleanly embeds the extension in PlugIns/.
+  // Xcode archiving cleanly embeds the extension in PlugIns/, and deduplicate
+  // any empty Copy Files phases created by node-xcode across multiple extensions.
   const productRef = target.pbxNativeTarget.productReference;
   const buildFileSection = project.pbxBuildFileSection();
+  const productBuildFileUuids = [];
   for (const key of Object.keys(buildFileSection)) {
     if (key.endsWith('_comment')) continue;
     const entry = buildFileSection[key];
     if (entry && entry.fileRef === productRef) {
       entry.settings = { ATTRIBUTES: ['RemoveHeadersOnCopy'] };
+      productBuildFileUuids.push(key);
     }
   }
+  consolidateHostExtensionCopyFilesPhase(project, excludedTargetNames, productBuildFileUuids);
 
+  const defaultSourceFile = ext.defaultStubFilename || 'NotificationService.swift';
   const sourceFiles =
     Array.isArray(options.sourceFiles) && options.sourceFiles.length > 0
       ? options.sourceFiles
-      : ['NotificationService.swift'];
+      : [defaultSourceFile];
 
-  const group = project.addPbxGroup([], nse.targetName, nse.targetName);
+  const group = project.addPbxGroup([], ext.targetName, ext.targetName);
   const mainGroupId = project.getFirstProject().firstProject.mainGroup;
   project.addToPbxGroup(group.uuid, mainGroupId);
 
   project.addFile('Info.plist', group.uuid);
-  project.addFile(`${nse.targetName}.entitlements`, group.uuid);
+  project.addFile(`${ext.targetName}.entitlements`, group.uuid);
 
   project.addBuildPhase([], 'PBXSourcesBuildPhase', 'Sources', target.uuid);
-  project.addBuildPhase([], 'PBXFrameworksBuildPhase', 'Frameworks', target.uuid);
+  const frameworksPhase = project.addBuildPhase([], 'PBXFrameworksBuildPhase', 'Frameworks', target.uuid);
   project.addBuildPhase([], 'PBXResourcesBuildPhase', 'Resources', target.uuid);
   for (const swiftFile of sourceFiles) {
     project.addSourceFile(swiftFile, { target: target.uuid }, group.uuid);
+  }
+
+  for (const frameworkName of ext.systemFrameworks ?? []) {
+    addSystemFrameworkToTarget(project, frameworkName, target.uuid, frameworksPhase?.uuid);
   }
 
   const firstProject = project.getFirstProject().firstProject;
@@ -747,6 +1383,11 @@ function addIosNotificationServiceTargetToXcodeProject(
 
   const marketingVersion = String(options.version || '0.1.0');
   const buildNumber = String(options.buildNumber || '1');
+  const swiftFlags = Array.isArray(ext.swiftCompilationFlags)
+    ? ext.swiftCompilationFlags
+    : ext.enableNotificationFiltering
+      ? [IOS_NOTIFICATION_FILTERING_SWIFT_FLAG]
+      : [];
 
   const configurations = project.pbxXCBuildConfigurationSection();
   for (const key of Object.keys(configurations)) {
@@ -754,10 +1395,10 @@ function addIosNotificationServiceTargetToXcodeProject(
     if (
       typeof entry === 'object' &&
       entry !== null &&
-      entry.buildSettings?.PRODUCT_BUNDLE_IDENTIFIER === `"${nse.bundleIdentifier}"`
+      entry.buildSettings?.PRODUCT_BUNDLE_IDENTIFIER === `"${ext.bundleIdentifier}"`
     ) {
-      entry.buildSettings.CODE_SIGN_ENTITLEMENTS = `"${nse.targetName}/${nse.targetName}.entitlements"`;
-      entry.buildSettings.INFOPLIST_FILE = `"${nse.targetName}/Info.plist"`;
+      entry.buildSettings.CODE_SIGN_ENTITLEMENTS = `"${ext.targetName}/${ext.targetName}.entitlements"`;
+      entry.buildSettings.INFOPLIST_FILE = `"${ext.targetName}/Info.plist"`;
       entry.buildSettings.SWIFT_VERSION = '5.0';
       entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = '16.4';
       entry.buildSettings.TARGETED_DEVICE_FAMILY = '"1,2"';
@@ -765,11 +1406,12 @@ function addIosNotificationServiceTargetToXcodeProject(
       entry.buildSettings.GENERATE_INFOPLIST_FILE = 'NO';
       entry.buildSettings.MARKETING_VERSION = `"${marketingVersion}"`;
       entry.buildSettings.CURRENT_PROJECT_VERSION = `"${buildNumber}"`;
-      if (nse.enableNotificationFiltering) {
+      if (swiftFlags.length > 0) {
         const isDebug = entry.name === 'Debug';
+        const joinedFlags = swiftFlags.join(' ');
         entry.buildSettings.SWIFT_ACTIVE_COMPILATION_CONDITIONS = isDebug
-          ? `"$(inherited) DEBUG ${IOS_NOTIFICATION_FILTERING_SWIFT_FLAG}"`
-          : `"$(inherited) ${IOS_NOTIFICATION_FILTERING_SWIFT_FLAG}"`;
+          ? `"$(inherited) DEBUG ${joinedFlags}"`
+          : `"$(inherited) ${joinedFlags}"`;
       }
       if (iosTeamId) {
         entry.buildSettings.DEVELOPMENT_TEAM = iosTeamId;
@@ -778,8 +1420,17 @@ function addIosNotificationServiceTargetToXcodeProject(
   }
 }
 
-function listCustomNotificationServiceSwiftFiles(projectRoot) {
-  const sourceDir = path.join(projectRoot, 'modules', 'outpost-push', 'ios', 'NotificationService');
+function addIosNotificationServiceTargetToXcodeProject(
+  project,
+  nse,
+  iosTeamId,
+  options = {},
+) {
+  return addIosExtensionTargetToXcodeProject(project, nse, iosTeamId, options);
+}
+
+function listCustomExtensionSwiftFiles(projectRoot, sourceDirParts) {
+  const sourceDir = path.join(projectRoot, ...sourceDirParts);
   if (!fs.existsSync(sourceDir)) {
     return [];
   }
@@ -789,14 +1440,187 @@ function listCustomNotificationServiceSwiftFiles(projectRoot) {
     .sort();
 }
 
+function hasMailtoIntentFilter(intentFilters, actionName) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === actionName) &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:scheme'] === 'mailto') &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+  );
+}
+
+function hasViewMimeIntentFilter(intentFilters, mimeType) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:mimeType'] === mimeType) &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT'),
+  );
+}
+
+function hasViewSchemeIntentFilter(intentFilters, scheme) {
+  return intentFilters.some(
+    (filter) =>
+      Array.isArray(filter?.action) &&
+      filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+      Array.isArray(filter?.data) &&
+      filter.data.some((d) => d?.$?.['android:scheme'] === scheme) &&
+      Array.isArray(filter?.category) &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+      filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+  );
+}
+
+/**
+ * Registers Android Default Mail App `mailto:` intent filters (`ACTION_SENDTO`
+ * and `ACTION_VIEW`) and OS import/subscription `ACTION_VIEW` intent filters
+ * (`text/calendar`, `text/vcard`, `text/x-vcard`, `webcal://`, `webcals://`)
+ * idempotently on `.MainActivity`.
+ */
+function applyAndroidIdentityManifest(androidManifest) {
+  const mainActivity =
+    AndroidConfig.Manifest.getMainActivity(androidManifest) ??
+    androidManifest?.manifest?.application?.[0]?.activity?.find(
+      (act) => act?.$?.['android:name'] === '.MainActivity',
+    );
+  if (!mainActivity) {
+    return androidManifest;
+  }
+
+  if (!Array.isArray(mainActivity['intent-filter'])) {
+    mainActivity['intent-filter'] = [];
+  }
+  const intentFilters = mainActivity['intent-filter'];
+
+  for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+    if (!hasMailtoIntentFilter(intentFilters, actionName)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': actionName } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [{ $: { 'android:scheme': 'mailto' } }],
+      });
+    }
+  }
+
+  for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+    if (!hasViewMimeIntentFilter(intentFilters, mimeType)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [
+          { $: { 'android:scheme': 'content' } },
+          { $: { 'android:scheme': 'file' } },
+          { $: { 'android:mimeType': mimeType } },
+        ],
+      });
+    }
+  }
+
+  for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+    if (!hasViewSchemeIntentFilter(intentFilters, scheme)) {
+      intentFilters.push({
+        action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+        category: [
+          { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+          { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
+        ],
+        data: [{ $: { 'android:scheme': scheme } }],
+      });
+    }
+  }
+
+  return androidManifest;
+}
+
+const ANDROID_MAILTO_MAIN_ACTIVITY_MARKER = '// [outpost-mailto-sendto]';
+
+/**
+ * Normalizes Android `Intent.ACTION_SENDTO` `mailto:` intents to `Intent.ACTION_VIEW`
+ * before React Native's `IntentModule` / `ReactHost.onNewIntent` inspects them, because
+ * React Native's `Linking` module only emits initial/warm URL events for `ACTION_VIEW`
+ * (and `ACTION_NDEF_DISCOVERED`) while Android Default Mail App callers (Contacts,
+ * Chrome, Dialer) dispatch `ACTION_SENDTO` (#1238 / #1250).
+ */
+function applyAndroidMainActivityMailtoSendTo(contents) {
+  if (typeof contents !== 'string' || contents.includes(ANDROID_MAILTO_MAIN_ACTIVITY_MARKER)) {
+    return contents;
+  }
+
+  let next = contents;
+  if (!/\bimport\s+android\.content\.Intent\b/.test(next)) {
+    next = next.replace(
+      /(import\s+android\.os\.Bundle\s*\n)/,
+      'import android.content.Intent\n$1',
+    );
+  }
+
+  const onCreateAnchor = /(\s*super\.onCreate\([^\n]*\))/;
+  if (onCreateAnchor.test(next)) {
+    next = next.replace(
+      onCreateAnchor,
+      `\n    ${ANDROID_MAILTO_MAIN_ACTIVITY_MARKER}\n    normalizeMailtoSendToIntent(intent)$1`,
+    );
+  }
+
+  const helperMethods = [
+    '',
+    `  ${ANDROID_MAILTO_MAIN_ACTIVITY_MARKER}`,
+    '  private fun normalizeMailtoSendToIntent(incoming: Intent?) {',
+    '    if (incoming?.action == Intent.ACTION_SENDTO &&',
+    '        incoming.data?.scheme.equals("mailto", ignoreCase = true)) {',
+    '      incoming.action = Intent.ACTION_VIEW',
+    '    }',
+    '  }',
+    '',
+    '  override fun onNewIntent(intent: Intent) {',
+    '    normalizeMailtoSendToIntent(intent)',
+    '    super.onNewIntent(intent)',
+    '  }',
+  ].join('\n');
+
+  const lastBrace = next.lastIndexOf('}');
+  if (lastBrace !== -1) {
+    next = `${next.slice(0, lastBrace)}${helperMethods}\n${next.slice(lastBrace)}`;
+  }
+
+  return next;
+}
+
 function withOutpostIdentity(config, { identity, env = process.env }) {
   let nextConfig = withEntitlementsPlist(config, (modConfig) => {
-    modConfig.modResults = applyIosIdentityEntitlements(modConfig.modResults, identity);
+    modConfig.modResults = applyIosIdentityEntitlements(modConfig.modResults, identity, env);
     return modConfig;
   });
 
   nextConfig = withInfoPlist(nextConfig, (modConfig) => {
-    modConfig.modResults = applyIosIdentityInfoPlist(modConfig.modResults, identity);
+    modConfig.modResults = applyIosIdentityInfoPlist(modConfig.modResults, identity, env);
+    return modConfig;
+  });
+
+  nextConfig = withAndroidManifest(nextConfig, (modConfig) => {
+    modConfig.modResults = applyAndroidIdentityManifest(modConfig.modResults);
+    return modConfig;
+  });
+
+  nextConfig = withMainActivity(nextConfig, (modConfig) => {
+    if (modConfig.modResults.language === 'kt') {
+      modConfig.modResults.contents = applyAndroidMainActivityMailtoSendTo(
+        modConfig.modResults.contents,
+      );
+    }
     return modConfig;
   });
 
@@ -853,43 +1677,38 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
     });
   }
 
-  const nse = buildIosNotificationServiceTargetConfig(identity, env);
-  if (nse) {
+  const enabledExtensions = buildEnabledIosExtensionTargetConfigs(identity, env);
+  for (const ext of enabledExtensions) {
     nextConfig = withDangerousMod(nextConfig, [
       'ios',
       async (modConfig) => {
-        const nseDir = path.join(modConfig.modRequest.platformProjectRoot, nse.targetName);
-        fs.mkdirSync(nseDir, { recursive: true });
+        const extDir = path.join(modConfig.modRequest.platformProjectRoot, ext.targetName);
+        fs.mkdirSync(extDir, { recursive: true });
 
         fs.writeFileSync(
-          path.join(nseDir, `${nse.targetName}.entitlements`),
-          renderIosNotificationServiceEntitlementsPlist(nse),
+          path.join(extDir, `${ext.targetName}.entitlements`),
+          renderIosExtensionEntitlementsPlist(ext),
           'utf8',
         );
         fs.writeFileSync(
-          path.join(nseDir, 'Info.plist'),
-          renderIosNotificationServiceInfoPlist(nse),
+          path.join(extDir, 'Info.plist'),
+          renderIosExtensionInfoPlist(ext),
           'utf8',
         );
 
-        const customDir = path.join(
+        const customDir = path.join(modConfig.modRequest.projectRoot, ...ext.sourceDirParts);
+        const customSwiftFiles = listCustomExtensionSwiftFiles(
           modConfig.modRequest.projectRoot,
-          'modules',
-          'outpost-push',
-          'ios',
-          'NotificationService',
-        );
-        const customSwiftFiles = listCustomNotificationServiceSwiftFiles(
-          modConfig.modRequest.projectRoot,
+          ext.sourceDirParts,
         );
         if (customSwiftFiles.length > 0) {
           for (const filename of customSwiftFiles) {
-            fs.copyFileSync(path.join(customDir, filename), path.join(nseDir, filename));
+            fs.copyFileSync(path.join(customDir, filename), path.join(extDir, filename));
           }
         } else {
           fs.writeFileSync(
-            path.join(nseDir, 'NotificationService.swift'),
-            renderIosNotificationServiceStubSwift(nse),
+            path.join(extDir, ext.defaultStubFilename),
+            renderIosExtensionStubSwift(ext),
             'utf8',
           );
         }
@@ -899,22 +1718,26 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
     ]);
 
     nextConfig = withXcodeProject(nextConfig, (modConfig) => {
-      const customSwiftFiles = listCustomNotificationServiceSwiftFiles(
+      const customSwiftFiles = listCustomExtensionSwiftFiles(
         modConfig.modRequest.projectRoot,
+        ext.sourceDirParts,
       );
-      addIosNotificationServiceTargetToXcodeProject(modConfig.modResults, nse, identity.iosTeamId, {
+      addIosExtensionTargetToXcodeProject(modConfig.modResults, ext, identity.iosTeamId, {
         version: modConfig.version || '0.1.0',
         buildNumber: modConfig.ios?.buildNumber || '1',
-        sourceFiles: customSwiftFiles.length > 0 ? customSwiftFiles : ['NotificationService.swift'],
+        sourceFiles: customSwiftFiles.length > 0 ? customSwiftFiles : [ext.defaultStubFilename],
         ...(helper ? { helperTargetName: helper.targetName } : {}),
       });
       return modConfig;
     });
 
     nextConfig = withPodfile(nextConfig, (modConfig) => {
-      modConfig.modResults.contents = applyIosNotificationServicePodfileTarget(
+      modConfig.modResults.contents = applyIosExtensionPodfileTarget(
         modConfig.modResults.contents,
-        nse,
+        ext,
+      );
+      modConfig.modResults.contents = applyIosSpmSubspecSupportToPodfile(
+        modConfig.modResults.contents,
       );
       return modConfig;
     });
@@ -924,23 +1747,44 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
 }
 
 module.exports = {
+  ANDROID_IMPORT_MIME_TYPES,
+  ANDROID_MAILTO_INTENT_ACTIONS,
+  ANDROID_WEBCAL_SCHEMES,
+  IOS_EXTENSION_KEYS,
+  IOS_FILE_PROVIDER_PODFILE_MARKER,
   IOS_HELPER_PODFILE_MARKER,
+  IOS_IMPORT_DOCUMENT_TYPES,
+  IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
   IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
+  IOS_SHARE_EXTENSION_PODFILE_MARKER,
+  IOS_SPM_SUBSPEC_PODFILE_MARKER,
+  addIosExtensionTargetToXcodeProject,
   addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
+  applyAndroidIdentityManifest,
+  applyAndroidMainActivityMailtoSendTo,
+  applyIosExtensionPodfileTarget,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
   applyIosNotificationServicePodfileTarget,
+  applyIosSpmSubspecSupportToPodfile,
+  buildEnabledIosExtensionTargetConfigs,
+  buildIosExtensionTargetConfig,
   buildIosHelperTargetConfig,
   buildIosNotificationServiceTargetConfig,
+  renderIosExtensionEntitlementsPlist,
+  renderIosExtensionInfoPlist,
+  renderIosExtensionStubSwift,
   renderIosHelperStubSwift,
   renderIosHelperTargetEntitlementsPlist,
   renderIosHelperTargetInfoPlist,
   renderIosNotificationServiceEntitlementsPlist,
   renderIosNotificationServiceInfoPlist,
   renderIosNotificationServiceStubSwift,
+  resolveIosMailClientEnabled,
+  resolveIosNotificationFilteringEnabled,
   withOutpostIdentity,
 };

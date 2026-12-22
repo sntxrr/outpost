@@ -1083,27 +1083,18 @@ func handleAppendToScratchpad(ctx context.Context, deps Dependencies, in AppendT
 		return nil, ScratchpadWriteOutput{}, err
 	}
 
-	for attempt := 0; attempt < maxAppendRetries; attempt++ {
-		doc, err := svc.GetScratchpad(ctx, principal.WorkspaceID)
-		if err != nil {
-			return nil, ScratchpadWriteOutput{}, mapDriveToolError(err)
-		}
-		next := joinAppendContent(doc.Content, in.Text, in.Separator)
-		saved, err := svc.SaveScratchpad(ctx, principal.WorkspaceID, doc.ETag, []byte(next), authorize)
-		var conflict *drive.UploadConflict
-		if errors.As(err, &conflict) && conflict.Stale && attempt+1 < maxAppendRetries {
-			continue
-		}
-		if err != nil {
-			return nil, ScratchpadWriteOutput{}, mapDriveToolError(err)
-		}
-		return nil, ScratchpadWriteOutput{
-			ETag:      saved.ETag,
-			UpdatedAt: saved.UpdatedAt,
-			SizeBytes: len(saved.Content),
-		}, nil
+	saved, err := svc.AppendScratchpad(ctx, principal.WorkspaceID, in.Text, drive.ScratchpadAppendOptions{
+		Separator: in.Separator,
+		Authorize: authorize,
+	})
+	if err != nil {
+		return nil, ScratchpadWriteOutput{}, mapDriveToolError(err)
 	}
-	return nil, ScratchpadWriteOutput{}, NewToolInputError("Scratchpad changed concurrently; retry the operation")
+	return nil, ScratchpadWriteOutput{
+		ETag:      saved.ETag,
+		UpdatedAt: saved.UpdatedAt,
+		SizeBytes: len(saved.Content),
+	}, nil
 }
 
 func handleUpdateScratchpad(ctx context.Context, deps Dependencies, in UpdateScratchpadInput) (*sdkmcp.CallToolResult, ScratchpadWriteOutput, error) {
@@ -1509,6 +1500,8 @@ func mapDriveToolError(err error) error {
 		return NewToolInputError("item is not a Markdown (.md) file")
 	case errors.Is(err, drive.ErrNotPDF):
 		return NewToolInputError("item is not a PDF file")
+	case errors.Is(err, drive.ErrEmptyScratchpadAppend):
+		return NewToolInputError("text is required")
 	case errors.Is(err, drive.ErrNoteTooLarge):
 		return NewToolInputError("content exceeds maximum editable note size")
 	case errors.Is(err, drive.ErrInvalidUTF8):

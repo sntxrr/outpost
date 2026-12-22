@@ -10,6 +10,10 @@ import { sha256Hex } from '../core/sha256';
 
 export const STORAGE_ROOT_NAMESPACE = 'outpost-storage';
 export const HANDOFF_ROOT_NAMESPACE = 'outpost-handoff';
+export const INTAKE_ROOT_NAMESPACE = 'outpost-intake';
+export const SHARED_TRANSFER_STAGING_NAMESPACE = 'outpost-transfers';
+export const SHARED_METADATA_NAMESPACE = 'outpost-shared-meta';
+export const ANDROID_NO_BACKUP_DIRNAME = 'no_backup';
 export const CACHE_DB_FILENAME = 'cache.db';
 export const DURABLE_DB_FILENAME = 'durable.db';
 
@@ -40,11 +44,29 @@ export interface StorageRootPaths {
    */
   readonly cacheBaseDir: string;
   /**
-   * Optional shared hand-off container root (e.g. iOS App Group folder, also
-   * excluded from iCloud backups by `OutpostBackupExclusion.swift`). Falls back
+   * Optional shared hand-off container root (e.g. iOS App Group folder, or
+   * Android `noBackupFilesDir`, both excluded from backups). Falls back
    * to a scoped folder inside `persistentBaseDir` when omitted.
    */
   readonly handoffBaseDir?: string | null;
+  /**
+   * Optional shared background-transfer staging root (e.g. iOS App Group
+   * `outpost-transfers` or Android `no_backup/outpost-transfers`). Defaults to
+   * `<handoffBaseDir>/outpost-transfers` when `handoffBaseDir` is present.
+   */
+  readonly sharedTransferStagingDir?: string | null;
+  /**
+   * Optional shared non-auth metadata root (e.g. iOS App Group `outpost-shared-meta`
+   * or Android `no_backup/outpost-shared-meta`). Defaults to
+   * `<handoffBaseDir>/outpost-shared-meta` when `handoffBaseDir` is present.
+   */
+  readonly sharedMetadataDir?: string | null;
+  /**
+   * Optional durable backup-excluded intake root for OS-opened `.ics` / `.vcf` files
+   * and active import job recovery (#1240). Defaults to `<persistentBaseDir>/outpost-intake`
+   * on iOS (or when `handoffBaseDir` is absent) and Android `no_backup/outpost-intake`.
+   */
+  readonly intakeDir?: string | null;
 }
 
 export interface StorageLayout {
@@ -71,6 +93,26 @@ export interface StorageNamespaceRoots {
   readonly persistentNamespaceDir: string;
   readonly cacheNamespaceDir: string;
   readonly handoffNamespaceDir: string | null;
+  readonly sharedTransferStagingDir: string | null;
+  readonly sharedMetadataDir: string | null;
+  readonly intakeNamespaceDir: string;
+}
+
+/**
+ * Resolves Android's backup-excluded `no_backup` directory from `Paths.document.uri`
+ * (which points to `<dataDir>/files`). Falls back to `persistentBaseDir` if it does
+ * not have a parent directory.
+ */
+export function resolveAndroidNoBackupBaseDir(persistentBaseDir: string): string {
+  const normalized = stripTrailingSlashes(persistentBaseDir);
+  const slashIdx = normalized.lastIndexOf('/');
+  if (slashIdx > 0) {
+    const parent = normalized.slice(0, slashIdx);
+    if (parent && parent !== 'file:/' && parent !== 'file://') {
+      return joinStoragePath(parent, ANDROID_NO_BACKUP_DIRNAME);
+    }
+  }
+  return normalized;
 }
 
 function stripTrailingSlashes(rawPath: string): string {
@@ -154,11 +196,27 @@ export function resolveStorageNamespaceRoots(roots: StorageRootPaths): StorageNa
   const handoffBase = roots.handoffBaseDir?.trim()
     ? stripTrailingSlashes(roots.handoffBaseDir)
     : null;
+  const sharedTransferStagingDir = roots.sharedTransferStagingDir?.trim()
+    ? stripTrailingSlashes(roots.sharedTransferStagingDir)
+    : handoffBase
+      ? joinStoragePath(handoffBase, SHARED_TRANSFER_STAGING_NAMESPACE)
+      : null;
+  const sharedMetadataDir = roots.sharedMetadataDir?.trim()
+    ? stripTrailingSlashes(roots.sharedMetadataDir)
+    : handoffBase
+      ? joinStoragePath(handoffBase, SHARED_METADATA_NAMESPACE)
+      : null;
+  const intakeNamespaceDir = roots.intakeDir?.trim()
+    ? stripTrailingSlashes(roots.intakeDir)
+    : joinStoragePath(persistentBase, INTAKE_ROOT_NAMESPACE);
 
   return {
     persistentNamespaceDir: joinStoragePath(persistentBase, STORAGE_ROOT_NAMESPACE),
     cacheNamespaceDir: joinStoragePath(cacheBase, STORAGE_ROOT_NAMESPACE),
     handoffNamespaceDir: handoffBase ? joinStoragePath(handoffBase, HANDOFF_ROOT_NAMESPACE) : null,
+    sharedTransferStagingDir,
+    sharedMetadataDir,
+    intakeNamespaceDir,
   };
 }
 

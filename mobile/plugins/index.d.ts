@@ -28,6 +28,11 @@ export interface IdentityVariantConfig {
   };
 }
 
+export interface IosEntitlementFlags {
+  readonly iosNotificationFiltering: boolean;
+  readonly iosMailClient: boolean;
+}
+
 export interface IdentityManifest {
   readonly schemaVersion: 1;
   readonly publisher: {
@@ -43,6 +48,7 @@ export interface IdentityManifest {
   readonly pushRelay: {
     readonly url: string | null;
   };
+  readonly entitlements: IosEntitlementFlags;
   readonly variants: Readonly<Record<AppVariant, IdentityVariantConfig>>;
 }
 
@@ -60,6 +66,7 @@ export interface ResolvedOutpostIdentity {
     readonly redirectUri: string;
   };
   readonly pushRelayUrl: string | null;
+  readonly entitlements: IosEntitlementFlags;
 }
 
 export interface AndroidNetworkSecurityPluginOptions {
@@ -83,12 +90,33 @@ export interface AndroidPushPluginOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-export interface IosNotificationServiceTargetConfig {
+export type IosExtensionKey =
+  | 'notificationServiceExtension'
+  | 'shareExtension'
+  | 'fileProviderExtension';
+
+export interface IosExtensionPodGroup {
+  readonly varName: string;
+  readonly podspecRelativePath: string;
+  readonly podPath: string;
+  readonly podNames: readonly string[];
+}
+
+export interface IosExtensionTargetConfig {
+  readonly extensionKey: IosExtensionKey;
   readonly targetName: string;
   readonly bundleIdentifier: string;
   readonly variant: AppVariant;
   readonly appGroup: string;
   readonly keychainAccessGroup: string;
+  readonly extensionPointIdentifier: string;
+  readonly principalClass: string;
+  readonly podfileMarker: string;
+  readonly sourceDirParts: readonly string[];
+  readonly defaultStubFilename: string;
+  readonly systemFrameworks: readonly string[];
+  readonly pods: readonly IosExtensionPodGroup[];
+  readonly swiftCompilationFlags: readonly string[];
   readonly enableNotificationFiltering: boolean;
   readonly entitlements: {
     readonly 'com.apple.security.application-groups': readonly string[];
@@ -99,13 +127,18 @@ export interface IosNotificationServiceTargetConfig {
     readonly CFBundleDisplayName: string;
     readonly CFBundleIdentifier: string;
     readonly CFBundleName: string;
+    readonly NSExtension: Readonly<Record<string, unknown>>;
     readonly OutpostAppGroup: string;
     readonly OutpostKeychainAccessGroup: string;
     readonly OutpostOAuthClientId: string;
     readonly OutpostIdentityVariant: AppVariant;
-    readonly OutpostNotificationFilteringEnabled: boolean;
+    readonly OutpostNotificationFilteringEnabled?: boolean;
+    readonly OutpostOAuthScheme?: string;
+    readonly NSFaceIDUsageDescription?: string;
   };
 }
+
+export type IosNotificationServiceTargetConfig = IosExtensionTargetConfig;
 
 export interface IosHelperTargetConfig {
   readonly targetName: string;
@@ -137,10 +170,25 @@ export const ANDROID_BACKUP_RULES_RELATIVE_PATH: string;
 export const ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH: string;
 export const IOS_BACKUP_EXCLUSION_SWIFT_FILENAME: string;
 export const IOS_BACKUP_EXCLUSION_MARKER: string;
+export const IOS_EXTENSION_KEYS: readonly IosExtensionKey[];
+export const IOS_FILE_PROVIDER_PODFILE_MARKER: string;
 export const IOS_HELPER_PODFILE_MARKER: string;
+export const IOS_MAIL_CLIENT_ENTITLEMENT: 'com.apple.developer.mail-client';
+export const IOS_MAIL_CLIENT_ENV: string;
+export const ANDROID_IMPORT_MIME_TYPES: readonly string[];
+export const ANDROID_MAILTO_INTENT_ACTIONS: readonly string[];
+export const ANDROID_WEBCAL_SCHEMES: readonly string[];
+export const IOS_IMPORT_DOCUMENT_TYPES: readonly {
+  readonly CFBundleTypeName: string;
+  readonly LSHandlerRank: 'Alternate';
+  readonly LSItemContentTypes: readonly string[];
+}[];
 export const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER: string;
 export const IOS_NOTIFICATION_FILTERING_ENTITLEMENT: 'com.apple.developer.usernotifications.filtering';
+export const IOS_NOTIFICATION_FILTERING_ENV: string;
 export const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG: string;
+export const IOS_SHARE_EXTENSION_PODFILE_MARKER: string;
+export const IOS_SPM_SUBSPEC_PODFILE_MARKER: string;
 
 export const ANDROID_PUSH_SERVICE_NAME: string;
 export const ANDROID_FIREBASE_MESSAGING_ACTION: string;
@@ -180,11 +228,14 @@ export const withBackupExclusion: ConfigPlugin<BackupExclusionPluginOptions>;
 export function applyIosIdentityEntitlements(
   entitlements: Record<string, unknown>,
   identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
 ): Record<string, unknown>;
 export function applyIosIdentityInfoPlist(
   infoPlist: InfoPlist,
   identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
 ): InfoPlist;
+export function applyAndroidIdentityManifest(androidManifest: AndroidManifest): AndroidManifest;
 export function applyIosHelperPodfileTarget(
   podfileContents: string,
   helper: IosHelperTargetConfig,
@@ -199,6 +250,47 @@ export function addIosHelperTargetToXcodeProject(
   project: unknown,
   helper: IosHelperTargetConfig,
   iosTeamId: string | null,
+): void;
+export function resolveBooleanEntitlementFlag(
+  manifestValue: boolean,
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  envName: string,
+): boolean;
+export function applyAndroidMainActivityMailtoSendTo(contents: string): string;
+export function resolveIosMailClientEnabled(
+  identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean;
+export function resolveIosNotificationFilteringEnabled(
+  identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean;
+export function buildIosExtensionTargetConfig(
+  identity: ResolvedOutpostIdentity,
+  extensionKey: IosExtensionKey,
+  env?: Readonly<Record<string, string | undefined>>,
+): IosExtensionTargetConfig | null;
+export function buildEnabledIosExtensionTargetConfigs(
+  identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
+): IosExtensionTargetConfig[];
+export function renderIosExtensionEntitlementsPlist(ext: IosExtensionTargetConfig): string;
+export function renderIosExtensionInfoPlist(ext: IosExtensionTargetConfig): string;
+export function renderIosExtensionStubSwift(ext: IosExtensionTargetConfig): string;
+export function applyIosExtensionPodfileTarget(
+  podfileContents: string,
+  ext: IosExtensionTargetConfig,
+): string;
+export function addIosExtensionTargetToXcodeProject(
+  project: unknown,
+  ext: IosExtensionTargetConfig,
+  iosTeamId: string | null,
+  options?: {
+    readonly version?: string;
+    readonly buildNumber?: string;
+    readonly sourceFiles?: readonly string[];
+    readonly helperTargetName?: string;
+  },
 ): void;
 export function buildIosNotificationServiceTargetConfig(
   identity: ResolvedOutpostIdentity,
@@ -217,6 +309,7 @@ export function applyIosNotificationServicePodfileTarget(
   podfileContents: string,
   nse: IosNotificationServiceTargetConfig,
 ): string;
+export function applyIosSpmSubspecSupportToPodfile(podfileContents: string): string;
 export function addIosNotificationServiceTargetToXcodeProject(
   project: unknown,
   nse: IosNotificationServiceTargetConfig,
@@ -267,6 +360,7 @@ export const ANDROID_REQUIRED_PERMISSIONS: readonly string[];
 export const IOS_ALLOWED_BACKGROUND_MODES: readonly string[];
 export const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER: string;
 export const IOS_CAMERA_USAGE_DESCRIPTION: string;
+export const IOS_FACE_ID_USAGE_DESCRIPTION: string;
 export const IOS_MAPS_QUERY_SCHEMES: readonly string[];
 export const IOS_MICROPHONE_USAGE_DESCRIPTION: string;
 export const IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION: string;

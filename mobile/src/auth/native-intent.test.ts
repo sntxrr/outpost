@@ -48,6 +48,25 @@ describe('Expo Router OAuth callback interception (+native-intent & fallback rou
     expect(redirectSystemPath({ path: incomingPath, initial: false })).toBe(incomingPath);
   });
 
+  it.each([
+    'com.tumbleweedlabs.outpost://open?path=%2Fmail%2Fthreads%2Fthr_1&instance=https%3A%2F%2Foutpost.example.com',
+    'com.tumbleweedlabs.outpost.dev://open?path=%2Ftasks%2FT-42',
+    '/open?path=%2Ftasks%2FT-42&instance=https%3A%2F%2Foutpost.example.com',
+    'open?path=%2Fnotes%2Fnote_1',
+    'mailto:alice@example.com?subject=Hello',
+    'webcal://example.com/calendar.ics',
+    'webcals://example.com/calendar.ics',
+    'file:///var/mobile/Containers/Data/invite.ics',
+    'content://com.android.providers.downloads.documents/document/12',
+  ])(
+    'suppresses warm Expo Router navigation (null) and redirects cold launch ("/") for external OS intent %s',
+    (incomingPath) => {
+      expect(isOAuthCallbackPath(incomingPath)).toBe(false);
+      expect(redirectSystemPath({ path: incomingPath, initial: false })).toBeNull();
+      expect(redirectSystemPath({ path: incomingPath, initial: true })).toBe('/');
+    },
+  );
+
   it('renders null and immediately replaces to "/" in the fallback /oauth/callback route', async () => {
     const view = await render(React.createElement(OAuthCallbackRedirect));
     expect(view.toJSON()).toBeNull();

@@ -67,6 +67,7 @@ export async function startTusUpload(options: StartTusUploadOptions): Promise<vo
     ifMatch: valid.ifMatch ?? null,
     requiresUnmeteredNetwork: valid.requiresUnmeteredNetwork ?? false,
     protocolRevision: valid.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION,
+    ...(valid.ownerProcess ? { ownerProcess: valid.ownerProcess } : {}),
   });
 }
 

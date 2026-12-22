@@ -22,6 +22,9 @@ const {
   ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
   ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
   ANDROID_FIREBASE_MESSAGING_ACTION,
+  ANDROID_IMPORT_MIME_TYPES,
+  ANDROID_MAILTO_INTENT_ACTIONS,
+  ANDROID_WEBCAL_SCHEMES,
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
@@ -31,11 +34,13 @@ const {
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAPS_QUERY_SCHEMES,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
+  IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
+  buildEnabledIosExtensionTargetConfigs,
   buildIosHelperTargetConfig,
-  buildIosNotificationServiceTargetConfig,
   loadIdentityManifest,
   resolveGoogleServicesFilePath,
   resolveIdentity,
@@ -65,6 +70,7 @@ const REQUIRED_STAGE_B_PACKAGES = [
   'expo-file-system',
   'expo-image-manipulator',
   'expo-image-picker',
+  'expo-local-authentication',
   'expo-network',
   'expo-notifications',
   'expo-print',
@@ -188,6 +194,17 @@ function validateManifestInvariants(manifest, options = {}) {
     );
   }
 
+  if (typeof manifest.entitlements?.iosNotificationFiltering !== 'boolean') {
+    errors.push(
+      `entitlements.iosNotificationFiltering must be a boolean, got ${String(manifest.entitlements?.iosNotificationFiltering)}`,
+    );
+  }
+  if (typeof manifest.entitlements?.iosMailClient !== 'boolean') {
+    errors.push(
+      `entitlements.iosMailClient must be a boolean, got ${String(manifest.entitlements?.iosMailClient)}`,
+    );
+  }
+
   const prod = manifest.variants?.production;
   const dev = manifest.variants?.development;
   if (!prod || !dev) {
@@ -271,11 +288,11 @@ function validateManifestInvariants(manifest, options = {}) {
       },
       shareExtension: {
         suffix: 'share',
-        enabled: false,
+        enabled: true,
       },
       fileProviderExtension: {
         suffix: 'file-provider',
-        enabled: false,
+        enabled: true,
       },
     };
     for (const [extKey, extRule] of Object.entries(expectedExtensions)) {
@@ -455,6 +472,13 @@ function validateIosWave1InfoPlist(infoPlist, variant) {
     // Library defaults ("Allow $(PRODUCT_NAME) to access your microphone") are not contextual.
     errors.push(`${variant} iOS Info.plist NSMicrophoneUsageDescription must explain Drive video capture`);
   }
+  const faceIdUsage = infoPlist?.NSFaceIDUsageDescription;
+  if (typeof faceIdUsage !== 'string' || faceIdUsage.trim() === '') {
+    errors.push(`${variant} iOS Info.plist must set a non-empty NSFaceIDUsageDescription for App Lock`);
+  } else if (!/app lock/i.test(faceIdUsage)) {
+    // Library defaults ("Allow $(PRODUCT_NAME) to use Face ID") are not contextual.
+    errors.push(`${variant} iOS Info.plist NSFaceIDUsageDescription must explain App Lock`);
+  }
 
   return errors;
 }
@@ -561,6 +585,65 @@ function validateAndroidManifestPermissions(androidManifest, variant) {
     }
   }
 
+  const mainActivity = (androidManifest?.manifest?.application?.[0]?.activity ?? []).find(
+    (act) => act?.$?.['android:name'] === '.MainActivity',
+  );
+  const mainIntentFilters = Array.isArray(mainActivity?.['intent-filter'])
+    ? mainActivity['intent-filter']
+    : [];
+  for (const actionName of ANDROID_MAILTO_INTENT_ACTIONS) {
+    const hasMailtoFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === actionName) &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:scheme'] === 'mailto') &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+    );
+    if (!hasMailtoFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ${actionName} intent-filter for mailto: (DEFAULT + BROWSABLE)`,
+      );
+    }
+  }
+
+  for (const mimeType of ANDROID_IMPORT_MIME_TYPES) {
+    const hasMimeFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:mimeType'] === mimeType) &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT'),
+    );
+    if (!hasMimeFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ACTION_VIEW intent-filter for MIME type "${mimeType}"`,
+      );
+    }
+  }
+
+  for (const scheme of ANDROID_WEBCAL_SCHEMES) {
+    const hasSchemeFilter = mainIntentFilters.some(
+      (filter) =>
+        Array.isArray(filter?.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.VIEW') &&
+        Array.isArray(filter?.data) &&
+        filter.data.some((d) => d?.$?.['android:scheme'] === scheme) &&
+        Array.isArray(filter?.category) &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.DEFAULT') &&
+        filter.category.some((c) => c?.$?.['android:name'] === 'android.intent.category.BROWSABLE'),
+    );
+    if (!hasSchemeFilter) {
+      errors.push(
+        `${variant} AndroidManifest .MainActivity must declare ACTION_VIEW intent-filter for ${scheme}:// (DEFAULT + BROWSABLE)`,
+      );
+    }
+  }
+
   return errors;
 }
 
@@ -643,7 +726,9 @@ async function runModIfPresent(modFn, baseModResults, modRequest, exp) {
 
 async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
   const errors = [];
-  const expected = resolveIdentity(manifest, variant, {});
+  const envWithoutTeam = { ...process.env };
+  delete envWithoutTeam.APPLE_TEAM_ID;
+  const expected = resolveIdentity(manifest, variant, envWithoutTeam);
 
   const prevVariant = process.env.APP_VARIANT;
   const prevTeamId = process.env.APPLE_TEAM_ID;
@@ -750,6 +835,20 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
           `${variant} iOS entitlements must set aps-environment to "development" or "production", got "${String(entitlements['aps-environment'])}"`,
         );
       }
+      const hasMailClientEnt = entitlements[IOS_MAIL_CLIENT_ENTITLEMENT] === true;
+      const hasAnyMailClientKey = Object.prototype.hasOwnProperty.call(
+        entitlements,
+        IOS_MAIL_CLIENT_ENTITLEMENT,
+      );
+      if (expected.entitlements.iosMailClient && !hasMailClientEnt) {
+        errors.push(
+          `${variant} iOS entitlements must set ${IOS_MAIL_CLIENT_ENTITLEMENT} = true when iosMailClient is enabled`,
+        );
+      } else if (!expected.entitlements.iosMailClient && hasAnyMailClientKey) {
+        errors.push(
+          `${variant} iOS entitlements must not include ${IOS_MAIL_CLIENT_ENTITLEMENT} when iosMailClient is disabled`,
+        );
+      }
     }
 
     // Execute real iOS Info.plist mod
@@ -783,8 +882,47 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (!hasScheme) {
         errors.push(`${variant} iOS Info.plist CFBundleURLTypes missing OAuth scheme "${expected.oauth.scheme}"`);
       }
+      const hasMailtoScheme = urlTypes.some(
+        (entry) =>
+          Array.isArray(entry.CFBundleURLSchemes) &&
+          entry.CFBundleURLSchemes.includes('mailto'),
+      );
+      if (expected.entitlements.iosMailClient && !hasMailtoScheme) {
+        errors.push(`${variant} iOS Info.plist CFBundleURLTypes missing "mailto" scheme when iosMailClient is enabled`);
+      } else if (!expected.entitlements.iosMailClient && hasMailtoScheme) {
+        errors.push(`${variant} iOS Info.plist CFBundleURLTypes must not include "mailto" scheme when iosMailClient is disabled`);
+      }
+      if (Boolean(infoPlist.OutpostMailClientEnabled) !== expected.entitlements.iosMailClient) {
+        errors.push(
+          `${variant} iOS Info.plist OutpostMailClientEnabled (${String(infoPlist.OutpostMailClientEnabled)}) !== expected (${String(expected.entitlements.iosMailClient)})`,
+        );
+      }
       if (variant === 'production' && infoPlist.NSAppTransportSecurity?.NSAllowsArbitraryLoads !== false) {
         errors.push('production iOS Info.plist must set NSAppTransportSecurity.NSAllowsArbitraryLoads = false');
+      }
+      if (infoPlist.LSSupportsOpeningDocumentsInPlace === true) {
+        errors.push(`${variant} iOS Info.plist must keep LSSupportsOpeningDocumentsInPlace = false`);
+      }
+      const docTypes = Array.isArray(infoPlist.CFBundleDocumentTypes)
+        ? infoPlist.CFBundleDocumentTypes
+        : [];
+      for (const reqDocType of IOS_IMPORT_DOCUMENT_TYPES) {
+        for (const uti of reqDocType.LSItemContentTypes) {
+          const matched = docTypes.find(
+            (entry) =>
+              entry &&
+              typeof entry === 'object' &&
+              Array.isArray(entry.LSItemContentTypes) &&
+              entry.LSItemContentTypes.includes(uti),
+          );
+          if (!matched) {
+            errors.push(`${variant} iOS Info.plist CFBundleDocumentTypes is missing UTI "${uti}"`);
+          } else if (matched.LSHandlerRank !== reqDocType.LSHandlerRank) {
+            errors.push(
+              `${variant} iOS Info.plist CFBundleDocumentTypes entry for "${uti}" must set LSHandlerRank = "${reqDocType.LSHandlerRank}", got "${String(matched.LSHandlerRank)}"`,
+            );
+          }
+        }
       }
       errors.push(...validateIosWave1InfoPlist(infoPlist, variant));
     }
@@ -943,57 +1081,98 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
         }
       }
 
-      const nse = buildIosNotificationServiceTargetConfig(expected, process.env);
-      if (!nse) {
+      const enabledExtensions = buildEnabledIosExtensionTargetConfigs(expected, process.env);
+      if (!enabledExtensions.some((ext) => ext.extensionKey === 'notificationServiceExtension')) {
         errors.push(`${variant} build must configure the Notification Service Extension target`);
-      } else {
-        const nseDir = path.join(iosPlatformRoot, nse.targetName);
-        const nseEntPath = path.join(nseDir, `${nse.targetName}.entitlements`);
-        const nsePlistPath = path.join(nseDir, 'Info.plist');
-        const nseSwiftPath = path.join(nseDir, 'NotificationService.swift');
+      }
+      if (!enabledExtensions.some((ext) => ext.extensionKey === 'shareExtension')) {
+        errors.push(`${variant} build must configure the Share Extension target`);
+      }
+      if (!enabledExtensions.some((ext) => ext.extensionKey === 'fileProviderExtension')) {
+        errors.push(`${variant} build must configure the File Provider Extension target`);
+      }
+      for (const ext of enabledExtensions) {
+        const extDir = path.join(iosPlatformRoot, ext.targetName);
+        const extEntPath = path.join(extDir, `${ext.targetName}.entitlements`);
+        const extPlistPath = path.join(extDir, 'Info.plist');
+        const extSwiftPath = path.join(extDir, ext.defaultStubFilename);
 
-        if (!fs.existsSync(nseEntPath) || !fs.existsSync(nsePlistPath) || !fs.existsSync(nseSwiftPath)) {
+        if (!fs.existsSync(extEntPath) || !fs.existsSync(extPlistPath) || !fs.existsSync(extSwiftPath)) {
           errors.push(
-            `${variant} ios.dangerous did not write ${nse.targetName} entitlements, Info.plist, and NotificationService.swift`,
+            `${variant} ios.dangerous did not write ${ext.targetName} entitlements, Info.plist, and ${ext.defaultStubFilename}`,
           );
         } else {
-          const nseEntitlements = fs.readFileSync(nseEntPath, 'utf8');
-          if (!nseEntitlements.includes(`<string>${expected.ios.appGroup}</string>`)) {
-            errors.push(`${variant} iOS NSE target entitlements missing matching App Group`);
+          const extEntitlements = fs.readFileSync(extEntPath, 'utf8');
+          if (!extEntitlements.includes(`<string>${expected.ios.appGroup}</string>`)) {
+            errors.push(`${variant} iOS ${ext.targetName} entitlements missing matching App Group`);
           }
-          if (!nseEntitlements.includes(`<string>${expected.ios.keychainAccessGroup}</string>`)) {
-            errors.push(`${variant} iOS NSE target entitlements missing matching Keychain access group`);
+          if (!extEntitlements.includes(`<string>${expected.ios.keychainAccessGroup}</string>`)) {
+            errors.push(`${variant} iOS ${ext.targetName} entitlements missing matching Keychain access group`);
           }
-          const hasFiltering = nseEntitlements.includes(IOS_NOTIFICATION_FILTERING_ENTITLEMENT);
-          if (nse.enableNotificationFiltering && !hasFiltering) {
-            errors.push(
-              `${variant} iOS NSE target entitlements missing ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} when OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1`,
-            );
-          } else if (!nse.enableNotificationFiltering && hasFiltering) {
-            errors.push(
-              `${variant} iOS NSE target entitlements must not include ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} unless OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1`,
-            );
+          if (ext.extensionKey === 'notificationServiceExtension') {
+            const hasFiltering = extEntitlements.includes(IOS_NOTIFICATION_FILTERING_ENTITLEMENT);
+            if (ext.enableNotificationFiltering && !hasFiltering) {
+              errors.push(
+                `${variant} iOS NSE target entitlements missing ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} when iosNotificationFiltering is enabled`,
+              );
+            } else if (!ext.enableNotificationFiltering && hasFiltering) {
+              errors.push(
+                `${variant} iOS NSE target entitlements must not include ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} when iosNotificationFiltering is disabled`,
+              );
+            }
           }
 
-          const nseInfoPlist = fs.readFileSync(nsePlistPath, 'utf8');
-          if (!nseInfoPlist.includes(`<string>${nse.bundleIdentifier}</string>`)) {
-            errors.push(`${variant} iOS NSE target Info.plist missing matching bundle identifier`);
+          const extInfoPlist = fs.readFileSync(extPlistPath, 'utf8');
+          if (!extInfoPlist.includes(`<string>${ext.bundleIdentifier}</string>`)) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing matching bundle identifier`);
           }
-          if (!nseInfoPlist.includes('<string>XPC!</string>')) {
-            errors.push(`${variant} iOS NSE target Info.plist missing CFBundlePackageType XPC!`);
+          if (!extInfoPlist.includes('<string>XPC!</string>')) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing CFBundlePackageType XPC!`);
           }
-          if (!nseInfoPlist.includes('<string>com.apple.usernotifications.service</string>')) {
-            errors.push(`${variant} iOS NSE target Info.plist missing com.apple.usernotifications.service extension point`);
+          if (!extInfoPlist.includes('<string>$(MARKETING_VERSION)</string>')) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing $(MARKETING_VERSION)`);
           }
-          if (!nseInfoPlist.includes('<string>$(PRODUCT_MODULE_NAME).NotificationService</string>')) {
-            errors.push(`${variant} iOS NSE target Info.plist missing NotificationService principal class`);
+          if (!extInfoPlist.includes('<string>$(CURRENT_PROJECT_VERSION)</string>')) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing $(CURRENT_PROJECT_VERSION)`);
+          }
+          if (!extInfoPlist.includes(`<string>${ext.extensionPointIdentifier}</string>`)) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing ${ext.extensionPointIdentifier} extension point`);
+          }
+          if (!extInfoPlist.includes(`<string>${ext.principalClass}</string>`)) {
+            errors.push(`${variant} iOS ${ext.targetName} Info.plist missing ${ext.principalClass} principal class`);
+          }
+          if (ext.extensionKey === 'shareExtension') {
+            if (!extInfoPlist.includes('<key>NSExtensionActivationRule</key>')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing NSExtensionActivationRule`);
+            }
+            if (extInfoPlist.includes('TRUEPREDICATE')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist must not use TRUEPREDICATE`);
+            }
+            if (!extInfoPlist.includes(`<string>${expected.oauth.scheme}</string>`)) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing OutpostOAuthScheme`);
+            }
+            if (!extInfoPlist.includes('<key>NSFaceIDUsageDescription</key>')) {
+              errors.push(`${variant} iOS ${ext.targetName} Info.plist missing NSFaceIDUsageDescription`);
+            }
+          }
+          if (ext.extensionKey === 'fileProviderExtension') {
+            if (!extInfoPlist.includes('<key>NSExtensionFileProviderSupportsEnumeration</key>')) {
+              errors.push(
+                `${variant} iOS ${ext.targetName} Info.plist missing NSExtensionFileProviderSupportsEnumeration`,
+              );
+            }
+            if (extInfoPlist.includes('NSExtensionFileProviderDocumentGroup')) {
+              errors.push(
+                `${variant} iOS ${ext.targetName} Info.plist must omit legacy NSExtensionFileProviderDocumentGroup`,
+              );
+            }
           }
         }
       }
     }
 
     // Verify Podfile target registration for the development helper target (and absence in production)
-    // and for the Notification Service Extension target in both variants.
+    // and for every enabled extension target in both variants.
     const podfileResult = await runModIfPresent(
       exp.mods?.ios?.podfile,
       { path: 'Podfile', language: 'rb', contents: SAMPLE_PODFILE },
@@ -1008,16 +1187,35 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       errors.push('production ios.podfile mod must not include target OutpostAuthRefreshHelper');
     }
 
-    const expectedNseTargetName = expected.ios.targets.notificationServiceExtension?.name;
-    if (
-      !podfileResult ||
-      !expectedNseTargetName ||
-      !podfileResult.contents.includes(`target '${expectedNseTargetName}' do`) ||
-      !podfileResult.contents.includes("pod 'OutpostAuthStore/Core'")
-    ) {
-      errors.push(
-        `${variant} ios.podfile mod must add target ${String(expectedNseTargetName)} linked against OutpostAuthStore/Core`,
-      );
+    const enabledPodExtensions = buildEnabledIosExtensionTargetConfigs(expected, process.env);
+    for (const ext of enabledPodExtensions) {
+      if (
+        !podfileResult ||
+        !podfileResult.contents.includes(`target '${ext.targetName}' do`) ||
+        !podfileResult.contents.includes("pod 'OutpostAuthStore/Core'")
+      ) {
+        errors.push(
+          `${variant} ios.podfile mod must add target ${ext.targetName} linked against OutpostAuthStore/Core`,
+        );
+      }
+      if (ext.extensionKey === 'shareExtension' && podfileResult) {
+        for (const requiredPod of ["pod 'OutpostTus/Core'", "pod 'OutpostTus/Transfers'", "pod 'OutpostShare/Core'"]) {
+          if (!podfileResult.contents.includes(requiredPod)) {
+            errors.push(`${variant} ios.podfile mod must link ${requiredPod} into ${ext.targetName}`);
+          }
+        }
+      }
+      if (ext.extensionKey === 'fileProviderExtension' && podfileResult) {
+        for (const requiredPod of [
+          "pod 'OutpostTus/Core'",
+          "pod 'OutpostTus/Transfers'",
+          "pod 'OutpostFileProvider/Core'",
+        ]) {
+          if (!podfileResult.contents.includes(requiredPod)) {
+            errors.push(`${variant} ios.podfile mod must link ${requiredPod} into ${ext.targetName}`);
+          }
+        }
+      }
     }
   } finally {
     fs.rmSync(tmpPlatformRoot, { recursive: true, force: true });

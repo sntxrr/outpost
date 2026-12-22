@@ -390,6 +390,23 @@ export interface RegisterDeviceWipeParticipantsOptions {
    * sign-out and revocation. Native transfers themselves are cancelled by `stopEngines`.
    */
   readonly getTransferStagingDirs?: () => readonly string[] | Promise<readonly string[]>;
+  /**
+   * Clears native durable `.ics` / `.vcf` intake storage on sign-out / revocation (#1240).
+   * Defaults to calling `outpost-auth-store`'s `clearNativeDurableIntake()`.
+   */
+  readonly clearDurableIntake?: () => void | Promise<void>;
+  /**
+   * Clears the native Share hand-off directory (`outpost-handoff/`) on iOS App Group
+   * and Android `noBackupFilesDir` during sign-out / revocation (#1241).
+   * Defaults to calling `outpost-auth-store`'s `clearNativeShareHandoff()`.
+   */
+  readonly clearShareHandoff?: () => void | Promise<void>;
+  /**
+   * Tears down native iOS File Provider (`removeAllDomains()` + `clearState()`) and
+   * Android DocumentsProvider (`setEnabled(false)` + `clearState()` + `notifyRootsChanged()`)
+   * immediately on sign-out or revocation (#1246).
+   */
+  readonly teardownFilesProvider?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -421,6 +438,162 @@ async function cancelDefaultOutpostTusTransfers(): Promise<void> {
   }
   if (typeof cancelAllTransfers === 'function') {
     await cancelAllTransfers();
+  }
+}
+
+/**
+ * Lazily invokes `outpost-auth-store`'s `clearNativeDurableIntake()` so Android's
+ * `noBackupFilesDir/outpost-intake` folder is wiped cleanly on sign-out/revocation
+ * while keeping `wipe.ts` safe to import in Node.js integration tests.
+ */
+async function clearDefaultNativeDurableIntake(): Promise<void> {
+  let clearFn: (() => Promise<void>) | undefined;
+  try {
+    if (typeof require === 'function') {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require('../../modules/outpost-auth-store/src') as {
+        readonly clearNativeDurableIntake?: () => Promise<void>;
+      };
+      clearFn = mod.clearNativeDurableIntake;
+    } else {
+      const mod = await import('../../modules/outpost-auth-store/src');
+      clearFn = mod.clearNativeDurableIntake;
+    }
+  } catch {
+    return;
+  }
+  if (typeof clearFn === 'function') {
+    await clearFn();
+  }
+}
+
+async function clearDefaultNativeShareHandoff(): Promise<void> {
+  let clearFn: (() => Promise<void>) | undefined;
+  try {
+    if (typeof require === 'function') {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require('../../modules/outpost-auth-store/src') as {
+        readonly clearNativeShareHandoff?: () => Promise<void>;
+      };
+      clearFn = mod.clearNativeShareHandoff;
+    } else {
+      const mod = await import('../../modules/outpost-auth-store/src');
+      clearFn = mod.clearNativeShareHandoff;
+    }
+  } catch {
+    return;
+  }
+  if (typeof clearFn === 'function') {
+    await clearFn();
+  }
+}
+
+/**
+ * Lazily tears down native iOS `OutpostFileProvider` (`removeAllDomains()` +
+ * `clearState()`) and Android `OutpostDocumentsProvider` (`setEnabled(false)` +
+ * `clearState()` + `notifyRootsChanged()`) while remaining safe to import in
+ * pure Node.js tests where `expo-modules-core` is absent (#1246).
+ */
+async function teardownDefaultNativeFilesProvider(): Promise<void> {
+  const errors: unknown[] = [];
+
+  try {
+    let iosMod:
+      | {
+          readonly isNativeOutpostFileProviderAvailable?: () => boolean;
+          readonly createNativeFileProviderBridge?: () => {
+            removeAllDomains(): Promise<number>;
+            clearState(): Promise<void>;
+          };
+        }
+      | undefined;
+    try {
+      if (typeof require === 'function') {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        iosMod = require('../../modules/outpost-file-provider/src');
+      } else {
+        iosMod = await import('../../modules/outpost-file-provider/src');
+      }
+    } catch {
+      iosMod = undefined;
+    }
+
+    if (
+      iosMod &&
+      typeof iosMod.isNativeOutpostFileProviderAvailable === 'function' &&
+      iosMod.isNativeOutpostFileProviderAvailable() &&
+      typeof iosMod.createNativeFileProviderBridge === 'function'
+    ) {
+      const bridge = iosMod.createNativeFileProviderBridge();
+      try {
+        await bridge.removeAllDomains();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.clearState();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+
+  try {
+    let androidMod:
+      | {
+          readonly isNativeOutpostDocumentsProviderAvailable?: () => boolean;
+          readonly createNativeDocumentsProviderBridge?: () => {
+            setEnabled(enabled: boolean): Promise<boolean>;
+            clearState(): Promise<void>;
+            notifyRootsChanged(): Promise<boolean>;
+          };
+        }
+      | undefined;
+    try {
+      if (typeof require === 'function') {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        androidMod = require('../../modules/outpost-documents-provider/src');
+      } else {
+        androidMod = await import('../../modules/outpost-documents-provider/src');
+      }
+    } catch {
+      androidMod = undefined;
+    }
+
+    if (
+      androidMod &&
+      typeof androidMod.isNativeOutpostDocumentsProviderAvailable === 'function' &&
+      androidMod.isNativeOutpostDocumentsProviderAvailable() &&
+      typeof androidMod.createNativeDocumentsProviderBridge === 'function'
+    ) {
+      const bridge = androidMod.createNativeDocumentsProviderBridge();
+      try {
+        await bridge.setEnabled(false);
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.clearState();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await bridge.notifyRootsChanged();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+
+  if (errors.length === 1) {
+    throw errors[0];
+  }
+  if (errors.length > 1) {
+    throw new AggregateError(errors, 'Multiple errors during native Files provider teardown');
   }
 }
 
@@ -457,6 +630,9 @@ export function registerDeviceWipeParticipants(
     clearNotificationsAndBadge,
     wipeDevicePushKey,
     getTransferStagingDirs,
+    clearDurableIntake = clearDefaultNativeDurableIntake,
+    clearShareHandoff = clearDefaultNativeShareHandoff,
+    teardownFilesProvider = teardownDefaultNativeFilesProvider,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -493,6 +669,13 @@ export function registerDeviceWipeParticipants(
       if (authStore) {
         try {
           await authStore.clearLocalCredentials();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (teardownFilesProvider) {
+        try {
+          await teardownFilesProvider();
         } catch (error) {
           errors.push(error);
         }
@@ -569,12 +752,28 @@ export function registerDeviceWipeParticipants(
       }
 
       // Erase every Outpost storage namespace (persistent DBs + durable files,
-      // automatic cache tier, and App Group hand-off folder) so no stale scope or
-      // partially wiped leftover survives even when storage was not open.
+      // automatic cache tier, durable intake folder, and App Group hand-off folder)
+      // so no stale scope or partially wiped leftover survives even when storage was not open.
       try {
         await wipeAllMobileStorage(roots, filesystem);
       } catch (error) {
         errors.push(error);
+      }
+
+      if (clearDurableIntake) {
+        try {
+          await clearDurableIntake();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (clearShareHandoff) {
+        try {
+          await clearShareHandoff();
+        } catch (error) {
+          errors.push(error);
+        }
       }
 
       if (errors.length === 1) {
@@ -685,9 +884,16 @@ export async function hasLeftoverLocalData(
   const dirChecks = [
     filesystem.exists(namespaces.persistentNamespaceDir),
     filesystem.exists(namespaces.cacheNamespaceDir),
+    filesystem.exists(namespaces.intakeNamespaceDir),
   ];
   if (namespaces.handoffNamespaceDir) {
     dirChecks.push(filesystem.exists(namespaces.handoffNamespaceDir));
+  }
+  if (namespaces.sharedTransferStagingDir) {
+    dirChecks.push(filesystem.exists(namespaces.sharedTransferStagingDir));
+  }
+  if (namespaces.sharedMetadataDir) {
+    dirChecks.push(filesystem.exists(namespaces.sharedMetadataDir));
   }
   const dirResults = await Promise.all(dirChecks);
   if (dirResults.some(Boolean)) {

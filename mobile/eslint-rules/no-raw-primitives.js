@@ -3,7 +3,8 @@
 /**
  * Explicit ADR-0038 file allowlist for direct `Modal` imports from `react-native`.
  * Every other screen/component MUST compose `SwipeDismissSheet`, `ActionSheet`,
- * `ConfirmSheet`, `ConflictCompareSheet`, or `WritableCalendarPickerSheet`.
+ * `ConfirmSheet`, `ConflictCompareSheet`, `AsyncImportSheet`,
+ * `WritableCalendarPickerSheet`, or `WritableAddressBookPickerSheet`.
  */
 const MODAL_ALLOWLIST = new Set([
   'src/surfaces/SwipeDismissSheet.tsx',
@@ -243,7 +244,7 @@ const noRawPrimitivesRule = {
     schema: [],
     messages: {
       disallowModal:
-        'Do not import or use React Native `Modal` directly outside the ADR-0038 allowlist. Compose `SwipeDismissSheet`, `ActionSheet`, `ConfirmSheet`, or `WritableCalendarPickerSheet` instead.',
+        'Do not import or use React Native `Modal` directly outside the ADR-0038 allowlist. Compose `SwipeDismissSheet`, `ActionSheet`, `ConfirmSheet`, `AsyncImportSheet`, `WritableCalendarPickerSheet`, or `WritableAddressBookPickerSheet` instead.',
       disallowActionSheetIOS:
         'Do not import or use `ActionSheetIOS` directly (ADR-0038). Compose the shared `ActionSheet` primitive from `@/surfaces` instead.',
       disallowAlert:

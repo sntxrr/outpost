@@ -31,6 +31,9 @@ export const MOBILE_CAPABILITIES = {
   // Spec #1191 additive server capabilities
   CALENDAR_GUEST_STATUS: 'calendar_guest_status',
   NOTES_RECENT_VIEW: 'notes_recent_view',
+  // Wave 5 additive server capabilities
+  DRIVE_WRITE_ETAG: 'drive_write_etag',
+  SCRATCHPAD_APPEND: 'scratchpad_append',
 } as const;
 
 export type KnownMobileCapability =
@@ -65,6 +68,8 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.MOBILE_PUSH]: '1.0.4',
   [MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS]: '1.0.4',
   [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW]: '1.0.4',
+  [MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG]: '1.0.5',
+  [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND]: '1.0.5',
 } as const;
 
 /**

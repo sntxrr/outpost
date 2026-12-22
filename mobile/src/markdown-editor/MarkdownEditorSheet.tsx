@@ -43,6 +43,7 @@ import { useKeyboardState } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { useOpenExternalLink } from '@/navigation/external-link';
 import {
   WarmDomEditorHost,
   createSecureDomProps,
@@ -356,6 +357,17 @@ export const MarkdownEditorSheet = forwardRef<
   const { theme } = useTheme();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const defaultOpenExternalLink = useOpenExternalLink();
+  const handleOpenExternalLink = useCallback(
+    (href: string) => {
+      if (onOpenExternalLink) {
+        onOpenExternalLink(href);
+        return;
+      }
+      void defaultOpenExternalLink(href).catch(() => undefined);
+    },
+    [defaultOpenExternalLink, onOpenExternalLink],
+  );
   const resolvedApiClient =
     apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
   const resolvedCacheStore =
@@ -1762,7 +1774,7 @@ export const MarkdownEditorSheet = forwardRef<
                   onModeChange={handleModeChangeFromDom}
                   onOpenNote={onOpenNote}
                   onOpenTask={onOpenTask}
-                  onOpenExternalLink={onOpenExternalLink}
+                  onOpenExternalLink={handleOpenExternalLink}
                   onFilterTag={onFilterTag}
                   hostFeaturesJson={hostFeaturesJson}
                   supportsNoteWikilinks={supportsNoteWikilinks}

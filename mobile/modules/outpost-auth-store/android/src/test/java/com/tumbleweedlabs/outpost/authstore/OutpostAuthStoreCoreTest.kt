@@ -489,4 +489,186 @@ class OutpostAuthStoreCoreTest {
     val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
     storage.clear()
   }
+
+  @Test
+  fun signInMarkerPersistsOptionalUserIdAcrossRefreshesAndClearsOnSignOut() {
+    val clockMs = AtomicLong(baseTimeMs)
+    val markerStorage = FileSignInMarkerStorage(tempDir)
+    val httpClient = StubAuthHttpClient {
+      AuthHttpResponse(
+        statusCode = 200,
+        body = """{"token_type":"Bearer","access_token":"at_refreshed","refresh_token":"rt_refreshed","expires_in":900,"family_id":"oaf_01ANDROID"}"""
+      )
+    }
+    val store = OutpostAuthStoreCore(
+      credentialStorage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher()),
+      signInMarkerStorage = markerStorage,
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "attempt-uid-android-1" }
+    )
+
+    // Updating user_id while signed out is a safe no-op.
+    store.updateSignInMarkerUserId("usr_before_signin")
+    assertEquals(SignInMarker.SIGNED_OUT, store.getSignInMarker())
+
+    store.saveCredentials(makeRecord(expiresAtMs = baseTimeMs + 300_000L))
+    assertTrue(store.getSignInMarker().signedIn)
+    assertNull(store.getSignInMarker().userId)
+
+    store.updateSignInMarkerUserId("usr_alice")
+    val marker = store.getSignInMarker()
+    assertTrue(marker.signedIn)
+    assertEquals("usr_alice", marker.userId)
+    assertEquals("usr_alice", marker.toMap()["userId"])
+
+    val rawJson = File(tempDir, FileSignInMarkerStorage.DEFAULT_FILENAME).readText(Charsets.UTF_8)
+    assertTrue("Expected canonical user_id in JSON: $rawJson", rawJson.contains("\"user_id\":\"usr_alice\""))
+
+    // Routine refresh preserves user_id for same (instanceUrl, familyId).
+    clockMs.set(baseTimeMs + 600_000L)
+    val refreshResult = store.refresh()
+    assertTrue(refreshResult is RefreshResult.Ok)
+    assertEquals("usr_alice", store.getSignInMarker().userId)
+
+    // Sign-out clears marker completely.
+    store.clearCredentials()
+    assertEquals(SignInMarker.SIGNED_OUT, store.getSignInMarker())
+    store.updateSignInMarkerUserId("usr_after_signout")
+    assertEquals(SignInMarker.SIGNED_OUT, store.getSignInMarker())
+  }
+
+  @Test
+  fun sharedMetadataStoresCapabilitiesAppLockAndDriveFoldersSeparatelyWithoutAffectingSignInState() {
+    val clockMs = AtomicLong(baseTimeMs)
+    val metaDir = File(tempDir, FileSharedMetadataStorage.DIRECTORY_NAME)
+    val sharedMeta = FileSharedMetadataStorage(metaDir)
+    val httpMode = AtomicReference("app_too_old")
+    val httpClient = StubAuthHttpClient {
+      if (httpMode.get() == "app_too_old") {
+        AuthHttpResponse(
+          statusCode = 426,
+          body = """{"error":"app_too_old","min_mobile_protocol_revision":2}"""
+        )
+      } else {
+        AuthHttpResponse(
+          statusCode = 400,
+          body = """{"error":"invalid_grant","error_description":"revoked"}"""
+        )
+      }
+    }
+    val store = OutpostAuthStoreCore(
+      credentialStorage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher()),
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      sharedMetadataStorage = sharedMeta,
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "attempt-meta-android-1" }
+    )
+
+    assertNull(store.getSharedCapabilities())
+    assertEquals(SharedAppLockMetadata(appLockEnabled = false), store.getSharedAppLock())
+    assertNull(store.getSharedDriveFolderSnapshot())
+
+    val caps = SharedCapabilitiesMetadata(
+      instanceUrl = "https://outpost.example.com",
+      capabilities = listOf("scratchpad_append", "drive_write_etag"),
+      serverVersion = "1.0.5",
+      updatedAt = "2026-12-22T00:00:00.000Z"
+    )
+    val lockMeta = SharedAppLockMetadata(appLockEnabled = true, updatedAt = "2026-12-22T00:00:00.000Z")
+    val folders = SharedDriveFolderSnapshot(
+      instanceUrl = "https://outpost.example.com",
+      userId = "usr_alice",
+      folders = listOf(
+        SharedDriveFolderEntry(id = "fld_1", name = "Projects", parentId = null, path = "/Projects"),
+        SharedDriveFolderEntry(id = "fld_2", name = "Taxes", parentId = "fld_1", path = "/Projects/Taxes")
+      ),
+      lastUsedFolderId = "fld_2",
+      updatedAt = "2026-12-22T00:00:00.000Z"
+    )
+
+    // Writing shared metadata while signed out NEVER determines sign-in state.
+    store.setSharedCapabilities(caps)
+    store.setSharedAppLock(lockMeta)
+    store.setSharedDriveFolderSnapshot(folders)
+    assertEquals(SignInMarker.SIGNED_OUT, store.getSignInMarker())
+    assertEquals(caps.copy(capabilities = listOf("drive_write_etag", "scratchpad_append")), store.getSharedCapabilities())
+    assertTrue(store.getSharedCapabilities()!!.hasCapability("drive_write_etag"))
+    assertEquals(lockMeta, store.getSharedAppLock())
+    assertEquals(folders, store.getSharedDriveFolderSnapshot())
+
+    // app_too_old preserves shared metadata.
+    store.saveCredentials(makeRecord(expiresAtMs = baseTimeMs - 60_000L))
+    assertTrue(store.refresh() is RefreshResult.AppTooOld)
+    assertTrue(store.getSharedAppLock().appLockEnabled)
+    assertEquals(folders, store.getSharedDriveFolderSnapshot())
+
+    // Definitive invalid_grant clears credentials, marker, and all shared metadata.
+    httpMode.set("invalid_grant")
+    assertTrue(store.refresh() is RefreshResult.TerminalRejected)
+    assertNull(store.getSharedCapabilities())
+    assertFalse(store.getSharedAppLock().appLockEnabled)
+    assertNull(store.getSharedDriveFolderSnapshot())
+
+    // Explicit clearCredentials() also wipes all shared metadata.
+    store.saveCredentials(makeRecord(expiresAtMs = baseTimeMs + 900_000L))
+    store.setSharedCapabilities(caps)
+    store.setSharedAppLock(lockMeta)
+    store.setSharedDriveFolderSnapshot(folders)
+    store.clearCredentials()
+    assertNull(store.getSharedCapabilities())
+    assertFalse(store.getSharedAppLock().appLockEnabled)
+    assertNull(store.getSharedDriveFolderSnapshot())
+  }
+
+  @Test
+  fun clearCredentialsAndClearShareHandoffWipeCapturesAndDriveFoldersSnapshot() {
+    val dir = File(tempDir, "share-handoff-wipe-android").apply { mkdirs() }
+    val metaDir = File(dir, FileSharedMetadataStorage.DIRECTORY_NAME)
+    val handoffDir = File(dir, FileSharedMetadataStorage.SHARE_HANDOFF_DIRECTORY_NAME)
+    val capturesDir = File(handoffDir, "captures").apply { mkdirs() }
+    val filesDir = File(handoffDir, "files/cap_android_1").apply { mkdirs() }
+    val captureFile = File(capturesDir, "cap_android_1.json").apply {
+      writeText("""{"schemaVersion":1,"captureId":"cap_android_1"}""")
+    }
+    val stagedFile = File(filesDir, "photo.jpg").apply { writeText("img-bytes") }
+
+    val sharedMeta = FileSharedMetadataStorage(
+      storageDir = metaDir,
+      shareHandoffDir = handoffDir
+    )
+    val store = OutpostAuthStoreCore(
+      credentialStorage = EncryptedCredentialStorage(dir, JvmAesGcmAuthCipher()),
+      signInMarkerStorage = FileSignInMarkerStorage(dir),
+      installMarkerStorage = FileInstallMarkerStorage(dir),
+      sharedMetadataStorage = sharedMeta
+    )
+
+    store.saveCredentials(makeRecord(expiresAtMs = baseTimeMs + 900_000L))
+    store.setSharedDriveFolderSnapshot(
+      SharedDriveFolderSnapshot(
+        instanceUrl = "https://outpost.example.com",
+        userId = "usr_alice",
+        folders = listOf(SharedDriveFolderEntry(id = "fld_1", name = "Receipts", parentId = null, path = "/Receipts")),
+        lastUsedFolderId = "fld_1",
+        updatedAt = "2026-12-22T09:00:00.000Z"
+      )
+    )
+
+    store.clearCredentials()
+
+    assertNull(store.getSharedDriveFolderSnapshot())
+    assertFalse(captureFile.exists())
+    assertFalse(stagedFile.exists())
+    assertFalse(handoffDir.exists())
+
+    // Direct clearShareHandoff() also wipes captures independently.
+    capturesDir.mkdirs()
+    captureFile.writeText("""{"schemaVersion":1,"captureId":"cap_android_2"}""")
+    store.clearShareHandoff()
+    assertFalse(handoffDir.exists())
+  }
 }

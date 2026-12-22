@@ -1,0 +1,26 @@
+export {
+  APP_LOCK_FILES_DISCLOSURE,
+  APP_LOCK_TIMEOUT_OPTIONS,
+  DEFAULT_APP_LOCK_TIMEOUT_SECONDS,
+  createAppLockController,
+  createDefaultScreenPrivacyAdapter,
+  createExpoLocalAuthenticator,
+  createReactNativeAppLockAppStateSource,
+  formatAppLockTimeout,
+  hasLockTimeoutElapsed,
+  normalizeAppLockTimeoutSeconds,
+  type AppLockAppStateSource,
+  type AppLockController,
+  type AppLockSharedMetadataMirror,
+  type AppLockSnapshot,
+  type AppLockTimeoutSeconds,
+  type CreateAppLockControllerOptions,
+  type LocalAuthAttemptResult,
+  type LocalAuthenticator,
+  type ScreenPrivacyAdapter,
+} from './app-lock';
+export {
+  AppLockGate,
+  useAppLockOverlayActive,
+  type AppLockGateProps,
+} from './AppLockGate';

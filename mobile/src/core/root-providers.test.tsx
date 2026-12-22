@@ -62,6 +62,7 @@ import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import {
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
+  resolveNativeTransferStorageDirs,
   useAuthSession,
   useForegroundEffect,
   useForegroundLifecycle,
@@ -2404,5 +2405,42 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       queryClient.clear();
       await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
     }
+  });
+
+  it('resolveNativeTransferStorageDirs includes iOS App Group shared staging/metadata/handoff and Android no_backup dirs (#1236)', () => {
+    const iosDirs = resolveNativeTransferStorageDirs(
+      {
+        persistentBaseDir: 'file:///var/mobile/Containers/Data/Application/UUID/Documents',
+        cacheBaseDir: 'file:///var/mobile/Containers/Data/Application/UUID/Library/Caches',
+        handoffBaseDir: 'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID',
+      },
+      'ios',
+    );
+    expect(iosDirs).toEqual(
+      expect.arrayContaining([
+        'file:///var/mobile/Containers/Data/Application/UUID/Library/Application Support/outpost-transfers',
+        'file:///var/mobile/Containers/Data/Application/UUID/Library/Application Support/outpost-offline',
+        'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-transfers',
+        'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-shared-meta',
+        'file:///var/mobile/Containers/Shared/AppGroup/GROUP-UUID/outpost-handoff',
+      ]),
+    );
+
+    const androidDirs = resolveNativeTransferStorageDirs(
+      {
+        persistentBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/files',
+        cacheBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/cache',
+        handoffBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup',
+      },
+      'android',
+    );
+    expect(androidDirs).toEqual(
+      expect.arrayContaining([
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-transfers',
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-offline',
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-shared-meta',
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-handoff',
+      ]),
+    );
   });
 });

@@ -286,6 +286,9 @@ export function MailComposerHost({
 
   const editorRef = useRef<ComposerEngineHandle | null>(null);
   const draftRef = useRef<ComposerDraftState>(draft);
+  const handleAttachFileRef = useRef<((picked: PickedLocalFile | null) => Promise<void>) | null>(
+    null,
+  );
   const createKeyRef = useRef<string>(newIdempotencyKey());
   const bootstrapLoadedRef = useRef<boolean>(Boolean(initialBootstrap));
   const bootstrapRef = useRef({ accounts, identities, signatures, preferences });
@@ -678,12 +681,26 @@ export function MailComposerHost({
           signatureHtml: seededHtml ? seededHtml.signatureHtml : base.signatureHtml,
           signatureId: seededHtml ? seededHtml.signatureId : base.signatureId,
           bodyText: seed.body !== undefined ? seed.body : base.bodyText,
-          dirty: Boolean(seed.to?.length || seed.cc?.length || seed.bcc?.length || seed.subject || seed.body || seed.bodyHtml),
+          dirty: Boolean(
+            seed.to?.length ||
+              seed.cc?.length ||
+              seed.bcc?.length ||
+              seed.subject ||
+              seed.body ||
+              seed.bodyHtml ||
+              seed.attachments?.length,
+          ),
         };
+        draftRef.current = nextDraft;
         setDraft(nextDraft);
         setHasMountedSheet(true);
         setPresentation('open');
         loadDraftIntoEditor(nextDraft);
+        if (seed.attachments && seed.attachments.length > 0) {
+          for (const attachment of seed.attachments) {
+            await handleAttachFileRef.current?.(attachment);
+          }
+        }
       })();
     },
     [
@@ -1158,6 +1175,9 @@ export function MailComposerHost({
     },
     [activeAccount?.smtp_max_message_bytes, apiClient, instanceUrl, isOffline, persistDraftNow, pickers, resolveAccessToken, stagingStore],
   );
+  useEffect(() => {
+    handleAttachFileRef.current = handleAttachFile;
+  }, [handleAttachFile]);
 
   const handleAttachFromDrive = useCallback(
     async (files: readonly DriveItem[]) => {

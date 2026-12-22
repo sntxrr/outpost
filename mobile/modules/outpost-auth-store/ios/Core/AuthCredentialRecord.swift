@@ -143,18 +143,57 @@ public struct SignInMarker: Codable, Equatable, Sendable {
   public let signedIn: Bool
   public let instanceUrl: String?
   public let familyId: String?
+  public let userId: String?
   public let updatedAt: String?
+
+  public enum CodingKeys: String, CodingKey {
+    case signedIn
+    case instanceUrl
+    case familyId
+    case userId = "user_id"
+    case updatedAt
+  }
+
+  private enum LegacyCodingKeys: String, CodingKey {
+    case userId
+  }
 
   public init(
     signedIn: Bool,
     instanceUrl: String? = nil,
     familyId: String? = nil,
+    userId: String? = nil,
     updatedAt: String? = nil
   ) {
     self.signedIn = signedIn
     self.instanceUrl = instanceUrl
     self.familyId = familyId
+    let trimmedUserId = userId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.userId = (trimmedUserId?.isEmpty == false) ? trimmedUserId : nil
     self.updatedAt = updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.signedIn = try container.decode(Bool.self, forKey: .signedIn)
+    self.instanceUrl = try container.decodeIfPresent(String.self, forKey: .instanceUrl)
+    self.familyId = try container.decodeIfPresent(String.self, forKey: .familyId)
+    let snakeUserId = try container.decodeIfPresent(String.self, forKey: .userId)
+    let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+    let camelUserId = try legacyContainer.decodeIfPresent(String.self, forKey: .userId)
+    let rawUserId = snakeUserId ?? camelUserId
+    let trimmedUserId = rawUserId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.userId = (trimmedUserId?.isEmpty == false) ? trimmedUserId : nil
+    self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(signedIn, forKey: .signedIn)
+    try container.encodeIfPresent(instanceUrl, forKey: .instanceUrl)
+    try container.encodeIfPresent(familyId, forKey: .familyId)
+    try container.encodeIfPresent(userId, forKey: .userId)
+    try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
   }
 
   public static let signedOut = SignInMarker(signedIn: false)
@@ -166,6 +205,9 @@ public struct SignInMarker: Codable, Equatable, Sendable {
     }
     if let familyId {
       dict["familyId"] = familyId
+    }
+    if let userId {
+      dict["userId"] = userId
     }
     if let updatedAt {
       dict["updatedAt"] = updatedAt

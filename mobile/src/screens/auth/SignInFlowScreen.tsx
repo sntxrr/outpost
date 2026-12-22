@@ -385,12 +385,19 @@ export function SignInFlowScreen({
         <View style={styles.column}>
           <View style={[styles.headerBlock, { paddingHorizontal: spacing.lg, gap: spacing.sm }]}>
             <OutpostMark size={26} />
-            <Text style={[typography.display, { color: colors.textPrimary, marginTop: spacing.xs }]}>
+            <Text
+              testID="auth-discovered-instance-name"
+              style={[typography.display, { color: colors.textPrimary, marginTop: spacing.xs }]}
+            >
               {discovery.meta.instanceName}
             </Text>
             <View style={styles.instanceLine}>
               <Lock size={13} color={colors.statusOk} strokeWidth={2} />
-              <Text numberOfLines={1} style={[typography.mono, { color: colors.textSecondary }]}>
+              <Text
+                testID="auth-discovered-instance-url"
+                numberOfLines={1}
+                style={[typography.mono, { color: colors.textSecondary }]}
+              >
                 {discovery.instanceUrl}
               </Text>
             </View>

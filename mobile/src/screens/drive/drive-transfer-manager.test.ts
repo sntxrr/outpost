@@ -1262,4 +1262,112 @@ describe('DriveTransferManager', () => {
 
     await manager.dispose();
   });
+
+  it('surfaces extension-initiated background tus uploads in Transfers and ignores foreign instances (#1236)', async () => {
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+    let driveMutatedCount = 0;
+
+    const fakeNativeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async listTransfers() {
+        return [
+          {
+            transferId: 'ext-share-running-1',
+            kind: 'upload',
+            state: 'running',
+            ownerProcess: 'share-extension',
+            instanceUrl: INSTANCE_URL,
+            fileName: 'shared-photo.jpg',
+            parentId: 'fld_photos',
+            bytesTransferred: 512,
+            totalBytes: 2048,
+          },
+          {
+            transferId: 'ext-fp-done-1',
+            kind: 'upload',
+            state: 'completed',
+            ownerProcess: 'file-provider',
+            instanceUrl: `${INSTANCE_URL}/`,
+            fileName: 'edited.md',
+            parentId: null,
+            bytesTransferred: 128,
+            totalBytes: 128,
+            result: {
+              itemId: 'itm_fp_1',
+              etag: '"fp-etag-1"',
+              uploadUrl: `${INSTANCE_URL}/api/v1/uploads/fp_1`,
+            },
+          },
+          {
+            transferId: 'ext-other-instance-1',
+            kind: 'upload',
+            state: 'running',
+            ownerProcess: 'share-extension',
+            instanceUrl: 'https://other.example.test',
+            fileName: 'leaked.pdf',
+            bytesTransferred: 10,
+            totalBytes: 100,
+          },
+        ];
+      },
+      async startTusUpload() {},
+      async startDownload() {},
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return true;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: jest.fn() as unknown as typeof fetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      transport: fakeNativeTransport,
+      onDriveMutated: () => {
+        driveMutatedCount += 1;
+      },
+    });
+
+    await manager.reconcileNativeTransfers();
+
+    const uploads = manager.getSnapshot().uploads;
+    expect(uploads.map((u) => u.id).sort()).toEqual(['ext-fp-done-1', 'ext-share-running-1']);
+    const shareJob = uploads.find((u) => u.id === 'ext-share-running-1')!;
+    expect(shareJob).toMatchObject({
+      filename: 'shared-photo.jpg',
+      targetParentId: 'fld_photos',
+      byteSize: 2048,
+      bytesUploaded: 512,
+      status: 'uploading',
+      tier: 'tus',
+      collisionPolicy: 'keep_both',
+    });
+    const fpJob = uploads.find((u) => u.id === 'ext-fp-done-1')!;
+    expect(fpJob).toMatchObject({
+      filename: 'edited.md',
+      status: 'completed',
+      targetItemId: 'itm_fp_1',
+    });
+    expect(driveMutatedCount).toBe(1);
+
+    await manager.dispose();
+  });
 });

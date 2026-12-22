@@ -14,6 +14,34 @@ public struct UploadRequest: Sendable {
   public let idempotencyKey: String
   public let requiresUnmeteredNetwork: Bool
   public let protocolRevision: Int
+
+  public init(
+    transferId: String,
+    instanceUrl: String,
+    sourceUri: String,
+    fileName: String,
+    parentId: String?,
+    byteSize: Int64,
+    chunkSizeBytes: Int,
+    collision: String?,
+    ifMatch: String?,
+    idempotencyKey: String,
+    requiresUnmeteredNetwork: Bool,
+    protocolRevision: Int
+  ) {
+    self.transferId = transferId
+    self.instanceUrl = instanceUrl
+    self.sourceUri = sourceUri
+    self.fileName = fileName
+    self.parentId = parentId
+    self.byteSize = byteSize
+    self.chunkSizeBytes = chunkSizeBytes
+    self.collision = collision
+    self.ifMatch = ifMatch
+    self.idempotencyKey = idempotencyKey
+    self.requiresUnmeteredNetwork = requiresUnmeteredNetwork
+    self.protocolRevision = protocolRevision
+  }
 }
 
 public struct DownloadRequest: Sendable {
@@ -24,6 +52,24 @@ public struct DownloadRequest: Sendable {
   public let expectedBytes: Int64
   public let requiresUnmeteredNetwork: Bool
   public let protocolRevision: Int
+
+  public init(
+    transferId: String,
+    instanceUrl: String,
+    itemId: String,
+    relativePath: String,
+    expectedBytes: Int64,
+    requiresUnmeteredNetwork: Bool,
+    protocolRevision: Int
+  ) {
+    self.transferId = transferId
+    self.instanceUrl = instanceUrl
+    self.itemId = itemId
+    self.relativePath = relativePath
+    self.expectedBytes = expectedBytes
+    self.requiresUnmeteredNetwork = requiresUnmeteredNetwork
+    self.protocolRevision = protocolRevision
+  }
 }
 
 public enum TransferStartError: Error, LocalizedError {
@@ -67,14 +113,16 @@ struct UploadBucket: Hashable {
   }
 }
 
-/// Owns every native background transfer on iOS:
-/// - `>5 MiB` Drive uploads through `TUSKit` on background `URLSession`s, and
-/// - explicit `Available Offline` downloads through background download tasks.
+/// Owns native background transfers on iOS:
+/// - Drive background uploads of any size through `TUSKit` on background `URLSession`s
+///   (in the main app and in pure-Swift extensions staged in backup-excluded App Group storage), and
+/// - explicit `Available Offline` downloads through background download tasks (main app only).
 ///
-/// Bytes are staged in Application Support (durable, excluded from backup) and
-/// each request carries a fresh Bearer token from `outpost-auth-store`.
+/// Each process (`app`, `share-extension`, `file-provider`) keeps its own partitioned record
+/// store and background `URLSession` identifier space, while the main app adopts extension
+/// completion events and tears down all partitions on sign-out (ADR-0013 / ADR-0035 / ADR-0036).
 public final class OutpostTransferManager: NSObject, @unchecked Sendable {
-  public static let shared = OutpostTransferManager()
+  public static let shared = OutpostTransferManager(paths: .forBundle(.main, process: .app))
 
   public static let stateChangeEvent = "onTransferStateChange"
   public static let progressEvent = "onTransferProgress"
@@ -82,10 +130,12 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   private static let terminalRetention: TimeInterval = 7 * 24 * 60 * 60
   private static let persistEveryBytes: Int64 = 4 * 1024 * 1024
 
-  private let paths: TransferPaths
-  private let store: TransferRecordStore
+  public let process: TransferProcess
+  public let paths: TransferPaths
+  public let sessionFactory: TransferSessionConfigurationFactory
+  private let coordinator: TransferPartitionCoordinator
+  private var store: TransferRecordStore { coordinator.ownStore }
   private let tokenProvider: AccessTokenProvider
-  private let sessionPrefix: String
 
   private let queue = DispatchQueue(label: "com.tumbleweedlabs.outpost.tus.manager")
   private let tokenQueue = DispatchQueue(label: "com.tumbleweedlabs.outpost.tus.tokens", attributes: .concurrent)
@@ -93,6 +143,9 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
 
   private var bootstrapped = false
   private var clients: [UploadBucket: TUSClient] = [:]
+  /// Extension background upload clients adopted by the main app when iOS delivers
+  /// completion events after an extension has exited (keyed by process + bucket).
+  private var adoptedExtensionClients: [AdoptedBucketKey: TUSClient] = [:]
   private var downloadSessions: [Bool: URLSession] = [:]
   private var downloadTasks: [String: URLSessionDownloadTask] = [:]
   private var lastPersistedBytes: [String: Int64] = [:]
@@ -117,15 +170,40 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   private let sinkLock = NSLock()
   private var sink: ((String, [String: Any]) -> Void)?
 
-  init(
+  public static func forExtension(
+    process: TransferProcess,
+    bundle: Bundle = .main,
+    tokenProvider: AccessTokenProvider = AuthStoreAccessTokenProvider()
+  ) -> OutpostTransferManager {
+    let paths = TransferPaths.forBundle(bundle, process: process)
+    return OutpostTransferManager(
+      paths: paths,
+      tokenProvider: tokenProvider,
+      sessionPrefix: TransferSessionConfigurationFactory.baseSessionIdentifier(
+        appGroupIdentifier: paths.appGroupIdentifier,
+        bundleIdentifier: bundle.bundleIdentifier
+      )
+    )
+  }
+
+  public init(
     paths: TransferPaths = .standard(),
     tokenProvider: AccessTokenProvider = AuthStoreAccessTokenProvider(),
-    sessionPrefix: String = (Bundle.main.bundleIdentifier ?? "com.tumbleweedlabs.outpost") + ".outpost-tus"
+    sessionPrefix: String? = nil
   ) {
+    let baseId = sessionPrefix ?? TransferSessionConfigurationFactory.baseSessionIdentifier(
+      appGroupIdentifier: paths.appGroupIdentifier,
+      bundleIdentifier: Bundle.main.bundleIdentifier
+    )
+    self.process = paths.process
     self.paths = paths
-    self.store = TransferRecordStore(fileURL: paths.recordsFile)
+    self.sessionFactory = TransferSessionConfigurationFactory(
+      baseIdentifier: baseId,
+      process: paths.process,
+      sharedContainerIdentifier: paths.appGroupIdentifier
+    )
+    self.coordinator = TransferPartitionCoordinator(paths: paths)
     self.tokenProvider = tokenProvider
-    self.sessionPrefix = sessionPrefix
     super.init()
   }
 
@@ -160,9 +238,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     bootstrapped = true
     bootstrappedAt = Date()
     do {
-      try TransferPaths.ensureDirectory(paths.transfersRoot)
-      try TransferPaths.ensureDirectory(paths.offlineRoot)
-      try TransferPaths.ensureDirectory(paths.downloadResumeData)
+      try paths.ensureProcessDirectories()
     } catch {
       NSLog("[OutpostTus] could not create transfer folders: \(error.localizedDescription)")
     }
@@ -170,33 +246,9 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
 
     for bucket in UploadBucket.all {
       do {
-        let storage = paths.tusStorage(bucket: bucket.name)
-        try TransferPaths.ensureDirectory(storage)
-        let config = URLSessionConfiguration.background(withIdentifier: "\(sessionPrefix).upload-\(bucket.name)")
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
-        config.allowsExpensiveNetworkAccess = !bucket.unmetered
-        config.allowsConstrainedNetworkAccess = !bucket.unmetered
-        let clientRef = WeakClientRef()
-        let client = try TUSClient(
-          server: URL(string: "https://localhost/api/v1/uploads")!,
-          sessionIdentifier: "\(sessionPrefix).upload-\(bucket.name)",
-          sessionConfiguration: config,
-          storageDirectory: storage,
-          chunkSize: bucket.chunkSize,
-          reportingQueue: queue,
-          generateHeaders: { [weak self] id, headers, completion in
-            guard let self else {
-              completion(headers)
-              return
-            }
-            self.generateHeaders(uploadId: id, headers: headers, client: clientRef.client, completion: completion)
-          }
-        )
-        clientRef.client = client
-        client.delegate = self
+        let client = try makeTusClientLocked(for: process, bucket: bucket)
         clients[bucket] = client
-        let identifier = "\(sessionPrefix).upload-\(bucket.name)"
+        let identifier = sessionFactory.uploadSessionIdentifier(bucketName: bucket.name, process: process)
         if hasBackgroundHandler(identifier) {
           // Cold launch for background events: hand TUSKit the handler before it can finish.
           client.registerBackgroundHandler({ [weak self] in
@@ -208,43 +260,39 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       }
     }
 
-    let taskScan = DispatchGroup()
-    var liveDownloadIds = Set<String>()
-    let liveLock = NSLock()
-    for unmetered in [false, true] {
-      let config = URLSessionConfiguration.background(
-        withIdentifier: "\(sessionPrefix).download\(unmetered ? "-wifi" : "")"
-      )
-      config.isDiscretionary = false
-      config.sessionSendsLaunchEvents = true
-      config.allowsExpensiveNetworkAccess = !unmetered
-      config.allowsConstrainedNetworkAccess = !unmetered
-      let delegateQueue = OperationQueue()
-      delegateQueue.maxConcurrentOperationCount = 1
-      delegateQueue.underlyingQueue = queue
-      let session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
-      downloadSessions[unmetered] = session
-      taskScan.enter()
-      session.getAllTasks { [weak self] tasks in
-        let found = tasks.compactMap { $0 as? URLSessionDownloadTask }
-        liveLock.lock()
-        found.compactMap(\.taskDescription).forEach { liveDownloadIds.insert($0) }
-        liveLock.unlock()
-        self?.queue.async {
-          for task in found {
-            if let id = task.taskDescription {
-              self?.downloadTasks[id] = task
+    if process == .app {
+      let taskScan = DispatchGroup()
+      var liveDownloadIds = Set<String>()
+      let liveLock = NSLock()
+      for unmetered in [false, true] {
+        let config = sessionFactory.makeDownloadSessionConfiguration(unmetered: unmetered)
+        let delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.underlyingQueue = queue
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+        downloadSessions[unmetered] = session
+        taskScan.enter()
+        session.getAllTasks { [weak self] tasks in
+          let found = tasks.compactMap { $0 as? URLSessionDownloadTask }
+          liveLock.lock()
+          found.compactMap(\.taskDescription).forEach { liveDownloadIds.insert($0) }
+          liveLock.unlock()
+          self?.queue.async {
+            for task in found {
+              if let id = task.taskDescription {
+                self?.downloadTasks[id] = task
+              }
             }
           }
+          taskScan.leave()
         }
-        taskScan.leave()
       }
-    }
-    taskScan.notify(queue: queue) { [weak self] in
-      liveLock.lock()
-      let live = liveDownloadIds
-      liveLock.unlock()
-      self?.reconcileOrphanedDownloadsLocked(liveTaskIds: live)
+      taskScan.notify(queue: queue) { [weak self] in
+        liveLock.lock()
+        let live = liveDownloadIds
+        liveLock.unlock()
+        self?.reconcileOrphanedDownloadsLocked(liveTaskIds: live)
+      }
     }
 
     // `start()` reschedules every upload TUSKit still has metadata for. Paused uploads
@@ -259,21 +307,60 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     }
   }
 
-  /// Downloads still marked running whose task is gone (the user force-quit the app or the
-  /// OS dropped it) become failed-and-resumable instead of spinning forever.
-  private func reconcileOrphanedDownloadsLocked(liveTaskIds: Set<String>) {
-    for record in store.all() where record.kind == .download
-      && (record.state == .running || record.state == .queued)
-      && record.updatedAt < bootstrappedAt
-      && !liveTaskIds.contains(record.transferId) {
-      failLocked(record.transferId, TransferErrorInfo(code: "interrupted", message: "The download stopped while the app was closed."))
+  private func makeTusClientLocked(for targetProcess: TransferProcess, bucket: UploadBucket) throws -> TUSClient {
+    let storage = paths.tusStorage(bucket: bucket.name, process: targetProcess)
+    try TransferPaths.ensureDirectory(storage)
+    let identifier = sessionFactory.uploadSessionIdentifier(bucketName: bucket.name, process: targetProcess)
+    let config = sessionFactory.makeUploadSessionConfiguration(
+      bucketName: bucket.name,
+      unmetered: bucket.unmetered,
+      process: targetProcess
+    )
+    let clientRef = WeakClientRef()
+    let client = try TUSClient(
+      server: URL(string: "https://localhost/api/v1/uploads")!,
+      sessionIdentifier: identifier,
+      sessionConfiguration: config,
+      storageDirectory: storage,
+      chunkSize: bucket.chunkSize,
+      reportingQueue: queue,
+      generateHeaders: { [weak self] id, headers, completion in
+        guard let self else {
+          completion(headers)
+          return
+        }
+        self.generateHeaders(uploadId: id, headers: headers, client: clientRef.client, completion: completion)
+      }
+    )
+    clientRef.client = client
+    client.delegate = self
+    return client
+  }
+
+  private func adoptedClientLocked(for targetProcess: TransferProcess, bucket: UploadBucket) -> TUSClient? {
+    let key = AdoptedBucketKey(process: targetProcess, bucket: bucket)
+    if let existing = adoptedExtensionClients[key] {
+      return existing
+    }
+    do {
+      let client = try makeTusClientLocked(for: targetProcess, bucket: bucket)
+      adoptedExtensionClients[key] = client
+      return client
+    } catch {
+      NSLog("[OutpostTus] could not adopt extension TUSClient \(targetProcess.rawValue)/\(bucket.name): \(error.localizedDescription)")
+      return nil
     }
   }
 
   /// Called from `application(_:handleEventsForBackgroundURLSession:)`.
   /// Returns false for sessions this module does not own.
+  /// In `.app`, also adopts extension background upload sessions whose completion
+  /// events iOS delivers to the containing app after the extension exits.
   public func handleBackgroundEvents(identifier: String, completionHandler: @escaping () -> Void) -> Bool {
-    guard identifier.hasPrefix(sessionPrefix + ".") else { return false }
+    guard sessionFactory.ownsSessionIdentifier(identifier),
+          let owner = sessionFactory.ownerProcess(for: identifier) else {
+      return false
+    }
     // Store the handler before bootstrap creates the session that delivers the events.
     handlerLock.lock()
     backgroundHandlers[identifier] = completionHandler
@@ -281,16 +368,34 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     bootstrap()
     queue.async { [weak self] in
       guard let self else { return }
-      let uploadClient = self.clients.first(where: { "\(self.sessionPrefix).upload-\($0.key.name)" == identifier })?.value
-      let ownsDownload = self.downloadSessions.values.contains { $0.configuration.identifier == identifier }
-      if let uploadClient {
-        uploadClient.registerBackgroundHandler({ [weak self] in
+      if owner == self.process {
+        let uploadClient = self.clients.first(where: {
+          self.sessionFactory.uploadSessionIdentifier(bucketName: $0.key.name, process: owner) == identifier
+        })?.value
+        let ownsDownload = self.downloadSessions.values.contains { $0.configuration.identifier == identifier }
+        if let uploadClient {
+          uploadClient.registerBackgroundHandler({ [weak self] in
+            self?.finishBackgroundEvents(identifier: identifier)
+          }, forSession: identifier)
+        } else if !ownsDownload {
+          self.finishBackgroundEvents(identifier: identifier)
+        }
+        return
+      }
+
+      if self.process == .app, owner.isExtension,
+         let bucket = UploadBucket.all.first(where: {
+           self.sessionFactory.uploadSessionIdentifier(bucketName: $0.name, process: owner) == identifier
+         }),
+         let adopted = self.adoptedClientLocked(for: owner, bucket: bucket) {
+        adopted.registerBackgroundHandler({ [weak self] in
           self?.finishBackgroundEvents(identifier: identifier)
         }, forSession: identifier)
-      } else if !ownsDownload {
-        // No session could be created for it: release iOS's handler right away.
-        self.finishBackgroundEvents(identifier: identifier)
+        return
       }
+
+      // No session could be created for it: release iOS's handler right away.
+      self.finishBackgroundEvents(identifier: identifier)
     }
     return true
   }
@@ -312,8 +417,13 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
 
   // MARK: - Public operations
 
+  /// Returns all transfers across the main app and extension partitions so
+  /// extension-initiated uploads surface in the Transfers sheet.
   public func listTransfers() -> [[String: Any]] {
     bootstrap()
+    if process == .app {
+      return coordinator.allRecords().map { $0.snapshot() }
+    }
     return store.all().map { $0.snapshot() }
   }
 
@@ -352,7 +462,9 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         protocolRevision: request.protocolRevision,
         requiresUnmeteredNetwork: request.requiresUnmeteredNetwork,
         totalBytes: size,
-        updatedAt: Date()
+        updatedAt: Date(),
+        ownerProcess: process,
+        signOutEpoch: coordinator.currentSignOutEpoch()
       )
       record.fileName = request.fileName
       record.parentId = request.parentId
@@ -510,19 +622,36 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   public func cancel(transferId: String) -> Bool {
     bootstrap()
     return queue.sync {
-      guard let record = store.get(transferId), !record.state.isTerminal else { return false }
-      cancelLocked(record)
-      let updated = store.update(transferId) {
-        $0.state = .cancelled
-        $0.updatedAt = Date()
+      if let record = store.get(transferId), !record.state.isTerminal {
+        cancelLocked(record)
+        let updated = store.update(transferId) {
+          $0.state = .cancelled
+          $0.updatedAt = Date()
+        }
+        emitState(updated)
+        return true
       }
-      emitState(updated)
-      return true
+      if process == .app,
+         let (owner, record) = coordinator.findPartition(for: transferId),
+         owner.isExtension,
+         !record.state.isTerminal {
+        cancelExtensionRecordLocked(record, owner: owner)
+        let extStore = coordinator.store(for: owner)
+        let updated = extStore.update(transferId) {
+          $0.state = .cancelled
+          $0.updatedAt = Date()
+        }
+        emitState(updated)
+        return true
+      }
+      return false
     }
   }
 
-  /// Sign-out wipe: stops every session task, deletes staged/partial bytes,
-  /// asks the Instance to drop unfinished `tus` sessions, and forgets all records.
+  /// Sign-out wipe: stops every session task across app and extension partitions,
+  /// bumps the sign-out cancellation epoch so in-flight extensions abort immediately,
+  /// deletes staged/partial bytes, asks the Instance to drop unfinished `tus` sessions,
+  /// and forgets all records.
   public func cancelAllTransfers() -> [String] {
     bootstrap()
     return queue.sync {
@@ -532,19 +661,23 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
           TusParking.unpark(id: id, storage: paths.tusStorage(bucket: bucket.name))
         }
       }
-      var remoteUploads: [(URL, TransferRecord)] = []
+      var remoteByURL: [String: RemoteUploadRef] = [:]
       for client in clients.values {
         if let stored = try? client.getStoredUploads() {
           for upload in stored {
             guard let remote = upload.remoteDestination else { continue }
             if let record = records.first(where: { $0.tusUploadId == upload.id.uuidString }),
                TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) {
-              remoteUploads.append((remote, record))
+              remoteByURL[remote.absoluteString] = RemoteUploadRef(url: remote, protocolRevision: record.protocolRevision)
             }
           }
         }
         try? client.reset()
       }
+      for adopted in adoptedExtensionClients.values {
+        try? adopted.reset()
+      }
+      adoptedExtensionClients.removeAll()
       for session in downloadSessions.values {
         session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
       }
@@ -554,19 +687,22 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       for record in records where record.kind == .download && record.state != .completed {
         removePartialDownload(record)
       }
-      for (remote, record) in remoteUploads {
-        sendTusDelete(remote, protocolRevision: record.protocolRevision)
+      let summary = coordinator.cancelAllPartitions()
+      for ref in summary.remoteUploadsToDelete {
+        remoteByURL[ref.url.absoluteString] = ref
+      }
+      for ref in remoteByURL.values {
+        sendTusDelete(ref.url, protocolRevision: ref.protocolRevision)
       }
       for bucket in UploadBucket.all {
         // Anything TUSKit's reset left behind (for example bytes of a parked upload).
         try? FileManager.default.removeItem(at: paths.tusStorage(bucket: bucket.name))
         try? TransferPaths.ensureDirectory(paths.tusStorage(bucket: bucket.name))
       }
-      store.removeAll()
       lastPersistedBytes.removeAll()
       authRetried.removeAll()
       recreatedSessions.removeAll()
-      return records.filter { !$0.state.isTerminal }.map(\.transferId).sorted()
+      return summary.cancelledTransferIds
     }
   }
 
@@ -609,20 +745,22 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   @discardableResult
   private func recreateUploadSessionLocked(_ record: TransferRecord, oldId: UUID, client: TUSClient) -> Bool {
     let transferId = record.transferId
+    let owner = record.ownerProcess
+    let targetStore = recordStore(for: record)
     guard !recreatedSessions.contains(transferId),
           let bucket = bucket(for: record),
           let endpoint = TransferHTTP.uploadsEndpoint(instanceUrl: record.instanceUrl) else {
-      failLocked(transferId, TransferErrorInfo(code: "upload_session_expired", message: "The upload session expired."))
+      failLocked(transferId, TransferErrorInfo(code: "upload_session_expired", message: "The upload session expired."), ownerProcess: owner)
       return false
     }
-    let storage = paths.tusStorage(bucket: bucket.name)
+    let storage = paths.tusStorage(bucket: bucket.name, process: owner)
     TusParking.unpark(id: oldId, storage: storage)
     guard let staged = TusParking.stagedFile(id: oldId, storage: storage) else {
-      failLocked(transferId, TransferErrorInfo(code: "not_resumable", message: "The staged upload is gone."))
+      failLocked(transferId, TransferErrorInfo(code: "not_resumable", message: "The staged upload is gone."), ownerProcess: owner)
       return false
     }
     recreatedSessions.insert(transferId)
-    let holding = paths.transfersRoot.appendingPathComponent("recreate-\(transferId)")
+    let holding = paths.processRoot(for: owner).appendingPathComponent("recreate-\(transferId)")
     let fileManager = FileManager.default
     do {
       try? fileManager.removeItem(at: holding)
@@ -635,7 +773,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         context: Self.creationContext(record)
       )
       try? fileManager.removeItem(at: holding)
-      let running = store.update(transferId) {
+      let running = targetStore.update(transferId) {
         $0.tusUploadId = newId.uuidString
         $0.state = .running
         $0.error = nil
@@ -646,7 +784,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       return true
     } catch {
       try? fileManager.removeItem(at: holding)
-      failLocked(transferId, TransferErrorInfo(code: "not_resumable", message: error.localizedDescription))
+      failLocked(transferId, TransferErrorInfo(code: "not_resumable", message: error.localizedDescription), ownerProcess: owner)
       return false
     }
   }
@@ -655,6 +793,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   /// after expiry, or a failure the user sees with the Instance's own error code.
   private func handleUploadFailureLocked(record: TransferRecord, id: UUID, client: TUSClient, error: Error) {
     let transferId = record.transferId
+    let owner = record.ownerProcess
     let (status, phase) = Self.uploadFailureStatus(from: error)
     let networkError = (Self.innermostError(error) as NSError).domain == NSURLErrorDomain
     var action = TransferHTTP.classifyUploadFailure(status: status, phase: phase)
@@ -672,23 +811,24 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       if (try? client.resume(id: id)) == true {
         return
       }
-      failLocked(transferId, Self.transferError(from: error))
+      failLocked(transferId, Self.transferError(from: error), ownerProcess: owner)
     case .sessionExpired where status == nil:
       probeUploadSession(record: record, id: id, client: client, fallback: Self.transferError(from: error))
     case .sessionExpired:
       recreateUploadSessionLocked(record, oldId: id, client: client)
     case .retryLater where networkError:
-      failLocked(transferId, TransferErrorInfo(code: "network_error", message: Self.innermostError(error).localizedDescription))
+      failLocked(transferId, TransferErrorInfo(code: "network_error", message: Self.innermostError(error).localizedDescription), ownerProcess: owner)
     default:
-      failLocked(transferId, Self.transferError(from: error))
+      failLocked(transferId, Self.transferError(from: error), ownerProcess: owner)
     }
   }
 
   /// `HEAD` on the session tells an expired session (404/410) from a rejected token (401).
   private func probeUploadSession(record: TransferRecord, id: UUID, client: TUSClient, fallback: TransferErrorInfo) {
+    let owner = record.ownerProcess
     guard let remote = (try? client.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination,
           TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) else {
-      failLocked(record.transferId, fallback)
+      failLocked(record.transferId, fallback, ownerProcess: owner)
       return
     }
     tokenQueue.async { [weak self] in
@@ -702,16 +842,17 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       self.apiSession.dataTask(with: request) { _, response, _ in
         let status = (response as? HTTPURLResponse)?.statusCode
         self.queue.async {
-          guard let current = self.store.get(record.transferId), current.state == .running || current.state == .queued else {
+          let targetStore = self.coordinator.store(for: owner)
+          guard let current = targetStore.get(record.transferId), current.state == .running || current.state == .queued else {
             return
           }
           switch status {
           case 404, 410:
             self.recreateUploadSessionLocked(current, oldId: id, client: client)
           case .some(let code) where code != 200 && code != 204:
-            self.failLocked(record.transferId, TransferHTTP.errorInfo(status: code, body: nil, fallbackCode: "upload_failed"))
+            self.failLocked(record.transferId, TransferHTTP.errorInfo(status: code, body: nil, fallbackCode: "upload_failed"), ownerProcess: owner)
           default:
-            self.failLocked(record.transferId, fallback)
+            self.failLocked(record.transferId, fallback, ownerProcess: owner)
           }
         }
       }.resume()
@@ -773,16 +914,59 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
 
   private func record(forUpload id: UUID) -> TransferRecord? {
     let key = id.uuidString
-    return store.find { $0.tusUploadId == key }
+    if let own = store.find(where: { $0.tusUploadId == key }) {
+      return own
+    }
+    if process == .app {
+      return coordinator.allRecords().first(where: { $0.tusUploadId == key })
+    }
+    return nil
   }
 
-  private func failLocked(_ transferId: String, _ error: TransferErrorInfo) {
-    let failed = store.update(transferId) {
+  private func recordStore(for record: TransferRecord) -> TransferRecordStore {
+    coordinator.store(for: record.ownerProcess)
+  }
+
+  private func failLocked(_ transferId: String, _ error: TransferErrorInfo, ownerProcess: TransferProcess? = nil) {
+    let targetStore = ownerProcess.map { coordinator.store(for: $0) } ?? store
+    let failed = targetStore.update(transferId) {
       $0.state = .failed
       $0.error = error
       $0.updatedAt = Date()
     }
     emitState(failed)
+  }
+
+  private func cancelExtensionRecordLocked(_ record: TransferRecord, owner: TransferProcess) {
+    guard let id = record.tusUploadId.flatMap(UUID.init(uuidString:)),
+          let bucket = bucket(for: record) else {
+      return
+    }
+    let storage = paths.tusStorage(bucket: bucket.name, process: owner)
+    TusParking.unpark(id: id, storage: storage)
+    if let adopted = adoptedClientLocked(for: owner, bucket: bucket) {
+      let remote = (try? adopted.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination
+        .flatMap { TransferHTTP.isSameOrigin($0, instanceUrl: record.instanceUrl) ? $0 : nil }
+      _ = try? adopted.cancelAndDelete(id: id)
+      if let remote {
+        sendTusDelete(remote, protocolRevision: record.protocolRevision)
+      }
+    } else if let rawUrl = record.uploadUrl,
+              let remote = URL(string: rawUrl),
+              TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) {
+      sendTusDelete(remote, protocolRevision: record.protocolRevision)
+    }
+  }
+
+  /// Downloads still marked running whose task is gone (the user force-quit the app or the
+  /// OS dropped it) become failed-and-resumable instead of spinning forever.
+  private func reconcileOrphanedDownloadsLocked(liveTaskIds: Set<String>) {
+    for record in store.all() where record.kind == .download
+      && (record.state == .running || record.state == .queued)
+      && record.updatedAt < bootstrappedAt
+      && !liveTaskIds.contains(record.transferId) {
+      failLocked(record.transferId, TransferErrorInfo(code: "interrupted", message: "The download stopped while the app was closed."))
+    }
   }
 
   private func cancelLocked(_ record: TransferRecord) {
@@ -823,6 +1007,18 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         return
       }
       let record = self.record(forUpload: uploadId)
+      if let record, let client, self.coordinator.isCancelledBySignOut(record) {
+        self.queue.async {
+          _ = try? client.cancelAndDelete(id: uploadId)
+          let targetStore = self.recordStore(for: record)
+          let cancelled = targetStore.update(record.transferId) {
+            $0.state = .cancelled
+            $0.updatedAt = Date()
+          }
+          self.emitState(cancelled)
+        }
+        return
+      }
       if let record, let client, !self.uploadDestinationIsTrusted(uploadId, record: record, client: client) {
         // Never answer: TUSKit sends nothing (no token, no file bytes) to a `Location`
         // off the Instance. Fail the transfer and drop the TUSKit upload instead.
@@ -872,8 +1068,8 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     tokenLock.lock()
     lastUploadTokens.removeValue(forKey: id)
     tokenLock.unlock()
-    guard let current = store.get(transferId), !current.state.isTerminal else { return }
-    failLocked(transferId, Self.foreignUploadLocationError)
+    guard let (owner, current) = coordinator.findPartition(for: transferId), !current.state.isTerminal else { return }
+    failLocked(transferId, Self.foreignUploadLocationError, ownerProcess: owner)
   }
 
   static let foreignUploadLocationError = TransferErrorInfo(
@@ -920,8 +1116,11 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     }
   }
 
-  private func completeUploadLocked(transferId: String, uploadURL: URL, itemId: String?, etag: String?) {
-    let completed = store.update(transferId) {
+  private func completeUploadLocked(transferId: String, uploadURL: URL, itemId: String?, etag: String?, ownerProcess: TransferProcess? = nil) {
+    let targetStore = ownerProcess.map { coordinator.store(for: $0) }
+      ?? coordinator.findPartition(for: transferId).map { coordinator.store(for: $0.0) }
+      ?? store
+    let completed = targetStore.update(transferId) {
       $0.state = .completed
       $0.bytesTransferred = $0.totalBytes
       $0.uploadUrl = uploadURL.absoluteString
@@ -986,13 +1185,20 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     }
   }
 
-  private func recordProgress(transferId: String, kind: TransferKind, bytes: Int64, total: Int64) {
+  private func recordProgress(
+    transferId: String,
+    kind: TransferKind,
+    bytes: Int64,
+    total: Int64,
+    ownerProcess: TransferProcess? = nil
+  ) {
     let last = lastPersistedBytes[transferId] ?? 0
     let persist = bytes - last >= Self.persistEveryBytes || bytes >= total
     if persist {
       lastPersistedBytes[transferId] = bytes
     }
-    store.update(transferId, persist: persist) {
+    let targetStore = ownerProcess.map { coordinator.store(for: $0) } ?? store
+    targetStore.update(transferId, persist: persist) {
       $0.bytesTransferred = bytes
       if total > 0 {
         $0.totalBytes = total
@@ -1045,11 +1251,21 @@ extension OutpostTransferManager: TUSClientDelegate {
   public func progressFor(id: UUID, context: [String: String]?, bytesUploaded: Int, totalBytes: Int, client: TUSClient) {
     guard !enforcePauseGate(id: id, client: client), let record = record(forUpload: id) else { return }
     authRetried.remove(record.transferId)
-    recordProgress(transferId: record.transferId, kind: .upload, bytes: Int64(bytesUploaded), total: Int64(totalBytes))
+    recordProgress(
+      transferId: record.transferId,
+      kind: .upload,
+      bytes: Int64(bytesUploaded),
+      total: Int64(totalBytes),
+      ownerProcess: record.ownerProcess
+    )
   }
 
   public func didFinishUpload(id: UUID, url: URL, context: [String: String]?, client: TUSClient) {
     guard let record = record(forUpload: id), record.state != .cancelled else { return }
+    if coordinator.isCancelledBySignOut(record) {
+      _ = try? client.cancelAndDelete(id: id)
+      return
+    }
     authRetried.remove(record.transferId)
     recreatedSessions.remove(record.transferId)
     tokenLock.lock()
@@ -1057,7 +1273,7 @@ extension OutpostTransferManager: TUSClientDelegate {
     trustedUploadDestinations.remove(id)
     tokenLock.unlock()
     guard TransferHTTP.isSameOrigin(url, instanceUrl: record.instanceUrl) else {
-      failLocked(record.transferId, Self.foreignUploadLocationError)
+      failLocked(record.transferId, Self.foreignUploadLocationError, ownerProcess: record.ownerProcess)
       return
     }
     fetchCommittedItem(uploadURL: url, transferId: record.transferId, protocolRevision: record.protocolRevision)
@@ -1065,6 +1281,15 @@ extension OutpostTransferManager: TUSClientDelegate {
 
   public func uploadFailed(id: UUID, error: Error, context: [String: String]?, client: TUSClient) {
     guard let record = record(forUpload: id), record.state == .running || record.state == .queued else { return }
+    if coordinator.isCancelledBySignOut(record) {
+      _ = try? client.cancelAndDelete(id: id)
+      let cancelled = recordStore(for: record).update(record.transferId) {
+        $0.state = .cancelled
+        $0.updatedAt = Date()
+      }
+      emitState(cancelled)
+      return
+    }
     handleUploadFailureLocked(record: record, id: id, client: client, error: error)
   }
 
@@ -1077,16 +1302,25 @@ extension OutpostTransferManager: TUSClientDelegate {
       NSLog("[OutpostTus] TUSKit file error: \(error.localizedDescription)")
       return
     }
-    failLocked(record.transferId, TransferErrorInfo(code: "staging_failed", message: error.localizedDescription))
+    failLocked(record.transferId, TransferErrorInfo(code: "staging_failed", message: error.localizedDescription), ownerProcess: record.ownerProcess)
   }
 
   public func totalProgress(bytesUploaded: Int, totalBytes: Int, client: TUSClient) {}
 
   /// TUSKit's `start()` reschedules every unfinished upload after a relaunch,
-  /// including ones the user paused. Stop those as soon as they report in.
+  /// including ones the user paused or cancelled by sign-out. Stop those as soon as they report in.
   @discardableResult
   private func enforcePauseGate(id: UUID, client: TUSClient) -> Bool {
     guard let record = record(forUpload: id) else { return false }
+    if coordinator.isCancelledBySignOut(record) {
+      _ = try? client.cancelAndDelete(id: id)
+      let cancelled = recordStore(for: record).update(record.transferId) {
+        $0.state = .cancelled
+        $0.updatedAt = Date()
+      }
+      emitState(cancelled)
+      return true
+    }
     if record.state == .paused || record.state == .cancelled {
       try? client.cancel(id: id)
       return true
@@ -1194,4 +1428,9 @@ extension OutpostTransferManager: URLSessionDownloadDelegate {
 /// Lets TUSKit's header generator reach the client it was built for without a retain cycle.
 private final class WeakClientRef: @unchecked Sendable {
   weak var client: TUSClient?
+}
+
+private struct AdoptedBucketKey: Hashable {
+  let process: TransferProcess
+  let bucket: UploadBucket
 }

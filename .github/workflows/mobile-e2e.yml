@@ -1,0 +1,406 @@
+name: Mobile Maestro E2E
+
+# Runs Outpost's real-server Showcase Maestro E2E suite (scripts/run-mobile-e2e.sh)
+# against a compiled local HTTPS `outpost` binary on both Android (ubuntu-latest
+# KVM emulator) and iOS (macos-15 simulator).
+#
+# Triggers:
+#   - Nightly schedule (10:00 UTC) with automatic `Flaky test:` issue reporting
+#     via scripts/report-flakes (using --dry-run off refs/heads/main).
+#   - On-demand PR check when the `mobile-e2e` label is applied.
+#   - Manual workflow_dispatch (optional platform / tag filter / compat smoke).
+#   - Reusable workflow_call from .github/workflows/mobile-release.yml as a
+#     required pre-signing gate on `mobile-v*` tags.
+#
+# Screenshots, view hierarchies, and build/server logs are uploaded on failure
+# only (7-day retention).
+on:
+  schedule:
+    # 10:00 UTC nightly (staggered 1 hour after nightly-flake.yml).
+    - cron: "0 10 * * *"
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform to run (all, android, or ios)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - android
+          - ios
+      include_tags:
+        description: "Optional Maestro --include-tags filter (for example compat-smoke)"
+        required: false
+        default: ""
+        type: string
+      run_compat_smoke:
+        description: "Also run ADR-0037 app-edge Maestro compat-smoke against oldest supported server floor"
+        required: false
+        default: false
+        type: boolean
+      enable_flake_reporting:
+        description: "Upload flake status artifacts and run report-flakes (dry-run off refs/heads/main)"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to check out (defaults to caller ref)"
+        required: false
+        default: ""
+        type: string
+      platform:
+        description: "Platform to run (all, both, android, or ios)"
+        required: false
+        default: all
+        type: string
+      include_tags:
+        description: "Optional Maestro --include-tags filter"
+        required: false
+        default: ""
+        type: string
+      run_compat_smoke:
+        description: "Also run ADR-0037 app-edge Maestro compat-smoke against oldest supported server floor"
+        required: false
+        default: false
+        type: boolean
+      enable_flake_reporting:
+        description: "Upload flake status artifacts and run report-flakes (disabled for release callers)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: mobile-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  maestro-android:
+    name: Maestro E2E (Android KVM)
+    if: >-
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mobile-e2e')) &&
+      (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'both' || inputs.platform == 'android')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
+          fetch-tags: ${{ inputs.run_compat_smoke || false }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Enable KVM group permissions
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+      - name: Build embedded web UI, outpost, and outpost-seed binaries
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          CGO_ENABLED=0 go build -tags webui -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+          go build -o "${RUNNER_TEMP}/outpost-seed" ./cmd/outpost-seed
+      - name: Install Maestro CLI
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          echo "${HOME}/.maestro/bin" >> "$GITHUB_PATH"
+          "${HOME}/.maestro/bin/maestro" --version
+      - name: Build Android development variant APK
+        id: build_android
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
+          APP_VARIANT: development
+          OUTPOST_REQUIRE_GOOGLE_SERVICES: "0"
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          npm --prefix mobile ci
+          (cd mobile && npx expo prebuild --platform android --clean --no-install)
+          (cd mobile/android && ./gradlew --no-daemon :app:assembleRelease) >"${ARTIFACTS_DIR}/android-gradle.log" 2>&1 || {
+            tail -n 80 "${ARTIFACTS_DIR}/android-gradle.log" >&2 || true
+            exit 1
+          }
+          apk="mobile/android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+          cp "$apk" "${RUNNER_TEMP}/OutpostDev.apk"
+      - name: Run Showcase Maestro E2E on Android KVM emulator
+        id: test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p "${RUNNER_TEMP}/mobile-e2e-artifacts"
+            args=(
+              --platform android
+              --outpost-bin "${RUNNER_TEMP}/outpost"
+              --seed-bin "${RUNNER_TEMP}/outpost-seed"
+              --app-path "${RUNNER_TEMP}/OutpostDev.apk"
+              --artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts"
+              --junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/maestro-junit.xml"
+              --test-suite-name mobile-e2e-android
+            )
+            if [[ -n "${INCLUDE_TAGS:-}" ]]; then
+              args+=(--include-tags "$INCLUDE_TAGS")
+            fi
+            scripts/run-mobile-e2e.sh "${args[@]}"
+            if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
+              scripts/test-mobile-compat.sh \
+                --edge app \
+                --maestro-platform android \
+                --maestro-only \
+                --maestro-app-path "${RUNNER_TEMP}/OutpostDev.apk" \
+                --maestro-artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke" \
+                --maestro-junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke-junit.xml"
+            fi
+        env:
+          INCLUDE_TAGS: ${{ inputs.include_tags }}
+          RUN_COMPAT_SMOKE: ${{ inputs.run_compat_smoke }}
+      - name: Write flake shard status (nightly / dispatch)
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
+          FLAKE_DIR: ${{ runner.temp }}/flake-artifacts
+          JOB_STATUS: ${{ job.status }}
+          BUILD_OUTCOME: ${{ steps.build_android.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          python3 -I scripts/write-maestro-flake-status.py \
+            --artifacts-dir "$ARTIFACTS_DIR" \
+            --flake-dir "$FLAKE_DIR" \
+            --suite mobile-e2e-android \
+            --platform android \
+            --job-status "$JOB_STATUS" \
+            --build-outcome "$BUILD_OUTCOME" \
+            --test-outcome "$TEST_OUTCOME" \
+            --build-log android-gradle.log
+      - name: Upload Android flake report metadata (nightly / dispatch)
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flake-mobile-e2e-android
+          path: ${{ runner.temp }}/flake-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload Android failure screenshots and logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-e2e-android-failure-artifacts
+          path: ${{ runner.temp }}/mobile-e2e-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  maestro-ios:
+    name: Maestro E2E (iOS Simulator)
+    if: >-
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mobile-e2e')) &&
+      (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'both' || inputs.platform == 'ios')
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
+          fetch-tags: ${{ inputs.run_compat_smoke || false }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build embedded web UI, outpost, and outpost-seed binaries
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          CGO_ENABLED=0 go build -tags webui -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+          go build -o "${RUNNER_TEMP}/outpost-seed" ./cmd/outpost-seed
+      - name: Install Maestro CLI
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          echo "${HOME}/.maestro/bin" >> "$GITHUB_PATH"
+          "${HOME}/.maestro/bin/maestro" --version
+      - name: Build iOS Simulator development variant app
+        id: build_ios
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
+          APP_VARIANT: development
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          npm --prefix mobile ci
+          (cd mobile && npx expo prebuild --platform ios --clean --no-install)
+          (cd mobile/ios && pod install)
+          derived_data="${RUNNER_TEMP}/ios-derived-data"
+          xcodebuild \
+            -workspace mobile/ios/OutpostDev.xcworkspace \
+            -scheme OutpostDev \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$derived_data" \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" \
+            build >"${ARTIFACTS_DIR}/ios-xcodebuild.log" 2>&1 || {
+              tail -n 80 "${ARTIFACTS_DIR}/ios-xcodebuild.log" >&2 || true
+              exit 1
+            }
+          app_bundle="${derived_data}/Build/Products/Release-iphonesimulator/OutpostDev.app"
+          test -d "$app_bundle"
+      - name: Run Showcase Maestro E2E on iOS Simulator
+        id: test
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
+          APP_BUNDLE: ${{ runner.temp }}/ios-derived-data/Build/Products/Release-iphonesimulator/OutpostDev.app
+          INCLUDE_TAGS: ${{ inputs.include_tags }}
+          RUN_COMPAT_SMOKE: ${{ inputs.run_compat_smoke }}
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          args=(
+            --platform ios
+            --outpost-bin "${RUNNER_TEMP}/outpost"
+            --seed-bin "${RUNNER_TEMP}/outpost-seed"
+            --app-path "$APP_BUNDLE"
+            --artifacts-dir "$ARTIFACTS_DIR"
+            --junit-out "${ARTIFACTS_DIR}/maestro-junit.xml"
+            --test-suite-name mobile-e2e-ios
+            --shutdown-device
+          )
+          if [[ -n "${INCLUDE_TAGS:-}" ]]; then
+            args+=(--include-tags "$INCLUDE_TAGS")
+          fi
+          scripts/run-mobile-e2e.sh "${args[@]}"
+          if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
+            scripts/test-mobile-compat.sh \
+              --edge app \
+              --maestro-platform ios \
+              --maestro-only \
+              --maestro-app-path "$APP_BUNDLE" \
+              --maestro-artifacts-dir "${ARTIFACTS_DIR}/compat-smoke" \
+              --maestro-junit-out "${ARTIFACTS_DIR}/compat-smoke-junit.xml"
+          fi
+      - name: Write flake shard status (nightly / dispatch)
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
+          FLAKE_DIR: ${{ runner.temp }}/flake-artifacts
+          JOB_STATUS: ${{ job.status }}
+          BUILD_OUTCOME: ${{ steps.build_ios.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          python3 -I scripts/write-maestro-flake-status.py \
+            --artifacts-dir "$ARTIFACTS_DIR" \
+            --flake-dir "$FLAKE_DIR" \
+            --suite mobile-e2e-ios \
+            --platform ios \
+            --job-status "$JOB_STATUS" \
+            --build-outcome "$BUILD_OUTCOME" \
+            --test-outcome "$TEST_OUTCOME" \
+            --build-log ios-xcodebuild.log
+      - name: Upload iOS flake report metadata (nightly / dispatch)
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: flake-mobile-e2e-ios
+          path: ${{ runner.temp }}/flake-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload iOS failure screenshots and logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-e2e-ios-failure-artifacts
+          path: ${{ runner.temp }}/mobile-e2e-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Aggregates Android and iOS Maestro JUnit XML reports and status files into
+  # deduplicated "Flaky test: <key>" issues. Runs in --dry-run mode off main so
+  # branch workflow_dispatch tests never create or comment on real issues.
+  report-flakes:
+    name: report-flakes
+    if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
+    needs: [maestro-android, maestro-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download Maestro flake artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: flake-mobile-e2e-*
+          path: ${{ runner.temp }}/flake-artifacts
+          merge-multiple: false
+      - name: Report nightly Maestro flakes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS_DIR: ${{ runner.temp }}/flake-artifacts
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          ANDROID_RESULT: ${{ needs.maestro-android.result }}
+          IOS_RESULT: ${{ needs.maestro-ios.result }}
+        run: |
+          mkdir -p "$ARTIFACTS_DIR"
+          args=(
+            --artifacts-dir "$ARTIFACTS_DIR"
+            --repo "$REPO"
+            --run-id "$RUN_ID"
+            --run-url "$RUN_URL"
+            --sha "$SHA"
+          )
+          if [[ $ANDROID_RESULT != "skipped" ]]; then
+            args+=(--job-result "mobile-e2e-android=${ANDROID_RESULT}")
+          fi
+          if [[ $IOS_RESULT != "skipped" ]]; then
+            args+=(--job-result "mobile-e2e-ios=${IOS_RESULT}")
+          fi
+          if [[ $REF != "refs/heads/main" ]]; then
+            args+=(--dry-run)
+          fi
+          scripts/report-flakes "${args[@]}"

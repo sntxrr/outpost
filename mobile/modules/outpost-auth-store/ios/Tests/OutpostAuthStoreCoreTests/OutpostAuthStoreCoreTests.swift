@@ -862,4 +862,212 @@ final class OutpostAuthStoreCoreTests: XCTestCase {
     let reacquired = try secondLock.withLock { true }
     XCTAssertTrue(reacquired)
   }
+
+  func testSignInMarkerPersistsOptionalUserIdAcrossRefreshesAndClearsOnSignOut() throws {
+    let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(baseDate)
+    let markerStorage = FileSignInMarkerStorage(directoryURL: tempDir)
+    let httpClient = StubHttpClient { _ in
+      AuthHttpResponse(
+        statusCode: 200,
+        body: Data(#"{"token_type":"Bearer","access_token":"at_refreshed","refresh_token":"rt_refreshed","expires_in":900,"family_id":"oaf_01IOSFAMILY"}"#.utf8)
+      )
+    }
+    let store = OutpostAuthStoreCore(
+      lock: AppGroupFileLock(directoryURL: tempDir),
+      credentialStorage: InMemoryCredentialStorage(),
+      signInMarkerStorage: markerStorage,
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: tempDir),
+      httpClient: httpClient,
+      clock: { clock.now() },
+      generateAttemptId: { "attempt-uid-1" }
+    )
+
+    // Updating user_id while signed out is a safe no-op and never creates a signed-in marker.
+    try store.updateSignInMarkerUserId("usr_before_signin")
+    XCTAssertEqual(store.getSignInMarker(), .signedOut)
+
+    try store.saveCredentials(makeRecord(expiresAt: baseDate.addingTimeInterval(300)))
+    XCTAssertEqual(store.getSignInMarker().signedIn, true)
+    XCTAssertNil(store.getSignInMarker().userId)
+
+    try store.updateSignInMarkerUserId("usr_alice")
+    let updatedMarker = store.getSignInMarker()
+    XCTAssertEqual(updatedMarker.signedIn, true)
+    XCTAssertEqual(updatedMarker.userId, "usr_alice")
+    XCTAssertEqual(updatedMarker.toDictionary()["userId"] as? String, "usr_alice")
+
+    // Verify canonical snake_case `user_id` key in outpost-signed-in-marker.json on disk.
+    let rawJson = try String(contentsOf: markerStorage.fileURL, encoding: .utf8)
+    XCTAssertTrue(rawJson.contains("\"user_id\":\"usr_alice\""), "Expected user_id in JSON: \(rawJson)")
+
+    // Routine token refresh preserves user_id for the same (instanceUrl, familyId).
+    clock.advance(by: 600)
+    let refreshResult = store.refresh()
+    guard case .ok(let accessToken, _, _) = refreshResult else {
+      return XCTFail("Expected .ok refresh, got \(refreshResult)")
+    }
+    XCTAssertEqual(accessToken, "at_refreshed")
+    XCTAssertEqual(store.getSignInMarker().userId, "usr_alice")
+
+    // Sign-out clears marker completely.
+    try store.clearCredentials()
+    XCTAssertEqual(store.getSignInMarker(), .signedOut)
+    try store.updateSignInMarkerUserId("usr_after_signout")
+    XCTAssertEqual(store.getSignInMarker(), .signedOut)
+  }
+
+  func testSharedMetadataStoresCapabilitiesAppLockAndDriveFoldersSeparatelyWithoutAffectingSignInState() throws {
+    let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(baseDate)
+    let metaDir = tempDir.appendingPathComponent("outpost-shared-meta", isDirectory: true)
+    let sharedMeta = FileSharedMetadataStorage(directoryURL: metaDir)
+    let httpMode = ValueBox<String>("app_too_old")
+    let httpClient = StubHttpClient { _ in
+      if httpMode.get() == "app_too_old" {
+        return AuthHttpResponse(
+          statusCode: 426,
+          body: Data(#"{"error":"app_too_old","min_mobile_protocol_revision":2}"#.utf8)
+        )
+      }
+      return AuthHttpResponse(
+        statusCode: 400,
+        body: Data(#"{"error":"invalid_grant","error_description":"revoked"}"#.utf8)
+      )
+    }
+    let store = OutpostAuthStoreCore(
+      lock: AppGroupFileLock(directoryURL: tempDir),
+      credentialStorage: InMemoryCredentialStorage(),
+      signInMarkerStorage: FileSignInMarkerStorage(directoryURL: tempDir),
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: tempDir),
+      sharedMetadataStorage: sharedMeta,
+      httpClient: httpClient,
+      clock: { clock.now() },
+      generateAttemptId: { "attempt-meta-1" }
+    )
+
+    // Defaults when absent.
+    XCTAssertNil(store.getSharedCapabilities())
+    XCTAssertEqual(store.getSharedAppLock(), SharedAppLockMetadata(appLockEnabled: false))
+    XCTAssertNil(store.getSharedDriveFolderSnapshot())
+
+    // Writing non-auth metadata while signed out must NEVER mark the device signed in.
+    let caps = SharedCapabilitiesMetadata(
+      instanceUrl: "https://outpost.example.com",
+      capabilities: ["drive_write_etag", "scratchpad_append"],
+      serverVersion: "1.0.5",
+      updatedAt: "2026-12-22T00:00:00.000Z"
+    )
+    let lockMeta = SharedAppLockMetadata(appLockEnabled: true, updatedAt: "2026-12-22T00:00:00.000Z")
+    let folders = SharedDriveFolderSnapshot(
+      instanceUrl: "https://outpost.example.com",
+      userId: "usr_alice",
+      folders: [
+        SharedDriveFolderEntry(id: "fld_1", name: "Projects", parentId: nil, path: "/Projects"),
+        SharedDriveFolderEntry(id: "fld_2", name: "Taxes", parentId: "fld_1", path: "/Projects/Taxes"),
+      ],
+      lastUsedFolderId: "fld_2",
+      updatedAt: "2026-12-22T00:00:00.000Z"
+    )
+    try store.setSharedCapabilities(caps)
+    try store.setSharedAppLock(lockMeta)
+    try store.setSharedDriveFolderSnapshot(folders)
+
+    XCTAssertEqual(store.getSignInMarker(), .signedOut)
+    XCTAssertEqual(store.getSharedCapabilities(), caps)
+    XCTAssertTrue(store.getSharedCapabilities()?.hasCapability("drive_write_etag") == true)
+    XCTAssertEqual(store.getSharedAppLock(), lockMeta)
+    XCTAssertEqual(store.getSharedDriveFolderSnapshot(), folders)
+
+    // Verify all metadata files are excluded from backup.
+    for url in [metaDir, sharedMeta.capabilitiesFileURL, sharedMeta.appLockFileURL, sharedMeta.driveFoldersFileURL] {
+      let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
+      XCTAssertEqual(values.isExcludedFromBackup, true, "Expected backup exclusion for \(url.lastPathComponent)")
+    }
+
+    // app_too_old preserves shared metadata alongside credentials.
+    try store.saveCredentials(makeRecord(expiresAt: baseDate.addingTimeInterval(-60)))
+    if case .appTooOld = store.refresh() {
+      // expected
+    } else {
+      XCTFail("Expected app_too_old")
+    }
+    XCTAssertEqual(store.getSharedCapabilities(), caps)
+    XCTAssertEqual(store.getSharedAppLock().appLockEnabled, true)
+    XCTAssertEqual(store.getSharedDriveFolderSnapshot(), folders)
+
+    // Definitive invalid_grant clears credentials, marker, AND all shared metadata.
+    httpMode.set("invalid_grant")
+    if case .terminalRejected = store.refresh() {
+      // expected
+    } else {
+      XCTFail("Expected terminalRejected")
+    }
+    XCTAssertNil(store.getSharedCapabilities())
+    XCTAssertEqual(store.getSharedAppLock().appLockEnabled, false)
+    XCTAssertNil(store.getSharedDriveFolderSnapshot())
+
+    // Re-populate and verify explicit clearCredentials() also wipes all shared metadata.
+    try store.saveCredentials(makeRecord(expiresAt: baseDate.addingTimeInterval(900)))
+    try store.setSharedCapabilities(caps)
+    try store.setSharedAppLock(lockMeta)
+    try store.setSharedDriveFolderSnapshot(folders)
+    try store.clearCredentials()
+    XCTAssertNil(store.getSharedCapabilities())
+    XCTAssertEqual(store.getSharedAppLock().appLockEnabled, false)
+    XCTAssertNil(store.getSharedDriveFolderSnapshot())
+  }
+
+  func testClearCredentialsAndClearShareHandoffWipeCapturesAndDriveFoldersSnapshot() throws {
+    let dir = tempDir.appendingPathComponent("share-handoff-wipe", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    let metaDir = dir.appendingPathComponent("outpost-shared-meta", isDirectory: true)
+    let handoffDir = dir.appendingPathComponent("outpost-handoff", isDirectory: true)
+    let capturesDir = handoffDir.appendingPathComponent("captures", isDirectory: true)
+    let filesDir = handoffDir.appendingPathComponent("files/cap_1", isDirectory: true)
+    try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+
+    let captureFile = capturesDir.appendingPathComponent("cap_1.json")
+    let stagedFile = filesDir.appendingPathComponent("photo.jpg")
+    try Data("{\"captureId\":\"cap_1\"}".utf8).write(to: captureFile)
+    try Data("img-bytes".utf8).write(to: stagedFile)
+
+    let sharedMeta = FileSharedMetadataStorage(
+      directoryURL: metaDir,
+      shareHandoffDirectoryURL: handoffDir
+    )
+    let store = OutpostAuthStoreCore(
+      lock: AppGroupFileLock(directoryURL: dir),
+      credentialStorage: InMemoryCredentialStorage(),
+      signInMarkerStorage: FileSignInMarkerStorage(directoryURL: dir),
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: dir),
+      sharedMetadataStorage: sharedMeta
+    )
+
+    try store.saveCredentials(makeRecord(expiresAt: Date().addingTimeInterval(900)))
+    try store.setSharedDriveFolderSnapshot(
+      SharedDriveFolderSnapshot(
+        instanceUrl: "https://outpost.example.com",
+        userId: "usr_alice",
+        folders: [SharedDriveFolderEntry(id: "fld_1", name: "Receipts", parentId: nil, path: "/Receipts")],
+        lastUsedFolderId: "fld_1",
+        updatedAt: "2026-12-22T09:00:00.000Z"
+      )
+    )
+
+    try store.clearCredentials()
+
+    XCTAssertNil(store.getSharedDriveFolderSnapshot())
+    XCTAssertFalse(FileManager.default.fileExists(atPath: captureFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: handoffDir.path))
+
+    // Direct clearShareHandoff() also wipes captures independently.
+    try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+    try Data("{\"captureId\":\"cap_2\"}".utf8).write(to: captureFile)
+    try store.clearShareHandoff()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: handoffDir.path))
+  }
 }

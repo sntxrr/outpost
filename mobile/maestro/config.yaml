@@ -1,0 +1,11 @@
+flows:
+  - "0*.yaml"
+executionOrder:
+  continueOnFailure: false
+  flowsOrder:
+    - 01-auth-https-signin
+    - 02-six-app-navigation
+    - 03-unified-search
+    - 04-external-deep-link
+    - 05-app-lock
+    - 06-sign-out
