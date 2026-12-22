@@ -11,7 +11,6 @@ import { CalendarReminderToasts } from '../calendar/reminder-toasts';
 import { applyServerAppearance, useAppearanceSyncEnabled } from '../appearance/use-appearance';
 import { DriveUploads } from '../drive/uploads';
 import { resolveTimeZone } from '../lib/date-time';
-import { isAndroidMobileBrowser } from '../lib/mobile-app';
 import { MailLiveHost, mailTabTitle } from '../mail/live-mail';
 import { MailDockedComposerMount, useMailShellSlots } from '../mail/shell-slots';
 import { clearNoteDrafts } from '../notes/note-recovery';
@@ -203,7 +202,7 @@ function WorkspaceChrome({ user }: { user: User }) {
                 <Rail userID={user.id} shortcuts={shortcuts} />
                 <form ref={signOutForm} method="post" action="/api/v1/auth/logout" hidden />
                 <main id="workspace-main" ref={mainRef} className="workspace-main" tabIndex={-1}>
-                  {isAndroidMobileBrowser() && (
+                  {typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent) && (
                     <Suspense fallback={null}>
                       <LazyMobileHandoffBar />
                     </Suspense>

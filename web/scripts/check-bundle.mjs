@@ -144,7 +144,6 @@ export const SHELL_ALLOWED_SRC_IMPORTS = new Set([
   'src/drive/search-adapter.ts',
   'src/drive/uploads.tsx',
   'src/lib/date-time.ts',
-  'src/lib/mobile-app.ts',
   'src/lib/overlay-history.ts',
   'src/lib/phone.ts',
   'src/lib/tags.ts',

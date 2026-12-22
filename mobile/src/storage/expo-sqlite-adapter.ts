@@ -1,6 +1,5 @@
 import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 
-import { ensureAndroidNoBackupDirectory } from '../../modules/outpost-auth-store/src';
 import {
   ANDROID_NO_BACKUP_DIRNAME,
   INTAKE_ROOT_NAMESPACE,
@@ -220,14 +219,29 @@ async function loadExpoFileSystemModule() {
   return import('expo-file-system');
 }
 
+async function loadOutpostAuthStoreModule(): Promise<{
+  readonly ensureAndroidNoBackupDirectory?: (uri: string) => Promise<boolean>;
+}> {
+  if (typeof require === 'function') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('../../modules/outpost-auth-store/src') as {
+      readonly ensureAndroidNoBackupDirectory?: (uri: string) => Promise<boolean>;
+    };
+  }
+  return import('../../modules/outpost-auth-store/src');
+}
+
 export function createExpoStorageFilesystem(): StorageFilesystem {
   return {
     async ensureDir(dirPath: string): Promise<void> {
       const uri = toFileUri(dirPath);
       if (uri.includes(`/${ANDROID_NO_BACKUP_DIRNAME}/`) || uri.endsWith(`/${ANDROID_NO_BACKUP_DIRNAME}`)) {
-        const createdNatively = await ensureAndroidNoBackupDirectory(uri);
-        if (createdNatively) {
-          return;
+        const { ensureAndroidNoBackupDirectory } = await loadOutpostAuthStoreModule();
+        if (typeof ensureAndroidNoBackupDirectory === 'function') {
+          const createdNatively = await ensureAndroidNoBackupDirectory(uri);
+          if (createdNatively) {
+            return;
+          }
         }
       }
       const { Directory } = await loadExpoFileSystemModule();
