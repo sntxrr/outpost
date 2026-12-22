@@ -490,7 +490,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 
 	// Embedded SPA fallback for all non-API, non-DAV routes.
 	// SPAHandler also guarantees unmatched /api/* paths return RFC 9457 404 JSON.
-	spa := SPAHandler(deps.StaticFS)
+	spa := SPAHandler(deps.StaticFS, deps.Authenticator)
 	root.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean("/" + r.URL.Path)
 		if p == "/metrics" || strings.HasPrefix(p, "/metrics/") {

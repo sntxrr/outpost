@@ -19,7 +19,7 @@ func TestSPAHandlerExcludesMCPAndOAuthDiscovery(t *testing.T) {
 	dist := fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>Outpost SPA</title>")},
 	}
-	handler := SPAHandler(dist)
+	handler := SPAHandler(dist, nil)
 
 	excluded := []struct {
 		method string
