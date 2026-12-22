@@ -569,6 +569,11 @@ describe('Settings -> SecurityScreen & security-service', () => {
         });
         expect(await deviceSettings.getBoolean('security.app_lock_enabled', true)).toBe(false);
         expect((await authBridge.getSharedAppLock!()).appLockEnabled).toBe(false);
+
+        // Regression (#1250): Switch track & thumb use explicit high-contrast colors in Light & Dark modes.
+        const lightSwitch = screen.getByTestId('security-app-lock-switch');
+        expect(lightSwitch.props.tintColor ?? lightSwitch.props.trackColor?.false).toBe('#94a3b8');
+        expect(lightSwitch.props.thumbTintColor ?? lightSwitch.props.thumbColor).toBe('#ffffff');
       } finally {
         await durable.close();
       }

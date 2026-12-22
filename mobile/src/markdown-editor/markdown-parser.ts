@@ -26,12 +26,13 @@ export type NativeMarkdownBlock =
 
 const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/;
 const HTTP_SCHEME_RE = /^https?:\/\/[^/\s?#]/i;
+const WEBCAL_SCHEME_RE = /^webcals?:\/\/[^/\s?#]/i;
 const MAILTO_SCHEME_RE = /^mailto:[^\s<>?#]+/i;
 const MAILTO_RECIPIENT_RE = /^[^\s@<>]+@[^\s@<>]+$/;
 const TASK_REF_RE = /^t-0*([1-9]\d*)$/i;
 
 /**
- * Validates external URLs strictly to `http:`, `https:`, or `mailto:`.
+ * Validates external URLs strictly to `http:`, `https:`, `webcal:`, `webcals:`, or `mailto:`.
  * Mirrors `@outpost/notes-editor-core`'s `parseSafeExternalURL` without pulling
  * CodeMirror into the native React Native bundle.
  */
@@ -51,9 +52,18 @@ export function parseSafeNativeExternalUrl(raw: string): string | null {
     if (!candidate || ASCII_CONTROL_RE.test(candidate)) return null;
   }
   const isHttp = HTTP_SCHEME_RE.test(candidate);
-  const isMailto = !isHttp && MAILTO_SCHEME_RE.test(candidate);
-  if (!isHttp && !isMailto) return null;
+  const isWebcal = !isHttp && WEBCAL_SCHEME_RE.test(candidate);
+  const isMailto = !isHttp && !isWebcal && MAILTO_SCHEME_RE.test(candidate);
+  if (!isHttp && !isWebcal && !isMailto) return null;
   try {
+    if (isWebcal) {
+      const schemeMatch = /^(webcals?):\/\//i.exec(candidate);
+      if (!schemeMatch) return null;
+      const scheme = schemeMatch[1]!.toLowerCase();
+      const parsed = new URL(candidate.replace(/^webcals?:\/\//i, 'https://'));
+      if (!parsed.hostname) return null;
+      return `${scheme}://${parsed.href.slice('https://'.length)}`;
+    }
     const parsed = new URL(candidate);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       return parsed.hostname ? parsed.href : null;

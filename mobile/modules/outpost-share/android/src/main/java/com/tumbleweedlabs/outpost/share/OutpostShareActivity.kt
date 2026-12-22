@@ -101,6 +101,16 @@ class OutpostShareActivity : FragmentActivity() {
     loadIncomingIntent(intent)
   }
 
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    val nextPalette = resolvePalette()
+    if (nextPalette != palette) {
+      palette = nextPalette
+      buildRootLayout()
+      render()
+    }
+  }
+
   override fun onDestroy() {
     scope.cancel()
     super.onDestroy()

@@ -102,7 +102,11 @@ export function StorageScreen({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useOptionalQueryClient();
   const { theme } = useTheme();
-  const { colors, spacing, surfaceMetrics, typography } = theme;
+  const { colorMode, colors, spacing, surfaceMetrics, typography } = theme;
+  // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
+  const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
+  const switchTrackTrue = colors.accent;
+  const switchThumbColor = colorMode === 'dark' ? colors.textPrimary : '#ffffff';
 
   const storage =
     explicitStorage !== undefined ? explicitStorage : (mobileRuntime?.storage ?? null);
@@ -578,8 +582,9 @@ export function StorageScreen({
                   disabled={savingCellular || !deviceSettings || !cellularLoaded}
                   onValueChange={(next) => void handleToggleCellular(next)}
                   accessibilityLabel="Allow large transfers over cellular"
-                  trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                  thumbColor={colors.bgElevated}
+                  trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                  ios_backgroundColor={switchTrackFalse}
+                  thumbColor={switchThumbColor}
                 />
               </View>
             </SurfaceCard>
@@ -626,8 +631,9 @@ export function StorageScreen({
                         !deviceSettings,
                       busy: filesProviderState.updating,
                     }}
-                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                    thumbColor={colors.bgElevated}
+                    trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                    ios_backgroundColor={switchTrackFalse}
+                    thumbColor={switchThumbColor}
                   />
                 </View>
 

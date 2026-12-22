@@ -256,6 +256,7 @@ export function resolveBooleanEntitlementFlag(
   env: Readonly<Record<string, string | undefined>> | undefined,
   envName: string,
 ): boolean;
+export function applyAndroidMainActivityMailtoSendTo(contents: string): string;
 export function resolveIosMailClientEnabled(
   identity: ResolvedOutpostIdentity,
   env?: Readonly<Record<string, string | undefined>>,

@@ -100,6 +100,14 @@ describe('parseSafeExternalURL', () => {
     expect(parseSafeExternalURL('mailto:a@example.test,b@example.test')).toBe(
       'mailto:a@example.test,b@example.test',
     );
+    expect(parseSafeExternalURL('webcal://calendar.example.com/team.ics')).toBe(
+      'webcal://calendar.example.com/team.ics',
+    );
+    expect(parseSafeExternalURL('WEBCALS://CALENDAR.EXAMPLE.COM:8443/feed.ics?token=1')).toBe(
+      'webcals://calendar.example.com:8443/feed.ics?token=1',
+    );
+    expect(parseSafeExternalURL('webcal://')).toBeNull();
+    expect(parseSafeExternalURL('webcal:///etc/passwd')).toBeNull();
   });
 
   it('handles angle-bracket Markdown destinations, escaped punctuation, and CommonMark entities', () => {
