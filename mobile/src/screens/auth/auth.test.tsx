@@ -336,7 +336,10 @@ describe('Auth screens (Flat Architectural)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('auth-method-choice-screen')).toBeTruthy();
     });
-    expect(screen.getByText('Studio Outpost')).toBeTruthy();
+    expect(screen.getByTestId('auth-discovered-instance-name').props.children).toBe('Studio Outpost');
+    expect(screen.getByTestId('auth-discovered-instance-url').props.children).toBe(
+      'https://outpost.example.com',
+    );
     expect(screen.getByTestId('auth-compatibility-banner-app_update_soon')).toBeTruthy();
     expect(screen.getByTestId('auth-browser-signin-button')).toBeTruthy();
     expect(screen.getByTestId('auth-open-qr-scanner-button')).toBeTruthy();

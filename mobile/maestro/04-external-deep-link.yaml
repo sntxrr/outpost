@@ -1,0 +1,48 @@
+appId: ${OUTPOST_APP_ID}
+name: 04-external-deep-link
+tags:
+  - showcase
+---
+# Ensure we start on Email so the deep link visibly proves cross-App routing to Tasks
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 15000
+
+# 1. Open canonical deep link for Showcase Task T-01 matching the signed-in Instance
+- openLink: "${OUTPOST_DEEP_LINK_TASK_URL}"
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn:
+          text: "Open"
+          optional: true
+
+- extendedWaitUntil:
+    visible:
+      id: "tasks-screen"
+    timeout: 20000
+- extendedWaitUntil:
+    visible: ".*Order pocket Wi-Fi for Terminal 1 pickup.*"
+    timeout: 20000
+
+# Dismiss Task detail sheet if opened, and return to Email
+- swipe:
+    direction: DOWN
+    duration: 400
+- tapOn:
+    id: "nav-tab-email"
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 15000
+
+# 2. Verify mismatched instance origin is refused without navigating away from Email
+# (iOS already approved the app's custom URL scheme in step 1, so no second "Open" prompt appears.)
+- openLink: "${OUTPOST_DEEP_LINK_MISMATCH_URL}"
+- extendedWaitUntil:
+    visible: ".*different Outpost Instance.*"
+    timeout: 10000
+- assertVisible:
+    id: "email-screen"

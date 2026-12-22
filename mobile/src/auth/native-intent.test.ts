@@ -58,11 +58,14 @@ describe('Expo Router OAuth callback interception (+native-intent & fallback rou
     'webcals://example.com/calendar.ics',
     'file:///var/mobile/Containers/Data/invite.ics',
     'content://com.android.providers.downloads.documents/document/12',
-  ])('redirects external OS intent %s safely to "/" without unmatched-route errors', (incomingPath) => {
-    expect(isOAuthCallbackPath(incomingPath)).toBe(false);
-    expect(redirectSystemPath({ path: incomingPath, initial: false })).toBe('/');
-    expect(redirectSystemPath({ path: incomingPath, initial: true })).toBe('/');
-  });
+  ])(
+    'suppresses warm Expo Router navigation (null) and redirects cold launch ("/") for external OS intent %s',
+    (incomingPath) => {
+      expect(isOAuthCallbackPath(incomingPath)).toBe(false);
+      expect(redirectSystemPath({ path: incomingPath, initial: false })).toBeNull();
+      expect(redirectSystemPath({ path: incomingPath, initial: true })).toBe('/');
+    },
+  );
 
   it('renders null and immediately replaces to "/" in the fallback /oauth/callback route', async () => {
     const view = await render(React.createElement(OAuthCallbackRedirect));

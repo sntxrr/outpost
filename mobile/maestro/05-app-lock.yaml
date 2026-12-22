@@ -1,0 +1,163 @@
+appId: ${OUTPOST_APP_ID}
+name: 05-app-lock
+tags:
+  - showcase
+---
+# Navigate to User Settings -> Security
+- extendedWaitUntil:
+    visible:
+      id: "shell-user-menu-button"
+    timeout: 15000
+- tapOn:
+    id: "shell-user-menu-button"
+- extendedWaitUntil:
+    visible:
+      id: "user-menu-settings"
+    timeout: 10000
+- tapOn:
+    id: "user-menu-settings"
+
+- extendedWaitUntil:
+    visible:
+      id: "settings-screen"
+    timeout: 15000
+
+- repeat:
+    while:
+      notVisible:
+        id: "settings-nav-security"
+    commands:
+      - swipe:
+          from:
+            id: "settings-nav-strip"
+          direction: LEFT
+          duration: 300
+- tapOn:
+    id: "settings-nav-security"
+
+- extendedWaitUntil:
+    visible:
+      id: "security-screen"
+    timeout: 15000
+
+- scrollUntilVisible:
+    element:
+      id: "security-app-lock-switch"
+    direction: DOWN
+    timeout: 15000
+- assertVisible:
+    id: "security-app-lock-disclosure"
+
+# Branch A: Device has a PIN enrolled (Android emulator) -> full enable / shield / unlock / disable cycle
+- runFlow:
+    when:
+      true: ${OUTPOST_APP_LOCK_MODE == 'pin'}
+    commands:
+      - tapOn:
+          id: "security-app-lock-switch"
+      - extendedWaitUntil:
+          visible: ".*PIN.*|.*Verify.*|.*Confirm.*"
+          timeout: 10000
+      - inputText: "${OUTPOST_APP_LOCK_PIN}"
+      - pressKey: Enter
+      - extendedWaitUntil:
+          visible:
+            id: "security-app-lock-timeout-row"
+          timeout: 15000
+      - assertVisible:
+          id: "security-app-lock-timeout-value"
+
+      # Background and return -> App Lock privacy shield & unlock prompt activate
+      - pressKey: Home
+      - launchApp:
+          stopApp: false
+      - extendedWaitUntil:
+          visible: ".*PIN.*|.*Unlock.*|.*Confirm.*"
+          timeout: 15000
+      - inputText: "${OUTPOST_APP_LOCK_PIN}"
+      - pressKey: Enter
+
+      - extendedWaitUntil:
+          visible:
+            id: "security-screen"
+          timeout: 15000
+      - assertNotVisible:
+          id: "app-lock-privacy-shield"
+
+      # Turn App Lock back off cleanly
+      - tapOn:
+          id: "security-app-lock-switch"
+      - assertNotVisible:
+          id: "security-app-lock-timeout-row"
+
+# Branch B: iOS Simulator -> LocalAuthentication passcode sheet when available, else unenrolled guard
+- runFlow:
+    when:
+      true: ${OUTPOST_APP_LOCK_MODE == 'ios-auto'}
+    commands:
+      - tapOn:
+          id: "security-app-lock-switch"
+      - waitForAnimationToEnd:
+          timeout: 5000
+      - runFlow:
+          when:
+            visible:
+              id: "Done"
+          commands:
+            - inputText: "${OUTPOST_APP_LOCK_PIN}"
+            - tapOn:
+                id: "Done"
+            - extendedWaitUntil:
+                visible:
+                  id: "security-app-lock-timeout-row"
+                timeout: 15000
+            - assertVisible:
+                id: "security-app-lock-timeout-value"
+
+            # Background and return -> App Lock privacy shield & unlock prompt activate
+            - pressKey: Home
+            - launchApp:
+                stopApp: false
+            - extendedWaitUntil:
+                visible:
+                  id: "Done"
+                timeout: 15000
+            - inputText: "${OUTPOST_APP_LOCK_PIN}"
+            - tapOn:
+                id: "Done"
+
+            - extendedWaitUntil:
+                visible:
+                  id: "security-screen"
+                timeout: 15000
+            - assertNotVisible:
+                id: "app-lock-privacy-shield"
+
+            # Turn App Lock back off cleanly
+            - tapOn:
+                id: "security-app-lock-switch"
+            - assertNotVisible:
+                id: "security-app-lock-timeout-row"
+      - runFlow:
+          when:
+            notVisible:
+              id: "Done"
+          commands:
+            - assertVisible:
+                id: "security-screen"
+            - assertNotVisible:
+                id: "security-app-lock-timeout-row"
+
+# Branch C: Device explicitly without enrolled biometrics/passcode -> verify safe unenrolled guard
+- runFlow:
+    when:
+      true: ${OUTPOST_APP_LOCK_MODE == 'unenrolled'}
+    commands:
+      - tapOn:
+          id: "security-app-lock-switch"
+      - extendedWaitUntil:
+          visible:
+            id: "security-app-lock-notice"
+          timeout: 10000
+      - assertNotVisible:
+          id: "security-app-lock-timeout-row"

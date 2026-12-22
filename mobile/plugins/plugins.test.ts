@@ -30,6 +30,7 @@ import {
   IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
   IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   IOS_SHARE_EXTENSION_PODFILE_MARKER,
+  IOS_SPM_SUBSPEC_PODFILE_MARKER,
   PALETTE_IDS,
   addIosExtensionTargetToXcodeProject,
   addIosHelperTargetToXcodeProject,
@@ -49,6 +50,7 @@ import {
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
   applyIosNotificationServicePodfileTarget,
+  applyIosSpmSubspecSupportToPodfile,
   buildEnabledIosExtensionTargetConfigs,
   buildIosExtensionTargetConfig,
   buildIosHelperTargetConfig,
@@ -1856,5 +1858,19 @@ describe('OS .ics, .vcf, and webcal:// import/subscription plugin declarations (
         (act) => act.$['android:name'] === '.MainActivity',
       )?.['intent-filter'] ?? [];
     expect(secondFilters).toHaveLength(filters.length);
+  });
+
+  it('appends SPM subspec support to Podfile idempotently without flattening split targets', () => {
+    const basePodfile = "platform :ios, '16.4'\ntarget 'OutpostDev' do\nend\n";
+    const once = applyIosSpmSubspecSupportToPodfile(basePodfile);
+    expect(once).toContain(IOS_SPM_SUBSPEC_PODFILE_MARKER);
+    expect(once).toContain('::SPMManager.class_eval');
+    expect(once).toContain('split_targets');
+    expect(once).toContain('depends_on_split');
+    expect(once).toContain("settings.delete('CONFIGURATION_BUILD_DIR')");
+    expect(once).toContain("settings['SWIFT_INCLUDE_PATHS']");
+
+    const twice = applyIosSpmSubspecSupportToPodfile(once);
+    expect(twice).toBe(once);
   });
 });

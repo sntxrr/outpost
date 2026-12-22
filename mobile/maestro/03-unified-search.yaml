@@ -1,0 +1,35 @@
+appId: ${OUTPOST_APP_ID}
+name: 03-unified-search
+tags:
+  - showcase
+  - compat-smoke
+---
+- extendedWaitUntil:
+    visible:
+      id: "shell-header-search-button"
+    timeout: 15000
+- tapOn:
+    id: "shell-header-search-button"
+
+- extendedWaitUntil:
+    visible:
+      id: "unified-search-input"
+    timeout: 15000
+- tapOn:
+    id: "unified-search-input"
+- inputText: "Kyoto"
+
+- extendedWaitUntil:
+    visible:
+      id: "unified-search-results"
+    timeout: 20000
+- extendedWaitUntil:
+    visible: ".*Kyoto.*"
+    timeout: 20000
+
+- tapOn:
+    id: "unified-search-close-button"
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 15000

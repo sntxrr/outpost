@@ -8,9 +8,11 @@ import {
 } from './node-sqlite-adapter';
 import {
   createExpoSqliteDriver,
+  createExpoStorageFilesystem,
   getDefaultExpoStorageRoots,
   type ExpoSqliteModuleLike,
 } from './expo-sqlite-adapter';
+import * as authStoreModule from '../../modules/outpost-auth-store/src';
 
 describe('Node SQLite adapter (node:sqlite)', () => {
   let tempDir: string;
@@ -297,5 +299,23 @@ describe('Expo SQLite adapter contract', () => {
       intakeDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake',
     });
     expect(androidRoots.handoffBaseDir).not.toContain('cache');
+  });
+
+  it('delegates Android no_backup directory creation to the native auth-store helper', async () => {
+    const spy = jest
+      .spyOn(authStoreModule, 'ensureAndroidNoBackupDirectory')
+      .mockResolvedValueOnce(true);
+
+    try {
+      const fsAdapter = createExpoStorageFilesystem();
+      await fsAdapter.ensureDir(
+        'file:///data/user/0/com.tumbleweedlabs.outpost.dev/no_backup/outpost-transfers',
+      );
+      expect(spy).toHaveBeenCalledWith(
+        'file:///data/user/0/com.tumbleweedlabs.outpost.dev/no_backup/outpost-transfers',
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

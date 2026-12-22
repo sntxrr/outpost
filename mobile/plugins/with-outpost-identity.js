@@ -987,6 +987,64 @@ function applyIosExtensionPodfileTarget(podfileContents, ext) {
   return `${podfileContents.trimEnd()}\n${lines.join('\n')}`;
 }
 
+const IOS_SPM_SUBSPEC_PODFILE_MARKER = '# [outpost-spm-subspec-support]';
+
+function applyIosSpmSubspecSupportToPodfile(podfileContents) {
+  if (podfileContents.includes(IOS_SPM_SUBSPEC_PODFILE_MARKER)) {
+    return podfileContents;
+  }
+  const snippet = [
+    '',
+    IOS_SPM_SUBSPEC_PODFILE_MARKER,
+    '# When a pod declaring spm_dependency (e.g. OutpostTus) is consumed with different',
+    '# subspecs across the main app and iOS extensions, CocoaPods splits it into suffixed',
+    '# targets such as OutpostTus.default-Core-Transfers and OutpostTus-Core-Transfers.',
+    '# Expand exact pod names to every matching split target before RN post_install runs,',
+    '# and keep split targets in their per-target CONFIGURATION_BUILD_DIR so they do not',
+    '# collide on the shared OutpostTus.swiftmodule / OutpostTus.modulemap outputs.',
+    'if defined?(::SPMManager) && !::SPMManager.method_defined?(:outpost_orig_apply_on_post_install)',
+    '  ::SPMManager.class_eval do',
+    '    alias_method :outpost_orig_apply_on_post_install, :apply_on_post_install',
+    '    def apply_on_post_install(installer)',
+    '      project = installer.pods_project',
+    '      expanded = {}',
+    '      split_targets = []',
+    '      @dependencies_by_pod.each do |pod_name, deps|',
+    '        matching = project.targets.select { |t| t.name == pod_name || t.name.start_with?("#{pod_name}-", "#{pod_name}.") }',
+    '        if matching.empty?',
+    '          expanded[pod_name] = deps',
+    '        else',
+    '          split_targets.concat(matching) if matching.length > 1',
+    '          matching.each { |t| expanded[t.name] = deps }',
+    '        end',
+    '      end',
+    '      @dependencies_by_pod = expanded',
+    '      outpost_orig_apply_on_post_install(installer)',
+    '      split_names = split_targets.map(&:name)',
+    '      unless split_names.empty?',
+    '        search_path = \'${SYMROOT}/${CONFIGURATION}${EFFECTIVE_PLATFORM_NAME}/\'',
+    '        project.targets.each do |target|',
+    '          is_split = split_names.include?(target.name)',
+    '          depends_on_split = target.dependencies.any? { |dep| split_names.include?(dep.target&.name || dep.name) }',
+    '          next unless is_split || depends_on_split',
+    '          target.build_configurations.each do |config|',
+    '            settings = target.build_settings(config.name)',
+    '            settings.delete(\'CONFIGURATION_BUILD_DIR\') if is_split',
+    '            settings[\'SWIFT_INCLUDE_PATHS\'] ||= [\'$(inherited)\']',
+    '            unless settings[\'SWIFT_INCLUDE_PATHS\'].include?(search_path)',
+    '              settings[\'SWIFT_INCLUDE_PATHS\'].push(search_path)',
+    '            end',
+    '          end',
+    '        end',
+    '      end',
+    '    end',
+    '  end',
+    'end',
+    '',
+  ].join('\n');
+  return `${podfileContents.trimEnd()}\n${snippet}`;
+}
+
 function applyIosNotificationServicePodfileTarget(podfileContents, nse) {
   return applyIosExtensionPodfileTarget(podfileContents, nse);
 }
@@ -1614,6 +1672,9 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
         modConfig.modResults.contents,
         ext,
       );
+      modConfig.modResults.contents = applyIosSpmSubspecSupportToPodfile(
+        modConfig.modResults.contents,
+      );
       return modConfig;
     });
   }
@@ -1634,6 +1695,7 @@ module.exports = {
   IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
   IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   IOS_SHARE_EXTENSION_PODFILE_MARKER,
+  IOS_SPM_SUBSPEC_PODFILE_MARKER,
   addIosExtensionTargetToXcodeProject,
   addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
@@ -1643,6 +1705,7 @@ module.exports = {
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
   applyIosNotificationServicePodfileTarget,
+  applyIosSpmSubspecSupportToPodfile,
   buildEnabledIosExtensionTargetConfigs,
   buildIosExtensionTargetConfig,
   buildIosHelperTargetConfig,

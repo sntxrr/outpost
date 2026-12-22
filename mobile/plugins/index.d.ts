@@ -188,6 +188,7 @@ export const IOS_NOTIFICATION_FILTERING_ENTITLEMENT: 'com.apple.developer.userno
 export const IOS_NOTIFICATION_FILTERING_ENV: string;
 export const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG: string;
 export const IOS_SHARE_EXTENSION_PODFILE_MARKER: string;
+export const IOS_SPM_SUBSPEC_PODFILE_MARKER: string;
 
 export const ANDROID_PUSH_SERVICE_NAME: string;
 export const ANDROID_FIREBASE_MESSAGING_ACTION: string;
@@ -307,6 +308,7 @@ export function applyIosNotificationServicePodfileTarget(
   podfileContents: string,
   nse: IosNotificationServiceTargetConfig,
 ): string;
+export function applyIosSpmSubspecSupportToPodfile(podfileContents: string): string;
 export function addIosNotificationServiceTargetToXcodeProject(
   project: unknown,
   nse: IosNotificationServiceTargetConfig,

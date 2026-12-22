@@ -1,0 +1,34 @@
+appId: ${OUTPOST_APP_ID}
+name: 06-sign-out
+tags:
+  - showcase
+  - compat-smoke
+---
+- extendedWaitUntil:
+    visible:
+      id: "shell-user-menu-button"
+    timeout: 15000
+- tapOn:
+    id: "shell-user-menu-button"
+
+- extendedWaitUntil:
+    visible:
+      id: "user-menu-signout"
+    timeout: 10000
+- tapOn:
+    id: "user-menu-signout"
+
+- extendedWaitUntil:
+    visible:
+      id: "user-menu-signout-confirm-btn"
+    timeout: 10000
+- tapOn:
+    id: "user-menu-signout-confirm-btn"
+
+# Clean terminal wipe returns to Instance address screen
+- extendedWaitUntil:
+    visible:
+      id: "auth-address-screen"
+    timeout: 20000
+- assertVisible:
+    id: "auth-instance-input"

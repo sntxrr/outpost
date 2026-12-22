@@ -381,6 +381,7 @@ export function SecurityScreen({
   return (
     <WorkSurface testID="security-screen">
       <ScrollView
+        testID="security-scroll"
         alwaysBounceVertical
         refreshControl={refreshControl}
         contentContainerStyle={{

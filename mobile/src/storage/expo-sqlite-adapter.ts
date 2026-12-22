@@ -1,6 +1,8 @@
 import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 
+import { ensureAndroidNoBackupDirectory } from '../../modules/outpost-auth-store/src';
 import {
+  ANDROID_NO_BACKUP_DIRNAME,
   INTAKE_ROOT_NAMESPACE,
   SHARED_METADATA_NAMESPACE,
   SHARED_TRANSFER_STAGING_NAMESPACE,
@@ -221,8 +223,15 @@ async function loadExpoFileSystemModule() {
 export function createExpoStorageFilesystem(): StorageFilesystem {
   return {
     async ensureDir(dirPath: string): Promise<void> {
+      const uri = toFileUri(dirPath);
+      if (uri.includes(`/${ANDROID_NO_BACKUP_DIRNAME}/`) || uri.endsWith(`/${ANDROID_NO_BACKUP_DIRNAME}`)) {
+        const createdNatively = await ensureAndroidNoBackupDirectory(uri);
+        if (createdNatively) {
+          return;
+        }
+      }
       const { Directory } = await loadExpoFileSystemModule();
-      const dir = new Directory(toFileUri(dirPath));
+      const dir = new Directory(uri);
       if (!dir.exists) {
         dir.create({ intermediates: true, idempotent: true });
       }

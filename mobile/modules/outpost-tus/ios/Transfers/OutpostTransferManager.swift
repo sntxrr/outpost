@@ -14,6 +14,34 @@ public struct UploadRequest: Sendable {
   public let idempotencyKey: String
   public let requiresUnmeteredNetwork: Bool
   public let protocolRevision: Int
+
+  public init(
+    transferId: String,
+    instanceUrl: String,
+    sourceUri: String,
+    fileName: String,
+    parentId: String?,
+    byteSize: Int64,
+    chunkSizeBytes: Int,
+    collision: String?,
+    ifMatch: String?,
+    idempotencyKey: String,
+    requiresUnmeteredNetwork: Bool,
+    protocolRevision: Int
+  ) {
+    self.transferId = transferId
+    self.instanceUrl = instanceUrl
+    self.sourceUri = sourceUri
+    self.fileName = fileName
+    self.parentId = parentId
+    self.byteSize = byteSize
+    self.chunkSizeBytes = chunkSizeBytes
+    self.collision = collision
+    self.ifMatch = ifMatch
+    self.idempotencyKey = idempotencyKey
+    self.requiresUnmeteredNetwork = requiresUnmeteredNetwork
+    self.protocolRevision = protocolRevision
+  }
 }
 
 public struct DownloadRequest: Sendable {
@@ -24,6 +52,24 @@ public struct DownloadRequest: Sendable {
   public let expectedBytes: Int64
   public let requiresUnmeteredNetwork: Bool
   public let protocolRevision: Int
+
+  public init(
+    transferId: String,
+    instanceUrl: String,
+    itemId: String,
+    relativePath: String,
+    expectedBytes: Int64,
+    requiresUnmeteredNetwork: Bool,
+    protocolRevision: Int
+  ) {
+    self.transferId = transferId
+    self.instanceUrl = instanceUrl
+    self.itemId = itemId
+    self.relativePath = relativePath
+    self.expectedBytes = expectedBytes
+    self.requiresUnmeteredNetwork = requiresUnmeteredNetwork
+    self.protocolRevision = protocolRevision
+  }
 }
 
 public enum TransferStartError: Error, LocalizedError {

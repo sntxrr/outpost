@@ -1,0 +1,121 @@
+appId: ${OUTPOST_APP_ID}
+name: 01-auth-https-signin
+tags:
+  - showcase
+  - compat-smoke
+---
+- launchApp:
+    clearState: true
+
+# 1. Wait for Instance address screen
+- extendedWaitUntil:
+    visible:
+      id: "auth-address-screen"
+    timeout: 30000
+- assertVisible:
+    id: "auth-instance-input"
+
+# 2. Prove plain http:// is rejected client-side before any network probe
+- tapOn:
+    id: "auth-instance-input"
+- inputText: "${OUTPOST_HTTP_URL}"
+- tapOn:
+    id: "auth-continue-button"
+- extendedWaitUntil:
+    visible:
+      id: "auth-discovery-error"
+    timeout: 10000
+- assertVisible:
+    id: "auth-discovery-error-title"
+- assertVisible: "HTTPS address required"
+
+# 3. Connect to local Showcase Instance over HTTPS with trusted local CA
+- tapOn:
+    id: "auth-instance-input"
+- eraseText: 80
+- inputText: "${OUTPOST_INSTANCE_URL}"
+- tapOn:
+    id: "auth-continue-button"
+
+- extendedWaitUntil:
+    visible:
+      id: "auth-method-choice-screen"
+    timeout: 20000
+- assertVisible:
+    id: "auth-discovered-instance-name"
+- assertVisible:
+    id: "auth-browser-signin-button"
+
+# 4. Complete real system-browser PKCE OAuth with Maya Lin Showcase credentials
+- tapOn:
+    id: "auth-browser-signin-button"
+
+# iOS ASWebAuthenticationSession system confirmation prompt
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn:
+          text: "Continue"
+          optional: true
+
+# Android Chrome First Run dialogs (on fresh emulators)
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - tapOn:
+          text: "Use without an account"
+          optional: true
+      - tapOn:
+          text: "Accept & continue"
+          optional: true
+      - tapOn:
+          text: "No thanks"
+          optional: true
+      - tapOn:
+          text: "Got it"
+          optional: true
+
+# Web /login form served by real outpost over HTTPS
+- extendedWaitUntil:
+    visible: "Sign in to Outpost"
+    timeout: 30000
+- tapOn: "Email or username"
+- inputText: "${OUTPOST_USER_EMAIL}"
+- tapOn: "Password"
+- inputText: "${OUTPOST_USER_PASSWORD}"
+- tapOn:
+    text: "^Sign in$"
+
+# Dismiss iOS Safari "Save Password?" sheet when prompted
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn:
+          text: "Not Now"
+          optional: true
+
+# Web /oauth/consent screen for Outpost Mobile
+- extendedWaitUntil:
+    visible: "^Allow$"
+    timeout: 20000
+- tapOn:
+    text: "^Allow$"
+
+# Handle optional Android notification permission prompt on first sign-in
+- tapOn:
+    text: "Allow"
+    optional: true
+
+# 5. Verify authenticated Showcase Email Inbox is live
+- extendedWaitUntil:
+    visible:
+      id: "email-screen"
+    timeout: 30000
+- assertVisible:
+    id: "nav-tab-email"
+- extendedWaitUntil:
+    visible: ".*Kyoto.*"
+    timeout: 30000

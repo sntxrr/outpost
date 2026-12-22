@@ -20,13 +20,21 @@ export { isExternalIntentPath };
 
 export function redirectSystemPath({
   path,
+  initial,
 }: {
   readonly path: string;
   readonly initial?: boolean;
-}): string {
+}): string | null {
   try {
-    if (isOAuthCallbackPath(path) || isExternalIntentPath(path)) {
+    if (isOAuthCallbackPath(path)) {
       return '/';
+    }
+    if (isExternalIntentPath(path)) {
+      // On warm resume (`initial === false`), suppress Expo Router's own navigation
+      // by returning `null` so `ExternalIntentCoordinator` owns the route transition
+      // without being clobbered by `/` -> `/(tabs)/email`. On cold launch (`initial !== false`),
+      // route Expo Router safely to `/` while the coordinator drains `getInitialURL()`.
+      return initial === false ? null : '/';
     }
   } catch {
     // Never throw from redirectSystemPath — Expo Router crashes if this rejects.
