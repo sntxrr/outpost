@@ -22,24 +22,23 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
-// firstMigrationAfterV020Alpha names the first migration that v0.2.0-alpha
-// did not ship. Every migration before it is byte-identical to the release
-// commit (fixes/v0.2 at 7e9ac00), so
-// testutil.MigrationsBefore(t, firstMigrationAfterV020Alpha) builds the
-// released schema.
-const firstMigrationAfterV020Alpha = "mail_accounts"
+// firstMigrationAfterV102 names the first migration that v1.0.2 did not ship
+// (schema 127 was the last migration in v1.0.2). Every migration before it is
+// byte-identical to the released v1.0.2 schema, so
+// testutil.MigrationsBefore(t, firstMigrationAfterV102) builds the v1.0.2 DB.
+const firstMigrationAfterV102 = "mobile_oauth_families"
 
 const (
-	v020NoteContent  = "# Harvest plan\r\n\r\nWritten on v0.2.0-alpha: emberwick.\r\n"
-	v020FileContents = "budget bytes from v0.2.0-alpha\n"
-	// v020SharePassword protects one Share Link. v0.2.0-alpha keeps an
-	// encrypted copy the owner can reveal.
-	v020SharePassword = "share password from v0.2"
+	v102NoteContent  = "# Harvest plan\r\n\r\nWritten on v1.0.2: emberwick.\r\n"
+	v102FileContents = "budget bytes from v1.0.2\n"
+	// v102SharePassword protects one Share Link, including the owner-revealable
+	// encrypted copy stored on v1.0.2.
+	v102SharePassword = "share password from v1.0.2"
 )
 
-// v020AlphaSnapshot records what a populated v0.2.0-alpha Instance holds
-// before the upgrade, so the upgraded Instance can be compared against it.
-type v020AlphaSnapshot struct {
+// v102Snapshot records what a populated v1.0.2 Instance holds before the
+// upgrade, so the upgraded Instance can be compared against it.
+type v102Snapshot struct {
 	f                   davConnectFixture
 	totpSecret          string
 	recoveryCode        string
@@ -62,24 +61,24 @@ type v020AlphaSnapshot struct {
 	rows                map[string]string
 }
 
-// TestUpgradeFromV020AlphaHTTP starts a populated v0.2.0-alpha Instance,
+// TestUpgradeFromV102HTTP starts a populated v1.0.2 Instance (schema 127),
 // upgrades it to the current schema and checks, through the HTTP API and
 // native DAV, that identity, credentials, Drive, Notes, Share Links,
 // Calendar, Contacts and Sync Connections survive, that the automatic
-// pre-migration backup holds the original data, and that the Instance works
-// with no Mail Account set up.
-func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
+// pre-migration backup holds the original v1.0.2 data, and that Email works
+// cleanly with no Mail Account set up.
+func TestUpgradeFromV102HTTP(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	provider := newDAVProvider("alice@provider.test", davProviderPassword)
 	server, _, network := testFeed(t, provider.ServeHTTP)
-	before := populateV020Alpha(t, dir, provider, server, network)
+	before := populateV102(t, dir, provider, server, network)
 
 	live := testutil.NewTestInstance(t, testutil.WithDataDir(dir), network)
 	f := before.f
 	f.ti = live
 
-	assertV020Backup(t, live, before)
+	assertV102Backup(t, live, before)
 	if key, err := os.ReadFile(filepath.Join(dir, "master.key")); err != nil || !bytes.Equal(key, before.masterKey) {
 		t.Fatalf("the upgrade changed the Instance Master Key file (%v)", err)
 	}
@@ -103,7 +102,7 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 		"identifier": "alice", "password": isolationPassword, "recovery_code": before.recoveryCode,
 	}, nil, nil)
 	if resp.StatusCode != http.StatusOK || findCookie(resp, sessionCookieName(live)) == nil {
-		t.Fatalf("a v0.2.0-alpha recovery code no longer signs in: %d %s", resp.StatusCode, body)
+		t.Fatalf("a v1.0.2 recovery code no longer signs in: %d %s", resp.StatusCode, body)
 	}
 	// Alice signs in afresh so the checks below run on a session from the
 	// upgraded Instance, with Step-up Re-authentication for the reveal.
@@ -123,7 +122,7 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 	// the Admin's OAuth application keeps its sealed client secret.
 	verified, err := live.Instance.Auth().VerifyDAVPassword(t.Context(), "alice", before.appPassword.Password)
 	if err != nil || verified.AppPasswordID != before.appPassword.ID || !verified.CanWrite {
-		t.Fatalf("the v0.2.0-alpha App Password did not survive: %+v, %v", verified, err)
+		t.Fatalf("the v1.0.2 App Password did not survive: %+v, %v", verified, err)
 	}
 	resp, body = doJSONReq(t, live, http.MethodGet, "/api/v1/admin/sync/oauth-applications", nil, f.adminCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -135,7 +134,7 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 	}
 
 	// Drive, Notes and Share Links keep their identities and bytes.
-	if got := getNoteHTTP(t, live, f.aliceCookie, before.note.ID); got.Content != v020NoteContent {
+	if got := getNoteHTTP(t, live, f.aliceCookie, before.note.ID); got.Content != v102NoteContent {
 		t.Fatalf("the upgrade changed a Note's bytes: %q", got.Content)
 	}
 	if got := searchNotesHTTP(t, live, f.aliceCookie, nil, url.Values{"q": {"emberwick"}}); got.TotalCount != 1 || len(got.Items) != 1 || got.Items[0].ID != before.note.ID {
@@ -143,7 +142,7 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 	}
 	resp, raw := doJSONReq(t, live, http.MethodGet, itemDownloadPath(before.file.ID), nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
-	if string(raw) != v020FileContents {
+	if string(raw) != v102FileContents {
 		t.Fatalf("the upgrade changed a Drive file's bytes: %q", raw)
 	}
 	resp, raw = doJSONReq(t, live, http.MethodGet, itemDownloadPath(before.file.ID), nil, f.bobCookie, nil)
@@ -154,54 +153,54 @@ func TestUpgradeFromV020AlphaHTTP(t *testing.T) {
 	public := "/api/v1/public/shares/"
 	resp, raw = doJSONReq(t, live, http.MethodGet, public+before.shareToken+"/download", nil, nil, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
-	if string(raw) != v020FileContents {
+	if string(raw) != v102FileContents {
 		t.Fatalf("the public Share Link downloads %q", raw)
 	}
 	protected := public + before.protectedShareToken
 	resp, raw = doJSONReq(t, live, http.MethodGet, protected+"/download", nil, nil, nil)
 	assertAccountStatus(t, resp, raw, http.StatusUnauthorized, "share_locked")
 	resp, raw = doJSONReq(t, live, http.MethodPost, protected+"/unlock",
-		map[string]string{"password": v020SharePassword}, nil, sameOriginHeaders(live))
+		map[string]string{"password": v102SharePassword}, nil, sameOriginHeaders(live))
 	assertAccountStatus(t, resp, raw, http.StatusNoContent, "")
 	if len(resp.Cookies()) != 1 {
-		t.Fatal("unlocking a v0.2.0-alpha protected Share Link set no cookie")
+		t.Fatal("unlocking a v1.0.2 protected Share Link set no cookie")
 	}
 	resp, raw = doJSONReq(t, live, http.MethodPost, "/api/v1/shares/"+before.protectedShareID+"/password/reveal",
 		nil, f.aliceCookie, sameOriginHeaders(live))
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
-	if got := decodeIsolation[map[string]string](t, raw)["password"]; got != v020SharePassword {
+	if got := decodeIsolation[map[string]string](t, raw)["password"]; got != v102SharePassword {
 		t.Fatalf("the owner can no longer reveal the Share Link password: %q", got)
 	}
 
-	assertV020CalendarAndContacts(t, f.isolationFixture, before)
-	assertV020SyncConnection(t, f, before)
+	assertV102CalendarAndContacts(t, f.isolationFixture, before)
+	assertV102SyncConnection(t, f, before)
 	assertMailWithoutAccounts(t, f.isolationFixture, before.oauthAppID)
 }
 
-// populateV020Alpha starts the released schema in dir and fills every
-// pillar v0.2.0-alpha shipped: two accounts, TOTP, an App Password, a Drive
-// file, a Note, an open and a password-protected Share Link, a Calendar with
-// an event, an Address Book with a Contact, a CalDAV Sync Connection with a
-// mirrored event, and an Admin OAuth application. Then it stops.
-func populateV020Alpha(t *testing.T, dir string, provider *davProvider, server *httptest.Server, network testutil.Option) v020AlphaSnapshot {
+// populateV102 starts the v1.0.2 schema (version 127) in dir and fills every
+// core pillar: two accounts, TOTP, an App Password, a Drive file, a Note, an
+// open and a password-protected Share Link, a Calendar with an event, an
+// Address Book with a Contact, a CalDAV Sync Connection with a mirrored event,
+// and an Admin OAuth application. Then it stops.
+func populateV102(t *testing.T, dir string, provider *davProvider, server *httptest.Server, network testutil.Option) v102Snapshot {
 	t.Helper()
 	f := davConnectFixture{
 		isolationFixture: newIsolationFixture(t, testutil.WithDataDir(dir), network,
-			testutil.WithMigrationsFS(testutil.MigrationsBefore(t, firstMigrationAfterV020Alpha))),
+			testutil.WithMigrationsFS(testutil.MigrationsBefore(t, firstMigrationAfterV102))),
 		provider: provider, server: server,
 	}
-	snap := v020AlphaSnapshot{f: f}
+	snap := v102Snapshot{f: f}
 	headers := sameOriginHeaders(f.ti)
 
 	snap.totpSecret, snap.recoveryCode = enrollV010TOTP(t, f.isolationFixture)
-	snap.appPassword, _ = f.createAppPassword(t, f.aliceCookie, "Phone from v0.2.0-alpha", "")
+	snap.appPassword, _ = f.createAppPassword(t, f.aliceCookie, "Phone from v1.0.2", "")
 
-	snap.note = createNoteHTTP(t, f.isolationFixture, map[string]any{"name": "Harvest plan.md", "content": v020NoteContent}, nil)
-	snap.file = seedDownloadFile(t, f.isolationFixture, "Budget.txt", v020FileContents)
+	snap.note = createNoteHTTP(t, f.isolationFixture, map[string]any{"name": "Harvest plan.md", "content": v102NoteContent}, nil)
+	snap.file = seedDownloadFile(t, f.isolationFixture, "Budget.txt", v102FileContents)
 	open := createShareLinkForTest(t, f.isolationFixture, snap.file.ID, "Budget for the board")
 	snap.shareID, snap.shareToken = open.ID, extractShareToken(t, open.URL)
 	resp, body := doJSONReq(t, f.ti, http.MethodPost, sharesAPIPath, map[string]any{
-		"item_id": snap.file.ID, "label": "Protected budget", "password": v020SharePassword,
+		"item_id": snap.file.ID, "label": "Protected budget", "password": v102SharePassword,
 	}, f.aliceCookie, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
 	protected := decodeIsolation[struct{ ID, URL string }](t, body)
@@ -227,19 +226,19 @@ func populateV020Alpha(t *testing.T, dir string, provider *davProvider, server *
 	snap.mirroredCalendarID = f.collection(t, "Home").CalendarID
 	snap.mirroredEvent = subscriptionEvents(t, f.isolationFixture)["Garden day"]
 	if snap.mirroredEvent.ID == "" || snap.mirroredEvent.CalendarID != snap.mirroredCalendarID {
-		t.Fatalf("the v0.2.0-alpha Sync Connection mirrored nothing: %+v", connection)
+		t.Fatalf("the v1.0.2 Sync Connection mirrored nothing: %+v", connection)
 	}
 
 	stepUpAccount(t, f.ti, f.adminCookie, isolationPassword)
 	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/admin/sync/oauth-applications", map[string]any{
 		"provider": "google", "name": "Google", "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth",
 		"token_url": "https://oauth2.googleapis.com/token", "client_id": "outpost-client",
-		"client_secret": "client secret from v0.2", "scopes": "https://www.googleapis.com/auth/calendar",
+		"client_secret": "client secret from v1.0.2", "scopes": "https://www.googleapis.com/auth/calendar",
 	}, f.adminCookie, headers)
 	assertAccountStatus(t, resp, body, http.StatusCreated, "")
 	snap.oauthAppID = decodeIsolation[httpapi.SyncOAuthApplication](t, body).ID
 
-	snap.rows = readV020Rows(t, f.ti.DB.Reader(), snap)
+	snap.rows = readV102Rows(t, f.ti.DB.Reader(), snap)
 	key, err := os.ReadFile(filepath.Join(dir, "master.key"))
 	if err != nil {
 		t.Fatal(err)
@@ -251,10 +250,10 @@ func populateV020Alpha(t *testing.T, dir string, provider *davProvider, server *
 	return snap
 }
 
-// readV020Rows captures the rows the upgrade must carry over unchanged:
+// readV102Rows captures the rows the upgrade must carry over unchanged:
 // identity, every stored credential and secret, and the content of each
 // pillar, keyed by a label for error messages.
-func readV020Rows(t *testing.T, conn *sql.DB, snap v020AlphaSnapshot) map[string]string {
+func readV102Rows(t *testing.T, conn *sql.DB, snap v102Snapshot) map[string]string {
 	t.Helper()
 	f := snap.f
 	rows := map[string]string{}
@@ -295,9 +294,9 @@ func readV020Rows(t *testing.T, conn *sql.DB, snap v020AlphaSnapshot) map[string
 	return rows
 }
 
-func assertV020Backup(t *testing.T, live *testutil.TestInstance, before v020AlphaSnapshot) {
+func assertV102Backup(t *testing.T, live *testutil.TestInstance, before v102Snapshot) {
 	t.Helper()
-	version := testutil.MigrationVersionBefore(t, firstMigrationAfterV020Alpha)
+	version := testutil.MigrationVersionBefore(t, firstMigrationAfterV102)
 	backups, err := filepath.Glob(filepath.Join(live.DB.PreMigrationBackupDir(), fmt.Sprintf("outpost-pre-migration-v%d-*.db", version)))
 	if err != nil || len(backups) != 1 {
 		t.Fatalf("expected one version %d pre-migration backup, got %v (%v)", version, backups, err)
@@ -317,19 +316,19 @@ func assertV020Backup(t *testing.T, live *testutil.TestInstance, before v020Alph
 	if err := backup.QueryRowContext(ctx, "SELECT MAX(version_id) FROM goose_db_version WHERE is_applied").Scan(&got); err != nil || got != version {
 		t.Fatalf("backup schema version = %d, want %d (%v)", got, version, err)
 	}
-	var mailTables int
-	if err := backup.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name = 'mail_accounts'").Scan(&mailTables); err != nil || mailTables != 0 {
-		t.Fatalf("the backup is not the v0.2.0-alpha schema: mail_accounts tables = %d (%v)", mailTables, err)
+	var mobileTables int
+	if err := backup.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name = 'mobile_oauth_families'").Scan(&mobileTables); err != nil || mobileTables != 0 {
+		t.Fatalf("the backup is not the v1.0.2 schema: mobile_oauth_families tables = %d (%v)", mobileTables, err)
 	}
-	assertSameRows(t, "backup", readV020Rows(t, backup, before), before.rows)
-	// The mail migrations add tables and columns but rewrite none of these rows.
-	assertSameRows(t, "upgraded database", readV020Rows(t, live.DB.Reader(), before), before.rows)
+	assertSameRows(t, "backup", readV102Rows(t, backup, before), before.rows)
+	// Post-v1.0.2 migrations add tables and columns but rewrite none of these rows.
+	assertSameRows(t, "upgraded database", readV102Rows(t, live.DB.Reader(), before), before.rows)
 }
 
-// assertV020CalendarAndContacts checks that the Calendar event and Contact
-// made on v0.2.0-alpha read back unchanged through the web API, search and
-// native DAV with the App Password issued before the upgrade.
-func assertV020CalendarAndContacts(t *testing.T, f isolationFixture, before v020AlphaSnapshot) {
+// assertV102CalendarAndContacts checks that the Calendar event and Contact
+// made on v1.0.2 read back unchanged through the web API, search and native
+// DAV with the App Password issued before the upgrade.
+func assertV102CalendarAndContacts(t *testing.T, f isolationFixture, before v102Snapshot) {
 	t.Helper()
 	resp, body := doJSONReq(t, f.ti, http.MethodGet, calendarEventsPath+"/"+before.event.ID, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
@@ -344,7 +343,7 @@ func assertV020CalendarAndContacts(t *testing.T, f isolationFixture, before v020
 	found := searchWorkspace(t, f, f.aliceCookie, nil, url.Values{"q": {"cindermoth"}})
 	if len(found.Calendar) != 1 || found.Calendar[0].ID != before.event.ID ||
 		len(found.Contacts) != 1 || found.Contacts[0].ID != before.contactID {
-		t.Fatalf("search does not find the v0.2.0-alpha event and Contact: %+v", found)
+		t.Fatalf("search does not find the v1.0.2 event and Contact: %+v", found)
 	}
 
 	setup := readDAVSetup(t, f.ti, f.aliceCookie)
@@ -354,21 +353,21 @@ func assertV020CalendarAndContacts(t *testing.T, f isolationFixture, before v020
 	}
 	client := davFixtureClient{f.ti, setup.Username, before.appPassword.Password, principal.Path + "calendars/"}
 	if got := davChildren(t, client, client.home); !slices.Contains(got, client.home+before.calendar.Slug+"/") {
-		t.Fatalf("native CalDAV does not list the v0.2.0-alpha Calendar: %v", got)
+		t.Fatalf("native CalDAV does not list the v1.0.2 Calendar: %v", got)
 	}
 	if _, ics := client.call(t, http.MethodGet, client.home+before.calendar.Slug+"/"+before.event.ID+".ics", "", nil, http.StatusOK); !strings.Contains(ics, "Lantern supper cindermoth") {
-		t.Fatalf("native CalDAV does not read the v0.2.0-alpha event: %q", ics)
+		t.Fatalf("native CalDAV does not read the v1.0.2 event: %q", ics)
 	}
 	contacts := principal.Path + "contacts/"
 	if _, card := client.call(t, http.MethodGet, contacts+before.book.Slug+"/"+before.contactID+".vcf", "", nil, http.StatusOK); !strings.Contains(card, "FN:Rowan Cindermoth") {
-		t.Fatalf("native CardDAV does not read the v0.2.0-alpha Contact: %q", card)
+		t.Fatalf("native CardDAV does not read the v1.0.2 Contact: %q", card)
 	}
 }
 
-// assertV020SyncConnection checks that the CalDAV Sync Connection is still
+// assertV102SyncConnection checks that the CalDAV Sync Connection is still
 // ready, keeps its mirrored event, and syncs a new provider change with the
-// credential saved on v0.2.0-alpha.
-func assertV020SyncConnection(t *testing.T, f davConnectFixture, before v020AlphaSnapshot) {
+// credential saved on v1.0.2.
+func assertV102SyncConnection(t *testing.T, f davConnectFixture, before v102Snapshot) {
 	t.Helper()
 	connection := f.connection(t)
 	if connection.ID != before.connectionID || connection.State != "ready" || !connection.Refreshable {
@@ -421,7 +420,7 @@ func assertMailWithoutAccounts(t *testing.T, f isolationFixture, oauthAppID stri
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	if apps := decodeIsolation[struct{ Items []mail.OAuthApplicationChoice }](t, body).Items; len(apps) != 1 ||
 		apps[0].ID != oauthAppID || apps[0].Provider != "gmail" {
-		t.Fatalf("the v0.2.0-alpha Google application is not offered for Gmail: %s", body)
+		t.Fatalf("the v1.0.2 Google application is not offered for Gmail: %s", body)
 	}
 }
 
