@@ -9,7 +9,7 @@
 #      sets versionCode / versionName in android/app/build.gradle, and validates
 #      AndroidManifest.xml + Firebase config via check-prebuilt-manifest.mjs.
 #   4. Runs Gradle JVM unit tests (:outpost-push, :outpost-auth-store,
-#      :outpost-tus, and :outpost-share).
+#      :outpost-tus, :outpost-share, and :outpost-documents-provider).
 #   5. Builds a release .aab signed strictly with the revocable Google Play
 #      upload keystore via an ephemeral Gradle init script, re-checks the merged
 #      AndroidManifest.xml, and verifies the bundle is not debug-signed.
@@ -272,7 +272,7 @@ fi
 if ((SKIP_UNIT_TESTS == 0)); then
   (
     cd "$MOBILE_DIR/android"
-    ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest
+    ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest :outpost-documents-provider:testDebugUnitTest
   )
 fi
 

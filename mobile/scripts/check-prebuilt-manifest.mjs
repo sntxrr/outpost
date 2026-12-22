@@ -83,6 +83,116 @@ export const ANDROID_SHARE_REQUIRED_MIME_TYPES = Object.freeze([
   '*/*',
 ]);
 
+export const ANDROID_DOCUMENTS_PROVIDER_NAME =
+  'com.tumbleweedlabs.outpost.documents.OutpostDocumentsProvider';
+
+export const ANDROID_DOCUMENTS_PROVIDER_PERMISSION =
+  'android.permission.MANAGE_DOCUMENTS';
+
+export const ANDROID_DOCUMENTS_PROVIDER_ACTION =
+  'android.content.action.DOCUMENTS_PROVIDER';
+
+function validateAndroidDocumentsProviderInAppNode(
+  appNode,
+  contextLabel,
+  { expectedAuthorities = ['${applicationId}.documents'] } = {},
+) {
+  const errors = [];
+  const providers = appNode.children.filter((c) => c.tag === 'provider');
+  const docsProvider = providers.find(
+    (provider) => provider.attrs['android:name'] === ANDROID_DOCUMENTS_PROVIDER_NAME,
+  );
+  if (!docsProvider) {
+    errors.push(`${contextLabel} must declare ${ANDROID_DOCUMENTS_PROVIDER_NAME}`);
+    return errors;
+  }
+
+  const authorities = docsProvider.attrs['android:authorities'];
+  if (!expectedAuthorities.includes(authorities)) {
+    errors.push(
+      `${contextLabel} ${ANDROID_DOCUMENTS_PROVIDER_NAME} must declare android:authorities="${expectedAuthorities[0]}" (got "${String(authorities)}")`,
+    );
+  }
+  if (docsProvider.attrs['android:exported'] !== 'true') {
+    errors.push(
+      `${contextLabel} must declare ${ANDROID_DOCUMENTS_PROVIDER_NAME} with android:exported="true"`,
+    );
+  }
+  if (docsProvider.attrs['android:grantUriPermissions'] !== 'true') {
+    errors.push(
+      `${contextLabel} must declare ${ANDROID_DOCUMENTS_PROVIDER_NAME} with android:grantUriPermissions="true"`,
+    );
+  }
+  if (docsProvider.attrs['android:permission'] !== ANDROID_DOCUMENTS_PROVIDER_PERMISSION) {
+    errors.push(
+      `${contextLabel} must declare ${ANDROID_DOCUMENTS_PROVIDER_NAME} with android:permission="${ANDROID_DOCUMENTS_PROVIDER_PERMISSION}"`,
+    );
+  }
+
+  const intentFilters = docsProvider.children.filter((c) => c.tag === 'intent-filter');
+  const hasDocumentsAction = intentFilters.some((filter) =>
+    filter.children.some(
+      (child) =>
+        child.tag === 'action' &&
+        child.attrs['android:name'] === ANDROID_DOCUMENTS_PROVIDER_ACTION,
+    ),
+  );
+  if (!hasDocumentsAction) {
+    errors.push(
+      `${contextLabel} ${ANDROID_DOCUMENTS_PROVIDER_NAME} must declare ${ANDROID_DOCUMENTS_PROVIDER_ACTION} intent-filter`,
+    );
+  }
+
+  return errors;
+}
+
+export function validateAndroidDocumentsProviderModuleManifestXml(
+  xml,
+  { variant = 'production' } = {},
+) {
+  const contextLabel = `${variant} outpost-documents-provider AndroidManifest.xml`;
+  let doc;
+  try {
+    doc = parseXmlDocument(xml);
+  } catch (error) {
+    return [
+      `${contextLabel} parse error: ${error instanceof Error ? error.message : String(error)}`,
+    ];
+  }
+
+  const manifestNode = doc.children.find((c) => c.tag === 'manifest');
+  if (!manifestNode) {
+    return [`${contextLabel} is missing <manifest> root element`];
+  }
+
+  const errors = [];
+  const blockedSet = new Set(ANDROID_BLOCKED_PERMISSIONS);
+  for (const child of manifestNode.children) {
+    if (child.tag !== 'uses-permission' && child.tag !== 'uses-permission-sdk-23') {
+      continue;
+    }
+    const name = child.attrs['android:name'] ?? '<unknown>';
+    if (blockedSet.has(name)) {
+      errors.push(`${contextLabel} must not request banned permission "${name}"`);
+    } else {
+      errors.push(`${contextLabel} must not declare unexpected permission "${name}"`);
+    }
+  }
+
+  const appNode = manifestNode.children.find((c) => c.tag === 'application');
+  if (!appNode) {
+    errors.push(`${contextLabel} is missing <application> element`);
+    return errors;
+  }
+
+  errors.push(
+    ...validateAndroidDocumentsProviderInAppNode(appNode, contextLabel, {
+      expectedAuthorities: ['${applicationId}.documents'],
+    }),
+  );
+  return errors;
+}
+
 function validateAndroidShareActivityInAppNode(appNode, contextLabel) {
   const errors = [];
   const activities = appNode.children.filter((c) => c.tag === 'activity');
@@ -352,7 +462,7 @@ function arraysEqual(a, b) {
 
 export function validatePrebuiltAndroidManifestXml(
   xml,
-  { variant = 'production', isMergedManifest = false } = {},
+  { variant = 'production', isMergedManifest = false, applicationId } = {},
 ) {
   const errors = [];
   let doc;
@@ -601,6 +711,21 @@ export function validatePrebuiltAndroidManifestXml(
         `${variant} merged AndroidManifest.xml`,
       ),
     );
+    const expectedAuthorities = applicationId
+      ? [`${applicationId}.documents`, '${applicationId}.documents']
+      : [
+          variant === 'development'
+            ? 'com.tumbleweedlabs.outpost.dev.documents'
+            : 'com.tumbleweedlabs.outpost.documents',
+          '${applicationId}.documents',
+        ];
+    errors.push(
+      ...validateAndroidDocumentsProviderInAppNode(
+        appNode,
+        `${variant} merged AndroidManifest.xml`,
+        { expectedAuthorities },
+      ),
+    );
   }
 
   return errors;
@@ -612,6 +737,7 @@ export function validatePrebuiltAndroidDir({
   requireGoogleServices = false,
   mergedManifestPath,
   shareModuleManifestPath,
+  documentsProviderModuleManifestPath,
 }) {
   const errors = [];
   const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
@@ -640,6 +766,21 @@ export function validatePrebuiltAndroidDir({
     }
   }
 
+  if (documentsProviderModuleManifestPath) {
+    if (!fs.existsSync(documentsProviderModuleManifestPath)) {
+      errors.push(
+        `Android outpost-documents-provider manifest not found at "${documentsProviderModuleManifestPath}"`,
+      );
+    } else {
+      const docsXml = fs.readFileSync(documentsProviderModuleManifestPath, 'utf8');
+      errors.push(
+        ...validateAndroidDocumentsProviderModuleManifestXml(docsXml, {
+          variant: identity.variant,
+        }),
+      );
+    }
+  }
+
   if (mergedManifestPath) {
     if (!fs.existsSync(mergedManifestPath)) {
       errors.push(`Merged AndroidManifest.xml not found at "${mergedManifestPath}"`);
@@ -649,6 +790,7 @@ export function validatePrebuiltAndroidDir({
         ...validatePrebuiltAndroidManifestXml(mergedXml, {
           variant: identity.variant,
           isMergedManifest: true,
+          applicationId: identity.android.applicationId,
         }),
       );
     }
@@ -1285,6 +1427,15 @@ export function checkPrebuiltManifests({
           mobileRoot,
           'modules',
           'outpost-share',
+          'android',
+          'src',
+          'main',
+          'AndroidManifest.xml',
+        ),
+        documentsProviderModuleManifestPath: path.join(
+          mobileRoot,
+          'modules',
+          'outpost-documents-provider',
           'android',
           'src',
           'main',
