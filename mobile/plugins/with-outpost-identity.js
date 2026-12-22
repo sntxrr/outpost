@@ -558,7 +558,7 @@ const IOS_EXTENSION_DEFINITIONS = Object.freeze({
     podfileMarker: IOS_SHARE_EXTENSION_PODFILE_MARKER,
     sourceDirParts: ['modules', 'outpost-share', 'ios', 'ShareExtension'],
     defaultStubFilename: 'ShareViewController.swift',
-    systemFrameworks: ['UniformTypeIdentifiers'],
+    systemFrameworks: ['UniformTypeIdentifiers', 'LocalAuthentication'],
     pods: [
       {
         varName: 'auth_store_podspec',

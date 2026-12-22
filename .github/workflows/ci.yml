@@ -309,12 +309,13 @@ jobs:
       - name: Install mobile dependencies
         if: steps.changes.outputs.run_native == 'true'
         run: npm --prefix mobile ci
-      - name: Run Swift native unit tests (outpost-auth-store, outpost-push, outpost-tus)
+      - name: Run Swift native unit tests (outpost-auth-store, outpost-push, outpost-tus, outpost-share)
         if: steps.changes.outputs.run_native == 'true'
         run: |
           swift test --package-path mobile/modules/outpost-auth-store/ios
           swift test --package-path mobile/modules/outpost-push/ios
           swift test --package-path mobile/modules/outpost-tus/ios
+          swift test --package-path mobile/modules/outpost-share/ios
       - name: Prebuild Android and run Gradle JVM unit tests (outpost-auth-store, outpost-push, outpost-tus)
         if: steps.changes.outputs.run_native == 'true'
         env:

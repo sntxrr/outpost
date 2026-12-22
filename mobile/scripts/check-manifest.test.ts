@@ -57,7 +57,7 @@ describe('check-manifest drift guard', () => {
     expect(validateStandaloneDependencies(mobileRoot)).toEqual([]);
   });
 
-  it('rejects missing pushRelay.url, disabled notificationServiceExtension, enabled Wave 5 extensions, or non-hyphenated extension bundle IDs', () => {
+  it('rejects missing pushRelay.url, disabled notificationServiceExtension, disabled shareExtension, enabled fileProviderExtension, or non-hyphenated extension bundle IDs', () => {
     const drifted = cloneManifest() as unknown as Record<string, unknown>;
     (drifted.pushRelay as Record<string, unknown>).url = null;
     const prodTargets = (
@@ -67,7 +67,8 @@ describe('check-manifest drift guard', () => {
       >
     ).targets as Record<string, Record<string, unknown>>;
     prodTargets.notificationServiceExtension!.enabled = false;
-    prodTargets.shareExtension!.enabled = true;
+    prodTargets.shareExtension!.enabled = false;
+    prodTargets.fileProviderExtension!.enabled = true;
     prodTargets.fileProviderExtension!.bundleIdentifier =
       'com.tumbleweedlabs.outpost.fileProvider';
 
@@ -75,7 +76,10 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('pushRelay.url'))).toBe(true);
     expect(errors.some((err: string) => err.includes('notificationServiceExtension'))).toBe(true);
     expect(errors.some((err: string) => err.includes('shareExtension'))).toBe(true);
-    expect(errors.some((err: string) => err.includes('fileProviderExtension'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fileProviderExtension.enabled'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fileProviderExtension.bundleIdentifier'))).toBe(
+      true,
+    );
   });
 
   it('validates committed boolean entitlement flags (iosNotificationFiltering and iosMailClient)', () => {
