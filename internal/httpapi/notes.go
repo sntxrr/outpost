@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
@@ -384,6 +385,13 @@ type saveScratchpadInput struct {
 	}
 }
 
+type appendScratchpadInput struct {
+	IdempotencyKey string `header:"Idempotency-Key" required:"true" doc:"Required UUID retry key, retained for 24 hours."`
+	Body           struct {
+		Text string `json:"text" minLength:"1" doc:"Non-empty UTF-8 Markdown text to append to the Scratchpad."`
+	}
+}
+
 func registerScratchpad(api huma.API, deps Dependencies) {
 	getOp := accountOperation("getScratchpad", http.MethodGet, notesBasePath+"/scratchpad", "Read the Workspace's private Scratchpad", "Notes")
 	getOp.Errors = append(getOp.Errors, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
@@ -433,6 +441,75 @@ func registerScratchpad(api huma.API, deps Dependencies) {
 		}
 		return &scratchpadOutput{CacheControl: "private, no-store", ETag: doc.ETag, Body: doc}, nil
 	})
+
+	appendOp := accountOperation("appendScratchpad", http.MethodPost, notesBasePath+"/scratchpad/append", "Append text to the Workspace's private Scratchpad", "Notes")
+	appendOp.Description = "Atomically appends non-empty UTF-8 Markdown text to the Workspace's private Scratchpad under the server lock, inserting a newline separator when existing content is non-empty and does not end with a newline. Requires a UUID Idempotency-Key header retained for 24 hours."
+	appendOp.MaxBodyBytes = drive.MaxNoteBytes + (64 << 10)
+	appendOp.Errors = append(appendOp.Errors, http.StatusForbidden, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
+	appendOp.Middlewares = huma.Middlewares{func(hc huma.Context, next func(huma.Context)) {
+		r, _ := humachi.Unwrap(hc)
+		if r != nil {
+			key, valid := httpx.ParseIdempotencyKey(r.Header.Values("Idempotency-Key"))
+			if !valid || key == "" {
+				p := NewProblem(http.StatusUnprocessableEntity, "invalid_idempotency_key", "Supply one Idempotency-Key in UUID format.")
+				p.RequestID = logging.RequestIDFromContext(hc.Context())
+				_ = huma.WriteErr(api, hc, p.Status, p.Detail, p)
+				return
+			}
+		}
+		next(hc)
+	}}
+	huma.Register(api, appendOp, func(ctx context.Context, input *appendScratchpadInput) (*scratchpadOutput, error) {
+		svc, p, err := driveRequest(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		accounts, err := availableAuth(deps)
+		if err != nil {
+			return nil, err
+		}
+		key, valid := httpx.ParseIdempotencyKey([]string{input.IdempotencyKey})
+		if !valid || key == "" {
+			prob := NewProblem(http.StatusUnprocessableEntity, "invalid_idempotency_key", "Supply one Idempotency-Key in UUID format.")
+			prob.RequestID = logging.RequestIDFromContext(ctx)
+			return nil, prob
+		}
+		if deps.Store == nil || deps.Store() == nil || deps.Crypto == nil || deps.Crypto() == nil {
+			return nil, mapNoteError(ctx, deps, drive.ErrUnavailable)
+		}
+
+		rawReq, err := json.Marshal(input.Body)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(rawReq)
+		hash := hex.EncodeToString(sum[:])
+		cacheKey := httpx.IdempotencyKey{
+			WorkspaceID: p.WorkspaceID,
+			Method:      http.MethodPost,
+			Path:        notesBasePath + "/scratchpad/append",
+			Key:         key,
+		}
+
+		doc, err := svc.AppendScratchpad(ctx, p.WorkspaceID, input.Body.Text, drive.ScratchpadAppendOptions{
+			Authorize: func(ctx context.Context, q *sqlcgen.Queries) error {
+				if err := accounts.AuthorizeMutation(ctx, q, p, false, false); err != nil {
+					return mapAuthError(ctx, deps.Logger, err)
+				}
+				return nil
+			},
+			Before: func(ctx context.Context, q *sqlcgen.Queries) (*drive.ScratchpadDocument, error) {
+				return replayScratchpadAppend(ctx, deps, q, p.UserID, cacheKey, hash)
+			},
+			Remember: func(ctx context.Context, q *sqlcgen.Queries, doc drive.ScratchpadDocument) error {
+				return rememberScratchpadAppend(ctx, deps, q, cacheKey, p.UserID, hash, doc)
+			},
+		})
+		if err != nil {
+			return nil, mapNoteError(ctx, deps, err)
+		}
+		return &scratchpadOutput{CacheControl: "private, no-store", ETag: doc.ETag, Body: doc}, nil
+	})
 }
 
 func mapNoteError(ctx context.Context, deps Dependencies, err error) error {
@@ -471,6 +548,10 @@ func mapNoteError(ctx context.Context, deps Dependencies, err error) error {
 		return p
 	case errors.Is(err, drive.ErrInvalidNoteTag):
 		p := NewProblem(http.StatusUnprocessableEntity, "invalid_note_tag", "Supply a valid Note tag.")
+		p.RequestID = logging.RequestIDFromContext(ctx)
+		return p
+	case errors.Is(err, drive.ErrEmptyScratchpadAppend):
+		p := NewProblem(http.StatusUnprocessableEntity, "validation_failed", "Supply non-empty Markdown text to append to the Scratchpad.")
 		p.RequestID = logging.RequestIDFromContext(ctx)
 		return p
 	case errors.Is(err, drive.ErrNoteTooLarge):
@@ -529,6 +610,37 @@ func rememberNoteCreate(ctx context.Context, deps Dependencies, q *sqlcgen.Queri
 		Key:         cacheKey,
 		RequestHash: hash,
 		Status:      http.StatusCreated,
+		Body:        raw,
+	})
+}
+
+func replayScratchpadAppend(ctx context.Context, deps Dependencies, q *sqlcgen.Queries, userID string, cacheKey httpx.IdempotencyKey, hash string) (*drive.ScratchpadDocument, error) {
+	replay, err := idempotencyEngine(deps).LoadReplay(ctx, q, httpx.ReplayRequest{
+		UserID:      userID,
+		Key:         cacheKey,
+		RequestHash: hash,
+		ReuseDetail: "Idempotency-Key was already used with a different Scratchpad append request.",
+	})
+	if err != nil || replay == nil {
+		return nil, err
+	}
+	var doc drive.ScratchpadDocument
+	if err := json.Unmarshal(replay.Body, &doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+func rememberScratchpadAppend(ctx context.Context, deps Dependencies, q *sqlcgen.Queries, cacheKey httpx.IdempotencyKey, userID, hash string, doc drive.ScratchpadDocument) error {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	return idempotencyEngine(deps).Remember(ctx, q, httpx.RememberRequest{
+		UserID:      userID,
+		Key:         cacheKey,
+		RequestHash: hash,
+		Status:      http.StatusOK,
 		Body:        raw,
 	})
 }

@@ -31,6 +31,7 @@ func documentDriveDownloads(api huma.API) {
 		"Content-Length":         {Description: "Size of a file response in bytes. Omitted for streamed ZIPs.", Schema: &huma.Schema{Type: huma.TypeInteger, Format: "int64"}},
 		"ETag":                   header("Strong validator for the live file version. Omitted for ZIPs."),
 		"X-Content-Type-Options": header("nosniff."),
+		"X-Outpost-Write-ETag":   header("Strong write validator for conditional If-Match replacements on files. Omitted for ZIPs."),
 	}
 
 	operation := func(id, method, path, summary string, params []*huma.Param, ok *huma.Response, errors ...int) *huma.Operation {
@@ -79,12 +80,16 @@ func documentDriveDownloads(api huma.API) {
 			"Accept-Ranges": fileHeaders["Accept-Ranges"], "Cache-Control": fileHeaders["Cache-Control"],
 			"Content-Disposition": fileHeaders["Content-Disposition"], "Content-Length": fileHeaders["Content-Length"],
 			"ETag": fileHeaders["ETag"], "X-Content-Type-Options": fileHeaders["X-Content-Type-Options"],
+			"X-Outpost-Write-ETag": fileHeaders["X-Outpost-Write-ETag"],
 		},
 		Content: map[string]*huma.MediaType{"application/octet-stream": binary, "multipart/byteranges": binary},
 	}
 	file.Responses["304"] = &huma.Response{
 		Description: "The file still matches the supplied ETag.",
-		Headers:     map[string]*huma.Header{"ETag": fileHeaders["ETag"]},
+		Headers: map[string]*huma.Header{
+			"ETag":                 fileHeaders["ETag"],
+			"X-Outpost-Write-ETag": fileHeaders["X-Outpost-Write-ETag"],
+		},
 	}
 	file.Responses["416"].Headers = map[string]*huma.Header{
 		"Content-Range": header("Total size in the form bytes */<size>."),

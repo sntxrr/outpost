@@ -74,6 +74,10 @@ func (b *s3StorageBackend) Stat(ctx context.Context, relPath string, opts storag
 			return storageEntry{}, ErrUnavailable
 		}
 		etag := s3ContentETag(meta)
+		writeETag := ""
+		if meta.ETag != "" {
+			writeETag = etag
+		}
 		return storageEntry{
 			RelPath:     relPath,
 			Name:        name,
@@ -82,7 +86,7 @@ func (b *s3StorageBackend) Stat(ctx context.Context, relPath string, opts storag
 			ModifiedAt:  meta.LastModified.UTC(),
 			Version:     s3Version(meta.Size, meta.LastModified.UTC().UnixNano(), meta.ETag),
 			ContentETag: etag,
-			WriteETag:   etag,
+			WriteETag:   writeETag,
 			RawETag:     meta.ETag,
 		}, nil
 	}
@@ -162,7 +166,7 @@ func (b *s3StorageBackend) OpenRead(ctx context.Context, relPath string, opts st
 	content := makeS3Content(ctx, b.client, b.target, row, meta)
 	return storageReadResult{
 		Content:   content,
-		WriteETag: content.ETag,
+		WriteETag: content.WriteETag,
 	}, nil
 }
 

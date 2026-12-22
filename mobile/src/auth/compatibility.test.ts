@@ -494,7 +494,14 @@ describe('named capability gating (ADR-0037)', () => {
       'Needs Outpost server 1.0.4 or later',
     );
 
+    const wave5Capabilities = new Set<string>([
+      MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
+      MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
+    ]);
     for (const cap of Object.values(MOBILE_CAPABILITIES)) {
+      if (wave5Capabilities.has(cap)) {
+        continue;
+      }
       expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.4');
     }
 
@@ -503,5 +510,30 @@ describe('named capability gating (ADR-0037)', () => {
 
     const withoutPush = createCapabilityGate([MOBILE_CAPABILITIES.MOBILE_OAUTH]);
     expect(withoutPush.has(MOBILE_CAPABILITIES.MOBILE_PUSH)).toBe(false);
+  });
+
+  it('registers Wave 5 drive_write_etag and scratchpad_append mapped to Outpost 1.0.5', () => {
+    const wave5Capabilities = [
+      MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
+      MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
+    ] as const;
+    expect(wave5Capabilities).toEqual(['drive_write_etag', 'scratchpad_append']);
+
+    for (const cap of wave5Capabilities) {
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.5');
+      expect(getCapabilityMinServerVersion(cap)).toBe('1.0.5');
+      expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.0.5 or later');
+    }
+
+    const withWave5 = createCapabilityGate(wave5Capabilities);
+    expect(withWave5.has(MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG)).toBe(true);
+    expect(withWave5.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(true);
+
+    const onFloorServer = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.MOBILE_PUSH,
+    ]);
+    expect(onFloorServer.has(MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG)).toBe(false);
+    expect(onFloorServer.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(false);
   });
 });
