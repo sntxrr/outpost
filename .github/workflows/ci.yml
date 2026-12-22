@@ -233,18 +233,20 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
       - run: npm --prefix mobile ci
       - run: make ci-mobile-checks
-      - name: Build Outpost server, fakemail, push relay, and fakepush for mobile integration tests
+      - name: Build Outpost server, fakemail, push relay, fakepush, and fakes3 for mobile integration tests
         run: |
           go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
           go build -o "${RUNNER_TEMP}/outpost-fakemail" ./cmd/outpost-fakemail
           go build -o "${RUNNER_TEMP}/outpost-push-relay" ./cmd/outpost-push-relay
           go build -o "${RUNNER_TEMP}/outpost-fakepush" ./cmd/outpost-fakepush
+          go build -o "${RUNNER_TEMP}/outpost-fakes3" ./cmd/outpost-fakes3
       - name: Run mobile integration tests against live TLS Outpost
         env:
           OUTPOST_BIN: ${{ runner.temp }}/outpost
           OUTPOST_FAKEMAIL_BIN: ${{ runner.temp }}/outpost-fakemail
           OUTPOST_PUSH_RELAY_BIN: ${{ runner.temp }}/outpost-push-relay
           OUTPOST_FAKEPUSH_BIN: ${{ runner.temp }}/outpost-fakepush
+          OUTPOST_FAKES3_BIN: ${{ runner.temp }}/outpost-fakes3
         run: npm --prefix mobile run test:integration
 
   # Always-running PR native-test gate integrated into all-contract. Exits early

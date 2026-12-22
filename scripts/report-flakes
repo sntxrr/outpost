@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Parses nightly Go (-json) and Playwright (--reporter=line,json) test reports
-# plus per-shard status metadata, then opens or updates deduplicated
-# "Flaky test: <key>" GitHub issues with strict per-run idempotency.
+# Parses nightly Go (-json), Playwright (--reporter=line,json), and Maestro
+# JUnit XML test reports plus per-shard status metadata, then opens or updates
+# deduplicated "Flaky test: <key>" GitHub issues with strict per-run
+# idempotency.
 #
 # Run with `scripts/report-flakes --help` for full CLI and artifact details.
 set -euo pipefail
@@ -21,19 +22,23 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/report-flakes [options]
 
-Parses Go `-json` logs, Playwright JSON reports (`--reporter=line,json`), and
-per-shard status metadata to open or update deduplicated `Flaky test: <key>`
-GitHub issues (labeled `bug` and `needs-triage`).
+Parses Go `-json` logs, Playwright JSON reports (`--reporter=line,json`),
+Maestro JUnit XML reports (`--format JUNIT`), and per-shard status metadata to
+open or update deduplicated `Flaky test: <key>` GitHub issues (labeled `bug`
+and `needs-triage`).
 
 Input options (all repeatable):
   --artifacts-dir <dir>       Scan directory recursively for shard status files
                               (`status.json`, `*.status.json`), Go `-json` logs
                               (`go-*.json`, `*.go.json`, `*.go-test.json`,
-                              `go-test.json`, `*.jsonl`), and Playwright JSON
+                              `go-test.json`, `*.jsonl`), Playwright JSON
                               reports (`playwright*.json`, `e2e-*.json`,
-                              `*.playwright.json`).
+                              `*.playwright.json`), and Maestro JUnit XML
+                              reports (`maestro*.xml`, `*.maestro.xml`,
+                              `mobile-e2e*.xml`, `junit.xml`).
   --go-log <file>             Parse a Go `go test -json` log file directly.
   --playwright-json <file>    Parse a Playwright JSON report file directly.
+  --maestro-junit <file>      Parse a Maestro JUnit XML report file directly.
   --shard-status <file>       Read a per-shard status JSON file directly.
   --job-result <suite>=<res>  Record a CI job outcome (e.g. `e2e=failure`,
                               `go-app=cancelled`) so a failed/cancelled job
@@ -79,6 +84,7 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required"
 artifacts_dirs=()
 go_logs=()
 playwright_jsons=()
+maestro_junits=()
 shard_statuses=()
 job_results=()
 expect_shards=()
@@ -128,6 +134,15 @@ while (($# > 0)); do
             ;;
         --playwright-json=*)
             playwright_jsons+=("${1#--playwright-json=}")
+            shift
+            ;;
+        --maestro-junit)
+            require_arg "$1" "$#"
+            maestro_junits+=("$2")
+            shift 2
+            ;;
+        --maestro-junit=*)
+            maestro_junits+=("${1#--maestro-junit=}")
             shift
             ;;
         --shard-status)
@@ -267,8 +282,8 @@ if [[ -n $repo ]] && ! [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
     die "invalid --repo '$repo' (expected owner/name)"
 fi
 
-if ((${#artifacts_dirs[@]} == 0 && ${#go_logs[@]} == 0 && ${#playwright_jsons[@]} == 0 && ${#shard_statuses[@]} == 0 && ${#job_results[@]} == 0 && ${#expect_shards[@]} == 0)); then
-    die "at least one input (--artifacts-dir, --go-log, --playwright-json, --shard-status, --job-result, or --expect-shards) is required"
+if ((${#artifacts_dirs[@]} == 0 && ${#go_logs[@]} == 0 && ${#playwright_jsons[@]} == 0 && ${#maestro_junits[@]} == 0 && ${#shard_statuses[@]} == 0 && ${#job_results[@]} == 0 && ${#expect_shards[@]} == 0)); then
+    die "at least one input (--artifacts-dir, --go-log, --playwright-json, --maestro-junit, --shard-status, --job-result, or --expect-shards) is required"
 fi
 
 if ((${#artifacts_dirs[@]} > 0)); then
@@ -284,6 +299,11 @@ fi
 if ((${#playwright_jsons[@]} > 0)); then
     for f in "${playwright_jsons[@]}"; do
         [[ -f $f ]] || die "Playwright JSON file not found: $f"
+    done
+fi
+if ((${#maestro_junits[@]} > 0)); then
+    for f in "${maestro_junits[@]}"; do
+        [[ -f $f ]] || die "Maestro JUnit XML file not found: $f"
     done
 fi
 if ((${#shard_statuses[@]} > 0)); then
@@ -327,6 +347,9 @@ fi
 if ((${#playwright_jsons[@]} > 0)); then
     for f in "${playwright_jsons[@]}"; do py_args+=(--playwright-json "$f"); done
 fi
+if ((${#maestro_junits[@]} > 0)); then
+    for f in "${maestro_junits[@]}"; do py_args+=(--maestro-junit "$f"); done
+fi
 if ((${#shard_statuses[@]} > 0)); then
     for f in "${shard_statuses[@]}"; do py_args+=(--shard-status "$f"); done
 fi
@@ -345,6 +368,7 @@ import json
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 
 TITLE_PREFIX = "Flaky test: "
@@ -550,6 +574,7 @@ def format_item_details(item: dict, *, run_id: str, run_url: str, sha: str, is_c
         "go-test": "Go",
         "go-package": "Go (package-level)",
         "playwright": "Playwright E2E",
+        "maestro": "Maestro E2E",
         "infra": "Infrastructure / Shard",
     }.get(item["kind"], item["kind"])
 
@@ -557,7 +582,7 @@ def format_item_details(item: dict, *, run_id: str, run_url: str, sha: str, is_c
     lines.append(f"- **Suite:** {suite_label}")
     lines.append(f"- **Classification:** {class_label}")
 
-    if item["kind"] in ("go-test", "playwright") and item["runs"] > 0:
+    if item["kind"] in ("go-test", "playwright", "maestro") and item["runs"] > 0:
         lines.append(f"- **Repeat result:** {item['failed']}/{item['runs']} failed")
     if item.get("subtests"):
         sub_list = ", ".join(f"`{s}`" for s in item["subtests"])
@@ -593,6 +618,19 @@ def format_item_details(item: dict, *, run_id: str, run_url: str, sha: str, is_c
         lines.append(
             f"- **Reproduce:** `npm --prefix web run test:e2e -- --repeat-each=3 --retries=0 {spec_arg}`"
         )
+    elif item["kind"] == "maestro":
+        platform = item.get("platform") or "ios"
+        if platform not in ("ios", "android"):
+            platform = "ios"
+        flow_file = item.get("flow_file") or ""
+        if flow_file:
+            lines.append(
+                f"- **Reproduce:** `scripts/run-mobile-e2e.sh --platform {platform} --flows {flow_file}`"
+            )
+        else:
+            lines.append(
+                f"- **Reproduce:** `scripts/run-mobile-e2e.sh --platform {platform}`"
+            )
 
     raw_out = item.get("output", "")
     out, cut = tail_output(raw_out)
@@ -658,9 +696,10 @@ def format_mass_failure_body(
             "go-test": "Go",
             "go-package": "Go pkg",
             "playwright": "E2E",
+            "maestro": "Maestro",
             "infra": "Infra",
         }.get(it["kind"], it["kind"])
-        if it["kind"] in ("go-test", "playwright") and it["runs"] > 0:
+        if it["kind"] in ("go-test", "playwright", "maestro") and it["runs"] > 0:
             res = f"{it['failed']}/{it['runs']}"
         else:
             res = "failed"
@@ -1162,9 +1201,244 @@ def parse_playwright_json(path: str, shard_label: str, infra_key_hint: str = "")
     return {"items": items, "passes": passes, "parse_error": "", "had_interrupted": had_interrupted}
 
 
+MAESTRO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MAESTRO_PLATFORM_IOS_RE = re.compile(r"(?:^|[^a-z0-9])(ios|iphone|ipad)(?:[^a-z0-9]|$)")
+MAESTRO_PLATFORM_ANDROID_RE = re.compile(r"(?:^|[^a-z0-9])(android|emulator|pixel)(?:[^a-z0-9]|$)")
+
+
+def normalize_maestro_file(raw_file: str) -> str:
+    p = raw_file.replace("\\", "/").strip()
+    marker = "/mobile/maestro/"
+    idx = p.find(marker)
+    if idx != -1:
+        return p[idx + 1 :]
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    if p.startswith("mobile/maestro/"):
+        return p
+    if p.startswith("maestro/"):
+        return "mobile/" + p
+    return "mobile/maestro/" + p
+
+
+def normalize_maestro_flow_name(raw_name: str, raw_file: str) -> tuple[str, str]:
+    flow_file = normalize_maestro_file(raw_file) if raw_file else ""
+    name = raw_name.strip()
+    if name:
+        norm_name = name.replace("\\", "/")
+        if "/" in norm_name and (norm_name.endswith(".yaml") or norm_name.endswith(".yml")):
+            if not flow_file:
+                flow_file = normalize_maestro_file(norm_name)
+            name = os.path.basename(norm_name)
+        if name.endswith(".yaml"):
+            if not flow_file:
+                flow_file = normalize_maestro_file(name)
+            name = name[: -len(".yaml")]
+        elif name.endswith(".yml"):
+            if not flow_file:
+                flow_file = normalize_maestro_file(name)
+            name = name[: -len(".yml")]
+    elif flow_file:
+        base = os.path.basename(flow_file)
+        if base.endswith(".yaml"):
+            name = base[: -len(".yaml")]
+        elif base.endswith(".yml"):
+            name = base[: -len(".yml")]
+        else:
+            name = base
+
+    if not flow_file and name and MAESTRO_SLUG_RE.match(name):
+        flow_file = f"mobile/maestro/{name}.yaml"
+
+    return name, flow_file
+
+
+def infer_maestro_platform(*hints: str) -> str:
+    for hint in hints:
+        low = (hint or "").strip().lower()
+        if not low:
+            continue
+        if MAESTRO_PLATFORM_IOS_RE.search(low):
+            return "ios"
+        if MAESTRO_PLATFORM_ANDROID_RE.search(low):
+            return "android"
+    return "mobile"
+
+
+def extract_maestro_failure_output(testcase: ET.Element, status: str) -> str:
+    parts: list[str] = []
+    for tag in ("failure", "error"):
+        for elem in testcase.findall(tag):
+            etype = (elem.attrib.get("type") or "").strip()
+            msg = (elem.attrib.get("message") or "").strip()
+            body = (elem.text or "").strip()
+            header = ""
+            if etype and msg:
+                header = f"{etype}: {msg}"
+            elif msg:
+                header = msg
+            elif etype:
+                header = etype
+            if header:
+                parts.append(header)
+            if body and body not in header:
+                parts.append(body)
+
+    if not parts and status:
+        parts.append(f"Maestro flow ended with status: {status}")
+
+    for tag, label in (("system-err", "stderr"), ("system-out", "stdout")):
+        chunks = [(e.text or "").strip() for e in testcase.findall(tag) if (e.text or "").strip()]
+        if chunks and (tag == "system-err" or not parts):
+            parts.append(f"--- {label} ---\n" + "\n".join(chunks))
+
+    return "\n".join(p for p in parts if p)
+
+
+def parse_maestro_junit(
+    path: str, shard_label: str, platform_hint: str = "", suite_hint: str = ""
+) -> dict:
+    """Parse a Maestro `--format JUNIT` XML report."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return {
+            "items": [],
+            "passes": {},
+            "platforms": [],
+            "parse_error": f"could not read Maestro JUnit XML report: {exc}",
+            "had_interrupted": False,
+        }
+
+    if not raw.strip():
+        return {
+            "items": [],
+            "passes": {},
+            "platforms": [],
+            "parse_error": "Maestro JUnit XML report is empty",
+            "had_interrupted": False,
+        }
+
+    # Strip raw and XML-entity-encoded ANSI escape sequences before parsing so
+    # ESC bytes (illegal in XML 1.0) never break Expat.
+    cleaned_raw = strip_ansi(re.sub(r"&#(?:27|x1[bB]);", "\x1b", raw))
+    try:
+        root = ET.fromstring(cleaned_raw)
+    except ET.ParseError as exc:
+        return {
+            "items": [],
+            "passes": {},
+            "platforms": [],
+            "parse_error": f"malformed Maestro JUnit XML report: {exc}",
+            "had_interrupted": False,
+        }
+
+    if root.tag == "testsuite":
+        suites = [root]
+    elif root.tag == "testsuites":
+        suites = list(root.findall("testsuite"))
+    else:
+        return {
+            "items": [],
+            "passes": {},
+            "platforms": [],
+            "parse_error": f"unexpected Maestro JUnit XML root element <{root.tag}>",
+            "had_interrupted": False,
+        }
+
+    stats_by_key: OrderedDict[str, dict] = OrderedDict()
+    seen_platforms: list[str] = []
+    had_interrupted = False
+    base_name = os.path.basename(path)
+
+    for suite in suites:
+        suite_name = (suite.attrib.get("name") or "").strip()
+        device_name = (suite.attrib.get("device") or "").strip()
+        platform = infer_maestro_platform(platform_hint, suite_name, suite_hint, device_name, base_name)
+        if platform not in seen_platforms:
+            seen_platforms.append(platform)
+
+        for tc in suite.findall("testcase"):
+            raw_name = (
+                tc.attrib.get("name")
+                or tc.attrib.get("id")
+                or tc.attrib.get("classname")
+                or ""
+            ).strip()
+            raw_file = (tc.attrib.get("file") or "").strip()
+            flow_name, flow_file = normalize_maestro_flow_name(raw_name, raw_file)
+            if not flow_name:
+                continue
+
+            status_raw = (tc.attrib.get("status") or "").strip()
+            status_up = status_raw.upper()
+
+            if tc.find("skipped") is not None or status_up == "SKIPPED":
+                continue
+
+            has_failure_elem = tc.find("failure") is not None or tc.find("error") is not None
+            is_cancelled = status_up in ("CANCELLED", "CANCELED")
+            if is_cancelled and not has_failure_elem:
+                had_interrupted = True
+                continue
+
+            is_failed = has_failure_elem or status_up in ("ERROR", "FAILURE", "FAILED")
+
+            key = f"mobile/maestro/{platform} › {flow_name}"
+            entry = stats_by_key.get(key)
+            if entry is None:
+                entry = {
+                    "kind": "maestro",
+                    "key": key,
+                    "platform": platform,
+                    "flow_name": flow_name,
+                    "flow_file": flow_file,
+                    "failed": 0,
+                    "runs": 0,
+                    "saw_pass": False,
+                    "shards": [shard_label] if shard_label else [],
+                    "output": "",
+                }
+                stats_by_key[key] = entry
+            elif flow_file and not entry.get("flow_file"):
+                entry["flow_file"] = flow_file
+
+            entry["runs"] += 1
+            if is_failed:
+                entry["failed"] += 1
+                if not entry["output"]:
+                    entry["output"] = extract_maestro_failure_output(tc, status_raw)
+            else:
+                entry["saw_pass"] = True
+
+    items = [entry for entry in stats_by_key.values() if entry["failed"] > 0]
+    passes = {
+        key: entry["runs"]
+        for key, entry in stats_by_key.items()
+        if entry["failed"] == 0 and entry["runs"] > 0
+    }
+    return {
+        "items": items,
+        "passes": passes,
+        "platforms": seen_platforms,
+        "parse_error": "",
+        "had_interrupted": had_interrupted,
+    }
+
+
 def infer_report_kind(suite: str, path: str) -> str:
     s = suite.lower()
     base = os.path.basename(path).lower()
+    if (
+        "maestro" in s
+        or s.startswith("mobile-e2e")
+        or "maestro" in base
+        or base.startswith("mobile-e2e")
+        or base.endswith(".xml")
+    ):
+        return "maestro"
     if s.startswith("go") or base.endswith(".jsonl") or base.endswith(".go.json") or base.endswith(".go-test.json") or base == "go-test.json" or base.startswith("go-"):
         return "go"
     if s.startswith("e2e") or "playwright" in s or "playwright" in base or base.startswith("e2e-"):
@@ -1192,6 +1466,15 @@ def classify_artifact_file(path: str) -> str:
         or (base.startswith("e2e-") and base.endswith(".json"))
     ):
         return "playwright"
+    if (
+        base == "maestro-junit.xml"
+        or base == "junit.xml"
+        or base.endswith(".maestro.xml")
+        or base.endswith("-maestro.xml")
+        or (base.startswith("maestro") and base.endswith(".xml"))
+        or (base.startswith("mobile-e2e") and base.endswith(".xml"))
+    ):
+        return "maestro"
     return ""
 
 
@@ -1258,6 +1541,7 @@ def main() -> int:
     ap.add_argument("--artifacts-dir", action="append", default=[])
     ap.add_argument("--go-log", action="append", default=[])
     ap.add_argument("--playwright-json", action="append", default=[])
+    ap.add_argument("--maestro-junit", action="append", default=[])
     ap.add_argument("--shard-status", action="append", default=[])
     ap.add_argument("--job-result", action="append", default=[])
     ap.add_argument("--expect-shards", action="append", default=[])
@@ -1266,6 +1550,7 @@ def main() -> int:
     discovered_status: list[str] = list(args.shard_status)
     discovered_go: list[str] = list(args.go_log)
     discovered_pw: list[str] = list(args.playwright_json)
+    discovered_maestro: list[str] = list(args.maestro_junit)
 
     for root_dir in args.artifacts_dir:
         for dirpath, dirnames, filenames in os.walk(root_dir):
@@ -1279,6 +1564,8 @@ def main() -> int:
                     discovered_go.append(full)
                 elif kind == "playwright":
                     discovered_pw.append(full)
+                elif kind == "maestro":
+                    discovered_maestro.append(full)
 
     # Deduplicate input paths by realpath while preserving order.
     def dedup_paths(paths: list[str]) -> list[str]:
@@ -1294,9 +1581,11 @@ def main() -> int:
     discovered_status = dedup_paths(discovered_status)
     discovered_go = dedup_paths(discovered_go)
     discovered_pw = dedup_paths(discovered_pw)
+    discovered_maestro = dedup_paths(discovered_maestro)
 
     by_key: OrderedDict[str, dict] = OrderedDict()
     pw_pass_counts: dict[str, int] = {}
+    maestro_pass_counts: dict[str, int] = {}
     consumed_reports: set[str] = set()
     suites_with_failures: set[str] = set()
     reported_shards: dict[str, set[str]] = {}
@@ -1356,7 +1645,7 @@ def main() -> int:
             try:
                 for fname in sorted(os.listdir(parent_dir)):
                     cand = os.path.join(parent_dir, fname)
-                    if os.path.isfile(cand) and classify_artifact_file(cand) in ("go", "playwright"):
+                    if os.path.isfile(cand) and classify_artifact_file(cand) in ("go", "playwright", "maestro"):
                         siblings.append(cand)
             except OSError:
                 siblings = []
@@ -1385,6 +1674,16 @@ def main() -> int:
                     report_problem = res["parse_error"]
                 elif res["had_interrupted"] and not parsed_items:
                     report_problem = "Playwright tests were interrupted (shard timeout or cancellation)"
+            elif report_kind == "maestro":
+                platform_hint = str(sdata.get("platform") or "").strip()
+                res = parse_maestro_junit(report_path, shard_label, platform_hint, suite)
+                parsed_items = res["items"]
+                for pass_key, pass_runs in res["passes"].items():
+                    maestro_pass_counts[pass_key] = maestro_pass_counts.get(pass_key, 0) + pass_runs
+                if res["parse_error"]:
+                    report_problem = res["parse_error"]
+                elif res["had_interrupted"] and not parsed_items:
+                    report_problem = "Maestro flows were cancelled or interrupted (timeout or cancellation)"
             else:
                 res = parse_go_log(report_path, args.go_module, shard_label, is_failed)
                 parsed_items = res["items"]
@@ -1403,6 +1702,10 @@ def main() -> int:
                 note_suite_failure("go")
             elif it["kind"] == "playwright":
                 note_suite_failure("e2e")
+            elif it["kind"] == "maestro":
+                note_suite_failure("maestro")
+                if it.get("platform") in ("ios", "android"):
+                    note_suite_failure(f"mobile-e2e-{it['platform']}")
 
         if is_failed and not parsed_items:
             note_suite_failure(suite)
@@ -1522,6 +1825,51 @@ def main() -> int:
             merge_item(by_key, it)
             note_suite_failure("e2e")
 
+    # 3b. Process remaining standalone Maestro JUnit XML reports not already consumed.
+    for maestro_path in discovered_maestro:
+        if os.path.realpath(maestro_path) in consumed_reports:
+            continue
+        consumed_reports.add(os.path.realpath(maestro_path))
+        base = os.path.basename(maestro_path)
+        res = parse_maestro_junit(maestro_path, "")
+        for pass_key, pass_runs in res["passes"].items():
+            maestro_pass_counts[pass_key] = maestro_pass_counts.get(pass_key, 0) + pass_runs
+        if res["parse_error"]:
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/maestro/{base}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [base],
+                    "reason": res["parse_error"],
+                    "output": "",
+                },
+            )
+            note_suite_failure("maestro")
+        elif res["had_interrupted"] and not res["items"]:
+            merge_item(
+                by_key,
+                {
+                    "kind": "infra",
+                    "key": f"infra/maestro/{base}",
+                    "failed": 1,
+                    "runs": 1,
+                    "saw_pass": False,
+                    "shards": [base],
+                    "reason": "Maestro flows were cancelled or interrupted (timeout or cancellation)",
+                    "output": "",
+                },
+            )
+            note_suite_failure("maestro")
+        for it in res["items"]:
+            merge_item(by_key, it)
+            note_suite_failure("maestro")
+            if it.get("platform") in ("ios", "android"):
+                note_suite_failure(f"mobile-e2e-{it['platform']}")
+
     # 4. Check --expect-shards <suite>=<count> for shards that never uploaded status.
     for spec in args.expect_shards:
         if "=" not in spec:
@@ -1578,12 +1926,15 @@ def main() -> int:
                 },
             )
 
-    # Fold passing Playwright runs from other shards into matching failing keys
-    # so --shard=n/M --repeat-each=K reports accurate failed/K counts.
+    # Fold passing Playwright and Maestro runs from other shards/repeats into
+    # matching failing keys so repeat runs report accurate failed/K counts.
     for item in by_key.values():
-        if item["kind"] != "playwright":
+        if item["kind"] == "playwright":
+            extra_passes = pw_pass_counts.get(item["key"], 0)
+        elif item["kind"] == "maestro":
+            extra_passes = maestro_pass_counts.get(item["key"], 0)
+        else:
             continue
-        extra_passes = pw_pass_counts.get(item["key"], 0)
         if extra_passes > 0:
             item["runs"] += extra_passes
             item["saw_pass"] = True
@@ -1628,7 +1979,7 @@ def main() -> int:
         for it in failures:
             cls, _ = classify_failure(it)
             title = make_title(it["key"])
-            if it["kind"] in ("go-test", "playwright") and it["runs"] > 0:
+            if it["kind"] in ("go-test", "playwright", "maestro") and it["runs"] > 0:
                 ratio = f"{it['failed']}/{it['runs']}"
                 summary = f"{cls}, {ratio}"
             elif cls == "package":
