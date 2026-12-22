@@ -27,6 +27,10 @@ import type {
 } from '../storage';
 import type { DriveTransferManager } from '../screens/drive/drive-transfer-manager';
 import type { AppLockController } from '../security/app-lock';
+import type {
+  DriveFolderSnapshotPublisher,
+  ShareHandoffIngestor,
+} from '../share-handoff';
 import type { MobileSyncEngine } from '../sync';
 import type { HostHttpScheduler } from './http';
 
@@ -68,6 +72,8 @@ export interface MobileRuntimeContextValue {
   readonly tapRouter?: NotificationTapRouter | null;
   readonly externalIntentCoordinator?: ExternalIntentCoordinator | null;
   readonly intakeStore?: DurableIntakeStore | null;
+  readonly driveFolderSnapshotPublisher?: DriveFolderSnapshotPublisher | null;
+  readonly shareHandoffIngestor?: ShareHandoffIngestor | null;
   readonly appLock?: AppLockController | null;
   readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;

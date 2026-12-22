@@ -1,5 +1,11 @@
 import { newIdempotencyKey } from '@outpost/api-client';
 
+import {
+  MOBILE_CAPABILITIES,
+  formatCapabilityGateMessage,
+  hasCapability,
+  type CapabilitySource,
+} from '../auth/capabilities';
 import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
 import type {
   DurableNotesStagingStore,
@@ -21,6 +27,11 @@ export const NOTE_DELETE_JOB_POLL_MS = 1_000;
 
 export const LOCAL_NOTE_ID_PREFIX = 'local_note_';
 export const SCRATCHPAD_ITEM_KEY = 'scratchpad:me';
+/**
+ * 24-hour auto-replay ceiling for queued offline Scratchpad appends (matching Mail's
+ * 24-hour rule so an expired server Idempotency-Key can never append duplicate text).
+ */
+export const SCRATCHPAD_APPEND_AUTO_REPLAY_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 export const NOTE_PENDING_ACTIONS = {
   NOTE_CREATE: 'notes.note.create',
@@ -29,6 +40,7 @@ export const NOTE_PENDING_ACTIONS = {
   NOTE_PIN: 'notes.note.pin',
   NOTE_DELETE: 'notes.note.delete',
   SCRATCHPAD_SAVE: 'notes.scratchpad.save',
+  SCRATCHPAD_APPEND: 'notes.scratchpad.append',
 } as const;
 
 export type NotePendingAction = (typeof NOTE_PENDING_ACTIONS)[keyof typeof NOTE_PENDING_ACTIONS];
@@ -54,6 +66,8 @@ export const NOTE_QUEUE_ERROR_CODES = {
   NOT_FOUND: 'not_found',
   CONTENT_CONFLICT: 'note_content_conflict',
   SCRATCHPAD_CONFLICT: 'scratchpad_content_conflict',
+  SCRATCHPAD_APPEND_EXPIRED_24H: 'scratchpad_append_expired_24h',
+  CAPABILITY_REQUIRED_SCRATCHPAD_APPEND: `capability_required:${MOBILE_CAPABILITIES.SCRATCHPAD_APPEND}`,
   RETITLE_CONFLICT: 'note_retitle_conflict',
   NAME_COLLISION: 'note_name_collision',
   DELETE_ACTIVE_SHARE_HOLD: 'note_delete_active_share_hold',
@@ -207,9 +221,21 @@ export interface ScratchpadSavePayload {
   readonly forceOverwrite?: boolean;
 }
 
+export interface ScratchpadAppendPayload {
+  readonly text: string;
+  /** Original Share Extension capture ISO timestamp used for the 24-hour confirmation rule. */
+  readonly capturedAt?: string;
+  /** ISO timestamp set when the User manually re-confirms appending past 24 hours. */
+  readonly manualReconfirmedAt?: string | null;
+  /** Optional Share hand-off capture ID for traceability. */
+  readonly captureId?: string;
+}
+
 export interface NoteReplayRulesDeps {
   readonly stagingStore: DurableNotesStagingStore;
   readonly durableStore: DurableStore;
+  /** Optional capability source used to gate `notes.scratchpad.append` on older servers (ADR-0037). */
+  readonly getCapabilities?: () => CapabilitySource;
 }
 
 // -----------------------------------------------------------------------------
@@ -998,6 +1024,71 @@ export function registerNoteReplayRules(
         await stagingStore.deleteConflictByPendingChangeId(record.id);
       },
     } satisfies PendingActionReplayRule<ScratchpadSavePayload> as PendingActionReplayRule<unknown>,
+
+    // 7. Scratchpad append: POST /api/v1/notes/scratchpad/append with required Idempotency-Key + 24h rule.
+    {
+      action: NOTE_PENDING_ACTIONS.SCRATCHPAD_APPEND,
+      description:
+        'Atomically appends UTF-8 Markdown text to the Workspace Scratchpad via POST /api/v1/notes/scratchpad/append with a required UUID Idempotency-Key.',
+      lateReplayPolicy:
+        'Auto-replays within 24 hours of capture/enqueue. Past 24 hours, transitions to waiting_user for explicit User confirmation instead of risking duplicate text after the server Idempotency-Key retention window expires.',
+      conflictPolicy:
+        'Captures >=24h old transition cleanly to waiting_user for explicit confirmation; servers lacking scratchpad_append hold as waiting_user with a capability notice; 4xx permanent failures mark failed without blocking other items.',
+      execute: async (ctx: PendingReplayContext<ScratchpadAppendPayload>) => {
+        const payload = ctx.record.payload;
+        if (!payload || typeof payload.text !== 'string' || !payload.text.trim()) {
+          return {
+            kind: 'permanent_failed',
+            code: 'validation_failed',
+            message: 'notes.scratchpad.append needs non-empty text.',
+          };
+        }
+
+        // 24-hour auto-replay ceiling: captures older than 24 hours wait for explicit
+        // User confirmation so an expired server Idempotency-Key never double-appends.
+        const referenceIso =
+          payload.manualReconfirmedAt?.trim() || payload.capturedAt?.trim() || ctx.record.createdAt;
+        const referenceMs = Date.parse(referenceIso);
+        if (
+          Number.isFinite(referenceMs) &&
+          ctx.nowMs() - referenceMs >= SCRATCHPAD_APPEND_AUTO_REPLAY_WINDOW_MS
+        ) {
+          return {
+            kind: 'waiting_user',
+            code: NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_APPEND_EXPIRED_24H,
+            message:
+              'This Scratchpad append has been waiting for over 24 hours. Review and confirm to append now.',
+          };
+        }
+
+        if (deps.getCapabilities) {
+          const capabilities = deps.getCapabilities();
+          if (!hasCapability(capabilities, MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)) {
+            return {
+              kind: 'waiting_user',
+              code: NOTE_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_SCRATCHPAD_APPEND,
+              message: formatCapabilityGateMessage(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND),
+            };
+          }
+        }
+
+        const response = await ctx.sendRequest('/api/v1/notes/scratchpad/append', {
+          method: 'POST',
+          includeIdempotencyKey: true,
+          includeIfMatch: false,
+          jsonBody: { text: payload.text },
+        });
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          await response.body?.cancel().catch(() => undefined);
+          return {
+            kind: 'waiting_user',
+            code: NOTE_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_SCRATCHPAD_APPEND,
+            message: formatCapabilityGateMessage(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND),
+          };
+        }
+        return classifyHttpReplayResponse(response, { nowMs: ctx.nowMs() });
+      },
+    } satisfies PendingActionReplayRule<ScratchpadAppendPayload> as PendingActionReplayRule<unknown>,
   ];
 
   const unregisters = rules.map((rule) => registry.register(rule));
@@ -1103,8 +1194,12 @@ async function queuedLaneContext(
 type CommitHook = (record: PendingChangeRecord) => void | Promise<void>;
 
 export interface EnqueueNoteCreateInput {
+  /** Optional explicit durable row ID (used by idempotent Share hand-off ingestion). */
+  readonly id?: string;
   /** Optional explicit local ID (defaults to a fresh `local_note_<uuid>`). */
   readonly localNoteId?: string;
+  /** Optional explicit Idempotency-Key (defaults to a fresh UUID). */
+  readonly idempotencyKey?: string;
   readonly title?: string;
   readonly content: string;
   readonly parentId?: string;
@@ -1131,6 +1226,8 @@ export async function enqueueNoteCreate(
   }
   await stagingStore.upsertLink({ localId: localNoteId });
   const record = await engine.enqueue<NoteCreatePayload>({
+    ...(input.id?.trim() ? { id: input.id.trim() } : {}),
+    ...(input.idempotencyKey?.trim() ? { idempotencyKey: input.idempotencyKey.trim() } : {}),
     itemKey: `note:${localNoteId}`,
     entityType: 'note',
     entityId: localNoteId,
@@ -1372,6 +1469,43 @@ export async function enqueueScratchpadSave(
   });
 }
 
+export interface EnqueueScratchpadAppendInput {
+  /** Optional explicit durable row ID (used by idempotent Share hand-off ingestion). */
+  readonly id?: string;
+  readonly text: string;
+  /** Optional explicit UUID Idempotency-Key (preserved from Share Extension capture). */
+  readonly idempotencyKey?: string;
+  /** Original capture timestamp (ISO-8601) used for the 24-hour confirmation rule. */
+  readonly capturedAt?: string;
+  readonly captureId?: string;
+  readonly displayLabel?: string | null;
+  readonly onAfterDurableCommit?: CommitHook;
+}
+
+export async function enqueueScratchpadAppend(
+  engine: PendingChangesEngine,
+  input: EnqueueScratchpadAppendInput,
+): Promise<PendingChangeRecord> {
+  if (typeof input.text !== 'string' || !input.text.trim()) {
+    throw new Error('enqueueScratchpadAppend needs non-empty text.');
+  }
+  return engine.enqueue<ScratchpadAppendPayload>({
+    ...(input.id?.trim() ? { id: input.id.trim() } : {}),
+    ...(input.idempotencyKey?.trim() ? { idempotencyKey: input.idempotencyKey.trim() } : {}),
+    itemKey: SCRATCHPAD_ITEM_KEY,
+    entityType: 'scratchpad',
+    entityId: 'me',
+    action: NOTE_PENDING_ACTIONS.SCRATCHPAD_APPEND,
+    payload: {
+      text: input.text,
+      ...(input.capturedAt?.trim() ? { capturedAt: input.capturedAt.trim() } : {}),
+      ...(input.captureId?.trim() ? { captureId: input.captureId.trim() } : {}),
+    },
+    displayLabel: input.displayLabel ?? 'Append to Scratchpad',
+    onAfterDurableCommit: input.onAfterDurableCommit,
+  });
+}
+
 // -----------------------------------------------------------------------------
 // Sync issues resolutions
 // -----------------------------------------------------------------------------
@@ -1593,5 +1727,34 @@ export function isHeldNoteDeleteShareItem(record: PendingChangeRecord): boolean 
     record.status === 'waiting_user' &&
     record.action === NOTE_PENDING_ACTIONS.NOTE_DELETE &&
     record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.DELETE_ACTIVE_SHARE_HOLD
+  );
+}
+
+/**
+ * Explicitly confirms replaying a queued Scratchpad append that aged past the
+ * 24-hour auto-replay window (#1241).
+ */
+export async function confirmExpiredScratchpadAppend(
+  engine: PendingChangesEngine,
+  pendingChangeId: string,
+  nowIso: string = new Date().toISOString(),
+): Promise<PendingChangeRecord | null> {
+  const existing = await requirePendingItem(engine, pendingChangeId, [
+    NOTE_PENDING_ACTIONS.SCRATCHPAD_APPEND,
+  ]);
+  const payload = existing.payload as ScratchpadAppendPayload;
+  return engine.retryItem(pendingChangeId, {
+    payload: {
+      ...payload,
+      manualReconfirmedAt: nowIso,
+    } satisfies ScratchpadAppendPayload,
+  });
+}
+
+export function isHeldScratchpadAppend24hItem(record: PendingChangeRecord): boolean {
+  return (
+    record.status === 'waiting_user' &&
+    record.action === NOTE_PENDING_ACTIONS.SCRATCHPAD_APPEND &&
+    record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_APPEND_EXPIRED_24H
   );
 }

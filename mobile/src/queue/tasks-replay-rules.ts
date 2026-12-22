@@ -2777,6 +2777,8 @@ async function resolveCanonicalTaskQueueTarget(
 }
 
 export interface EnqueueTaskCreateInput {
+  /** Optional explicit durable row ID (used by idempotent Share hand-off ingestion). */
+  readonly id?: string;
   readonly localTaskId?: string;
   readonly localParentTaskId?: string;
   readonly idempotencyKey?: string;
@@ -2813,6 +2815,7 @@ export async function enqueueTaskCreate(
   });
 
   const record = await engine.enqueue<TaskCreatePayload>({
+    ...(input.id?.trim() ? { id: input.id.trim() } : {}),
     itemKey,
     entityType: 'task',
     entityId: localTaskId,

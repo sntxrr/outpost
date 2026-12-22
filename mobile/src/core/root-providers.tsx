@@ -62,10 +62,11 @@ import { getShellRouteDefinition, type AppId } from '../navigation/apps';
 import {
   createDurableIntakeStore,
   createOsImportExternalIntentHandler,
+  openImportSheet,
   resetImportBus,
   type DurableIntakeStore,
 } from '../imports';
-import { resetComposerBus } from '../navigation/composer-bus';
+import { openComposer, resetComposerBus } from '../navigation/composer-bus';
 import {
   createExternalIntentCoordinator,
   type ExternalIntentCoordinator,
@@ -73,9 +74,18 @@ import {
   type ExternalIntentToast,
 } from '../navigation/external-intent-coordinator';
 import {
+  OUTPOST_LINK_SCHEMES,
   clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
 } from '../navigation/link-router';
+import {
+  createDriveFolderSnapshotPublisher,
+  createShareHandoffIngestor,
+  createShareHandoffStore,
+  resolveShareHandoffRootDir,
+  type DriveFolderSnapshotPublisher,
+  type ShareHandoffIngestor,
+} from '../share-handoff';
 import {
   ForegroundPushBannerHost,
   OsBadgeSyncBridge,
@@ -1078,6 +1088,10 @@ export function RootProviders({
   const [liveExternalIntentCoordinator, setLiveExternalIntentCoordinator] =
     useState<ExternalIntentCoordinator | null>(null);
   const [liveIntakeStore, setLiveIntakeStore] = useState<DurableIntakeStore | null>(null);
+  const [liveDriveFolderSnapshotPublisher, setLiveDriveFolderSnapshotPublisher] =
+    useState<DriveFolderSnapshotPublisher | null>(null);
+  const [liveShareHandoffIngestor, setLiveShareHandoffIngestor] =
+    useState<ShareHandoffIngestor | null>(null);
   const [liveAppLock, setLiveAppLock] = useState<AppLockController | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
@@ -1107,6 +1121,9 @@ export function RootProviders({
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
   const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
   const liveIntakeStoreRef = useRef<DurableIntakeStore | null>(null);
+  const liveDriveFolderSnapshotPublisherRef = useRef<DriveFolderSnapshotPublisher | null>(null);
+  const liveShareHandoffIngestorRef = useRef<ShareHandoffIngestor | null>(null);
+  const liveUploadJobsStoreRef = useRef<ReturnType<typeof createDurableUploadJobsStore> | null>(null);
   const liveAppLockRef = useRef<AppLockController | null>(null);
   const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
@@ -1174,6 +1191,7 @@ export function RootProviders({
       onUnlocked: () => {
         void liveExternalIntentCoordinatorRef.current?.flushPendingIntent().catch(() => undefined);
         void liveTapRouterRef.current?.flushPendingTap().catch(() => undefined);
+        liveShareHandoffIngestorRef.current?.scheduleIngest();
       },
       onCancelPendingRoutes: () => {
         liveExternalIntentCoordinatorRef.current?.clearPendingIntent();
@@ -1428,6 +1446,67 @@ export function RootProviders({
         liveIntakeStoreRef.current = intakeStore;
         setLiveIntakeStore(intakeStore);
 
+        const driveFolderSnapshotPublisher = createDriveFolderSnapshotPublisher({
+          readSnapshot: async () => (await liveAuthStoreRef.current?.getSharedDriveFolders?.()) ?? null,
+          writeSnapshot: async (snapshot) => {
+            await liveAuthStoreRef.current?.setSharedDriveFolders?.(snapshot);
+          },
+        });
+        liveDriveFolderSnapshotPublisherRef.current = driveFolderSnapshotPublisher;
+        setLiveDriveFolderSnapshotPublisher(driveFolderSnapshotPublisher);
+
+        const shareHandoffStore = createShareHandoffStore({
+          handoffRootDir: resolveShareHandoffRootDir(roots),
+          filesystem,
+          textFiles: textFileStore,
+        });
+        const shareHandoffIngestor = createShareHandoffIngestor({
+          store: shareHandoffStore,
+          filesystem,
+          getPendingUploadsDir: () => liveStorageRef.current?.layout.pendingUploadsDir ?? null,
+          getActiveScope: () => {
+            const authState = liveAuthStoreRef.current?.getState();
+            const userId =
+              liveStorageRef.current?.layout.scope.userId ??
+              (authState?.status === 'signed_in' ? authState.userId : null);
+            if (authState?.status !== 'signed_in' || !userId) {
+              return null;
+            }
+            return { instanceUrl: authState.instanceUrl, userId };
+          },
+          isLocked: () =>
+            Boolean(
+              liveAppLockRef.current?.isLocked() || liveRuntimeConfigRef.current?.isAppLocked?.(),
+            ),
+          getDurableStore: () => liveStorageRef.current?.durable ?? null,
+          getQueueEngine: () => liveQueueEngineRef.current,
+          getNotesStagingStore: () => liveNotesStagingStoreRef.current,
+          getWave2StagingStore: () => liveWave2StagingStoreRef.current,
+          getUploadJobsStore: () => liveUploadJobsStoreRef.current,
+          getDriveTransferManager: () => liveDriveTransferManagerRef.current,
+          getIntakeStore: () => liveIntakeStoreRef.current,
+          openComposer: (seed) => {
+            openComposer(seed);
+          },
+          openWorkspaceUrl: async (url) => {
+            await liveExternalIntentCoordinatorRef.current?.handleUrl(url, { source: 'manual' });
+          },
+          openImportSheet: (request) => {
+            openImportSheet(request);
+          },
+          onCaptureIngested: (capture) => {
+            if (
+              capture.kind === 'scratchpad_append' ||
+              capture.kind === 'new_note' ||
+              capture.kind === 'quick_task'
+            ) {
+              void liveQueueEngineRef.current?.flush().catch(() => undefined);
+            }
+          },
+        });
+        liveShareHandoffIngestorRef.current = shareHandoffIngestor;
+        setLiveShareHandoffIngestor(shareHandoffIngestor);
+
         unregisterWipe = registerDeviceWipeParticipants({
           wipeCoordinator: terminalWipe,
           roots,
@@ -1495,6 +1574,8 @@ export function RootProviders({
 
             liveTapRouterRef.current?.clearPendingTap();
             liveExternalIntentCoordinatorRef.current?.clearPendingIntent();
+            liveDriveFolderSnapshotPublisherRef.current?.resetMemoryCache();
+            liveUploadJobsStoreRef.current = null;
             await liveAppLockRef.current?.reset().catch(() => undefined);
           },
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
@@ -2484,6 +2565,18 @@ export function RootProviders({
         if (isAvailableOfflineSyncChange(change)) {
           void liveDriveTransferManagerRef.current?.syncFromDriveChanges([change]).catch(() => undefined);
         }
+        if (change.pillar.trim().toLowerCase() === 'drive' && wiredApiClientRef.current) {
+          const authState = liveAuthStore.getState();
+          const userId = liveStorageRef.current?.layout.scope.userId ?? signedInUserId;
+          if (authState.status === 'signed_in' && userId) {
+            void liveDriveFolderSnapshotPublisherRef.current
+              ?.refreshFromApi(
+                { instanceUrl: authState.instanceUrl, userId },
+                wiredApiClientRef.current,
+              )
+              .catch(() => undefined);
+          }
+        }
       };
       const notesDeltaRegistry = {
         notes: handleNotesOrDriveDelta,
@@ -2578,6 +2671,10 @@ export function RootProviders({
       unregisterNoteRules = registerNoteReplayRules(queueRegistry, {
         stagingStore: notesStagingStore,
         durableStore: storage.durable,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
       });
       unregisterDriveRules = registerDriveReplayRules(queueRegistry, {
         durableStore: storage.durable,
@@ -2631,6 +2728,10 @@ export function RootProviders({
           .getBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, false)
           .catch(() => false);
         if (!cancelled) {
+          const uploadJobsStore = createDurableUploadJobsStore({
+            durableStore: storage.durable,
+          });
+          liveUploadJobsStoreRef.current = uploadJobsStore;
           driveTransferManager = createDriveTransferManager({
             instanceUrl: signedInInstanceUrl,
             apiClient: wiredApiClient,
@@ -2638,9 +2739,7 @@ export function RootProviders({
             availableOfflineStore: createDurableAvailableOfflineStore({
               durableStore: storage.durable,
             }),
-            uploadJobsStore: createDurableUploadJobsStore({
-              durableStore: storage.durable,
-            }),
+            uploadJobsStore,
             availableOfflineDir: storage.layout.availableOfflineDir,
             tusStagingDir: storage.layout.tusStagingDir,
             filesystem,
@@ -2661,6 +2760,12 @@ export function RootProviders({
           liveDriveTransferManagerRef.current = driveTransferManager;
           setLiveDriveTransferManager(driveTransferManager);
           void driveTransferManager.reconcileNativeTransfers().catch(() => undefined);
+          void liveDriveFolderSnapshotPublisherRef.current
+            ?.refreshFromApi(
+              { instanceUrl: signedInInstanceUrl, userId: signedInUserId },
+              wiredApiClient,
+            )
+            .catch(() => undefined);
         } else {
           nativeTransport?.dispose?.();
         }
@@ -2680,6 +2785,10 @@ export function RootProviders({
       if (cancelled) {
         return;
       }
+
+      // Ingest any Share Extension / Android Share Activity hand-off captures
+      // once signed-in storage & queue are ready (and App Lock is unlocked).
+      liveShareHandoffIngestorRef.current?.scheduleIngest();
 
       // Attach AFTER queueEngine.start() so pre-existing rows loaded from durable.db
       // on launch/sign-in NEVER trigger a notification permission prompt (#1089).
@@ -2727,6 +2836,7 @@ export function RootProviders({
       detachHeldBackResume = foregroundLifecycleSource.subscribe((next) => {
         if (next === 'foreground') {
           backgroundGate.onForeground();
+          liveShareHandoffIngestorRef.current?.scheduleIngest();
         }
       });
 
@@ -3479,9 +3589,30 @@ export function RootProviders({
           : {}),
       }),
     );
+    const unregisterShareHandler = coordinator.registerHandler({
+      id: 'share-handoff',
+      canHandle: (rawUrl: string) => {
+        const lower = rawUrl.trim().toLowerCase();
+        if (/^\/?share(?:$|[/?#])/i.test(lower)) {
+          return true;
+        }
+        return OUTPOST_LINK_SCHEMES.some((scheme) =>
+          lower.startsWith(`${scheme}://share`),
+        );
+      },
+      handle: async () => {
+        const ingestor = liveShareHandoffIngestorRef.current;
+        if (!ingestor) {
+          return false;
+        }
+        await ingestor.ingestPendingCaptures();
+        return true;
+      },
+    });
     void coordinator.start().catch(() => undefined);
 
     return () => {
+      unregisterShareHandler();
       unregisterImportHandler();
       if (liveExternalIntentCoordinatorRef.current === coordinator) {
         liveExternalIntentCoordinatorRef.current = null;
@@ -3535,6 +3666,8 @@ export function RootProviders({
       tapRouter: liveTapRouter,
       externalIntentCoordinator: liveExternalIntentCoordinator,
       intakeStore: liveIntakeStore,
+      driveFolderSnapshotPublisher: liveDriveFolderSnapshotPublisher,
+      shareHandoffIngestor: liveShareHandoffIngestor,
       appLock: liveAppLock,
       localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
@@ -3564,6 +3697,8 @@ export function RootProviders({
       liveTapRouter,
       liveExternalIntentCoordinator,
       liveIntakeStore,
+      liveDriveFolderSnapshotPublisher,
+      liveShareHandoffIngestor,
       liveAppLock,
       liveLocalReminders,
       liveAppearanceCache,

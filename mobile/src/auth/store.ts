@@ -6,6 +6,7 @@ import {
   type NativeRefreshOptions,
   type NativeSignInMarker,
   type SharedAppLockMetadata,
+  type SharedDriveFolderSnapshot,
 } from '../../modules/outpost-auth-store/src/types';
 import type {
   AppTooOldDetails,
@@ -96,6 +97,8 @@ export interface OutpostAuthStore extends AuthSessionProvider {
   getSignInMarker(): Promise<NativeSignInMarker>;
   getSharedAppLock?(): Promise<SharedAppLockMetadata>;
   setSharedAppLock?(metadata: SharedAppLockMetadata): Promise<void>;
+  getSharedDriveFolders?(): Promise<SharedDriveFolderSnapshot | null>;
+  setSharedDriveFolders?(snapshot: SharedDriveFolderSnapshot): Promise<void>;
   setSignedInCredentials(
     record: AuthCredentialRecord,
     metadata?: SignedInSessionMetadata,
@@ -678,6 +681,10 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       (await bridge.getSharedAppLock?.()) ?? { appLockEnabled: false },
     setSharedAppLock: async (metadata) => {
       await bridge.setSharedAppLock?.(metadata);
+    },
+    getSharedDriveFolders: async () => (await bridge.getSharedDriveFolders?.()) ?? null,
+    setSharedDriveFolders: async (snapshot) => {
+      await bridge.setSharedDriveFolders?.(snapshot);
     },
     setSignedInCredentials,
     updateSessionMetadata,

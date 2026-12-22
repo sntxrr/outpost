@@ -72,13 +72,20 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
       FileSharedMetadataStorage.directoryName,
       isDirectory: true
     )
+    let shareHandoffDir = sharedContainerBase.appendingPathComponent(
+      FileSharedMetadataStorage.shareHandoffDirectoryName,
+      isDirectory: true
+    )
 
     return OutpostAuthStoreCore(
       lock: AppGroupFileLock(directoryURL: sharedContainerDir),
       credentialStorage: KeychainCredentialStorage(accessGroup: keychainAccessGroup),
       signInMarkerStorage: FileSignInMarkerStorage(directoryURL: sharedContainerDir),
       installMarkerStorage: FileInstallMarkerStorage(directoryURL: privateDir),
-      sharedMetadataStorage: FileSharedMetadataStorage(directoryURL: sharedMetadataDir)
+      sharedMetadataStorage: FileSharedMetadataStorage(
+        directoryURL: sharedMetadataDir,
+        shareHandoffDirectoryURL: shareHandoffDir
+      )
     )
   }
 
@@ -209,6 +216,10 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
 
   public func clearSharedMetadata() throws {
     try sharedMetadataStorage.clearAll()
+  }
+
+  public func clearShareHandoff() throws {
+    try sharedMetadataStorage.clearShareHandoff()
   }
 
   public func hasInstallMarker() -> Bool {

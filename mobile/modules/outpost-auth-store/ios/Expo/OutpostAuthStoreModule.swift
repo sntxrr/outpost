@@ -152,6 +152,17 @@ public final class OutpostAuthStoreModule: Module {
       }
     }
 
+    AsyncFunction("clearShareHandoff") { (promise: Promise) in
+      self.workerQueue.async {
+        do {
+          try self.store.clearShareHandoff()
+          promise.resolve(nil)
+        } catch {
+          promise.reject("CLEAR_SHARE_HANDOFF_FAILED", error.localizedDescription)
+        }
+      }
+    }
+
     AsyncFunction("hasInstallMarker") { (promise: Promise) in
       self.workerQueue.async {
         promise.resolve(self.store.hasInstallMarker())

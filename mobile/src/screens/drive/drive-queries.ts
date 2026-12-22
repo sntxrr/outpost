@@ -8,6 +8,7 @@ import {
   type UseQueryResult,
 } from '@tanstack/react-query';
 
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { upsertDriveItemsFromListing, type CacheStore } from '@/storage';
 
 import {
@@ -202,6 +203,8 @@ export function useDriveListingQuery(
   options: UseDriveListingOptions,
 ): UseInfiniteQueryResult<InfiniteData<DriveListing>, Error> {
   const { apiClient, view, folderId, sort, order, showHidden, cacheStore } = options;
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
   return useInfiniteQuery<
     DriveListing,
     Error,
@@ -227,6 +230,25 @@ export function useDriveListingQuery(
         signal,
       });
       indexDriveItems(cacheStore, page.items ?? []);
+      if (view === 'folder' && pageParam === null) {
+        const authState = coreRuntime?.authSession.state;
+        const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
+        const userId =
+          mobileRuntime?.storage?.layout.scope.userId ??
+          (authState?.status === 'signed_in' ? authState.userId : null);
+        if (publisher && authState?.status === 'signed_in' && userId) {
+          void publisher
+            .publishFoldersFromItems(
+              { instanceUrl: authState.instanceUrl, userId },
+              page.items ?? [],
+              {
+                mode: 'merge',
+                ...(!page.has_more ? { refreshedParentId: folderId } : {}),
+              },
+            )
+            .catch(() => undefined);
+        }
+      }
       return page;
     },
     getNextPageParam: (page) => (page.has_more && page.next_cursor ? page.next_cursor : undefined),
@@ -241,6 +263,8 @@ export function useDriveFolderChildrenQuery(options: {
   readonly enabled?: boolean;
 }): UseQueryResult<DriveItem[], Error> {
   const { apiClient, parentId, showHidden } = options;
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
   return useQuery<DriveItem[], Error>({
     queryKey: driveQueryKeys.folders(parentId, showHidden),
     enabled: (options.enabled ?? true) && apiClient !== null,
@@ -267,6 +291,20 @@ export function useDriveFolderChildrenQuery(options: {
           break;
         }
         cursor = listing.next_cursor;
+      }
+      const authState = coreRuntime?.authSession.state;
+      const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
+      const userId =
+        mobileRuntime?.storage?.layout.scope.userId ??
+        (authState?.status === 'signed_in' ? authState.userId : null);
+      if (publisher && authState?.status === 'signed_in' && userId) {
+        void publisher
+          .publishFoldersFromItems(
+            { instanceUrl: authState.instanceUrl, userId },
+            items,
+            { mode: 'merge', refreshedParentId: parentId },
+          )
+          .catch(() => undefined);
       }
       return items;
     },

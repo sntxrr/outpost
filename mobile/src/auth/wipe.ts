@@ -395,6 +395,12 @@ export interface RegisterDeviceWipeParticipantsOptions {
    * Defaults to calling `outpost-auth-store`'s `clearNativeDurableIntake()`.
    */
   readonly clearDurableIntake?: () => void | Promise<void>;
+  /**
+   * Clears the native Share hand-off directory (`outpost-handoff/`) on iOS App Group
+   * and Android `noBackupFilesDir` during sign-out / revocation (#1241).
+   * Defaults to calling `outpost-auth-store`'s `clearNativeShareHandoff()`.
+   */
+  readonly clearShareHandoff?: () => void | Promise<void>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -455,6 +461,27 @@ async function clearDefaultNativeDurableIntake(): Promise<void> {
   }
 }
 
+async function clearDefaultNativeShareHandoff(): Promise<void> {
+  let clearFn: (() => Promise<void>) | undefined;
+  try {
+    if (typeof require === 'function') {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require('../../modules/outpost-auth-store/src') as {
+        readonly clearNativeShareHandoff?: () => Promise<void>;
+      };
+      clearFn = mod.clearNativeShareHandoff;
+    } else {
+      const mod = await import('../../modules/outpost-auth-store/src');
+      clearFn = mod.clearNativeShareHandoff;
+    }
+  } catch {
+    return;
+  }
+  if (typeof clearFn === 'function') {
+    await clearFn();
+  }
+}
+
 /**
  * Registers all four ordered terminal-wipe stages on `TerminalWipeCoordinator`:
  * 1. `credentials`: stop live sync/queue engines, clear Keychain/Keystore & shared sign-in marker.
@@ -489,6 +516,7 @@ export function registerDeviceWipeParticipants(
     wipeDevicePushKey,
     getTransferStagingDirs,
     clearDurableIntake = clearDefaultNativeDurableIntake,
+    clearShareHandoff = clearDefaultNativeShareHandoff,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -612,6 +640,14 @@ export function registerDeviceWipeParticipants(
       if (clearDurableIntake) {
         try {
           await clearDurableIntake();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (clearShareHandoff) {
+        try {
+          await clearShareHandoff();
         } catch (error) {
           errors.push(error);
         }

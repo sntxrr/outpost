@@ -128,6 +128,10 @@ class OutpostAuthStoreCore(
     sharedMetadataStorage.clearAll()
   }
 
+  fun clearShareHandoff() {
+    sharedMetadataStorage.clearShareHandoff()
+  }
+
   fun hasInstallMarker(): Boolean = installMarkerStorage.exists()
 
   fun writeInstallMarker() {

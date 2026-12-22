@@ -555,6 +555,16 @@ function DriveFolderPickerBody({
         trail,
       });
     }
+    const authState = coreRuntime?.authSession.state;
+    const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
+    const userId =
+      mobileRuntime?.storage?.layout.scope.userId ??
+      (authState?.status === 'signed_in' ? authState.userId : null);
+    if (publisher && authState?.status === 'signed_in' && userId) {
+      void publisher
+        .recordLastUsedFolderId({ instanceUrl: authState.instanceUrl, userId }, folderId)
+        .catch(() => undefined);
+    }
     onConfirm(folderId);
   };
 

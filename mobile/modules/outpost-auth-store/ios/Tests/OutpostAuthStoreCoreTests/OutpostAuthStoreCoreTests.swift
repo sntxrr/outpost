@@ -1017,4 +1017,57 @@ final class OutpostAuthStoreCoreTests: XCTestCase {
     XCTAssertEqual(store.getSharedAppLock().appLockEnabled, false)
     XCTAssertNil(store.getSharedDriveFolderSnapshot())
   }
+
+  func testClearCredentialsAndClearShareHandoffWipeCapturesAndDriveFoldersSnapshot() throws {
+    let dir = tempDir.appendingPathComponent("share-handoff-wipe", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    let metaDir = dir.appendingPathComponent("outpost-shared-meta", isDirectory: true)
+    let handoffDir = dir.appendingPathComponent("outpost-handoff", isDirectory: true)
+    let capturesDir = handoffDir.appendingPathComponent("captures", isDirectory: true)
+    let filesDir = handoffDir.appendingPathComponent("files/cap_1", isDirectory: true)
+    try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+
+    let captureFile = capturesDir.appendingPathComponent("cap_1.json")
+    let stagedFile = filesDir.appendingPathComponent("photo.jpg")
+    try Data("{\"captureId\":\"cap_1\"}".utf8).write(to: captureFile)
+    try Data("img-bytes".utf8).write(to: stagedFile)
+
+    let sharedMeta = FileSharedMetadataStorage(
+      directoryURL: metaDir,
+      shareHandoffDirectoryURL: handoffDir
+    )
+    let store = OutpostAuthStoreCore(
+      lock: AppGroupFileLock(directoryURL: dir),
+      credentialStorage: InMemoryCredentialStorage(),
+      signInMarkerStorage: FileSignInMarkerStorage(directoryURL: dir),
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: dir),
+      sharedMetadataStorage: sharedMeta
+    )
+
+    try store.saveCredentials(makeRecord(expiresAt: Date().addingTimeInterval(900)))
+    try store.setSharedDriveFolderSnapshot(
+      SharedDriveFolderSnapshot(
+        instanceUrl: "https://outpost.example.com",
+        userId: "usr_alice",
+        folders: [SharedDriveFolderEntry(id: "fld_1", name: "Receipts", parentId: nil, path: "/Receipts")],
+        lastUsedFolderId: "fld_1",
+        updatedAt: "2026-12-22T09:00:00.000Z"
+      )
+    )
+
+    try store.clearCredentials()
+
+    XCTAssertNil(store.getSharedDriveFolderSnapshot())
+    XCTAssertFalse(FileManager.default.fileExists(atPath: captureFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: handoffDir.path))
+
+    // Direct clearShareHandoff() also wipes captures independently.
+    try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+    try Data("{\"captureId\":\"cap_2\"}".utf8).write(to: captureFile)
+    try store.clearShareHandoff()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: handoffDir.path))
+  }
 }

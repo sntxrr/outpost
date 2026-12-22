@@ -7,12 +7,20 @@ export type ComposerLaunchSource =
   | 'contacts'
   | 'contacts-group'
   | 'mailto'
+  | 'share'
   | 'draft'
   | 'other';
 
 export interface ComposerRecipient {
   readonly email: string;
   readonly name?: string;
+}
+
+export interface ComposerSeedAttachment {
+  readonly uri: string;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
 }
 
 export interface ComposerSeed {
@@ -31,6 +39,7 @@ export interface ComposerSeed {
   readonly subject?: string;
   readonly body?: string;
   readonly bodyHtml?: string;
+  readonly attachments?: readonly ComposerSeedAttachment[];
   readonly source?: ComposerLaunchSource;
 }
 
