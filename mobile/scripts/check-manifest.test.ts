@@ -277,20 +277,23 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('NSCameraUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSPhotoLibraryUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSMicrophoneUsageDescription'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('NSFaceIDUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('comgooglemaps'))).toBe(true);
     expect(errors.some((err: string) => err.includes('waze'))).toBe(true);
   });
 
-  it('rejects a generic microphone string and accepts the plugin output', () => {
+  it('rejects a generic microphone or Face ID string and accepts the plugin output', () => {
     const generic = validateIosWave1InfoPlist(
       {
         ...applyIosBackgroundAndPermissionInfoPlist({}),
         NSMicrophoneUsageDescription: 'Allow $(PRODUCT_NAME) to access your microphone',
+        NSFaceIDUsageDescription: 'Allow $(PRODUCT_NAME) to use Face ID',
       },
       'production',
     );
     expect(generic).toEqual([
       expect.stringContaining('NSMicrophoneUsageDescription must explain Drive video capture'),
+      expect.stringContaining('NSFaceIDUsageDescription must explain App Lock'),
     ]);
 
     expect(validateIosWave1InfoPlist(applyIosBackgroundAndPermissionInfoPlist({}), 'production')).toEqual(

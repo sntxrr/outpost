@@ -29,6 +29,7 @@ interface RawOutpostAuthStoreNativeModule {
   getSharedDriveFolders?(): Promise<Record<string, unknown> | null>;
   setSharedDriveFolders?(snapshot: Record<string, unknown>): Promise<void>;
   clearSharedMetadata?(): Promise<void>;
+  setScreenPrivacyEnabled?(enabled: boolean): Promise<void>;
 }
 
 function getNativeModule(): RawOutpostAuthStoreNativeModule | null {
@@ -268,6 +269,17 @@ function requireNativeModule(): RawOutpostAuthStoreNativeModule {
 
 export function isNativeOutpostAuthStoreAvailable(): boolean {
   return getNativeModule() !== null;
+}
+
+/**
+ * Toggles Android `WindowManager.LayoutParams.FLAG_SECURE` when App Lock is enabled (#1239).
+ * Safe no-op on iOS, web, and test runtimes without the native module.
+ */
+export async function setAndroidScreenPrivacyEnabled(enabled: boolean): Promise<void> {
+  const mod = getNativeModule();
+  if (mod && typeof mod.setScreenPrivacyEnabled === 'function') {
+    await mod.setScreenPrivacyEnabled(Boolean(enabled));
+  }
 }
 
 /**

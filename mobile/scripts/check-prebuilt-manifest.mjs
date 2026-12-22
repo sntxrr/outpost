@@ -658,6 +658,17 @@ export function validatePrebuiltIosPlistAndEntitlements({
       }
     }
 
+    const faceIdUsage = mainInfo.NSFaceIDUsageDescription;
+    if (typeof faceIdUsage !== 'string' || faceIdUsage.trim() === '') {
+      errors.push(
+        `${variant} iOS main Info.plist must set a non-empty NSFaceIDUsageDescription for App Lock`,
+      );
+    } else if (!/app lock/i.test(faceIdUsage)) {
+      errors.push(
+        `${variant} iOS main Info.plist NSFaceIDUsageDescription must explain App Lock`,
+      );
+    }
+
     if (mainInfo.OutpostAppGroup !== identity.ios.appGroup) {
       errors.push(
         `${variant} iOS main Info.plist OutpostAppGroup ("${String(mainInfo.OutpostAppGroup)}") !== expected "${identity.ios.appGroup}"`,

@@ -25,6 +25,7 @@ import type {
   OfflineNotesHydrator,
 } from '../storage';
 import type { DriveTransferManager } from '../screens/drive/drive-transfer-manager';
+import type { AppLockController } from '../security/app-lock';
 import type { MobileSyncEngine } from '../sync';
 import type { HostHttpScheduler } from './http';
 
@@ -65,6 +66,7 @@ export interface MobileRuntimeContextValue {
   readonly pushManager?: PushManager | null;
   readonly tapRouter?: NotificationTapRouter | null;
   readonly externalIntentCoordinator?: ExternalIntentCoordinator | null;
+  readonly appLock?: AppLockController | null;
   readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;
   readonly userProfile: MobileUserProfile | null;

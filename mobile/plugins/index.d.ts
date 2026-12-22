@@ -350,6 +350,7 @@ export const ANDROID_REQUIRED_PERMISSIONS: readonly string[];
 export const IOS_ALLOWED_BACKGROUND_MODES: readonly string[];
 export const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER: string;
 export const IOS_CAMERA_USAGE_DESCRIPTION: string;
+export const IOS_FACE_ID_USAGE_DESCRIPTION: string;
 export const IOS_MAPS_QUERY_SCHEMES: readonly string[];
 export const IOS_MICROPHONE_USAGE_DESCRIPTION: string;
 export const IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION: string;

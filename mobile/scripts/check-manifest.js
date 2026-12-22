@@ -67,6 +67,7 @@ const REQUIRED_STAGE_B_PACKAGES = [
   'expo-file-system',
   'expo-image-manipulator',
   'expo-image-picker',
+  'expo-local-authentication',
   'expo-network',
   'expo-notifications',
   'expo-print',
@@ -467,6 +468,13 @@ function validateIosWave1InfoPlist(infoPlist, variant) {
   } else if (!/video/i.test(micUsage) || !/Drive/.test(micUsage)) {
     // Library defaults ("Allow $(PRODUCT_NAME) to access your microphone") are not contextual.
     errors.push(`${variant} iOS Info.plist NSMicrophoneUsageDescription must explain Drive video capture`);
+  }
+  const faceIdUsage = infoPlist?.NSFaceIDUsageDescription;
+  if (typeof faceIdUsage !== 'string' || faceIdUsage.trim() === '') {
+    errors.push(`${variant} iOS Info.plist must set a non-empty NSFaceIDUsageDescription for App Lock`);
+  } else if (!/app lock/i.test(faceIdUsage)) {
+    // Library defaults ("Allow $(PRODUCT_NAME) to use Face ID") are not contextual.
+    errors.push(`${variant} iOS Info.plist NSFaceIDUsageDescription must explain App Lock`);
   }
 
   return errors;
