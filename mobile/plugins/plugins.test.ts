@@ -159,8 +159,16 @@ describe('Identity manifest loader and resolver', () => {
       resolveIdentity(manifest, 'development', { APPLE_TEAM_ID: 'bad-id' }),
     ).toThrow(/Team ID/i);
 
-    const withTeam = resolveIdentity(manifest, 'production', { APPLE_TEAM_ID: 'AB12CD34EF' });
+    const manifestNoTeam = {
+      ...manifest,
+      publisher: { ...manifest.publisher, iosTeamId: null },
+    };
+    const withTeam = resolveIdentity(manifestNoTeam, 'production', { APPLE_TEAM_ID: 'AB12CD34EF' });
     expect(withTeam.iosTeamId).toBe('AB12CD34EF');
+    expect(resolveIdentity(manifest, 'production', {}).iosTeamId).toBe('89YC3TME7T');
+    expect(() =>
+      resolveIdentity(manifest, 'production', { APPLE_TEAM_ID: 'AB12CD34EF' }),
+    ).toThrow(/mismatch/i);
   });
 });
 
