@@ -70,15 +70,21 @@ export function subscribeImportRequests(listener: ImportListener): () => void {
   };
 }
 
-export function useImportSheetLauncher(onLaunch: (launch: ImportLaunchRequest) => void): void {
+export function useImportSheetLauncher(
+  onLaunch: (launch: ImportLaunchRequest) => void,
+  enabled = true,
+): void {
   useEffect(() => {
+    if (!enabled) {
+      return;
+    }
     const unsubscribe = subscribeImportRequests(onLaunch);
     const pending = takePendingImportRequest();
     if (pending) {
       onLaunch(pending);
     }
     return unsubscribe;
-  }, [onLaunch]);
+  }, [onLaunch, enabled]);
 }
 
 export function resetImportBus(): void {

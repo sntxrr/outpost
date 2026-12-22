@@ -818,8 +818,8 @@ final class OutpostFileProviderCoreTests: XCTestCase {
         let json = """
         {
           "items": [
-            {"seq":121,"pillar":"drive","resource_type":"drive_item","resource_id":"itm_up","op":"upsert"},
-            {"seq":122,"pillar":"drive","resource_type":"drive_item","resource_id":"itm_del","op":"delete"}
+            {"seq":121,"pillar":"drive","resource_type":"item","resource_id":"itm_up","op":"upsert"},
+            {"seq":122,"pillar":"drive","resource_type":"item","resource_id":"itm_del","op":"delete"}
           ],
           "latest_seq": 122,
           "has_more": false
@@ -841,6 +841,49 @@ final class OutpostFileProviderCoreTests: XCTestCase {
     XCTAssertEqual(page.deletedItemIdentifiers, ["itm_del"])
     XCTAssertEqual(page.nextAnchor, FileProviderSyncAnchor(seq: 122))
     XCTAssertFalse(page.hasMore)
+  }
+
+  func testDeltaEnumerationIgnoresNonItemDriveResourceTypes() throws {
+    let h = makeHarness(signedIn: true, capabilities: ["drive_write_etag"])
+    h.stateStore.saveWriteETag("\"etag-live-folder\"", for: "itm_folder_live")
+
+    let fetchedPaths = LockedBox<[String]>([])
+    h.http.onSend = { request in
+      fetchedPaths.withValue { $0.append(request.url.path) }
+      if request.url.path == "/api/v1/sync/changes" {
+        let json = """
+        {
+          "items": [
+            {"seq":201,"pillar":"drive","resource_type":"folder_layout","resource_id":"itm_folder_live","op":"delete"},
+            {"seq":202,"pillar":"drive","resource_type":"trash_item","resource_id":"itm_trashed","op":"upsert"},
+            {"seq":203,"pillar":"drive","resource_type":"trash_item","resource_id":"itm_purged","op":"delete"},
+            {"seq":204,"pillar":"drive","resource_type":"storage","resource_id":"ws_1","op":"upsert"},
+            {"seq":205,"pillar":"drive","resource_type":"storage_usage","resource_id":"ws_1","op":"upsert"},
+            {"seq":206,"pillar":"drive","resource_type":"item","resource_id":"itm_real_up","op":"upsert"},
+            {"seq":207,"pillar":"drive","resource_type":"item","resource_id":"itm_real_del","op":"delete"}
+          ],
+          "latest_seq": 207,
+          "has_more": false
+        }
+        """
+        return FileProviderHttpResponse(statusCode: 200, body: Data(json.utf8))
+      }
+      if request.url.path == "/api/v1/drive/items/itm_real_up" {
+        return FileProviderHttpResponse(
+          statusCode: 200,
+          body: Data("{\"id\":\"itm_real_up\",\"name\":\"real.txt\",\"kind\":\"file\",\"size_bytes\":4,\"write_etag\":\"\\\"e-real\\\"\"}".utf8)
+        )
+      }
+      return FileProviderHttpResponse(statusCode: 404)
+    }
+
+    let page = try h.service.enumerateChanges(since: FileProviderSyncAnchor(seq: 200))
+    XCTAssertEqual(page.updatedItems.map(\.itemIdentifier), ["itm_real_up"])
+    XCTAssertEqual(page.deletedItemIdentifiers, ["itm_real_del"])
+    XCTAssertEqual(page.nextAnchor, FileProviderSyncAnchor(seq: 207))
+    // Live folder ETag must NOT be wiped by folder_layout delete, and non-item IDs must NOT be fetched.
+    XCTAssertEqual(h.stateStore.writeETag(for: "itm_folder_live"), "\"etag-live-folder\"")
+    XCTAssertEqual(fetchedPaths.get(), ["/api/v1/sync/changes", "/api/v1/drive/items/itm_real_up"])
   }
 
   // MARK: - 5. Best-Effort Thumbnails (202 Short Retry & Instant OS Fallback)
@@ -1123,6 +1166,88 @@ final class OutpostFileProviderCoreTests: XCTestCase {
 
     XCTAssertTrue(try FileProviderByteComparator.filesHaveIdenticalContents(urlA: url1, urlB: url2))
     XCTAssertFalse(try FileProviderByteComparator.filesHaveIdenticalContents(urlA: url1, urlB: url3))
+  }
+
+  func testConcurrentTusEventDispatcherIsolatesInFlightTransfersWithoutLostEvents() throws {
+    let dispatcher = FileProviderTusEventDispatcher()
+    let queue = DispatchQueue(label: "test.concurrent.tus", attributes: .concurrent)
+
+    let bothStarted = DispatchGroup()
+    bothStarted.enter()
+    bothStarted.enter()
+
+    let uploadADone = DispatchSemaphore(value: 0)
+    let allFinished = DispatchGroup()
+    let outcomeA = LockedBox<FileProviderTusUploadOutcome?>(nil)
+    let outcomeB = LockedBox<FileProviderTusUploadOutcome?>(nil)
+
+    allFinished.enter()
+    queue.async {
+      defer {
+        uploadADone.signal()
+        allFinished.leave()
+      }
+      let result = try? dispatcher.executeUpload(transferId: "tx_a", timeoutSeconds: 5.0) {
+        bothStarted.leave()
+      }
+      outcomeA.withValue { $0 = result }
+    }
+
+    allFinished.enter()
+    queue.async {
+      defer { allFinished.leave() }
+      let result = try? dispatcher.executeUpload(transferId: "tx_b", timeoutSeconds: 5.0) {
+        bothStarted.leave()
+      }
+      outcomeB.withValue { $0 = result }
+    }
+
+    // Wait until both concurrent uploads are registered and in-flight.
+    XCTAssertEqual(bothStarted.wait(timeout: .now() + 2.0), .success)
+    XCTAssertEqual(dispatcher.activeHandlerCount, 2)
+
+    // Complete upload A first; its defer must remove ONLY tx_a and leave tx_b intact.
+    dispatcher.handleEvent(
+      eventName: FileProviderTusEventDispatcher.defaultStateChangeEventName,
+      body: [
+        "transferId": "tx_a",
+        "state": "completed",
+        "result": ["itemId": "itm_a", "etag": "\"etag-a\""],
+      ]
+    )
+    XCTAssertEqual(uploadADone.wait(timeout: .now() + 2.0), .success)
+    XCTAssertEqual(outcomeA.get(), .completed(itemId: "itm_a", etag: "\"etag-a\""))
+    XCTAssertEqual(dispatcher.activeHandlerCount, 1)
+
+    // A throwing third transfer must clean up ONLY tx_c without disturbing tx_b.
+    struct StartBoom: Error {}
+    XCTAssertThrowsError(
+      try dispatcher.executeUpload(transferId: "tx_c", timeoutSeconds: 5.0) {
+        throw StartBoom()
+      }
+    )
+    XCTAssertEqual(dispatcher.activeHandlerCount, 1)
+
+    // Non-terminal progress/running event for tx_b must keep waiting.
+    dispatcher.handleEvent(
+      eventName: FileProviderTusEventDispatcher.defaultStateChangeEventName,
+      body: ["transferId": "tx_b", "state": "running"]
+    )
+    XCTAssertEqual(dispatcher.activeHandlerCount, 1)
+
+    // Now deliver 412 conflict to tx_b — must resolve immediately with zero lost event.
+    dispatcher.handleEvent(
+      eventName: FileProviderTusEventDispatcher.defaultStateChangeEventName,
+      body: [
+        "transferId": "tx_b",
+        "state": "failed",
+        "error": ["code": "version_conflict", "httpStatus": 412, "message": "Conflict"],
+      ]
+    )
+
+    XCTAssertEqual(allFinished.wait(timeout: .now() + 2.0), .success)
+    XCTAssertEqual(outcomeB.get(), .conflict(currentETag: nil))
+    XCTAssertEqual(dispatcher.activeHandlerCount, 0)
   }
 
   // MARK: - 7. ADR-0035 / ADR-0036 Source Hygiene Scan (Zero SQLite / RN / Hermes / ExpoModulesCore in Extension)

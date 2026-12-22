@@ -379,10 +379,15 @@ jobs:
   mobile-e2e:
     name: Maestro E2E (Android & iOS)
     needs: prepare
+    permissions:
+      contents: read
+      issues: write
+      actions: read
     uses: ./.github/workflows/mobile-e2e.yml
     with:
       ref: ${{ needs.prepare.outputs.checkout_ref }}
       run_compat_smoke: true
+      enable_flake_reporting: false
 
   release-ios:
     name: Sign and upload iOS build to TestFlight Internal

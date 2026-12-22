@@ -8,6 +8,7 @@ import type { CalendarResource } from '../calendar-primitives/types';
 import { WritableAddressBookPicker } from '../contacts-primitives/WritableAddressBookPicker';
 import { useOptionalMobileRuntime } from '../core/mobile-runtime-context';
 import { useOptionalCoreRuntime } from '../core/root-providers';
+import { useAppLockOverlayActive } from '../security/app-lock-overlay-context';
 import {
   AsyncImportSheet,
   type AsyncImportJobSnapshot,
@@ -115,6 +116,7 @@ export function OsImportSheetHost({
 }: OsImportSheetHostProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const appLockOverlayActive = useAppLockOverlayActive();
   const queryClient = useContext(QueryClientContext);
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
@@ -204,21 +206,30 @@ export function OsImportSheetHost({
     [resetFormState],
   );
 
-  useImportSheetLauncher(handleLaunch);
+  useImportSheetLauncher(handleLaunch, !appLockOverlayActive);
 
   // Recover any durable staged intake file (survived OS kill while App Lock was active)
-  // or any in-flight `202 Accepted` import job (survived app close) once signed in.
+  // or any in-flight `202 Accepted` import job (survived app close) once signed in AND unlocked.
   useEffect(() => {
-    if (!intakeStore || !apiClient || activeRequest || recoveredOnceRef.current) {
+    if (
+      appLockOverlayActive ||
+      !intakeStore ||
+      !apiClient ||
+      activeRequest ||
+      recoveredOnceRef.current
+    ) {
       return;
     }
-    recoveredOnceRef.current = true;
     let cancelled = false;
 
     void (async () => {
       try {
         const activeJobs = await intakeStore.listActiveImportJobs({ instanceUrl, userId });
-        if (!cancelled && activeJobs.length > 0) {
+        if (cancelled) {
+          return;
+        }
+        if (activeJobs.length > 0) {
+          recoveredOnceRef.current = true;
           const job = activeJobs[0]!;
           const req: ImportSheetRequest =
             job.kind === 'webcal'
@@ -240,7 +251,11 @@ export function OsImportSheetHost({
         }
 
         const pendingFiles = await intakeStore.listPendingIntakeFiles({ instanceUrl, userId });
-        if (!cancelled && pendingFiles.length > 0) {
+        if (cancelled) {
+          return;
+        }
+        recoveredOnceRef.current = true;
+        if (pendingFiles.length > 0) {
           const next = pendingFiles[0]!;
           const req: ImportSheetRequest = {
             kind: next.kind,
@@ -259,7 +274,15 @@ export function OsImportSheetHost({
     return () => {
       cancelled = true;
     };
-  }, [intakeStore, apiClient, activeRequest, instanceUrl, userId, resetFormState]);
+  }, [
+    appLockOverlayActive,
+    intakeStore,
+    apiClient,
+    activeRequest,
+    instanceUrl,
+    userId,
+    resetFormState,
+  ]);
 
   const fileLoadKey =
     activeRequest &&

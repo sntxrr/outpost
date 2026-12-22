@@ -328,8 +328,14 @@ export interface StructuredPushTargetFields {
 export type ParseWorkspacePathOptions = Omit<StructuredPushTargetFields, 'url'>;
 
 /**
- * Normalizes an Outpost Instance origin (`https://host[:port]` or `http://host[:port]`),
- * rejecting malformed URLs, embedded credentials, non-empty paths, queries, or fragments.
+ * Normalizes an Outpost Instance origin (`https://host[:port]` or `http://host[:port]`)
+ * for link-origin comparison, rejecting malformed URLs, embedded credentials, non-empty
+ * paths, queries, or fragments.
+ *
+ * Note: intentionally distinct from `storage/paths.ts`'s strict HTTPS-only
+ * `normalizeInstanceOrigin` (which throws on non-HTTPS storage scopes); this helper
+ * returns `null` on invalid inputs and tolerates `http:` origins solely so link-origin
+ * validation can compare and report mismatches cleanly in local/test harnesses.
  */
 export function normalizeInstanceOrigin(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') {
@@ -355,6 +361,19 @@ export function normalizeInstanceOrigin(raw: string | null | undefined): string 
     return null;
   }
   return parsed.origin;
+}
+
+/**
+ * Formats a clear, non-blocking toast message when an Outpost deep link targets a
+ * different Instance origin than the currently signed-in Instance.
+ */
+export function formatInstanceMismatchMessage(expectedOrigin: string): string {
+  try {
+    const parsed = new URL(expectedOrigin);
+    return `This link is for a different Outpost Instance (${parsed.host}).`;
+  } catch {
+    return 'This link is for a different Outpost Instance.';
+  }
 }
 
 /**

@@ -484,6 +484,63 @@ class OutpostShareCoreTest {
   }
 
   @Test
+  fun uploadToDrivePersistsLastUsedFolderIdForFolderAndRootWhilePreservingSnapshot() {
+    val folders = listOf(
+      SharedDriveFolderEntry(id = "fld_work", name = "Work", parentId = null, path = "/Work"),
+      SharedDriveFolderEntry(id = "fld_receipts", name = "Receipts", parentId = "fld_work", path = "/Work/Receipts")
+    )
+    val fixedNow = OutpostAuthStoreCore.parseIso8601UtcMillis("2026-12-22T09:16:00.000Z")!!
+    val (authStore, handoffDir) = makeAuthStore(
+      appLockEnabled = false,
+      driveFolders = folders,
+      lastUsedFolderId = "fld_work",
+      clock = { fixedNow }
+    )
+    val contentSource = InMemoryShareContentSource(
+      mapOf(
+        "content://docs/1" to InMemoryShareContentSource.Entry("pdf".toByteArray(), "doc.pdf", "application/pdf")
+      )
+    )
+    val uploader = RecordingDriveUploader(succeed = true)
+    val coordinator = ShareActivityCoordinator(
+      authStore = authStore,
+      handoffRootDir = handoffDir,
+      contentSource = contentSource,
+      driveUploader = uploader,
+      clock = { fixedNow }
+    )
+
+    // 1. Select a different folder and upload -> persists new lastUsedFolderId & preserves folders.
+    val session1 = (coordinator.prepareSession(
+      ShareInput(files = listOf(ShareInputFile(uri = "content://docs/1", fileName = "doc.pdf", mimeType = "application/pdf")))
+    ) as ShareSessionState.Ready).session
+    session1.driveFolderPicker.selectFolder("fld_receipts")
+    coordinator.uploadToDrive(session1)
+
+    val snapAfterFolder = authStore.getSharedDriveFolderSnapshot()
+    assertNotNull(snapAfterFolder)
+    assertEquals("https://outpost.example.com", snapAfterFolder!!.instanceUrl)
+    assertEquals("usr_alice", snapAfterFolder.userId)
+    assertEquals(folders, snapAfterFolder.folders)
+    assertEquals("fld_receipts", snapAfterFolder.lastUsedFolderId)
+
+    // 2. Next share session picks Drive (root) -> clears lastUsedFolderId to null while preserving folders.
+    val session2 = (coordinator.prepareSession(
+      ShareInput(files = listOf(ShareInputFile(uri = "content://docs/1", fileName = "doc.pdf", mimeType = "application/pdf")))
+    ) as ShareSessionState.Ready).session
+    assertEquals("fld_receipts", session2.driveFolderPicker.state.selectedFolderId)
+    session2.driveFolderPicker.selectFolder(null)
+    coordinator.uploadToDrive(session2)
+
+    val snapAfterRoot = authStore.getSharedDriveFolderSnapshot()
+    assertNotNull(snapAfterRoot)
+    assertEquals("https://outpost.example.com", snapAfterRoot!!.instanceUrl)
+    assertEquals("usr_alice", snapAfterRoot.userId)
+    assertEquals(folders, snapAfterRoot.folders)
+    assertNull(snapAfterRoot.lastUsedFolderId)
+  }
+
+  @Test
   fun uploadToDriveFallsBackToStagedHandoffFilesWhenNativeTusStartFails() {
     val (authStore, handoffDir) = makeAuthStore(appLockEnabled = true)
     val contentSource = InMemoryShareContentSource(

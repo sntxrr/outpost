@@ -2,14 +2,18 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import type { AppStateStatus } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { CalendarResource } from '../calendar-primitives/types';
 import type { AddressBook } from '../screens/contacts/contacts-queries';
+import { AppLockGate } from '../security/AppLockGate';
+import { createAppLockController, type AppLockAppStateSource } from '../security/app-lock';
 import { clearMonotonicProgressStore } from '../surfaces/AnimatedProgressBar';
 import { resetToastStore } from '../surfaces/toast-store';
 import { ThemeProvider } from '../theme';
 import { openImportSheet, resetImportBus } from './import-bus';
+import type { DurableIntakeStore } from './intake-storage';
 import { OsImportSheetHost } from './OsImportSheetHost';
 
 const TEST_METRICS = {
@@ -351,6 +355,111 @@ describe('OsImportSheetHost — .ics, .vcf, and webcal:// flows (#1240)', () => 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['calendar'] });
     expect(announceToast).toHaveBeenCalledWith({
       message: expect.stringMatching(/US Holidays/),
+    });
+  });
+
+  it('defers cold-launch staged .ics recovery while App Lock is locked and opens automatically right after unlock', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const getMock = jest.fn().mockImplementation(async (path: string) => {
+      if (path === '/api/v1/calendars') {
+        return okResp({ items: CALENDARS, next_cursor: null });
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    const postMock = jest.fn().mockImplementation(async (path: string) => {
+      if (path === '/api/v1/calendar/imports/preview') {
+        return okResp({
+          events: 1,
+          components: 1,
+          collisions: [],
+          warnings: [],
+        });
+      }
+      throw new Error(`Unexpected POST ${path}`);
+    });
+    const apiClient = { GET: getMock, POST: postMock } as unknown as OutpostApiClient;
+
+    const listPendingIntakeFiles = jest.fn(async () => [
+      {
+        id: 'intake_locked_ics',
+        kind: 'ics' as const,
+        originalName: 'flight.ics',
+        filePath: '/tmp/outpost-intake/intake_locked_ics.ics',
+        byteSize: 48,
+        stagedAt: '2026-12-22T09:00:00.000Z',
+        instanceUrl: 'https://outpost.example.com',
+        userId: 'usr_1',
+      },
+    ]);
+    const listActiveImportJobs = jest.fn(async () => []);
+    const readStagedContent = jest.fn(
+      async () => 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n',
+    );
+    const intakeStore = {
+      listActiveImportJobs,
+      listPendingIntakeFiles,
+      readStagedContent,
+      deleteStagedRecord: jest.fn(async () => undefined),
+      deleteActiveImportJob: jest.fn(async () => undefined),
+      saveActiveImportJob: jest.fn(async () => undefined),
+    } as unknown as DurableIntakeStore;
+
+    let resolveUnlock!: (res: { success: boolean }) => void;
+    const appStateSource: AppLockAppStateSource = {
+      getCurrentState: (): AppStateStatus => 'active',
+      subscribe: () => () => undefined,
+    };
+    const appLock = createAppLockController({
+      authenticator: {
+        getEnrolledLevel: async () => 2,
+        authenticate: () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            resolveUnlock = resolve;
+          }),
+      },
+      isSignedIn: () => true,
+      initialState: {
+        hydrated: true,
+        enabled: true,
+        timeoutSeconds: 0,
+        locked: true,
+        shieldVisible: true,
+      },
+    });
+
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={TEST_METRICS}>
+          <ThemeProvider initialMode="light">
+            <AppLockGate controller={appLock} signedIn appStateSource={appStateSource}>
+              <OsImportSheetHost apiClient={apiClient} intakeStore={intakeStore} />
+            </AppLockGate>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    // While locked on cold launch: recovery MUST NOT run and import sheet MUST NOT appear.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('app-lock-privacy-shield')).toBeTruthy();
+    expect(listPendingIntakeFiles).not.toHaveBeenCalled();
+    expect(screen.queryByText('Import to Calendar')).toBeNull();
+
+    // Unlock App Lock -> recovery runs immediately and opens the staged `.ics` import sheet!
+    await act(async () => {
+      resolveUnlock({ success: true });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('app-lock-privacy-shield')).toBeNull();
+      expect(listPendingIntakeFiles).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Import to Calendar')).toBeTruthy();
+      expect(screen.getByText('flight.ics')).toBeTruthy();
     });
   });
 });

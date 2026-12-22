@@ -16,6 +16,7 @@ import { createNotificationTapRouter } from '../notifications/tap-router';
 import { createDeviceSettingsStore } from '../storage/device-settings-store';
 import { openDurableDatabase } from '../storage/durable-db';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
+import { SwipeDismissSheet } from '../surfaces/SwipeDismissSheet';
 import { ThemeProvider } from '../theme';
 
 import {
@@ -549,5 +550,66 @@ describe('App Lock controller, timeout math, FLAG_SECURE, deferred routes & AppL
     } finally {
       await durable.close();
     }
+  });
+
+  it('hides open SwipeDismissSheet native Modal behind AppLockGate privacy shield and restores it cleanly on unlock', async () => {
+    const appState = createFakeAppStateSource('active');
+    const fakeAuth = createFakeAuthenticator({
+      handler: async () => ({ success: true }),
+    });
+    let nowMs = 1_800_000_000_000;
+
+    const controller = createAppLockController({
+      authenticator: fakeAuth.authenticator,
+      now: () => nowMs,
+      isSignedIn: () => true,
+      initialState: {
+        hydrated: true,
+        enabled: true,
+        timeoutSeconds: 0,
+        locked: false,
+        shieldVisible: false,
+      },
+    });
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <AppLockGate controller={controller} signedIn appStateSource={appState}>
+            <SwipeDismissSheet
+              visible
+              testID="sensitive-modal-sheet"
+              onDismiss={() => undefined}
+            >
+              <Text testID="sensitive-modal-body">Private Composer Draft</Text>
+            </SwipeDismissSheet>
+          </AppLockGate>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    // Unlocked: sheet Modal is visible.
+    expect(screen.getByTestId('sensitive-modal-body')).toBeTruthy();
+
+    // App moves to background -> AppLockGate shield activates and native Modal MUST hide immediately
+    // (`includeHiddenElements: true` proves the native Modal itself became hidden, not just its
+    // parent View's accessibilityElementsHidden flag!).
+    await act(async () => {
+      appState.emit('background');
+    });
+    expect(screen.getByTestId('app-lock-privacy-shield')).toBeTruthy();
+    expect(
+      screen.queryByTestId('sensitive-modal-body', { includeHiddenElements: true }),
+    ).toBeNull();
+
+    // Returning past timeout (0s) triggers unlock -> after biometric success, Modal restores cleanly.
+    nowMs += 1_000;
+    await act(async () => {
+      appState.emit('active');
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('app-lock-privacy-shield')).toBeNull();
+      expect(screen.getByTestId('sensitive-modal-body')).toBeTruthy();
+    });
   });
 });

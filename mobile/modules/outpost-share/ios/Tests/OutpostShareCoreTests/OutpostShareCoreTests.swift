@@ -415,6 +415,59 @@ final class OutpostShareCoreTests: XCTestCase {
     XCTAssertEqual((payload["nativeTransferIds"] as? [String])?.count, 2)
   }
 
+  func testUploadToDrivePersistsLastUsedFolderIdForFolderAndRootWhilePreservingSnapshot() throws {
+    let folders = [
+      SharedDriveFolderEntry(id: "fld_work", name: "Work", parentId: nil, path: "/Work"),
+      SharedDriveFolderEntry(id: "fld_receipts", name: "Receipts", parentId: "fld_work", path: "/Work/Receipts"),
+    ]
+    let (authStore, handoffDir) = try makeAuthStore(
+      appLockEnabled: false,
+      driveFolders: folders,
+      lastUsedFolderId: "fld_work"
+    )
+    let uploader = RecordingDriveUploader(succeed: true)
+    let coordinator = ShareExtensionCoordinator(
+      authStore: authStore,
+      handoffRootURL: handoffDir,
+      driveUploader: uploader,
+      clock: { OutpostAuthStoreCore.parseISO8601("2026-12-22T09:16:00.000Z")! }
+    )
+
+    let fileURL = tempDir.appendingPathComponent("doc.pdf")
+    try Data("pdf".utf8).write(to: fileURL)
+
+    // 1. Select a different folder and upload -> persists new lastUsedFolderId & preserves folders.
+    guard case .ready(let session1) = coordinator.prepareSession(
+      for: ShareInput(files: [ShareInputFile(url: fileURL, fileName: "doc.pdf", mimeType: "application/pdf")])
+    ) else {
+      return XCTFail("Expected .ready")
+    }
+    session1.driveFolderPicker.selectFolder(id: "fld_receipts")
+    _ = try coordinator.uploadToDrive(session: session1)
+
+    let snapAfterFolder = try XCTUnwrap(authStore.getSharedDriveFolderSnapshot())
+    XCTAssertEqual(snapAfterFolder.instanceUrl, "https://outpost.example.com")
+    XCTAssertEqual(snapAfterFolder.userId, "usr_alice")
+    XCTAssertEqual(snapAfterFolder.folders, folders)
+    XCTAssertEqual(snapAfterFolder.lastUsedFolderId, "fld_receipts")
+
+    // 2. Next share session selects Drive (root) -> clears lastUsedFolderId to nil while preserving folders.
+    guard case .ready(let session2) = coordinator.prepareSession(
+      for: ShareInput(files: [ShareInputFile(url: fileURL, fileName: "doc.pdf", mimeType: "application/pdf")])
+    ) else {
+      return XCTFail("Expected .ready")
+    }
+    XCTAssertEqual(session2.driveFolderPicker.state.selectedFolderId, "fld_receipts")
+    session2.driveFolderPicker.selectFolder(id: nil)
+    _ = try coordinator.uploadToDrive(session: session2)
+
+    let snapAfterRoot = try XCTUnwrap(authStore.getSharedDriveFolderSnapshot())
+    XCTAssertEqual(snapAfterRoot.instanceUrl, "https://outpost.example.com")
+    XCTAssertEqual(snapAfterRoot.userId, "usr_alice")
+    XCTAssertEqual(snapAfterRoot.folders, folders)
+    XCTAssertNil(snapAfterRoot.lastUsedFolderId)
+  }
+
   func testUploadToDriveFallsBackToStagedHandoffFilesWhenNativeTusStartFails() throws {
     let (authStore, handoffDir) = try makeAuthStore(appLockEnabled: true)
     let uploader = RecordingDriveUploader(succeed: false)

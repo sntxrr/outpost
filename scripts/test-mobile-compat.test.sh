@@ -722,6 +722,10 @@ test_release_workflows_wire_two_edge_compatibility_gates() {
     release_android_job=$(extract_job_block "$mobile_wf" "release-android")
     mobile_e2e_job=$(extract_job_block "$mobile_wf" "mobile-e2e")
     assert_contains "$mobile_e2e_job" "uses: ./.github/workflows/mobile-e2e.yml"
+    assert_contains "$mobile_e2e_job" "contents: read"
+    assert_contains "$mobile_e2e_job" "issues: write"
+    assert_contains "$mobile_e2e_job" "actions: read"
+    assert_contains "$mobile_e2e_job" "enable_flake_reporting: false"
     assert_contains "$release_ios_job" "mobile-compat"
     assert_contains "$release_ios_job" "mobile-e2e"
     assert_contains "$release_android_job" "mobile-compat"
@@ -759,23 +763,63 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_contains "$e2e_body" "workflow_dispatch:"
     assert_contains "$e2e_body" "workflow_call:"
     assert_contains "$e2e_body" "mobile-e2e"
+    assert_contains "$e2e_body" "enable_flake_reporting:"
+    # GitHub Actions preserves the caller's triggering event_name inside reusable workflows,
+    # so mobile-e2e.yml must NEVER branch on github.event_name == 'workflow_call'.
+    assert_not_contains "$e2e_body" "github.event_name == 'workflow_call'"
+    assert_not_contains "$e2e_body" "github.event_name != 'workflow_call'"
 
-    # Android KVM (ubuntu-latest) + iOS (macos-15) jobs invoke scripts/run-mobile-e2e.sh
+    # Android KVM (ubuntu-latest) + iOS (macos-15) jobs invoke scripts/run-mobile-e2e.sh,
+    # check out inputs.ref directly, use shared scripts/write-maestro-flake-status.py,
     # and upload screenshots/logs on failure with 7-day retention.
     assert_contains "$android_job" "runs-on: ubuntu-latest"
+    assert_contains "$android_job" "ref: \${{ inputs.ref }}"
     assert_contains "$android_job" "scripts/run-mobile-e2e.sh"
+    assert_contains "$android_job" "scripts/write-maestro-flake-status.py"
     assert_contains "$android_job" "retention-days: 7"
     assert_contains "$android_job" "failure()"
 
     assert_contains "$ios_job" "runs-on: macos-15"
+    assert_contains "$ios_job" "ref: \${{ inputs.ref }}"
     assert_contains "$ios_job" "scripts/run-mobile-e2e.sh"
+    assert_contains "$ios_job" "scripts/write-maestro-flake-status.py"
     assert_contains "$ios_job" "retention-days: 7"
     assert_contains "$ios_job" "failure()"
 
-    # Nightly report-flakes job runs scripts/report-flakes and enforces --dry-run off main.
+    # Nightly report-flakes job runs scripts/report-flakes, enforces --dry-run off main,
+    # and is gated by enable_flake_reporting so mobile-release.yml dispatch never runs it.
+    assert_contains "$flakes_job" "enable_flake_reporting == true"
     assert_contains "$flakes_job" "scripts/report-flakes"
     assert_contains "$flakes_job" 'refs/heads/main'
     assert_contains "$flakes_job" "--dry-run"
+
+    # Verify scripts/write-maestro-flake-status.py generates valid status.json + copies junit XML.
+    local helper="$root/scripts/write-maestro-flake-status.py"
+    [[ -f $helper ]] || fail "missing $helper"
+    local tmp_art tmp_flake
+    tmp_art=$(mktemp -d)
+    tmp_flake=$(mktemp -d)
+    printf '<testsuite name="mobile-e2e-android" tests="1" failures="0"/>\n' >"$tmp_art/maestro-junit.xml"
+    printf 'gradle error line\n' >"$tmp_art/android-gradle.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-android \
+        --platform android \
+        --job-status failure \
+        --build-outcome failure \
+        --test-outcome skipped \
+        --build-log android-gradle.log
+    [[ -f $tmp_flake/maestro-junit.xml ]] || fail "expected copied maestro-junit.xml"
+    [[ -f $tmp_flake/status.json ]] || fail "expected generated status.json"
+    local status_body
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_contains "$status_body" '"suite": "mobile-e2e-android"'
+    assert_contains "$status_body" '"platform": "android"'
+    assert_contains "$status_body" '"status": "failure"'
+    assert_contains "$status_body" 'Android APK build failed before Maestro ran'
+    assert_contains "$status_body" 'gradle error line'
+    rm -rf "$tmp_art" "$tmp_flake"
 
     # ci.yml mobile-checks prebuilds outpost-fakes3 and exports OUTPOST_FAKES3_BIN.
     assert_contains "$ci_mobile_job" "./cmd/outpost-fakes3"

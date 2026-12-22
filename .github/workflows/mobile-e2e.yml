@@ -41,6 +41,11 @@ on:
         required: false
         default: false
         type: boolean
+      enable_flake_reporting:
+        description: "Upload flake status artifacts and run report-flakes (dry-run off refs/heads/main)"
+        required: false
+        default: true
+        type: boolean
   workflow_call:
     inputs:
       ref:
@@ -49,7 +54,7 @@ on:
         default: ""
         type: string
       platform:
-        description: "Platform to run (all, android, or ios)"
+        description: "Platform to run (all, both, android, or ios)"
         required: false
         default: all
         type: string
@@ -60,6 +65,11 @@ on:
         type: string
       run_compat_smoke:
         description: "Also run ADR-0037 app-edge Maestro compat-smoke against oldest supported server floor"
+        required: false
+        default: false
+        type: boolean
+      enable_flake_reporting:
+        description: "Upload flake status artifacts and run report-flakes (disabled for release callers)"
         required: false
         default: false
         type: boolean
@@ -80,13 +90,13 @@ jobs:
     name: Maestro E2E (Android KVM)
     if: >-
       (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mobile-e2e')) &&
-      ((github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || (inputs.platform || 'all') == 'all' || inputs.platform == 'android')
+      (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'both' || inputs.platform == 'android')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.ref || '' }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
           fetch-tags: ${{ inputs.run_compat_smoke || false }}
@@ -177,71 +187,25 @@ jobs:
           INCLUDE_TAGS: ${{ inputs.include_tags }}
           RUN_COMPAT_SMOKE: ${{ inputs.run_compat_smoke }}
       - name: Write flake shard status (nightly / dispatch)
-        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
         env:
           ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
           FLAKE_DIR: ${{ runner.temp }}/flake-artifacts
-          SUITE: mobile-e2e-android
-          PLATFORM: android
           JOB_STATUS: ${{ job.status }}
           BUILD_OUTCOME: ${{ steps.build_android.outcome }}
           TEST_OUTCOME: ${{ steps.test.outcome }}
         run: |
-          mkdir -p "$FLAKE_DIR"
-          if [[ -f "${ARTIFACTS_DIR}/maestro-junit.xml" ]]; then
-            cp "${ARTIFACTS_DIR}/maestro-junit.xml" "${FLAKE_DIR}/maestro-junit.xml"
-          fi
-          python3 -I - <<'PY'
-          import json
-          import os
-
-          artifacts_dir = os.environ["ARTIFACTS_DIR"]
-          flake_dir = os.environ["FLAKE_DIR"]
-          job_status = os.environ.get("JOB_STATUS", "").strip()
-          build_outcome = os.environ.get("BUILD_OUTCOME", "").strip()
-          test_outcome = os.environ.get("TEST_OUTCOME", "").strip()
-
-          if test_outcome in ("success", "failure", "cancelled"):
-              status = test_outcome
-          elif job_status in ("failure", "cancelled"):
-              status = job_status
-          else:
-              status = test_outcome or job_status or "failure"
-
-          reason = ""
-          if build_outcome == "failure":
-              reason = "Android APK build failed before Maestro ran"
-          elif status == "cancelled":
-              reason = "Android Maestro job was cancelled or hit timeout"
-          elif test_outcome == "skipped" and status != "success":
-              reason = "Setup failed before Android Maestro tests ran"
-
-          payload = {
-              "suite": os.environ["SUITE"],
-              "platform": os.environ["PLATFORM"],
-              "status": status,
-              "report": "maestro-junit.xml",
-              "kind": "maestro",
-          }
-          if reason:
-              payload["reason"] = reason
-
-          if status != "success":
-              for log_name in ("outpost-server.log", "android-gradle.log"):
-                  log_path = os.path.join(artifacts_dir, log_name)
-                  if os.path.isfile(log_path):
-                      with open(log_path, "r", encoding="utf-8", errors="replace") as lfh:
-                          lines = lfh.readlines()[-120:]
-                      if lines:
-                          payload["output"] = "".join(lines)
-                          break
-
-          with open(os.path.join(flake_dir, "status.json"), "w", encoding="utf-8") as fh:
-              json.dump(payload, fh, indent=2)
-              fh.write("\n")
-          PY
+          python3 -I scripts/write-maestro-flake-status.py \
+            --artifacts-dir "$ARTIFACTS_DIR" \
+            --flake-dir "$FLAKE_DIR" \
+            --suite mobile-e2e-android \
+            --platform android \
+            --job-status "$JOB_STATUS" \
+            --build-outcome "$BUILD_OUTCOME" \
+            --test-outcome "$TEST_OUTCOME" \
+            --build-log android-gradle.log
       - name: Upload Android flake report metadata (nightly / dispatch)
-        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
         uses: actions/upload-artifact@v7
         with:
           name: flake-mobile-e2e-android
@@ -261,13 +225,13 @@ jobs:
     name: Maestro E2E (iOS Simulator)
     if: >-
       (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mobile-e2e')) &&
-      ((github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || (inputs.platform || 'all') == 'all' || inputs.platform == 'ios')
+      (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'both' || inputs.platform == 'ios')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.ref || '' }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
           fetch-tags: ${{ inputs.run_compat_smoke || false }}
@@ -355,71 +319,25 @@ jobs:
               --maestro-junit-out "${ARTIFACTS_DIR}/compat-smoke-junit.xml"
           fi
       - name: Write flake shard status (nightly / dispatch)
-        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
         env:
           ARTIFACTS_DIR: ${{ runner.temp }}/mobile-e2e-artifacts
           FLAKE_DIR: ${{ runner.temp }}/flake-artifacts
-          SUITE: mobile-e2e-ios
-          PLATFORM: ios
           JOB_STATUS: ${{ job.status }}
           BUILD_OUTCOME: ${{ steps.build_ios.outcome }}
           TEST_OUTCOME: ${{ steps.test.outcome }}
         run: |
-          mkdir -p "$FLAKE_DIR"
-          if [[ -f "${ARTIFACTS_DIR}/maestro-junit.xml" ]]; then
-            cp "${ARTIFACTS_DIR}/maestro-junit.xml" "${FLAKE_DIR}/maestro-junit.xml"
-          fi
-          python3 -I - <<'PY'
-          import json
-          import os
-
-          artifacts_dir = os.environ["ARTIFACTS_DIR"]
-          flake_dir = os.environ["FLAKE_DIR"]
-          job_status = os.environ.get("JOB_STATUS", "").strip()
-          build_outcome = os.environ.get("BUILD_OUTCOME", "").strip()
-          test_outcome = os.environ.get("TEST_OUTCOME", "").strip()
-
-          if test_outcome in ("success", "failure", "cancelled"):
-              status = test_outcome
-          elif job_status in ("failure", "cancelled"):
-              status = job_status
-          else:
-              status = test_outcome or job_status or "failure"
-
-          reason = ""
-          if build_outcome == "failure":
-              reason = "iOS Simulator app build failed before Maestro ran"
-          elif status == "cancelled":
-              reason = "iOS Maestro job was cancelled or hit timeout"
-          elif test_outcome == "skipped" and status != "success":
-              reason = "Setup failed before iOS Maestro tests ran"
-
-          payload = {
-              "suite": os.environ["SUITE"],
-              "platform": os.environ["PLATFORM"],
-              "status": status,
-              "report": "maestro-junit.xml",
-              "kind": "maestro",
-          }
-          if reason:
-              payload["reason"] = reason
-
-          if status != "success":
-              for log_name in ("outpost-server.log", "ios-xcodebuild.log"):
-                  log_path = os.path.join(artifacts_dir, log_name)
-                  if os.path.isfile(log_path):
-                      with open(log_path, "r", encoding="utf-8", errors="replace") as lfh:
-                          lines = lfh.readlines()[-120:]
-                      if lines:
-                          payload["output"] = "".join(lines)
-                          break
-
-          with open(os.path.join(flake_dir, "status.json"), "w", encoding="utf-8") as fh:
-              json.dump(payload, fh, indent=2)
-              fh.write("\n")
-          PY
+          python3 -I scripts/write-maestro-flake-status.py \
+            --artifacts-dir "$ARTIFACTS_DIR" \
+            --flake-dir "$FLAKE_DIR" \
+            --suite mobile-e2e-ios \
+            --platform ios \
+            --job-status "$JOB_STATUS" \
+            --build-outcome "$BUILD_OUTCOME" \
+            --test-outcome "$TEST_OUTCOME" \
+            --build-log ios-xcodebuild.log
       - name: Upload iOS flake report metadata (nightly / dispatch)
-        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
         uses: actions/upload-artifact@v7
         with:
           name: flake-mobile-e2e-ios
@@ -440,7 +358,7 @@ jobs:
   # branch workflow_dispatch tests never create or comment on real issues.
   report-flakes:
     name: report-flakes
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
     needs: [maestro-android, maestro-ios]
     runs-on: ubuntu-latest
     timeout-minutes: 10

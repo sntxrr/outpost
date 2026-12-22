@@ -1535,6 +1535,11 @@ export function RootProviders({
           openImportSheet: (request) => {
             openImportSheet(request);
           },
+          onDriveUploadFolderUsed: async (parentId, scope) => {
+            await driveFolderSnapshotPublisher
+              .recordLastUsedFolderId(scope, parentId)
+              .catch(() => undefined);
+          },
           onCaptureIngested: (capture) => {
             if (
               capture.kind === 'scratchpad_append' ||

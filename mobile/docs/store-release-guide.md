@@ -71,7 +71,7 @@ Fixed app identities live in [`mobile/identity.manifest.json`](../identity.manif
 - **Government / Financial / Health Apps:** `No` to all specialized declarations.
 - **Feature Graphic:** `1024×500` PNG (Outpost watchtower brand mark + clean light/dark workspace showcase, no store badges).
 - **Screenshots:** Phone (`16:9` / `9:16`), 7-inch Tablet, and 10-inch Tablet captures from the Showcase Workspace.
-- **Restricted Permissions Policy:** Outpost declares **zero** restricted Play permissions (`READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `MANAGE_EXTERNAL_STORAGE`, `READ_CONTACTS`, `CALL_PHONE`, `READ_SMS`, `READ_CALL_LOG`, `FOREGROUND_SERVICE_*`). `MANAGE_DOCUMENTS` is strictly the system permission protecting `OutpostDocumentsProvider` (`android:permission="android.permission.MANAGE_DOCUMENTS"`), and media/file picking uses Android Photo Picker and SAF. Verify no stale Internal/Closed test tracks retain any removed permissions before promoting to Production.
+- **Restricted Permissions Policy:** Outpost declares **zero** blocked storage, media, contact, call, SMS, or location permissions (`READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `MANAGE_EXTERNAL_STORAGE`, `RECORD_AUDIO`, `READ_CONTACTS`, `WRITE_CONTACTS`, `CALL_PHONE`, `READ_SMS`, `SEND_SMS`, `READ_CALL_LOG`, `REQUEST_INSTALL_PACKAGES`). Media/file picking uses Android Photo Picker and SAF, and `MANAGE_DOCUMENTS` is strictly the system permission protecting `OutpostDocumentsProvider` (`android:permission="android.permission.MANAGE_DOCUMENTS"`). For Google Play's Foreground Service declaration, Outpost declares only two justified foreground-service types: `FOREGROUND_SERVICE_DATA_SYNC` (fallback for user-initiated Drive `tus` uploads and `Available Offline` downloads below Android 14, alongside `RUN_USER_INITIATED_JOBS` on Android 14+) and `FOREGROUND_SERVICE_MEDIA_PLAYBACK` (lock-screen playback of Drive audio files). Verify no stale Internal/Closed test tracks retain any removed permissions before promoting to Production.
 
 ---
 
@@ -164,8 +164,11 @@ Connect (OIDC) provider (e.g., Authentik, Keycloak, Okta) on their server;
 this Review Instance uses built-in email/password sign-in only.
 
 GUIDELINES 2.5.4 / 2.5.5 / 2.5.6
-- Background Modes: Only remote-notification (zero-content push wakeups) and
-  fetch/processing (resumable tus uploads and delta catch-up) are declared.
+- Background Modes: Only remote-notification (silent zero-content push wakeups
+  and cross-device notification sweeps), processing (BGProcessingTask queued-mail
+  flush and periodic delta refresh), and audio (lock-screen playback of Drive
+  audio files) are declared. Resumable tus uploads and Available Offline
+  downloads use background URLSession, which needs no UIBackgroundModes entry.
 - IPv6: All requests use hostname HTTPS URLs via Apple URLSession; the Review
   Instance serves dual-stack IPv4 + IPv6 (AAAA).
 - WebKit: HTML email viewing and first-party editors use WKWebView; OAuth uses

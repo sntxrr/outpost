@@ -287,7 +287,8 @@ public final class FileProviderService: @unchecked Sendable {
       if change.seq > maxSeq {
         maxSeq = change.seq
       }
-      guard change.pillar.lowercased() == "drive" else { continue }
+      guard change.pillar.lowercased() == "drive",
+            change.resourceType.lowercased() == "item" else { continue }
       if latestOpById[change.resourceId] == nil {
         orderedIds.append(change.resourceId)
       }
