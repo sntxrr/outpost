@@ -7,7 +7,7 @@ import type {
   TerminalWipeEvent,
   TerminalWipeReason,
 } from '../core/contracts';
-import { isAbortError, normalizeInstanceUrl, type HostHttpScheduler } from '../core/http';
+import { normalizeInstanceUrl, type HostHttpScheduler } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import { runDeltaCatchUp } from './catch-up';
 import {
@@ -804,13 +804,19 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
         if (typeof outcome.statusCode === 'number' && outcome.statusCode < 500) {
           // A non-5xx HTTP response proves the Instance answered over TLS.
           reachability.recordSuccess(clock.nowIso());
-        } else if (!isAbortError(outcome.error)) {
+        } else {
+          // Engine-initiated aborts return `kind: 'aborted'` above; any `error`
+          // outcome here (even if the transport surfaced an AbortError on drop)
+          // is an unsolicited disconnect while the stream should stay connected.
           const failureReason =
             classifyReachabilityFailure({
               status: outcome.statusCode,
               error: outcome.error,
               osNetworkConnected: reachability.getOsNetworkConnected(),
-            }) ?? 'instance_unreachable';
+            }) ??
+            (reachability.getOsNetworkConnected() === false
+              ? 'network_offline'
+              : 'instance_unreachable');
           reachability.recordFailure(failureReason);
         }
         scheduleReconnect(gen, formatError(outcome.error));

@@ -31,8 +31,7 @@ import {
   type NoteEditorSnapshot,
   type NoteEditorTarget,
 } from '../../src/screens/notes/note-editor-controller';
-import { fetchNoteTemplates, fetchRelatedNoteLinks } from '../../src/screens/notes/note-info';
-import { setNotesPinned, trashNotes, type NotesMutationContext } from '../../src/screens/notes/notes-mutations';
+import type { NotesMutationContext } from '../../src/screens/notes/notes-mutations';
 import type { NoteListItem } from '../../src/screens/notes/notes-queries';
 import {
   createTempMobileStorageRoots,
@@ -55,8 +54,12 @@ nodeModule.registerHooks({
 });
 type ScratchpadModule = typeof import('../../src/notes/scratchpad-session');
 type ShareLinksModule = typeof import('../../src/shares/share-links');
+type NoteInfoModule = typeof import('../../src/screens/notes/note-info');
+type NotesMutationsModule = typeof import('../../src/screens/notes/notes-mutations');
 let scratchpadModule: ScratchpadModule;
 let shareLinks: ShareLinksModule;
+let noteInfo: NoteInfoModule;
+let notesMutations: NotesMutationsModule;
 
 // Queue retry timers never fire on their own here: every replay is driven by an explicit
 // `flush`. The editor keeps its real timers (its first load is scheduled on one), and the
@@ -199,6 +202,8 @@ describe('Wave 3 live Notes editor against a live outpost (#1151)', () => {
   before(async () => {
     scratchpadModule = await import('../../src/notes/scratchpad-session');
     shareLinks = await import('../../src/shares/share-links');
+    noteInfo = await import('../../src/screens/notes/note-info');
+    notesMutations = await import('../../src/screens/notes/notes-mutations');
     server = await startTestOutpostServer();
     device = await createTempMobileStorageRoots();
     session = await server.bootstrapMobileSession({ email: 'notes-editor@example.test', username: 'noteseditor' });
@@ -262,7 +267,7 @@ describe('Wave 3 live Notes editor against a live outpost (#1151)', () => {
     // wiki-link stands on its own line here.
     const markdownLinker = await createServerNote(session, 'Markdown linker', 'See [the plan](Plan.md) for details.');
     const wikiLinker = await createServerNote(session, 'Wiki linker', 'Related:\n\n[[Plan]]\n');
-    const related = await fetchRelatedNoteLinks(session.apiClient, plan.id);
+    const related = await noteInfo.fetchRelatedNoteLinks(session.apiClient, plan.id);
     assert.deepEqual(
       (related.backlinks ?? []).map((link) => link.note.id).sort(),
       [markdownLinker.id, wikiLinker.id].sort(),
@@ -302,7 +307,7 @@ describe('Wave 3 live Notes editor against a live outpost (#1151)', () => {
       }),
     );
 
-    const templates = await fetchNoteTemplates(session.apiClient, templatesFolder.id);
+    const templates = await noteInfo.fetchNoteTemplates(session.apiClient, templatesFolder.id);
     assert.deepEqual(
       templates.map((item) => item.id),
       [template.id],
@@ -334,13 +339,13 @@ describe('Wave 3 live Notes editor against a live outpost (#1151)', () => {
 
   it('pins and unpins a Note, and creates, edits and revokes its Share Link', async () => {
     const note = (await getServerNote(session, (await createServerNote(session, 'Roadmap', 'Q1 goals')).id))!;
-    await setNotesPinned(ctx, [listItem(note)], true);
+    await notesMutations.setNotesPinned(ctx, [listItem(note)], true);
     const pinned = requireData(await session.apiClient.GET('/api/v1/notes', { params: { query: { pinned: true } } }));
     assert.deepEqual(
       (pinned.items ?? []).map((item) => item.id),
       [note.id],
     );
-    await setNotesPinned(ctx, [listItem(note, true)], false);
+    await notesMutations.setNotesPinned(ctx, [listItem(note, true)], false);
     const afterUnpin = requireData(
       await session.apiClient.GET('/api/v1/notes', { params: { query: { pinned: true } } }),
     );
@@ -362,7 +367,7 @@ describe('Wave 3 live Notes editor against a live outpost (#1151)', () => {
     // Delete from the ⋯ menu: the Note leaves, and an editor still holding it offers "Save as new".
     const editor = openEditor({ kind: 'note', noteId: note.id, title: note.title });
     await until(editor, (s) => s.phase === 'ready');
-    await trashNotes(ctx, [listItem(note)], { confirmedShares: false, cachedActiveShareCounts: new Map() });
+    await notesMutations.trashNotes(ctx, [listItem(note)], { confirmedShares: false, cachedActiveShareCounts: new Map() });
     assert.equal(await getServerNote(session, note.id), null);
     editor.setContent('Q1 goals, still typing');
     await editor.flush();
