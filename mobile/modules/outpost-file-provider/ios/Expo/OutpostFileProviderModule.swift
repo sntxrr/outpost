@@ -12,6 +12,26 @@ import OutpostFileProvider
 /// registration, working-set / folder enumerator signaling, and clean sign-out teardown.
 public final class OutpostFileProviderModule: Module {
   private let stateStore = FileProviderStateStore.fromBundle(.main)
+  private let conflictHandoffStore = FileProviderConflictHandoffStore.fromBundle(.main)
+
+  private func clearAllProviderState() throws {
+    var firstError: Error?
+    do {
+      try stateStore.clearAll()
+    } catch {
+      firstError = error
+    }
+    do {
+      try conflictHandoffStore.clearAll()
+    } catch {
+      if firstError == nil {
+        firstError = error
+      }
+    }
+    if let firstError {
+      throw firstError
+    }
+  }
 
   public func definition() -> ModuleDefinition {
     Name("OutpostFileProvider")
@@ -79,13 +99,13 @@ public final class OutpostFileProviderModule: Module {
     AsyncFunction("removeAllDomains") { (promise: Promise) in
       NSFileProviderManager.getDomainsWithCompletionHandler { domains, listError in
         if let listError {
-          try? self.stateStore.clearAll()
+          try? self.clearAllProviderState()
           promise.reject("LIST_DOMAINS_FAILED", listError.localizedDescription)
           return
         }
 
         if domains.isEmpty {
-          try? self.stateStore.clearAll()
+          try? self.clearAllProviderState()
           promise.resolve(0)
           return
         }
@@ -114,7 +134,7 @@ public final class OutpostFileProviderModule: Module {
         }
 
         group.notify(queue: .global(qos: .userInitiated)) {
-          try? self.stateStore.clearAll()
+          try? self.clearAllProviderState()
           if let firstError {
             promise.reject("REMOVE_ALL_DOMAINS_FAILED", firstError.localizedDescription)
           } else {
@@ -182,7 +202,7 @@ public final class OutpostFileProviderModule: Module {
 
     AsyncFunction("clearState") { (promise: Promise) in
       do {
-        try self.stateStore.clearAll()
+        try self.clearAllProviderState()
         promise.resolve(nil)
       } catch {
         promise.reject("CLEAR_STATE_FAILED", error.localizedDescription)

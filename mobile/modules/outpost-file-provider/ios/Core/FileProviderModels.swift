@@ -8,6 +8,11 @@ public enum FileProviderConstants {
   public static let defaultPageLimit = 200
   public static let defaultProtocolRevision = 1
   public static let driveWriteETagCapability = "drive_write_etag"
+  public static let driveMutationPreconditionsCapability = "drive_mutation_preconditions"
+  public static let conflictHandoffDirectoryName = "outpost-files-provider-conflicts"
+  public static let conflictHandoffSchemaVersion = 1
+  public static let conflictHandoffSource = "ios_file_provider"
+  public static let conflictTextPreviewMaxBytes: Int64 = 512 * 1024
   public static let defaultDomainIdentifier = "outpost-drive"
   public static let defaultDomainDisplayName = "Outpost Drive"
   public static let jobPollMaxDurationSeconds: TimeInterval = 20.0
@@ -28,6 +33,9 @@ public struct FileProviderDriveItem: Codable, Equatable, Sendable {
   public let path: String?
   public let mimeType: String?
   public let writeETag: String?
+  public let contentSha256: String?
+  public let lastModifiedDeviceName: String?
+  public let lastModifiedSource: String?
   public let starred: Bool
   public let hidden: Bool
 
@@ -45,6 +53,9 @@ public struct FileProviderDriveItem: Codable, Equatable, Sendable {
     path: String? = nil,
     mimeType: String? = nil,
     writeETag: String? = nil,
+    contentSha256: String? = nil,
+    lastModifiedDeviceName: String? = nil,
+    lastModifiedSource: String? = nil,
     starred: Bool = false,
     hidden: Bool = false
   ) {
@@ -59,6 +70,12 @@ public struct FileProviderDriveItem: Codable, Equatable, Sendable {
     self.mimeType = mimeType
     let trimmedETag = writeETag?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.writeETag = (trimmedETag?.isEmpty == false) ? trimmedETag : nil
+    let trimmedSha = contentSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    self.contentSha256 = (trimmedSha?.isEmpty == false) ? trimmedSha : nil
+    let trimmedDevice = lastModifiedDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.lastModifiedDeviceName = (trimmedDevice?.isEmpty == false) ? trimmedDevice : nil
+    let trimmedSource = lastModifiedSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    self.lastModifiedSource = (trimmedSource?.isEmpty == false) ? trimmedSource : nil
     self.starred = starred
     self.hidden = hidden
   }
@@ -73,6 +90,9 @@ public struct FileProviderDriveItem: Codable, Equatable, Sendable {
     case path
     case mimeType = "mime_type"
     case writeETag = "write_etag"
+    case contentSha256 = "content_sha256"
+    case lastModifiedDeviceName = "last_modified_device_name"
+    case lastModifiedSource = "last_modified_source"
     case starred
     case hidden
   }
@@ -92,6 +112,15 @@ public struct FileProviderDriveItem: Codable, Equatable, Sendable {
     let rawETag = try c.decodeIfPresent(String.self, forKey: .writeETag)
     let trimmedETag = rawETag?.trimmingCharacters(in: .whitespacesAndNewlines)
     writeETag = (trimmedETag?.isEmpty == false) ? trimmedETag : nil
+    let rawSha = try c.decodeIfPresent(String.self, forKey: .contentSha256)
+    let trimmedSha = rawSha?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    contentSha256 = (trimmedSha?.isEmpty == false) ? trimmedSha : nil
+    let rawDevice = try c.decodeIfPresent(String.self, forKey: .lastModifiedDeviceName)
+    let trimmedDevice = rawDevice?.trimmingCharacters(in: .whitespacesAndNewlines)
+    lastModifiedDeviceName = (trimmedDevice?.isEmpty == false) ? trimmedDevice : nil
+    let rawSource = try c.decodeIfPresent(String.self, forKey: .lastModifiedSource)
+    let trimmedSource = rawSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    lastModifiedSource = (trimmedSource?.isEmpty == false) ? trimmedSource : nil
     starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
     hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
   }
@@ -246,6 +275,34 @@ public struct FileProviderItemMetadata: Equatable, Sendable {
     )
   }
 
+  public static func pendingFolderPlaceholder(
+    mutationId: String,
+    itemId: String?,
+    parentId: String?,
+    folderName: String,
+    modifiedAt: Date,
+    writeEnabled: Bool
+  ) -> FileProviderItemMetadata {
+    let identifier = itemId ?? "\(FileProviderConstants.pendingItemPrefix)\(mutationId)"
+    let parent = parentId ?? FileProviderConstants.rootIdentifier
+    let capabilities = capabilitiesFor(isFolder: true, isRoot: false, writeEnabled: writeEnabled)
+    let versionTag = "pending-folder:\(mutationId)"
+    return FileProviderItemMetadata(
+      itemIdentifier: identifier,
+      parentItemIdentifier: parent,
+      filename: folderName,
+      isFolder: true,
+      documentSize: nil,
+      contentModificationDate: modifiedAt,
+      mimeType: nil,
+      utTypeIdentifier: UTType.folder.identifier,
+      writeETag: nil,
+      contentVersion: Data(versionTag.utf8),
+      metadataVersion: Data("\(folderName)|\(parent)|\(versionTag)".utf8),
+      capabilities: capabilities
+    )
+  }
+
   public static func capabilitiesFor(
     isFolder: Bool,
     isRoot: Bool,
@@ -396,52 +453,60 @@ public struct FileProviderDownloadOutcome: Equatable, Sendable {
 
 public enum FileProviderConflictResolution: Equatable, Sendable {
   case matchedRemoteNoDuplicate(item: FileProviderItemMetadata)
-  case uploadedConflictCopy(conflictItem: FileProviderItemMetadata)
+  case handedOffConflict(conflictId: String, envelopePath: String)
 }
 
 public struct FileProviderMutationOutcome: Equatable, Sendable {
   public let item: FileProviderItemMetadata
   public let queuedOffline: Bool
   public let jobStillRunning: Bool
+  public let tusScheduledTransferId: String?
   public let conflictResolution: FileProviderConflictResolution?
 
   public init(
     item: FileProviderItemMetadata,
     queuedOffline: Bool = false,
     jobStillRunning: Bool = false,
+    tusScheduledTransferId: String? = nil,
     conflictResolution: FileProviderConflictResolution? = nil
   ) {
     self.item = item
     self.queuedOffline = queuedOffline
     self.jobStillRunning = jobStillRunning
+    self.tusScheduledTransferId = tusScheduledTransferId
     self.conflictResolution = conflictResolution
   }
 }
 
 public struct FileProviderDeleteOutcome: Equatable, Sendable {
+  public let queuedOffline: Bool
   public let jobStillRunning: Bool
 
-  public init(jobStillRunning: Bool = false) {
+  public init(queuedOffline: Bool = false, jobStillRunning: Bool = false) {
+    self.queuedOffline = queuedOffline
     self.jobStillRunning = jobStillRunning
   }
 }
 
 public struct FileProviderReplaySummary: Equatable, Sendable {
   public let succeededIds: [String]
-  public let conflictCopyIds: [String]
+  public let handedOffConflictIds: [String]
+  public let heldShareLinkIds: [String]
   public let retainedOfflineIds: [String]
   public let discardedMismatchedIds: [String]
   public let refreshedParentIds: [String]
 
   public init(
     succeededIds: [String] = [],
-    conflictCopyIds: [String] = [],
+    handedOffConflictIds: [String] = [],
+    heldShareLinkIds: [String] = [],
     retainedOfflineIds: [String] = [],
     discardedMismatchedIds: [String] = [],
     refreshedParentIds: [String] = []
   ) {
     self.succeededIds = succeededIds
-    self.conflictCopyIds = conflictCopyIds
+    self.handedOffConflictIds = handedOffConflictIds
+    self.heldShareLinkIds = heldShareLinkIds
     self.retainedOfflineIds = retainedOfflineIds
     self.discardedMismatchedIds = discardedMismatchedIds
     self.refreshedParentIds = refreshedParentIds
@@ -452,6 +517,7 @@ public enum FileProviderError: Error, Equatable, LocalizedError, Sendable {
   case notAuthenticated
   case readOnlyServer
   case offlineMutationNotSupported(operation: String)
+  case activeShareLinkHold(activeShareCount: Int)
   case serverUnreachable(String)
   case noSuchItem(String)
   case filenameCollision(existingName: String?)
@@ -470,7 +536,9 @@ public enum FileProviderError: Error, Equatable, LocalizedError, Sendable {
     case .readOnlyServer:
       return "Needs Outpost server 1.0.5 or later to edit files in the Files app."
     case .offlineMutationNotSupported(let operation):
-      return "Cannot \(operation) while offline. Connect to your Outpost server and try again."
+      return "Cannot \(operation) while offline. Needs Outpost server 1.1.0 or later, or connect to your Outpost server and try again."
+    case .activeShareLinkHold(let count):
+      return "This item has \(count) active Share Link\(count == 1 ? "" : "s"). Open Outpost to confirm moving it to Trash."
     case .serverUnreachable(let message):
       return message
     case .noSuchItem(let id):
@@ -523,6 +591,9 @@ struct DriveUploadResultDTO: Decodable {
   let mimeType: String?
   let writeETag: String?
   let etag: String?
+  let contentSha256: String?
+  let lastModifiedDeviceName: String?
+  let lastModifiedSource: String?
   let starred: Bool
   let hidden: Bool
 
@@ -537,6 +608,9 @@ struct DriveUploadResultDTO: Decodable {
     case mimeType = "mime_type"
     case writeETag = "write_etag"
     case etag
+    case contentSha256 = "content_sha256"
+    case lastModifiedDeviceName = "last_modified_device_name"
+    case lastModifiedSource = "last_modified_source"
     case starred
     case hidden
   }
@@ -554,6 +628,9 @@ struct DriveUploadResultDTO: Decodable {
     mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
     writeETag = try c.decodeIfPresent(String.self, forKey: .writeETag)
     etag = try c.decodeIfPresent(String.self, forKey: .etag)
+    contentSha256 = try c.decodeIfPresent(String.self, forKey: .contentSha256)
+    lastModifiedDeviceName = try c.decodeIfPresent(String.self, forKey: .lastModifiedDeviceName)
+    lastModifiedSource = try c.decodeIfPresent(String.self, forKey: .lastModifiedSource)
     starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
     hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
   }
@@ -569,9 +646,28 @@ struct DriveUploadResultDTO: Decodable {
       path: path,
       mimeType: mimeType,
       writeETag: writeETag ?? etag,
+      contentSha256: contentSha256,
+      lastModifiedDeviceName: lastModifiedDeviceName,
+      lastModifiedSource: lastModifiedSource,
       starred: starred,
       hidden: hidden
     )
+  }
+}
+
+struct DriveTrashImpactDTO: Decodable {
+  let activeShareCount: Int
+  let affectedItemCount: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case activeShareCount = "active_share_count"
+    case affectedItemCount = "affected_item_count"
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    activeShareCount = try c.decodeIfPresent(Int.self, forKey: .activeShareCount) ?? 0
+    affectedItemCount = try c.decodeIfPresent(Int.self, forKey: .affectedItemCount) ?? 0
   }
 }
 
