@@ -10,11 +10,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DeviceMetadata, DriveClientConfig, InstanceUrl};
 use crate::error::{DriveError, Result};
-use crate::protocol::{ProtocolCompatibility, CODE_APP_TOO_OLD, HEADER_DRIVE_PROTOCOL};
+use crate::protocol::{
+    ProtocolCompatibility, RevocationAction, CODE_APP_TOO_OLD, CODE_SYNC_CURSOR_EXPIRED,
+    HEADER_DRIVE_PROTOCOL, HEADER_LATEST_SEQ,
+};
+use crate::sse::SseStream;
+use crate::storage::RemoteDriveItem;
 use crate::tls::build_tls_client_config;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-read idle timeout for SSE streams (server sends `: ping` every 25s, so
+/// 75s catches dead/half-open connections after sleep or network changes).
+const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// OAuth discovery endpoints advertised in `GET /api/v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +85,49 @@ pub struct CapabilitiesResponse {
     pub limits: serde_json::Value,
 }
 
+/// One page of `GET /api/v1/drive/items?recursive=true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecursiveListingPage {
+    pub items: Vec<RemoteDriveItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub latest_seq: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecursiveListingBody {
+    items: Vec<RemoteDriveItem>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    has_more: bool,
+}
+
+/// One ordered mutation from `GET /api/v1/sync/changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncChangeItem {
+    pub seq: i64,
+    pub pillar: String,
+    pub resource_type: String,
+    pub resource_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub op: String,
+    #[serde(default)]
+    pub etag: Option<String>,
+    pub changed_at: String,
+}
+
+/// Response body of `GET /api/v1/sync/changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncChangesPage {
+    #[serde(default)]
+    pub items: Vec<SyncChangeItem>,
+    pub latest_seq: i64,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
 /// RFC 9457 Problem Details or OAuth error payload parsed from non-2xx responses.
 #[derive(Debug, Default, Deserialize)]
 struct ErrorPayload {
@@ -92,6 +143,12 @@ struct ErrorPayload {
     title: Option<String>,
     #[serde(default)]
     min_drive_protocol_revision: Option<u32>,
+    #[serde(default)]
+    revocation_action: Option<String>,
+    #[serde(default)]
+    pruned_before_seq: Option<i64>,
+    #[serde(default)]
+    latest_seq: Option<i64>,
 }
 
 /// HTTP client for talking to one Outpost `Instance`.
@@ -102,6 +159,7 @@ struct ErrorPayload {
 #[derive(Clone)]
 pub struct DriveHttpClient {
     http: Client,
+    sse_http: Client,
     instance_url: InstanceUrl,
     protocol_revision: u32,
     device: DeviceMetadata,
@@ -111,6 +169,7 @@ impl DriveHttpClient {
     /// Builds a new `DriveHttpClient` from `config`.
     pub fn new(config: DriveClientConfig) -> Result<Self> {
         let tls_config = build_tls_client_config(config.ca_cert_path.as_deref())?;
+        let sse_tls_config = tls_config.clone();
 
         let mut default_headers = HeaderMap::new();
         let rev_value =
@@ -123,27 +182,40 @@ impl DriveHttpClient {
         );
         default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
+        let user_agent = format!(
+            "OutpostDrive/{} ({})",
+            config.device.app_version, config.device.device_platform
+        );
+
         let mut builder = Client::builder()
             .use_preconfigured_tls(tls_config)
-            .default_headers(default_headers)
+            .default_headers(default_headers.clone())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .user_agent(format!(
-                "OutpostDrive/{} ({})",
-                config.device.app_version, config.device.device_platform
-            ));
+            .user_agent(user_agent.clone());
+
+        let mut sse_builder = Client::builder()
+            .use_preconfigured_tls(sse_tls_config)
+            .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_SSE_READ_TIMEOUT)
+            .user_agent(user_agent);
 
         // Never route same-machine loopback http:// traffic through ambient HTTP_PROXY
         // environment variables, which could leak plaintext tokens to another host.
         if config.instance_url.is_loopback_http() {
             builder = builder.no_proxy();
+            sse_builder = sse_builder.no_proxy();
         }
 
         let http = builder.build()?;
+        let sse_http = sse_builder.build()?;
 
         Ok(Self {
             http,
+            sse_http,
             instance_url: config.instance_url,
             protocol_revision: config.protocol_revision,
             device: config.device,
@@ -222,6 +294,137 @@ impl DriveHttpClient {
         decode_json_response(resp, false).await
     }
 
+    /// Paginates the flat SQLite-only recursive Drive tree snapshot via
+    /// `GET /api/v1/drive/items?recursive=true&show_hidden=<bool>` (`drive:read`)
+    /// and captures the response's `X-Outpost-Latest-Seq` header.
+    pub async fn list_drive_items_recursive(
+        &self,
+        access_token: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        show_hidden: bool,
+    ) -> Result<RecursiveListingPage> {
+        let mut query: Vec<(&str, String)> = vec![
+            ("recursive", "true".to_string()),
+            ("show_hidden", show_hidden.to_string()),
+        ];
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            query.push(("cursor", c.to_string()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let resp = self
+            .request(Method::GET, "/api/v1/drive/items", Some(access_token))?
+            .query(&query)
+            .send()
+            .await?;
+        let resp = ensure_success_status(resp, false).await?;
+        let latest_seq = parse_required_latest_seq(&resp)?;
+        let body: RecursiveListingBody = decode_ok_json(resp).await?;
+        Ok(RecursiveListingPage {
+            items: body.items,
+            next_cursor: body.next_cursor,
+            has_more: body.has_more,
+            latest_seq,
+        })
+    }
+
+    /// Fetches one browsable Drive item via `GET /api/v1/drive/items/{id}?show_hidden=<bool>`.
+    /// Returns `Ok(None)` ONLY when Outpost returns HTTP `404 Not Found` with RFC 9457
+    /// JSON `code == "not_found"` (preventing a misconfigured proxy 404 from deleting
+    /// durable `Available Offline` files).
+    pub async fn get_drive_item(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        show_hidden: bool,
+    ) -> Result<Option<RemoteDriveItem>> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/drive/items"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid Drive item URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(item_id);
+        }
+        url.query_pairs_mut()
+            .append_pair("show_hidden", &show_hidden.to_string());
+
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let resp = self
+            .http
+            .request(Method::GET, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer)
+            .send()
+            .await?;
+        match decode_json_response::<RemoteDriveItem>(resp, false).await {
+            Ok(item) => Ok(Some(item)),
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetches Drive delta changes strictly after `since` via
+    /// `GET /api/v1/sync/changes?since=<since>&pillars=drive`.
+    /// Surfaces `DriveError::SyncCursorExpired` on HTTP `410 Gone` (`sync_cursor_expired`).
+    pub async fn list_sync_changes(
+        &self,
+        access_token: &str,
+        since: i64,
+        limit: Option<u32>,
+    ) -> Result<SyncChangesPage> {
+        let mut query: Vec<(&str, String)> = vec![
+            ("since", since.max(0).to_string()),
+            ("pillars", "drive".to_string()),
+        ];
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let resp = self
+            .request(Method::GET, "/api/v1/sync/changes", Some(access_token))?
+            .query(&query)
+            .send()
+            .await?;
+        decode_json_response(resp, false).await
+    }
+
+    /// Opens a long-lived Server-Sent Events stream on `GET /api/v1/events?pillars=drive`
+    /// with optional `Last-Event-ID` header and no total request timeout.
+    pub async fn open_events_stream(
+        &self,
+        access_token: &str,
+        last_event_id: Option<i64>,
+    ) -> Result<SseStream> {
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let mut req = self
+            .sse_http
+            .request(Method::GET, self.instance_url.endpoint("/api/v1/events"))
+            .query(&[("pillars", "drive")])
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
+            .header(AUTHORIZATION, bearer);
+        if let Some(seq) = last_event_id.filter(|&s| s >= 0) {
+            req = req.header("Last-Event-ID", seq.to_string());
+        }
+
+        let resp = req.send().await?;
+        let resp = ensure_success_status(resp, false).await?;
+        let latest_seq = parse_optional_latest_seq(&resp)?;
+        Ok(SseStream::new(resp, latest_seq))
+    }
+
     /// Creates a Drive folder via `POST /api/v1/drive/items/folders` (`drive:write`).
     pub async fn create_drive_folder(
         &self,
@@ -277,8 +480,12 @@ impl DriveHttpClient {
 }
 
 async fn decode_json_response<T: DeserializeOwned>(resp: Response, is_oauth: bool) -> Result<T> {
-    let status = resp.status();
     let resp = ensure_success_status(resp, is_oauth).await?;
+    decode_ok_json(resp).await
+}
+
+async fn decode_ok_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+    let status = resp.status();
     let bytes = resp.bytes().await?;
     let body_len = bytes.len();
     // Never include the raw response body (or serde's quoted value snippets) in
@@ -293,6 +500,25 @@ async fn decode_json_response<T: DeserializeOwned>(resp: Response, is_oauth: boo
             e.column()
         ))
     })
+}
+
+fn parse_required_latest_seq(resp: &Response) -> Result<i64> {
+    parse_optional_latest_seq(resp)?.ok_or_else(|| {
+        DriveError::InvalidResponse(format!("missing {HEADER_LATEST_SEQ} response header"))
+    })
+}
+
+fn parse_optional_latest_seq(resp: &Response) -> Result<Option<i64>> {
+    let Some(val) = resp.headers().get(HEADER_LATEST_SEQ) else {
+        return Ok(None);
+    };
+    let s = val.to_str().map_err(|_| {
+        DriveError::InvalidResponse(format!("non-ASCII {HEADER_LATEST_SEQ} header"))
+    })?;
+    let seq = s.trim().parse::<i64>().map_err(|_| {
+        DriveError::InvalidResponse(format!("invalid {HEADER_LATEST_SEQ} value: {s:?}"))
+    })?;
+    Ok(Some(seq))
 }
 
 async fn ensure_success_status(resp: Response, is_oauth: bool) -> Result<Response> {
@@ -320,7 +546,24 @@ async fn ensure_success_status(resp: Response, is_oauth: bool) -> Result<Respons
         });
     }
 
+    if status == StatusCode::GONE && code == CODE_SYNC_CURSOR_EXPIRED {
+        return Err(DriveError::SyncCursorExpired {
+            pruned_before_seq: parsed.pruned_before_seq.unwrap_or(0),
+            latest_seq: parsed.latest_seq.unwrap_or(0),
+        });
+    }
+
     if is_oauth {
+        if status == StatusCode::BAD_REQUEST && code == "invalid_grant" {
+            let revocation_action = parsed
+                .revocation_action
+                .as_deref()
+                .and_then(RevocationAction::parse_wire);
+            return Err(DriveError::OAuthInvalidGrant {
+                description: message,
+                revocation_action,
+            });
+        }
         return Err(DriveError::OAuthError {
             error: code,
             description: message,
@@ -497,5 +740,66 @@ mod tests {
             .expect_err("malformed token response must fail");
         let rendered = err.to_string();
         assert!(!rendered.contains("super-secret-oauth-token"));
+    }
+
+    #[tokio::test]
+    async fn oauth_invalid_grant_parses_revocation_action_and_defaults_safely() {
+        for (body, expected) in [
+            (
+                r#"{"error":"invalid_grant","revocation_action":"wipe"}"#,
+                Some(RevocationAction::Wipe),
+            ),
+            (
+                r#"{"error":"invalid_grant","revocation_action":"lock"}"#,
+                Some(RevocationAction::Lock),
+            ),
+            (r#"{"error":"invalid_grant"}"#, None),
+            (
+                r#"{"error":"invalid_grant","revocation_action":"unexpected_future_value"}"#,
+                None,
+            ),
+        ] {
+            let (addr, _rx) = spawn_one_shot_http_server("400 Bad Request", body).await;
+            let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+            let client = DriveHttpClient::new(DriveClientConfig::new(url)).unwrap();
+            let err = client
+                .post_oauth_form_json::<crate::auth::OAuthTokenResponse>("/api/v1/oauth/token", &[])
+                .await
+                .expect_err("400 invalid_grant must fail");
+            assert!(
+                matches!(
+                    err,
+                    DriveError::OAuthInvalidGrant {
+                        revocation_action,
+                        ..
+                    } if revocation_action == expected
+                ),
+                "body={body} produced unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_changes_410_surfaces_typed_sync_cursor_expired() {
+        let body = r#"{
+            "code": "sync_cursor_expired",
+            "detail": "sync cursor predates the retained change-log horizon; perform a full resync",
+            "pruned_before_seq": 120,
+            "latest_seq": 145
+        }"#;
+        let (addr, _rx) = spawn_one_shot_http_server("410 Gone", body).await;
+        let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+        let client = DriveHttpClient::new(DriveClientConfig::new(url)).unwrap();
+        let err = client
+            .list_sync_changes("tok", 5, Some(50))
+            .await
+            .expect_err("410 must surface SyncCursorExpired");
+        assert!(matches!(
+            err,
+            DriveError::SyncCursorExpired {
+                pruned_before_seq: 120,
+                latest_seq: 145
+            }
+        ));
     }
 }

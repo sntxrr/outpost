@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 use crate::error::{DriveError, Result};
@@ -157,6 +158,25 @@ impl AccountKey {
     /// encrypted keystore map entries.
     pub fn storage_id(&self) -> String {
         format!("{}|{}", self.instance_url.as_str(), self.user_id)
+    }
+
+    /// Returns a deterministic, filesystem-safe, collision-free lowercase hex
+    /// directory key derived from `(instance_url, user_id)` via SHA-256.
+    pub fn dir_key(&self) -> String {
+        let url = self.instance_url.as_str();
+        let mut hasher = Sha256::new();
+        hasher.update(b"outpost-drive.account-dir.v1\0");
+        hasher.update((url.len() as u64).to_be_bytes());
+        hasher.update(url.as_bytes());
+        hasher.update((self.user_id.len() as u64).to_be_bytes());
+        hasher.update(self.user_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
     }
 }
 
