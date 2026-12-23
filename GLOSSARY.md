@@ -235,6 +235,18 @@ _Avoid_: Scheduled, later, someday
 The permanent section of the Board for finished Tasks, filled by hand or automatically once a Task has been done for a while (two weeks unless the User changes it). Archived Tasks can be unarchived and are left out of search unless `in:archive` is used. It is not a Stage and can't be deleted.
 _Avoid_: History, completed list, closed
 
+**Trash**:
+The recoverable holding area in each **App** where deleted items wait before automatic removal (30 days in Drive, Notes, Calendar, Contacts, and Tasks; provider-managed on IMAP **Mail Account**s and never auto-deleted on POP3 **Mail Account**s). Items in **Trash** can be restored or removed permanently with **Delete permanently** or **Empty Trash**.
+_Avoid_: Recently deleted, Bin, Recycle bin, Deleted items
+
+**Move to Trash**:
+The canonical reversible delete action across every **App** (shortened to **Trash** only in compact swipe or toolbar slots) that sends an item, local **Address Book**, local **Calendar**, or recurring **Event** occurrence(s) to **Trash** with Undo. Distinct from **Delete permanently** and from domain-specific verbs such as **Discard** (drafts), **Remove** (unlinking or disconnecting), and **Revoke** (**Share Link**s and tokens).
+_Avoid_: Delete (when recoverable), Send to bin, Move to recently deleted
+
+**Delete permanently**:
+The canonical irreversible delete action (or **Delete `<item>` permanently** in confirmations) used inside **Trash** and Spam, and for structural items that do not pass through **Trash** (such as custom mail folders, **Contact Group**s, Task **Stage**s, **Signature**s, **Mail Rule**s, and Admin User deletion). Always requires explicit confirmation.
+_Avoid_: Delete forever, Erase, Purge, Hard delete, ambiguous Delete
+
 **Waiting On**:
 A blocker recorded on a Task or Subtask — either a live dependency on another Task or Subtask that clears automatically on completion, or a Contact (`@`), a Tag (`#`), or plain text that the User clears by hand.
 _Avoid_: Blocker note, dependency tag, hold reason

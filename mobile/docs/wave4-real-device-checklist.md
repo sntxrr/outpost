@@ -183,9 +183,9 @@ Run Checks 1–7 across all three devices unless a step says otherwise, then pas
 
 ---
 
-## Check 7: OS permission off, per-device switch, sign-out wipe & iPad Surface styles
+## Check 7: OS permission off, per-device switch, sign-out wipe & iPad Flat Architectural appearance
 
-**Goal:** Disabling OS permission or the per-device switch stops delivery cleanly, every sign-out/revocation path wipes all notifications, badges, and device push keys, and iPad renders all three `Surface style`s cleanly.
+**Goal:** Disabling OS permission or the per-device switch stops delivery cleanly, every sign-out/revocation path wipes all notifications, badges, and device push keys, and iPad renders **User Settings → Notifications** cleanly in Light and Dark mode in Flat Architectural (`ADR-0035`).
 
 ### Procedure
 
@@ -202,14 +202,14 @@ Run Checks 1–7 across all three devices unless a step says otherwise, then pas
    - Sign back in and confirm a fresh ECDSA P-256 device keypair registers cleanly (confirming the old key was wiped).
 4. **Remote revocation wipe (`401` path):** leave a delivered Outpost notification and non-zero badge on one phone, then revoke that device from desktop Chromium (**User Settings → Security → Signed-in devices**).
    - Send a new email before opening the phone if a short race occurs, or tap the existing notification / open Outpost: confirm any `401` hydration shows `"Sign in to view."` (never `"Open Outpost to view."`), and opening/tapping runs full local wipe — clearing all delivered/scheduled notifications, resetting the badge to `0`, wiping the local push key, and returning to sign-in.
-5. **iPad 3-`Surface style` parity (iPad only):** switch **Settings → Appearance** through **Inset & Cards**, **Inset & Flat**, and **Flat Architectural** in Light and Dark mode (six combinations) and inspect **User Settings → Notifications** (diagnostic checklist, `badge_mode`, category switches, and unified device list). Confirm no clipped text, low contrast, or missing dividers.
+5. **iPad Flat Architectural Light/Dark appearance (iPad only):** native tablets lock exclusively to **Flat Architectural** (`ADR-0035`) rather than the three desktop web `Surface style`s. Switch **Settings → Appearance** between **Light** and **Dark** mode and inspect **User Settings → Notifications** (diagnostic checklist, `badge_mode`, category switches, and unified device list). Confirm Flat Architectural renders cleanly in both modes with no clipped text, low contrast, or missing dividers.
 
 ### Expected results
 
 - [ ] Turning OS notifications off surfaces Row 1 with a direct fix action and stops `HIGH`-priority FCM delivery until re-enabled.
 - [ ] Per-device switch silences only that device without affecting other signed-in devices.
 - [ ] Local sign-out and remote device revocation cancel all scheduled local alerts, clear delivered OS notifications, reset the home screen badge to `0`, wipe the local device push key, and remove the device from the Instance and `Push Relay`.
-- [ ] iPad **User Settings → Notifications** looks clean in all six `Surface style` × Light/Dark combinations.
+- [ ] iPad **User Settings → Notifications** looks clean in Light and Dark mode in Flat Architectural (`ADR-0035`).
 
 ---
 
@@ -234,5 +234,5 @@ Copy this into a comment on `#1187`:
 | 4 | Cross-device dismissal (web, iPhone, iPad, Android, external IMAP client, >10 bulk burst) | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 | 5 | Local reminder alerts with mobile push off (category switches, cancel on dismiss, no mail polling, zero duplicates on re-enable) | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 | 6 | `badge_mode` (`Count`, `Dot` + iPhone help text, `Off`) | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
-| 7 | OS permission off, per-device switch, local sign-out & remote revocation wipe, iPad 3-`Surface style` parity | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
+| 7 | OS permission off, per-device switch, local sign-out & remote revocation wipe, iPad Flat Architectural Light/Dark appearance | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 ```
