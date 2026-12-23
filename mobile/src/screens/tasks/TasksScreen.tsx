@@ -56,6 +56,7 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskWaitingOnInputPayload } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import { setTabFocused } from '@/sync';
 import {
   SwipeDismissSheet,
   confirmDiscardChanges,
@@ -265,6 +266,12 @@ function TasksScreenInner({
   const surfaceMetrics = theme.surfaceMetrics;
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const isRouteActive = useIsShellRouteActive('tasks');
+  useEffect(() => {
+    setTabFocused('tasks', isRouteActive);
+    return () => {
+      setTabFocused('tasks', false);
+    };
+  }, [isRouteActive]);
 
   const preferencesQuery = useTaskPreferencesQuery(apiClient, !isOffline);
   const timezone = useMemo(
@@ -465,9 +472,21 @@ function TasksScreenInner({
     : 'list';
 
   // Live TanStack queries rooted under ['tasks', ...]
-  const stagesQuery = useTaskStagesQuery(apiClient, timezone, !isOffline);
-  const countsQuery = useTaskCountsQuery(apiClient, timezone, !isOffline);
-  const tagsQuery = useTaskTagsQuery(apiClient, !isOffline);
+  const stagesQuery = useTaskStagesQuery(apiClient, timezone, {
+    enabled: true,
+    isOffline,
+    cacheStore,
+  });
+  const countsQuery = useTaskCountsQuery(apiClient, timezone, {
+    enabled: true,
+    isOffline,
+    cacheStore,
+  });
+  const tagsQuery = useTaskTagsQuery(apiClient, {
+    enabled: true,
+    isOffline,
+    cacheStore,
+  });
   const quickAddContactsQuery = useQuickAddContactsQuery(
     apiClient,
     !isOffline &&
@@ -503,7 +522,8 @@ function TasksScreenInner({
     tags: activeView === 'all' ? activeTags : [],
     cacheStore,
     stageMetaById,
-    enabled: !isPagedView && !isOffline,
+    isOffline,
+    enabled: !isPagedView,
   });
 
   const archiveQuery = usePagedTasksQuery(apiClient, {
@@ -511,7 +531,8 @@ function TasksScreenInner({
     timezone,
     cacheStore,
     stageMetaById,
-    enabled: activeView === 'archive' && !isOffline,
+    isOffline,
+    enabled: activeView === 'archive',
   });
 
   const trashQuery = usePagedTasksQuery(apiClient, {
@@ -519,6 +540,7 @@ function TasksScreenInner({
     timezone,
     cacheStore,
     stageMetaById,
+    isOffline,
     enabled: activeView === 'trash' && !isOffline,
   });
 

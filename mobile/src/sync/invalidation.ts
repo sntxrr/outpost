@@ -177,18 +177,52 @@ export function createNotesHydratorInvalidationRegistry(
   };
 }
 
-let mailTabFocusedState = false;
+const focusedTabsByPillar = new Map<string, boolean>();
+
+function normalizePillarKey(pillar: string): string {
+  return pillar.trim().toLowerCase();
+}
+
+/**
+ * Tracks whether a given App tab (`'mail'`, `'calendar'`, `'contacts'`, `'tasks'`,
+ * `'drive'`, `'notes'`, ...) is currently focused (distinct from mounted-but-hidden
+ * Expo Router tab screens, which keep React Query observers active while another tab is open).
+ */
+export function setTabFocused(pillar: string, active: boolean): void {
+  const key = normalizePillarKey(pillar);
+  if (!key) {
+    return;
+  }
+  if (active) {
+    focusedTabsByPillar.set(key, true);
+  } else {
+    focusedTabsByPillar.delete(key);
+  }
+}
+
+export function isTabFocused(pillar: string): boolean {
+  const key = normalizePillarKey(pillar);
+  if (!key) {
+    return false;
+  }
+  return focusedTabsByPillar.get(key) === true;
+}
+
+/** Clears all tracked tab-focus state (primarily for deterministic unit tests). */
+export function resetTabFocusState(): void {
+  focusedTabsByPillar.clear();
+}
 
 /**
  * Tracks whether the Mail screen is currently focused (distinct from mounted-but-hidden
  * Expo Router tab screens, which keep React Query observers active while another tab is open).
  */
 export function setMailTabFocused(active: boolean): void {
-  mailTabFocusedState = active;
+  setTabFocused('mail', active);
 }
 
 export function isMailTabFocused(): boolean {
-  return mailTabFocusedState;
+  return isTabFocused('mail');
 }
 
 function isMailMessageResourceType(resourceType: string, id: string): boolean {
@@ -541,46 +575,395 @@ export function createMailCacheInvalidationRegistry(
   };
 }
 
+export interface InactiveTabRefreshContext {
+  readonly pillar: string;
+  readonly changes: readonly SyncChangeItem[];
+  readonly queryClient: QueryClient;
+  readonly signal: AbortSignal;
+}
+
+export interface InactiveTabPillarRegistration {
+  /**
+   * Optional immediate local-cache reconciliation (e.g. delete tombstones) that
+   * runs on every delta even when the tab IS active, before any quiet inactive
+   * refresh runs. Returning `false` skips scheduling a quiet refresh for this
+   * change; any other return value schedules a quiet refresh while inactive.
+   */
+  readonly reconcile?: (
+    change: SyncChangeItem,
+    queryClient: QueryClient,
+  ) => void | boolean | Promise<void | boolean>;
+  /**
+   * Returns `true` when this pillar's tab is currently focused/active (in which
+   * case TanStack Query invalidation already refreshes the visible UI and quiet
+   * inactive refresh skips). Defaults to `isTabFocused(pillar)`.
+   */
+  readonly isTabActive?: (queryClient: QueryClient) => boolean;
+  /**
+   * Refreshes the inactive tab's baseline local cache using the coalesced batch
+   * of delta changes that arrived since the previous run.
+   */
+  readonly refresh: (ctx: InactiveTabRefreshContext) => Promise<void>;
+}
+
+export interface CreateInactiveTabInvalidationRegistryOptions {
+  /**
+   * Optional global gate to skip quiet foreground refresh (for example while the
+   * app is backgrounded, where background refresh's own `read_prefetch` runs).
+   */
+  readonly shouldRunQuietRefresh?: () => boolean;
+  /** Initial per-pillar registrations (e.g. `calendar`, `contacts`, `tasks`, `drive`, `notes`). */
+  readonly pillars?: Readonly<Record<string, InactiveTabPillarRegistration>>;
+}
+
+export interface InactiveTabInvalidationRegistryHandle {
+  /**
+   * Registers (or replaces) a pillar's quiet inactive-tab fetcher and optional
+   * immediate cache reconciler. Returns an unregister callback.
+   *
+   * Downstream pillars (Drive `#1327`, Notes `#1331`) plug into foreground delta
+   * catch-up through this registry without further edits to `invalidation.ts`.
+   */
+  register(pillar: string, registration: InactiveTabPillarRegistration): () => void;
+  /** Live `SyncPillarInvalidationRegistry` reflecting all currently registered pillars. */
+  readonly registry: SyncPillarInvalidationRegistry;
+  /** Awaits all currently queued/running quiet refreshes (for one pillar or all pillars). */
+  waitForIdle(pillar?: string): Promise<void>;
+  /** Aborts every in-flight quiet refresh and ignores further deltas. */
+  dispose(): void;
+}
+
+interface PillarCoalescerState {
+  readonly pillar: string;
+  registration: InactiveTabPillarRegistration;
+  disposed: boolean;
+  scheduled: boolean;
+  inFlight: boolean;
+  pendingRefresh: boolean;
+  pendingReconcileCount: number;
+  readonly inFlightReconciles: Set<Promise<void>>;
+  pendingQueryClient: QueryClient | null;
+  pendingChanges: SyncChangeItem[];
+  activeController: AbortController | null;
+  activeRun: Promise<void>;
+}
+
+/**
+ * Builds a pluggable multi-pillar inactive-tab invalidation registry (#1326).
+ *
+ * For every registered pillar (`calendar`, `contacts`, `tasks`, `drive`, `notes`, ...):
+ * 1. Preserves default TanStack Query invalidations (`invalidateDefaultQueriesForChange`),
+ * 2. Runs optional immediate cache reconciliation (`reconcile`, e.g. delete tombstones),
+ * 3. Coalesces deltas arriving while that tab is inactive into at most one active
+ *    plus one pending quiet refresh per pillar (never blocking delta catch-up or
+ *    other pillars, and cancelling cleanly on `dispose()`).
+ */
+export function createInactiveTabInvalidationRegistry(
+  options: CreateInactiveTabInvalidationRegistryOptions = {},
+): InactiveTabInvalidationRegistryHandle {
+  const shouldRunQuietRefresh = options.shouldRunQuietRefresh ?? (() => true);
+  let registryDisposed = false;
+
+  const states = new Map<string, PillarCoalescerState>();
+  const registryRecord: Record<string, SyncPillarInvalidator> = {};
+
+  const drainPillar = async (state: PillarCoalescerState): Promise<void> => {
+    if (state.inFlight || state.disposed || registryDisposed) {
+      return;
+    }
+    state.inFlight = true;
+    try {
+      while (
+        !state.disposed &&
+        !registryDisposed &&
+        state.pendingRefresh &&
+        state.pendingReconcileCount === 0 &&
+        state.pendingQueryClient
+      ) {
+        const qc = state.pendingQueryClient;
+        const batch = state.pendingChanges;
+        state.pendingRefresh = false;
+        state.pendingChanges = [];
+
+        const isActive = state.registration.isTabActive
+          ? state.registration.isTabActive(qc)
+          : isTabFocused(state.pillar);
+        if (!shouldRunQuietRefresh() || isActive) {
+          continue;
+        }
+
+        const controller = new AbortController();
+        state.activeController = controller;
+        try {
+          await state.registration.refresh({
+            pillar: state.pillar,
+            changes: batch,
+            queryClient: qc,
+            signal: controller.signal,
+          });
+        } catch {
+          // Quiet inactive-tab refresh is best-effort and never breaks catch-up.
+        } finally {
+          if (state.activeController === controller) {
+            state.activeController = null;
+          }
+        }
+      }
+    } finally {
+      state.inFlight = false;
+    }
+  };
+
+  const schedulePillarFlush = (state: PillarCoalescerState) => {
+    if (state.scheduled || state.disposed || registryDisposed) {
+      return;
+    }
+    state.scheduled = true;
+    state.activeRun = state.activeRun.then(async () => {
+      state.scheduled = false;
+      if (state.pendingReconcileCount > 0) {
+        return;
+      }
+      await drainPillar(state);
+    });
+  };
+
+  const disposePillarState = (state: PillarCoalescerState) => {
+    state.disposed = true;
+    state.pendingRefresh = false;
+    state.pendingChanges = [];
+    state.activeController?.abort();
+    state.activeController = null;
+  };
+
+  const register = (
+    rawPillar: string,
+    registration: InactiveTabPillarRegistration,
+  ): (() => void) => {
+    const pillar = normalizePillarKey(rawPillar);
+    if (!pillar || registryDisposed) {
+      return () => undefined;
+    }
+
+    const previous = states.get(pillar);
+    if (previous) {
+      disposePillarState(previous);
+    }
+
+    const state: PillarCoalescerState = {
+      pillar,
+      registration,
+      disposed: false,
+      scheduled: false,
+      inFlight: false,
+      pendingRefresh: false,
+      pendingReconcileCount: 0,
+      inFlightReconciles: new Set(),
+      pendingQueryClient: null,
+      pendingChanges: [],
+      activeController: null,
+      activeRun: Promise.resolve(),
+    };
+    states.set(pillar, state);
+
+    const handler: SyncPillarInvalidator = async (queryClient, change) => {
+      invalidateDefaultQueriesForChange(queryClient, change);
+      if (state.disposed || registryDisposed) {
+        return;
+      }
+
+      state.pendingQueryClient = queryClient;
+      state.pendingReconcileCount += 1;
+      let shouldSchedule = true;
+      const reconcileTask = (async () => {
+        try {
+          if (state.registration.reconcile) {
+            const outcome = await state.registration.reconcile(change, queryClient);
+            if (outcome === false) {
+              shouldSchedule = false;
+            }
+          }
+        } catch {
+          // Reconciliation is best-effort and never breaks catch-up.
+        } finally {
+          if (shouldSchedule && !state.disposed && !registryDisposed) {
+            state.pendingChanges.push(change);
+            state.pendingRefresh = true;
+          }
+          state.pendingReconcileCount -= 1;
+          if (
+            state.pendingReconcileCount === 0 &&
+            state.pendingRefresh &&
+            !state.disposed &&
+            !registryDisposed
+          ) {
+            schedulePillarFlush(state);
+          }
+        }
+      })();
+      state.inFlightReconciles.add(reconcileTask);
+      try {
+        await reconcileTask;
+      } finally {
+        state.inFlightReconciles.delete(reconcileTask);
+      }
+    };
+
+    registryRecord[pillar] = handler;
+
+    return () => {
+      if (states.get(pillar) === state) {
+        disposePillarState(state);
+        states.delete(pillar);
+        delete registryRecord[pillar];
+      }
+    };
+  };
+
+  if (options.pillars) {
+    for (const [pillar, reg] of Object.entries(options.pillars)) {
+      register(pillar, reg);
+    }
+  }
+
+  const awaitPillarIdle = async (state: PillarCoalescerState): Promise<void> => {
+    for (;;) {
+      if (state.inFlightReconciles.size > 0) {
+        await Promise.all([...state.inFlightReconciles]);
+        continue;
+      }
+      const run = state.activeRun;
+      await run;
+      if (state.activeRun === run && state.inFlightReconciles.size === 0) {
+        return;
+      }
+    }
+  };
+
+  return {
+    register,
+    registry: registryRecord,
+    async waitForIdle(rawPillar?: string): Promise<void> {
+      if (rawPillar !== undefined) {
+        const state = states.get(normalizePillarKey(rawPillar));
+        if (!state) {
+          return;
+        }
+        await awaitPillarIdle(state);
+        return;
+      }
+
+      for (const state of [...states.values()]) {
+        await awaitPillarIdle(state);
+      }
+    },
+    dispose(): void {
+      registryDisposed = true;
+      for (const state of states.values()) {
+        disposePillarState(state);
+      }
+      states.clear();
+      for (const key of Object.keys(registryRecord)) {
+        delete registryRecord[key];
+      }
+    },
+  };
+}
+
 /**
  * Composes multiple pillar invalidation registries so separate features (e.g.
- * preferences sync and offline FTS5 search index reconciliation) can subscribe
- * cleanly without overwriting each other.
+ * preferences sync, offline FTS5 search index reconciliation, and dynamically
+ * registered inactive-tab fetchers) can subscribe cleanly without overwriting
+ * each other. Looks up handlers dynamically at call time so late `.register()`
+ * calls on a live `InactiveTabInvalidationRegistryHandle` take effect immediately.
  */
 export function composeInvalidationRegistries(
   ...registries: readonly (SyncPillarInvalidationRegistry | undefined)[]
 ): SyncPillarInvalidationRegistry {
-  const byPillar = new Map<string, SyncPillarInvalidator[]>();
-  for (const registry of registries) {
-    if (!registry) {
-      continue;
+  const sources = registries.filter(
+    (registry): registry is SyncPillarInvalidationRegistry => Boolean(registry),
+  );
+
+  const collectHandlersForPillar = (rawKey: string): SyncPillarInvalidator[] => {
+    const normalized = rawKey.trim().toLowerCase();
+    if (!normalized) {
+      return [];
     }
-    for (const [pillar, handler] of Object.entries(registry)) {
-      const normalized = pillar.trim().toLowerCase();
-      if (!normalized) {
+    const handlers: SyncPillarInvalidator[] = [];
+    for (const source of sources) {
+      if (Object.hasOwn(source, normalized)) {
+        const handler = source[normalized];
+        if (typeof handler === 'function') {
+          handlers.push(handler);
+        }
         continue;
       }
-      const list = byPillar.get(normalized);
-      if (list) {
-        list.push(handler);
-      } else {
-        byPillar.set(normalized, [handler]);
+      for (const [k, handler] of Object.entries(source)) {
+        if (k.trim().toLowerCase() === normalized && typeof handler === 'function') {
+          handlers.push(handler);
+        }
       }
     }
-  }
+    return handlers;
+  };
 
-  const composed: Record<string, SyncPillarInvalidator> = {};
-  for (const [pillar, handlers] of byPillar.entries()) {
-    if (handlers.length === 1) {
-      composed[pillar] = handlers[0]!;
-    } else {
-      composed[pillar] = async (queryClient, change) => {
-        for (const handler of handlers) {
-          await handler(queryClient, change);
+  const collectKeys = (): string[] => {
+    const keys = new Set<string>();
+    for (const source of sources) {
+      for (const k of Object.keys(source)) {
+        const normalized = k.trim().toLowerCase();
+        if (normalized) {
+          keys.add(normalized);
         }
-      };
+      }
     }
-  }
-  return composed;
+    return [...keys];
+  };
+
+  const resolveComposedHandler = (prop: string): SyncPillarInvalidator | undefined => {
+    const handlers = collectHandlersForPillar(prop);
+    if (handlers.length === 0) {
+      return undefined;
+    }
+    if (handlers.length === 1) {
+      return handlers[0];
+    }
+    return async (queryClient, change) => {
+      for (const handler of handlers) {
+        await handler(queryClient, change);
+      }
+    };
+  };
+
+  return new Proxy({} as Record<string, SyncPillarInvalidator>, {
+    get(_target, prop) {
+      if (typeof prop !== 'string') {
+        return undefined;
+      }
+      return resolveComposedHandler(prop);
+    },
+    has(_target, prop) {
+      return typeof prop === 'string' && collectHandlersForPillar(prop).length > 0;
+    },
+    ownKeys() {
+      return collectKeys();
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (typeof prop !== 'string') {
+        return undefined;
+      }
+      const value = resolveComposedHandler(prop);
+      if (!value) {
+        return undefined;
+      }
+      return {
+        configurable: true,
+        enumerable: true,
+        writable: false,
+        value,
+      };
+    },
+  });
 }
 
 function isSimpleQueryKeyInvalidation(

@@ -34,10 +34,13 @@ import {
   listCachedMailConversations,
   listCachedMailMessages,
   pruneCachedMailBefore,
+  reconcileCachedContacts,
+  removeGroupFromCachedContacts,
   replaceCachedCalendarOccurrencesInRange,
   replaceCachedDriveTree,
   runWithDiskFullGuard,
   saveCachedMailSafeHtml,
+  setCachedContactGroupMembers,
   upsertCachedCalendarEvents,
   upsertCachedCalendarOccurrences,
   upsertCachedContacts,
@@ -973,6 +976,73 @@ describe('Indexed on-demand bulk cache tables & disk-full guards (cache.db v5, #
       expect((await getCachedMailConversation(store, 'thr_multi'))?.folderIds).toEqual([
         'fld_inbox',
       ]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('reconciles deleted contacts, updates group memberships, and strips deleted groups cleanly (#1326)', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'contacts-reconcile.db'),
+      driver,
+    });
+
+    try {
+      await upsertCachedContacts(store, [
+        {
+          contactId: 'cnt_keep',
+          addressBookId: 'ab_1',
+          displayName: 'Ada Lovelace',
+          firstName: 'Ada',
+          lastName: 'Lovelace',
+          groupIds: ['grp_1'],
+          summary: { id: 'cnt_keep', display_name: 'Ada Lovelace' },
+          etag: 'e1',
+        },
+        {
+          contactId: 'cnt_drop',
+          addressBookId: 'ab_1',
+          displayName: 'Deleted Person',
+          firstName: 'Deleted',
+          lastName: 'Person',
+          groupIds: ['grp_1'],
+          summary: { id: 'cnt_drop', display_name: 'Deleted Person' },
+          etag: 'e2',
+        },
+        {
+          contactId: 'cnt_other_book',
+          addressBookId: 'ab_2',
+          displayName: 'Grace Hopper',
+          firstName: 'Grace',
+          lastName: 'Hopper',
+          groupIds: ['grp_2'],
+          summary: { id: 'cnt_other_book', display_name: 'Grace Hopper' },
+          etag: 'e3',
+        },
+      ]);
+
+      // Scoped reconciliation removes only stale contacts in ab_1.
+      const scoped = await reconcileCachedContacts(store, ['cnt_keep'], { addressBookId: 'ab_1' });
+      expect(scoped).toEqual({ deletedCount: 1, stoppedOnDiskFull: false });
+      expect(await getCachedContact(store, 'cnt_drop')).toBeNull();
+      expect(await getCachedContact(store, 'cnt_keep')).not.toBeNull();
+      expect(await getCachedContact(store, 'cnt_other_book')).not.toBeNull();
+
+      // Set group membership adds grp_vip to cnt_keep and preserves grp_1.
+      const groupSet = await setCachedContactGroupMembers(store, 'grp_vip', ['cnt_keep'], {
+        addressBookId: 'ab_1',
+      });
+      expect(groupSet).toEqual({ updatedCount: 1, stoppedOnDiskFull: false });
+      expect((await getCachedContact(store, 'cnt_keep'))?.groupIds).toEqual(
+        expect.arrayContaining(['grp_1', 'grp_vip']),
+      );
+
+      // Stripping deleted group removes only that group ID across all books.
+      const stripped = await removeGroupFromCachedContacts(store, 'grp_1');
+      expect(stripped).toEqual({ updatedCount: 1, stoppedOnDiskFull: false });
+      expect((await getCachedContact(store, 'cnt_keep'))?.groupIds).toEqual(['grp_vip']);
+      expect((await getCachedContact(store, 'cnt_other_book'))?.groupIds).toEqual(['grp_2']);
     } finally {
       await store.close();
     }

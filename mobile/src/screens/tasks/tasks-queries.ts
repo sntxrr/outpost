@@ -9,6 +9,7 @@ import {
 import type { QuickAddKnownContact } from '@outpost/tasks-quick-add';
 import {
   keepPreviousData,
+  onlineManager,
   useInfiniteQuery,
   useQuery,
   useQueryClient,
@@ -21,7 +22,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { AppState } from 'react-native';
 
 import type { ServerPreferences } from '@/calendar-primitives';
-import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { isAbortError, useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   enqueueTaskArchive,
   enqueueTaskDelete,
@@ -44,8 +45,10 @@ import {
   buildStorageLayout,
   createExpoTextFileStore,
   joinStoragePath,
+  runWithDiskFullGuard,
   upsertTasksFromResources,
   type CacheStore,
+  type DiskFullGuard,
   type NormalizedStorageScope,
   type PendingChangeRecord,
   type StorageLayout,
@@ -132,13 +135,274 @@ export { TASKS_QUERY_KEYS };
 export const DEFAULT_PAGED_TASKS_LIMIT = 50;
 const TASKS_LIST_PAGE_LIMIT = 200;
 
+export const TASKS_CACHED_STAGES_KEY = 'tasks:cached:stages';
+export const TASKS_CACHED_COUNTS_KEY = 'tasks:cached:counts';
+export const TASKS_CACHED_TAGS_KEY = 'tasks:cached:tags';
+export const TASKS_CACHED_ARCHIVE_PAGE1_KEY = 'tasks:cached:archive:page1';
+
+export function tasksCachedViewKey(view: 'all' | 'today' | 'upcoming'): string {
+  return `tasks:cached:view:${view}`;
+}
+
+function isTasksEffectivelyOffline(explicitOffline?: boolean): boolean {
+  return Boolean(explicitOffline) || !onlineManager.isOnline();
+}
+
+function isTasksNetworkFallbackError(error: unknown, explicitOffline?: boolean): boolean {
+  if (isTasksEffectivelyOffline(explicitOffline)) {
+    return true;
+  }
+  return !isAPIError(error) && !isAbortError(error);
+}
+
+async function writeTasksCacheValue(
+  cacheStore: CacheStore,
+  key: string,
+  value: unknown,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const write = () => cacheStore.setValue(key, value, now);
+  if (options?.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+export async function writeCachedTaskStagesToDb(
+  cacheStore: CacheStore,
+  timezone: string,
+  stages: readonly TaskColumnResource[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeTasksCacheValue(
+    cacheStore,
+    TASKS_CACHED_STAGES_KEY,
+    { timezone, items: stages, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedTaskStagesFromDb(
+  cacheStore: CacheStore,
+): Promise<readonly TaskColumnResource[]> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return [];
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly items?: readonly TaskColumnResource[] } | readonly TaskColumnResource[]>(
+      TASKS_CACHED_STAGES_KEY,
+    )
+    .catch(() => null);
+  if (Array.isArray(stored)) {
+    return stored;
+  }
+  if (stored && typeof stored === 'object' && 'items' in stored && Array.isArray(stored.items)) {
+    return stored.items;
+  }
+  return [];
+}
+
+export async function writeCachedTaskCountsToDb(
+  cacheStore: CacheStore,
+  timezone: string,
+  counts: TaskCountsResource,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeTasksCacheValue(
+    cacheStore,
+    TASKS_CACHED_COUNTS_KEY,
+    { timezone, data: counts, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedTaskCountsFromDb(
+  cacheStore: CacheStore,
+): Promise<TaskCountsResource | null> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return null;
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly data?: TaskCountsResource } | TaskCountsResource>(TASKS_CACHED_COUNTS_KEY)
+    .catch(() => null);
+  if (stored && typeof stored === 'object' && 'data' in stored && stored.data) {
+    return stored.data;
+  }
+  if (stored && typeof stored === 'object' && 'today' in stored) {
+    return stored as TaskCountsResource;
+  }
+  return null;
+}
+
+export async function writeCachedTaskTagsToDb(
+  cacheStore: CacheStore,
+  tags: readonly TaskTagCountResource[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeTasksCacheValue(
+    cacheStore,
+    TASKS_CACHED_TAGS_KEY,
+    { items: tags, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedTaskTagsFromDb(
+  cacheStore: CacheStore,
+): Promise<readonly TaskTagCountResource[]> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return [];
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly items?: readonly TaskTagCountResource[] } | readonly TaskTagCountResource[]>(
+      TASKS_CACHED_TAGS_KEY,
+    )
+    .catch(() => null);
+  if (Array.isArray(stored)) {
+    return stored;
+  }
+  if (stored && typeof stored === 'object' && 'items' in stored && Array.isArray(stored.items)) {
+    return stored.items;
+  }
+  return [];
+}
+
+export async function writeCachedTasksForViewToDb(
+  cacheStore: CacheStore,
+  view: 'all' | 'today' | 'upcoming',
+  timezone: string,
+  items: readonly TaskResource[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeTasksCacheValue(
+    cacheStore,
+    tasksCachedViewKey(view),
+    { timezone, items, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedTasksForViewFromDb(
+  cacheStore: CacheStore,
+  view: 'all' | 'today' | 'upcoming',
+  tags: readonly string[] = [],
+): Promise<readonly TaskResource[]> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return [];
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly items?: readonly TaskResource[] } | readonly TaskResource[]>(
+      tasksCachedViewKey(view),
+    )
+    .catch(() => null);
+  const raw: readonly TaskResource[] = Array.isArray(stored)
+    ? stored
+    : stored && typeof stored === 'object' && 'items' in stored && Array.isArray(stored.items)
+      ? stored.items
+      : [];
+  const normalizedTags = normalizeTagList(tags);
+  if (normalizedTags.length === 0) {
+    return raw;
+  }
+  const tagSet = new Set(normalizedTags);
+  return raw.filter((task) =>
+    (task.tags ?? []).some((tag) => tagSet.has(tag.trim().toLowerCase())),
+  );
+}
+
+export async function writeCachedArchivedTasksPage1ToDb(
+  cacheStore: CacheStore,
+  timezone: string,
+  page: TasksPageResource,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeTasksCacheValue(
+    cacheStore,
+    TASKS_CACHED_ARCHIVE_PAGE1_KEY,
+    { timezone, page, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedArchivedTasksPage1FromDb(
+  cacheStore: CacheStore,
+): Promise<TasksPageResource> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return { items: [], has_more: false, next_cursor: null };
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly page?: TasksPageResource } | TasksPageResource>(
+      TASKS_CACHED_ARCHIVE_PAGE1_KEY,
+    )
+    .catch(() => null);
+  const page =
+    stored && typeof stored === 'object' && 'page' in stored && stored.page
+      ? stored.page
+      : stored && typeof stored === 'object' && 'items' in stored
+        ? (stored as TasksPageResource)
+        : null;
+  if (!page) {
+    return { items: [], has_more: false, next_cursor: null };
+  }
+  // While offline, expose only cached page 1 without attempting page-2 server cursors.
+  return {
+    items: page.items ?? [],
+    has_more: false,
+    next_cursor: null,
+    ...(typeof page.retention_days === 'number' ? { retention_days: page.retention_days } : {}),
+  };
+}
+
+export async function findCachedTaskInDb(
+  cacheStore: CacheStore,
+  idOrRef: string,
+): Promise<TaskResource | null> {
+  const needle = idOrRef.trim().toLowerCase();
+  if (!needle) {
+    return null;
+  }
+  const matches = (task: TaskResource): boolean =>
+    task.id.toLowerCase() === needle || (task.ref ?? '').toLowerCase() === needle;
+
+  for (const view of ['all', 'today', 'upcoming'] as const) {
+    const list = await readCachedTasksForViewFromDb(cacheStore, view);
+    for (const task of list) {
+      if (matches(task)) {
+        return task;
+      }
+      const sub = task.subtasks?.find(matches);
+      if (sub) {
+        return sub;
+      }
+    }
+  }
+  const archived = await readCachedArchivedTasksPage1FromDb(cacheStore);
+  for (const task of archived.items ?? []) {
+    if (matches(task)) {
+      return task;
+    }
+  }
+  return null;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Live API Fetchers + FTS5 Hydration                                         */
 /* -------------------------------------------------------------------------- */
 
 export async function fetchTaskStages(
   apiClient: OutpostApiClient,
-  options: { readonly timezone: string; readonly signal?: AbortSignal },
+  options: {
+    readonly timezone: string;
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
 ): Promise<readonly TaskColumnResource[]> {
   const data = requireData(
     await apiClient.GET('/api/v1/tasks/columns', {
@@ -146,31 +410,58 @@ export async function fetchTaskStages(
       params: { query: { timezone: options.timezone } },
     }),
   );
-  return data.items ?? [];
+  const items = data.items ?? [];
+  if (options.cacheStore) {
+    await writeCachedTaskStagesToDb(options.cacheStore, options.timezone, items, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+  return items;
 }
 
 export async function fetchTaskCounts(
   apiClient: OutpostApiClient,
-  options: { readonly timezone: string; readonly signal?: AbortSignal },
+  options: {
+    readonly timezone: string;
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
 ): Promise<TaskCountsResource> {
-  return requireData(
+  const counts = requireData(
     await apiClient.GET('/api/v1/tasks/counts', {
       signal: options.signal,
       params: { query: { timezone: options.timezone } },
     }),
   );
+  if (options.cacheStore) {
+    await writeCachedTaskCountsToDb(options.cacheStore, options.timezone, counts, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+  return counts;
 }
 
 export async function fetchTaskTags(
   apiClient: OutpostApiClient,
-  options?: { readonly signal?: AbortSignal },
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
 ): Promise<readonly TaskTagCountResource[]> {
   const data = requireData(
     await apiClient.GET('/api/v1/tasks/tags', {
       signal: options?.signal,
     }),
   );
-  return data.items ?? [];
+  const items = data.items ?? [];
+  if (options?.cacheStore) {
+    await writeCachedTaskTagsToDb(options.cacheStore, items, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+  return items;
 }
 
 export async function fetchTaskPreferences(
@@ -231,15 +522,16 @@ export interface FetchTasksForViewOptions {
   readonly timezone: string;
   readonly tags?: readonly string[];
   readonly signal?: AbortSignal;
-  /** Optional `cache.db` store hydrated with fetched Tasks for offline FTS5 search. */
+  /** Optional `cache.db` store hydrated with fetched Tasks for offline reads & FTS5 search. */
   readonly cacheStore?: CacheStore | null;
   readonly stageMetaById?: TasksStageMetaMap;
+  readonly diskFullGuard?: DiskFullGuard;
 }
 
 /**
  * Fetches live Tasks for All Tasks (`view=board`), Today (`view=today`), or
- * Upcoming (`view=upcoming`), paginating all pages and hydrating `cache.db` FTS5
- * via `upsertTasksFromResources`.
+ * Upcoming (`view=upcoming`), paginating all pages and hydrating `cache.db`
+ * (`cache_values` + FTS5 via `upsertTasksFromResources`).
  */
 export async function fetchTasksForView(
   apiClient: OutpostApiClient,
@@ -278,10 +570,27 @@ export async function fetchTasksForView(
     after = page.next_cursor;
   }
 
-  if (options.cacheStore && items.length > 0) {
-    await upsertTasksFromResources(options.cacheStore, items, {
-      columnMetaById: options.stageMetaById,
-    }).catch(() => undefined);
+  if (options.cacheStore) {
+    if (tagFilter.length === 0) {
+      await writeCachedTasksForViewToDb(
+        options.cacheStore,
+        options.view,
+        options.timezone,
+        items,
+        { diskFullGuard: options.diskFullGuard },
+      ).catch(() => undefined);
+    }
+    if (items.length > 0 && !options.diskFullGuard?.isDiskFull()) {
+      const writeFts = () =>
+        upsertTasksFromResources(options.cacheStore!, items, {
+          columnMetaById: options.stageMetaById,
+        });
+      if (options.diskFullGuard) {
+        await options.diskFullGuard.run(writeFts);
+      } else {
+        await runWithDiskFullGuard(writeFts).catch(() => undefined);
+      }
+    }
   }
 
   return items;
@@ -295,11 +604,12 @@ export interface FetchPagedTasksPageOptions {
   readonly signal?: AbortSignal;
   readonly cacheStore?: CacheStore | null;
   readonly stageMetaById?: TasksStageMetaMap;
+  readonly diskFullGuard?: DiskFullGuard;
 }
 
 /**
  * Fetches one cursor-paginated page of Archive or Trash tasks (default 50 items)
- * and hydrates `cache.db` FTS5 via `upsertTasksFromResources`.
+ * and hydrates `cache.db` (`cache_values` for Archive page 1 + FTS5).
  */
 export async function fetchPagedTasksPage(
   apiClient: OutpostApiClient,
@@ -321,13 +631,7 @@ export async function fetchPagedTasksPage(
   );
 
   const items = page.items ?? [];
-  if (options.cacheStore && items.length > 0) {
-    await upsertTasksFromResources(options.cacheStore, items, {
-      columnMetaById: options.stageMetaById,
-    }).catch(() => undefined);
-  }
-
-  return {
+  const normalizedPage: TasksPageResource = {
     items,
     has_more: Boolean(page.has_more),
     next_cursor: page.next_cursor ?? null,
@@ -335,6 +639,30 @@ export async function fetchPagedTasksPage(
       ? { retention_days: page.retention_days }
       : {}),
   };
+
+  if (options.cacheStore) {
+    if (options.view === 'archive' && !options.cursor) {
+      await writeCachedArchivedTasksPage1ToDb(
+        options.cacheStore,
+        options.timezone,
+        normalizedPage,
+        { diskFullGuard: options.diskFullGuard },
+      ).catch(() => undefined);
+    }
+    if (items.length > 0 && !options.diskFullGuard?.isDiskFull()) {
+      const writeFts = () =>
+        upsertTasksFromResources(options.cacheStore!, items, {
+          columnMetaById: options.stageMetaById,
+        });
+      if (options.diskFullGuard) {
+        await options.diskFullGuard.run(writeFts);
+      } else {
+        await runWithDiskFullGuard(writeFts).catch(() => undefined);
+      }
+    }
+  }
+
+  return normalizedPage;
 }
 
 export async function fetchTaskDetail(
@@ -371,22 +699,88 @@ export function useTaskDetailQuery(
     readonly timezone: string;
     readonly cacheStore?: CacheStore | null;
     readonly stageMetaById?: TasksStageMetaMap;
+    readonly isOffline?: boolean;
     readonly enabled?: boolean;
   },
 ): UseQueryResult<TaskResource, Error> {
-  const { idOrRef, timezone, cacheStore, stageMetaById, enabled = true } = options;
+  const {
+    idOrRef,
+    timezone,
+    cacheStore,
+    stageMetaById,
+    isOffline = false,
+    enabled = true,
+  } = options;
   const cleanId = idOrRef?.trim() ?? '';
+  const queryClient = useQueryClient();
+
+  const findInQueryClient = (): TaskResource | null => {
+    const needle = cleanId.toLowerCase();
+    const listQueries = queryClient.getQueriesData<readonly TaskResource[]>({
+      queryKey: TASKS_QUERY_KEYS.listRoot,
+    });
+    for (const [, list] of listQueries) {
+      if (!Array.isArray(list)) continue;
+      for (const task of list) {
+        if (
+          task.id.toLowerCase() === needle ||
+          (task.ref ?? '').toLowerCase() === needle
+        ) {
+          return task;
+        }
+      }
+    }
+    return null;
+  };
+
   return useQuery({
     queryKey: TASKS_QUERY_KEYS.detail(cleanId),
-    enabled: Boolean(apiClient) && Boolean(cleanId) && enabled,
-    queryFn: ({ signal }) =>
-      fetchTaskDetail(apiClient!, {
-        idOrRef: cleanId,
-        timezone,
-        signal,
-        cacheStore,
-        stageMetaById,
-      }),
+    enabled:
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      Boolean(cleanId) &&
+      (!isOffline || Boolean(cacheStore)) &&
+      enabled,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const offline = isTasksEffectivelyOffline(isOffline);
+      if (offline || !apiClient) {
+        const fromMemory = findInQueryClient();
+        if (fromMemory) {
+          return fromMemory;
+        }
+        if (cacheStore) {
+          const fromDb = await findCachedTaskInDb(cacheStore, cleanId);
+          if (fromDb) {
+            return fromDb;
+          }
+        }
+        throw new Error('Task detail is not available offline.');
+      }
+      try {
+        return await fetchTaskDetail(apiClient, {
+          idOrRef: cleanId,
+          timezone,
+          signal,
+          cacheStore,
+          stageMetaById,
+        });
+      } catch (err) {
+        if (isTasksNetworkFallbackError(err, isOffline)) {
+          const fromMemory = findInQueryClient();
+          if (fromMemory) {
+            return fromMemory;
+          }
+          if (cacheStore) {
+            const fromDb = await findCachedTaskInDb(cacheStore, cleanId);
+            if (fromDb) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
@@ -394,41 +788,187 @@ export function useTaskDetailQuery(
 /* TanStack Query Hooks                                                       */
 /* -------------------------------------------------------------------------- */
 
+export interface TasksOfflineQueryOptions {
+  readonly enabled?: boolean;
+  readonly isOffline?: boolean;
+  readonly cacheStore?: CacheStore | null;
+}
+
 export function useTaskStagesQuery(
   apiClient: OutpostApiClient | null,
   timezone: string,
-  enabled = true,
+  enabledOrOptions: boolean | TasksOfflineQueryOptions = true,
 ): UseQueryResult<readonly TaskColumnResource[], Error> {
+  const queryClient = useQueryClient();
+  const enabled =
+    typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
+  const explicitOffline =
+    typeof enabledOrOptions === 'boolean' ? false : Boolean(enabledOrOptions.isOffline);
+  const cacheStore =
+    typeof enabledOrOptions === 'boolean' ? null : (enabledOrOptions.cacheStore ?? null);
+  const queryKey = TASKS_QUERY_KEYS.stages(timezone);
+
   return useQuery({
-    queryKey: TASKS_QUERY_KEYS.stages(timezone),
-    enabled: Boolean(apiClient) && enabled,
+    queryKey,
+    enabled:
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!explicitOffline || Boolean(cacheStore)) &&
+      enabled,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) => fetchTaskStages(apiClient!, { timezone, signal }),
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<readonly TaskColumnResource[]>(queryKey);
+      const offline = isTasksEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedTaskStagesFromDb(cacheStore);
+        }
+        return cached ?? [];
+      }
+      if (!apiClient) {
+        return cacheStore ? readCachedTaskStagesFromDb(cacheStore) : (cached ?? []);
+      }
+      try {
+        return await fetchTaskStages(apiClient, { timezone, signal, cacheStore });
+      } catch (err) {
+        if (isTasksNetworkFallbackError(err, explicitOffline)) {
+          if (cached && cached.length > 0) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedTaskStagesFromDb(cacheStore);
+            if (fromDb.length > 0) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
 export function useTaskCountsQuery(
   apiClient: OutpostApiClient | null,
   timezone: string,
-  enabled = true,
+  enabledOrOptions: boolean | TasksOfflineQueryOptions = true,
 ): UseQueryResult<TaskCountsResource, Error> {
+  const queryClient = useQueryClient();
+  const enabled =
+    typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
+  const explicitOffline =
+    typeof enabledOrOptions === 'boolean' ? false : Boolean(enabledOrOptions.isOffline);
+  const cacheStore =
+    typeof enabledOrOptions === 'boolean' ? null : (enabledOrOptions.cacheStore ?? null);
+  const queryKey = TASKS_QUERY_KEYS.counts(timezone);
+
   return useQuery({
-    queryKey: TASKS_QUERY_KEYS.counts(timezone),
-    enabled: Boolean(apiClient) && enabled,
+    queryKey,
+    enabled:
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!explicitOffline || Boolean(cacheStore)) &&
+      enabled,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) => fetchTaskCounts(apiClient!, { timezone, signal }),
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<TaskCountsResource>(queryKey);
+      const offline = isTasksEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached) {
+          return cached;
+        }
+        if (cacheStore) {
+          const fromDb = await readCachedTaskCountsFromDb(cacheStore);
+          if (fromDb) {
+            return fromDb;
+          }
+        }
+        return { today: 0, upcoming: 0, all: 0, archive: 0, trash: 0 };
+      }
+      if (!apiClient) {
+        const fromDb = cacheStore ? await readCachedTaskCountsFromDb(cacheStore) : null;
+        return fromDb ?? cached ?? { today: 0, upcoming: 0, all: 0, archive: 0, trash: 0 };
+      }
+      try {
+        return await fetchTaskCounts(apiClient, { timezone, signal, cacheStore });
+      } catch (err) {
+        if (isTasksNetworkFallbackError(err, explicitOffline)) {
+          if (cached) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedTaskCountsFromDb(cacheStore);
+            if (fromDb) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
 export function useTaskTagsQuery(
   apiClient: OutpostApiClient | null,
-  enabled = true,
+  enabledOrOptions: boolean | TasksOfflineQueryOptions = true,
 ): UseQueryResult<readonly TaskTagCountResource[], Error> {
+  const queryClient = useQueryClient();
+  const enabled =
+    typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
+  const explicitOffline =
+    typeof enabledOrOptions === 'boolean' ? false : Boolean(enabledOrOptions.isOffline);
+  const cacheStore =
+    typeof enabledOrOptions === 'boolean' ? null : (enabledOrOptions.cacheStore ?? null);
+
   return useQuery({
     queryKey: TASKS_QUERY_KEYS.tags,
-    enabled: Boolean(apiClient) && enabled,
+    enabled:
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!explicitOffline || Boolean(cacheStore)) &&
+      enabled,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) => fetchTaskTags(apiClient!, { signal }),
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<readonly TaskTagCountResource[]>(
+        TASKS_QUERY_KEYS.tags,
+      );
+      const offline = isTasksEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedTaskTagsFromDb(cacheStore);
+        }
+        return cached ?? [];
+      }
+      if (!apiClient) {
+        return cacheStore ? readCachedTaskTagsFromDb(cacheStore) : (cached ?? []);
+      }
+      try {
+        return await fetchTaskTags(apiClient, { signal, cacheStore });
+      } catch (err) {
+        if (isTasksNetworkFallbackError(err, explicitOffline)) {
+          if (cached && cached.length > 0) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedTaskTagsFromDb(cacheStore);
+            if (fromDb.length > 0) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
@@ -464,25 +1004,73 @@ export function useTasksViewQuery(
     readonly tags?: readonly string[];
     readonly cacheStore?: CacheStore | null;
     readonly stageMetaById?: TasksStageMetaMap;
+    readonly isOffline?: boolean;
     readonly enabled?: boolean;
   },
 ): UseQueryResult<readonly TaskResource[], Error> {
-  const { view, timezone, tags = [], cacheStore, stageMetaById, enabled = true } = options;
+  const {
+    view,
+    timezone,
+    tags = [],
+    cacheStore,
+    stageMetaById,
+    isOffline = false,
+    enabled = true,
+  } = options;
+  const queryClient = useQueryClient();
   const normalizedTags = useMemo(() => normalizeTagList(tags), [tags]);
+  const queryKey = TASKS_QUERY_KEYS.list(view, timezone, normalizedTags);
 
   return useQuery({
-    queryKey: TASKS_QUERY_KEYS.list(view, timezone, normalizedTags),
-    enabled: Boolean(apiClient) && enabled,
+    queryKey,
+    enabled:
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!isOffline || Boolean(cacheStore)) &&
+      enabled,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      fetchTasksForView(apiClient!, {
-        view,
-        timezone,
-        tags: normalizedTags,
-        signal,
-        cacheStore,
-        stageMetaById,
-      }),
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<readonly TaskResource[]>(queryKey);
+      const offline = isTasksEffectivelyOffline(isOffline);
+      if (offline) {
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedTasksForViewFromDb(cacheStore, view, normalizedTags);
+        }
+        return cached ?? [];
+      }
+      if (!apiClient) {
+        return cacheStore
+          ? readCachedTasksForViewFromDb(cacheStore, view, normalizedTags)
+          : (cached ?? []);
+      }
+      try {
+        return await fetchTasksForView(apiClient, {
+          view,
+          timezone,
+          tags: normalizedTags,
+          signal,
+          cacheStore,
+          stageMetaById,
+        });
+      } catch (err) {
+        if (isTasksNetworkFallbackError(err, isOffline)) {
+          if (cached && cached.length > 0) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedTasksForViewFromDb(cacheStore, view, normalizedTags);
+            if (fromDb.length > 0) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
@@ -494,6 +1082,7 @@ export function usePagedTasksQuery(
     readonly limit?: number;
     readonly cacheStore?: CacheStore | null;
     readonly stageMetaById?: TasksStageMetaMap;
+    readonly isOffline?: boolean;
     readonly enabled?: boolean;
   },
 ): UseInfiniteQueryResult<InfiniteData<TasksPageResource, string | undefined>, Error> {
@@ -503,8 +1092,12 @@ export function usePagedTasksQuery(
     limit = DEFAULT_PAGED_TASKS_LIMIT,
     cacheStore,
     stageMetaById,
+    isOffline = false,
     enabled = true,
   } = options;
+  const queryClient = useQueryClient();
+  const queryKey = TASKS_QUERY_KEYS.paged(view, timezone, limit);
+  const canReadOffline = view === 'archive' && Boolean(cacheStore);
 
   return useInfiniteQuery<
     TasksPageResource,
@@ -513,22 +1106,64 @@ export function usePagedTasksQuery(
     readonly unknown[],
     string | undefined
   >({
-    queryKey: TASKS_QUERY_KEYS.paged(view, timezone, limit),
-    enabled: Boolean(apiClient) && enabled,
+    queryKey,
+    enabled:
+      (Boolean(apiClient) || canReadOffline) &&
+      (!isOffline || canReadOffline) &&
+      enabled,
     initialPageParam: undefined as string | undefined,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: keepPreviousData,
     getNextPageParam: (page) =>
       page.has_more && page.next_cursor ? page.next_cursor : undefined,
-    queryFn: ({ pageParam, signal }) =>
-      fetchPagedTasksPage(apiClient!, {
-        view,
-        timezone,
-        cursor: pageParam,
-        limit,
-        signal,
-        cacheStore,
-        stageMetaById,
-      }),
+    queryFn: async ({ pageParam, signal }) => {
+      const offline = isTasksEffectivelyOffline(isOffline);
+      if (offline) {
+        if (view === 'archive') {
+          const existing = queryClient.getQueryData<
+            InfiniteData<TasksPageResource, string | undefined>
+          >(queryKey);
+          if (existing && existing.pages.length > 0 && pageParam === undefined) {
+            return existing.pages[0]!;
+          }
+          if (cacheStore && pageParam === undefined) {
+            return readCachedArchivedTasksPage1FromDb(cacheStore);
+          }
+        }
+        return { items: [], has_more: false, next_cursor: null };
+      }
+      if (!apiClient) {
+        if (view === 'archive' && cacheStore && pageParam === undefined) {
+          return readCachedArchivedTasksPage1FromDb(cacheStore);
+        }
+        return { items: [], has_more: false, next_cursor: null };
+      }
+      try {
+        return await fetchPagedTasksPage(apiClient, {
+          view,
+          timezone,
+          cursor: pageParam,
+          limit,
+          signal,
+          cacheStore,
+          stageMetaById,
+        });
+      } catch (err) {
+        if (
+          isTasksNetworkFallbackError(err, isOffline) &&
+          view === 'archive' &&
+          cacheStore &&
+          pageParam === undefined
+        ) {
+          const fromDb = await readCachedArchivedTasksPage1FromDb(cacheStore);
+          if ((fromDb.items ?? []).length > 0) {
+            return fromDb;
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 

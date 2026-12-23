@@ -7,18 +7,19 @@ import {
 } from '../storage/bulk-cache';
 
 /**
- * Background read prefetch runner (Spec #1132, #1158, #1276, #1322).
+ * Background read prefetch runner (Spec #1132, #1158, #1276, #1322, #1326).
  *
  * Refreshes cached data across mobile Apps during OS background wakeups:
- * - Mail: delegates to `prefetchMail` (covering unvisited Mail tabs, folder
- *   lists/counts, Local-Copy Window capped at 1y, JSON + strictly `load_remote=false`
- *   safe HTML, scoped to `'short'` daytime vs `'full'` overnight/WorkManager budgets),
- *   falling back to Inbox page-1 refresh when `prefetchMail` is not provided.
- * - Calendar: loaded ranges that overlap today ±7 days (expanded in #1326).
- * - Tasks: the open-task lists (Today, Upcoming, All).
+ * - Calendar: delegates to `prefetchCalendar` (calendars list + ±1 year occurrences
+ *   into indexed `calendar_cached_occurrences` / `cache_values`, even when unvisited).
+ * - Contacts: delegates to `prefetchContacts` (`Address Book`s, `Contact Group`s,
+ *   and contact list metadata into `contacts_cached_items` / `cache_values`, even when unvisited).
+ * - Tasks: delegates to `prefetchTasks` (`Stage`s, Today, Upcoming, All Tasks
+ *   `view=board`, and Archive page 1 into `cache_values` + FTS5, even when unvisited).
  * - Scratchpad: through its own session and `cache.db` copy (`refreshScratchpad`).
- * Changed Note text arrives separately through the offline Notes hydrator
- * (500 MiB cap), which the caller waits on.
+ * - Notes: changed Note text arrives through the offline Notes hydrator (500 MiB cap).
+ * - Mail: delegates to `prefetchMail` last so multi-month Mail backfill never starves
+ *   other Apps when the OS ends the background wakeup.
  *
  * Stops cleanly on disk-full errors without crashing or breaking the app.
  */
@@ -76,17 +77,20 @@ export type BackgroundPrefetchFetcher = (signal: AbortSignal | undefined) => Pro
 
 export type BackgroundPrefetchBudget = 'short' | 'full';
 
-export interface PrefetchMailContext {
+export interface PrefetchPillarContext {
   readonly signal?: AbortSignal;
   readonly budget: BackgroundPrefetchBudget;
   readonly diskFullGuard: DiskFullGuard;
   readonly nowMs: number;
 }
 
-export interface PrefetchMailOutcome {
+export interface PrefetchPillarOutcome {
   readonly stoppedOnDiskFull?: boolean;
   readonly failedSteps?: readonly string[];
 }
+
+export type PrefetchMailContext = PrefetchPillarContext;
+export type PrefetchMailOutcome = PrefetchPillarOutcome;
 
 export interface RunBackgroundReadPrefetchOptions {
   readonly queryClient: QueryClient;
@@ -94,6 +98,27 @@ export interface RunBackgroundReadPrefetchOptions {
   readonly now?: () => number;
   readonly budget?: BackgroundPrefetchBudget;
   readonly diskFullGuard?: DiskFullGuard;
+  /**
+   * Calendar background prefetch (calendars list + ±1y occurrences in `cache.db`),
+   * running even when the Calendar tab was never visited (#1326).
+   */
+  readonly prefetchCalendar?: (
+    ctx: PrefetchPillarContext,
+  ) => Promise<PrefetchPillarOutcome | void>;
+  /**
+   * Contacts background prefetch (`Address Book`s, `Contact Group`s, and contact
+   * list metadata in `cache.db`), running even when Contacts was never visited (#1326).
+   */
+  readonly prefetchContacts?: (
+    ctx: PrefetchPillarContext,
+  ) => Promise<PrefetchPillarOutcome | void>;
+  /**
+   * Tasks background prefetch (`Stage`s, Today, Upcoming, All Tasks `view=board`,
+   * and archived Tasks `view=archive` page 1), running even when Tasks was never visited (#1326).
+   */
+  readonly prefetchTasks?: (
+    ctx: PrefetchPillarContext,
+  ) => Promise<PrefetchPillarOutcome | void>;
   /**
    * All-account Mail background prefetch (folders, counts, newest Inbox, and
    * up to 1-year JSON + `load_remote=false` safe HTML in `cache.db`), running
@@ -141,14 +166,20 @@ export async function runBackgroundReadPrefetch(
     return { refreshedKeys, failedKeys, stoppedOnDiskFull };
   }
 
-  // Run fast non-Mail targets (Calendar, Tasks, Scratchpad, Notes text) BEFORE
-  // multi-month Mail backfill so a long Mail backfill can never starve other Apps
-  // when the OS ends the background wakeup.
+  // Run fast non-Mail targets (Calendar, Contacts, Tasks, Scratchpad, Notes text)
+  // BEFORE multi-month Mail backfill so a long Mail backfill can never starve
+  // other Apps when the OS ends the background wakeup.
   const targets = queryClient
     .getQueryCache()
     .findAll({
       predicate: (query: Query) => {
         if (options.prefetchMail && query.queryKey[0] === 'mail') {
+          return false;
+        }
+        if (options.prefetchCalendar && query.queryKey[0] === 'calendar') {
+          return false;
+        }
+        if (options.prefetchTasks && query.queryKey[0] === 'tasks') {
           return false;
         }
         return isBackgroundPrefetchTarget(query.queryKey, nowMs);
@@ -200,6 +231,41 @@ export async function runBackgroundReadPrefetch(
     }
   }
 
+  const runPillarPrefetch = async (
+    pillarKey: string,
+    runner: ((ctx: PrefetchPillarContext) => Promise<PrefetchPillarOutcome | void>) | undefined,
+  ): Promise<void> => {
+    if (!runner || signal?.aborted || stoppedOnDiskFull || diskFullGuard.isDiskFull()) {
+      stoppedOnDiskFull = stoppedOnDiskFull || diskFullGuard.isDiskFull();
+      return;
+    }
+    try {
+      const outcome = await runner({
+        signal,
+        budget,
+        diskFullGuard,
+        nowMs,
+      });
+      if (outcome?.stoppedOnDiskFull || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else if (outcome?.failedSteps && outcome.failedSteps.length > 0) {
+        failedKeys.push([pillarKey]);
+      } else if (!signal?.aborted) {
+        refreshedKeys.push([pillarKey]);
+      }
+    } catch (error) {
+      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else if (!signal?.aborted) {
+        failedKeys.push([pillarKey]);
+      }
+    }
+  };
+
+  await runPillarPrefetch('calendar', options.prefetchCalendar);
+  await runPillarPrefetch('contacts', options.prefetchContacts);
+  await runPillarPrefetch('tasks', options.prefetchTasks);
+
   if (!signal?.aborted && !stoppedOnDiskFull && options.refreshScratchpad) {
     try {
       await options.refreshScratchpad(signal);
@@ -223,29 +289,7 @@ export async function runBackgroundReadPrefetch(
     }
   }
 
-  if (!signal?.aborted && !stoppedOnDiskFull && options.prefetchMail) {
-    try {
-      const mailOutcome = await options.prefetchMail({
-        signal,
-        budget,
-        diskFullGuard,
-        nowMs,
-      });
-      if (mailOutcome?.stoppedOnDiskFull || diskFullGuard.isDiskFull()) {
-        stoppedOnDiskFull = true;
-      } else if (mailOutcome?.failedSteps && mailOutcome.failedSteps.length > 0) {
-        failedKeys.push(['mail']);
-      } else if (!signal?.aborted) {
-        refreshedKeys.push(['mail']);
-      }
-    } catch (error) {
-      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
-        stoppedOnDiskFull = true;
-      } else if (!signal?.aborted) {
-        failedKeys.push(['mail']);
-      }
-    }
-  }
+  await runPillarPrefetch('mail', options.prefetchMail);
 
   return { refreshedKeys, failedKeys, stoppedOnDiskFull };
 }
