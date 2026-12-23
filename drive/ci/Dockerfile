@@ -36,6 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-dev \
     make \
     ninja-build \
+    nodejs \
+    npm \
     openssl \
     patchelf \
     pkg-config \
