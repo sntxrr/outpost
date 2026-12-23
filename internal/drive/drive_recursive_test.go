@@ -72,24 +72,23 @@ func TestDriveRecursiveListQueryPlanUsesWorkspaceIDIndex(t *testing.T) {
 	t.Parallel()
 	f := newSingleUserDriveFixture(t)
 
-	rows, err := f.TI.DB.Reader().QueryContext(t.Context(), `
-EXPLAIN QUERY PLAN
-SELECT drive_items.*,
-    EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = drive_items.workspace_id AND item_id = drive_items.id) AS starred
-FROM drive_items
-WHERE drive_items.workspace_id = ?
-  AND drive_items.id > ?
-  AND drive_items.missing_since = 0
-  AND drive_items.rel_path <> '.trash'
-  AND (drive_items.rel_path < '.trash/' OR drive_items.rel_path >= '.trash0')
-  AND (drive_items.classification = 'visible'
-       OR (CAST(? AS INTEGER) = 1
-           AND drive_items.classification IN ('hidden', 'external_tool')))
-  AND (CAST(? AS INTEGER) = 0
-       OR (drive_items.rel_path <> 'Notes'
-           AND (drive_items.rel_path < 'Notes/' OR drive_items.rel_path >= 'Notes0')))
-ORDER BY drive_items.id ASC
-LIMIT ?`,
+	// Extract the exact sqlc-generated query so any query drift that loses the
+	// (workspace_id, id) index fails this test immediately.
+	src, err := os.ReadFile(filepath.Join("..", "db", "sqlcgen", "drive_views.sql.go"))
+	if err != nil {
+		t.Fatalf("read generated sqlc file: %v", err)
+	}
+	const marker = "const listDriveRecursiveItems = `"
+	_, after, ok := strings.Cut(string(src), marker)
+	if !ok {
+		t.Fatalf("missing %q in generated drive_views.sql.go", marker)
+	}
+	querySQL, _, ok := strings.Cut(after, "`")
+	if !ok || strings.TrimSpace(querySQL) == "" {
+		t.Fatalf("unterminated listDriveRecursiveItems SQL constant")
+	}
+
+	rows, err := f.TI.DB.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN\n"+querySQL,
 		f.Alice.WorkspaceID, "", 0, 0, 501,
 	)
 	if err != nil {
@@ -342,17 +341,40 @@ func TestDriveRecursiveListServiceKeysetFilteringLimitsAndZeroDiskStat(t *testin
 		t.Fatalf("recursive with view=folder failed: %v", err)
 	}
 
+	// ExcludeNoteFolders works with Recursive: true and binds its own cursor scope.
+	noNotesPage1, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, ExcludeNoteFolders: true, Limit: 2})
+	if err != nil || noNotesPage1.NextCursor == nil {
+		t.Fatalf("recursive ExcludeNoteFolders page1 = (%+v, %v)", noNotesPage1, err)
+	}
+	noNotesAll, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, ShowHidden: true, ExcludeNoteFolders: true, Limit: 100})
+	if err != nil {
+		t.Fatalf("recursive ExcludeNoteFolders all: %v", err)
+	}
+	for _, item := range noNotesAll.Items {
+		if item.Path == "Notes" || strings.HasPrefix(item.Path, "Notes/") {
+			t.Fatalf("ExcludeNoteFolders leaked Notes item %q: %+v", item.Path, item)
+		}
+	}
+	if !slices.ContainsFunc(noNotesAll.Items, func(i drive.Item) bool { return i.Path == "Files/Nested/Beta.md" }) {
+		t.Fatalf("ExcludeNoteFolders missing non-Notes file: %+v", noNotesAll.Items)
+	}
+	if _, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, ExcludeNoteFolders: false, Cursor: *noNotesPage1.NextCursor}); !errors.Is(err, drive.ErrInvalidRecursiveCursor) {
+		t.Fatalf("ExcludeNoteFolders->included cursor mismatch err = %v, want ErrInvalidRecursiveCursor", err)
+	}
+
 	// Limit validation: >1000 rejected; default 500 and max 1000 honored.
 	if _, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, Limit: 1001}); !errors.Is(err, pagination.ErrInvalidLimit) {
 		t.Fatalf("limit=1001 err = %v, want ErrInvalidLimit", err)
 	}
 
-	// Seed 520 indexed rows directly in SQLite (no watcher running) to prove default=500 and max=1000.
+	// Seed 1,005 indexed rows directly in SQLite (no watcher running) to prove
+	// default=500 and full max=1,000 pagination (not a lower hidden cap).
+	const bulkCount = 1005
 	tx, err := store.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 520; i++ {
+	for i := 0; i < bulkCount; i++ {
 		itemID := fmt.Sprintf("itm_01936800-0000-7000-8000-%012d", i+1)
 		name := fmt.Sprintf("bulk-%04d.txt", i)
 		if _, err := tx.ExecContext(ctx, `
@@ -376,12 +398,20 @@ VALUES (?, ?, ?, '', ?, 'file', 1, 1000, 'visible', 0)`,
 		t.Fatalf("default recursive page = len=%d hasMore=%v cursor=%v, want 500/true/non-nil", len(defaultPage.Items), defaultPage.HasMore, defaultPage.NextCursor)
 	}
 
-	maxPage, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, Limit: 1000})
+	maxPage1, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, Limit: 1000})
 	if err != nil {
-		t.Fatalf("max recursive page: %v", err)
+		t.Fatalf("max recursive page 1: %v", err)
 	}
-	if len(maxPage.Items) != len(visibleItems)+520 || maxPage.HasMore || maxPage.NextCursor != nil {
-		t.Fatalf("max recursive page = len=%d hasMore=%v, want %d/false", len(maxPage.Items), maxPage.HasMore, len(visibleItems)+520)
+	if len(maxPage1.Items) != 1000 || !maxPage1.HasMore || maxPage1.NextCursor == nil {
+		t.Fatalf("max recursive page 1 = len=%d hasMore=%v cursor=%v, want 1000/true/non-nil", len(maxPage1.Items), maxPage1.HasMore, maxPage1.NextCursor)
+	}
+	maxPage2, err := svc.ListView(ctx, workspaceID, drive.ListOptions{Recursive: true, Limit: 1000, Cursor: *maxPage1.NextCursor})
+	if err != nil {
+		t.Fatalf("max recursive page 2: %v", err)
+	}
+	wantRemaining := len(visibleItems) + bulkCount - 1000
+	if len(maxPage2.Items) != wantRemaining || maxPage2.HasMore || maxPage2.NextCursor != nil {
+		t.Fatalf("max recursive page 2 = len=%d hasMore=%v, want %d/false", len(maxPage2.Items), maxPage2.HasMore, wantRemaining)
 	}
 }
 
@@ -642,10 +672,21 @@ func TestDriveRecursiveListLocalAndS3ParityWithZeroS3Calls(t *testing.T) {
 	applyMutations(localF)
 	applyMutations(s3F)
 
-	// Wait for any background S3 body extraction to settle so S3 stats reflect only recursive listing.
+	// Wait for all background S3 body-extraction jobs to finish so S3 stats reflect
+	// strictly the recursive listing calls below.
 	s3Initial, _ := paginateRecursiveHTTP(t, s3F.TI, s3F.AliceCookie, false, 100)
 	s3Alpha := driveItemNamed(t, s3Initial, "Alpha.txt")
 	waitForDriveBodyHit(t, s3F, "alpha-content", s3Alpha.ID)
+	eventuallyDrive(t, "all S3 background jobs settled", func() bool {
+		var pending int
+		if err := s3F.TI.DB.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM jobs WHERE workspace_id = ? AND status IN ('queued', 'running')`,
+			s3F.Alice.WorkspaceID,
+		).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		return pending == 0
+	})
 
 	type parityShape struct {
 		Path         string
@@ -719,7 +760,6 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 	for _, backend := range []string{"local", "s3"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Parallel()
-			ctx := t.Context()
 			var f driveFixture
 			if backend == "local" {
 				f = newSingleUserDriveFixture(t)
@@ -740,7 +780,9 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 			folderA := driveCreateFolder(t, f, "", "FolderA", nil)
 			folderB := driveCreateFolder(t, f, "", "FolderB", nil)
 
-			// Upload 6 files so recursive pagination at limit=2 spans multiple pages.
+			// Upload 6 files into FolderA so recursive pagination at limit=2 spans
+			// multiple pages, letting us return FolderA + a child before renaming
+			// FolderA while additional items still remain on later pages.
 			uploaded := make([]drive.Item, 0, 6)
 			for _, name := range []string{"File1.txt", "File2.txt", "File3.txt", "File4.txt", "File5.txt", "File6.txt"} {
 				res, raw := uploadBytes(t, f.TI, uploadURL(folderA.ID, name, ""), []byte("payload-"+name), f.AliceCookie, headers)
@@ -749,54 +791,73 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 				uploaded = append(uploaded, getDriveItem(t, f.TI, f.AliceCookie, up.ID))
 			}
 
-			// Snapshot page 1 and capture page1_seq as our delta baseline.
-			res1, raw1 := driveGetAfterIndex(t, f.TI, f.AliceCookie, driveItemsPath+"?recursive=true&limit=2")
-			apiclient.AssertStatus(t, res1, raw1, http.StatusOK, "")
-			page1Seq, err := strconv.ParseInt(res1.Header.Get("X-Outpost-Latest-Seq"), 10, 64)
-			if err != nil || page1Seq <= 0 {
-				t.Fatalf("invalid page1 X-Outpost-Latest-Seq %q: %v", res1.Header.Get("X-Outpost-Latest-Seq"), err)
-			}
-			page1 := apiclient.Decode[drive.Listing](t, raw1)
-			if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == nil {
-				t.Fatalf("unexpected page1: %+v", page1)
-			}
-			page1LastID := page1.Items[len(page1.Items)-1].ID
-
-			// Pick items AFTER page1LastID to rename and move mid-pagination, and
-			// pick items ON page1 (or after) to verify delta replay catches edits on
-			// already-fetched pages too.
+			// Snapshot initial pages until both FolderA and at least one child of
+			// FolderA have been returned, capturing page 1's X-Outpost-Latest-Seq
+			// as the delta baseline while several items remain unread.
+			snapshot := make(map[string]drive.Item)
+			seenIDs := make(map[string]bool)
 			var (
-				laterRename drive.Item
-				laterMove   drive.Item
-				earlyTrash  drive.Item
-				earlyRename drive.Item
+				page1Seq     int64
+				cursor       string
+				lastSeenID   string
+				seenChildOfA drive.Item
 			)
-			for _, item := range uploaded {
-				if item.ID > page1LastID {
-					if laterRename.ID == "" {
-						laterRename = item
-					} else if laterMove.ID == "" {
-						laterMove = item
+			for pageNum := 1; ; pageNum++ {
+				q := "?recursive=true&limit=2"
+				if cursor != "" {
+					q += "&cursor=" + url.QueryEscape(cursor)
+				}
+				res, raw := driveGetAfterIndex(t, f.TI, f.AliceCookie, driveItemsPath+q)
+				apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+				seq, err := strconv.ParseInt(res.Header.Get("X-Outpost-Latest-Seq"), 10, 64)
+				if err != nil || seq <= 0 {
+					t.Fatalf("invalid page %d X-Outpost-Latest-Seq %q: %v", pageNum, res.Header.Get("X-Outpost-Latest-Seq"), err)
+				}
+				if pageNum == 1 {
+					page1Seq = seq
+				}
+				page := apiclient.Decode[drive.Listing](t, raw)
+				if len(page.Items) != 2 || !page.HasMore || page.NextCursor == nil {
+					t.Fatalf("unexpected early page %d: %+v", pageNum, page)
+				}
+				for _, item := range page.Items {
+					if seenIDs[item.ID] {
+						t.Fatalf("duplicate item ID %q returned on early page %d", item.ID, pageNum)
+					}
+					seenIDs[item.ID] = true
+					snapshot[item.ID] = item
+					lastSeenID = item.ID
+					if item.ParentID == folderA.ID && seenChildOfA.ID == "" {
+						seenChildOfA = item
 					}
 				}
-			}
-			// Pick an already-seen non-protected item on page 1 if available (or an uploaded file).
-			for _, item := range page1.Items {
-				if item.Name != "Notes" {
-					if earlyRename.ID == "" {
-						earlyRename = item
-					}
-				}
-			}
-			// Pick a third file after page1LastID to trash mid-pagination, or another uploaded file.
-			for _, item := range uploaded {
-				if item.ID != laterRename.ID && item.ID != laterMove.ID && item.ID != earlyRename.ID {
-					earlyTrash = item
+				cursor = *page.NextCursor
+				if seenIDs[folderA.ID] && seenChildOfA.ID != "" {
 					break
 				}
 			}
-			if laterRename.ID == "" || laterMove.ID == "" || earlyTrash.ID == "" || earlyRename.ID == "" {
-				t.Fatalf("failed to select mid-pagination targets: page1LastID=%s earlyRename=%+v uploaded=%+v", page1LastID, earlyRename, uploaded)
+
+			// Pick items AFTER lastSeenID to rename, move, and trash mid-pagination.
+			var (
+				laterRename drive.Item
+				laterMove   drive.Item
+				laterTrash  drive.Item
+			)
+			for _, item := range uploaded {
+				if item.ID <= lastSeenID {
+					continue
+				}
+				switch {
+				case laterRename.ID == "":
+					laterRename = item
+				case laterMove.ID == "":
+					laterMove = item
+				case laterTrash.ID == "":
+					laterTrash = item
+				}
+			}
+			if laterRename.ID == "" || laterMove.ID == "" || laterTrash.ID == "" || seenChildOfA.ID == "" {
+				t.Fatalf("failed to select mid-pagination targets: lastSeenID=%s seenChildOfA=%+v uploaded=%+v", lastSeenID, seenChildOfA, uploaded)
 			}
 
 			// Mid-pagination mutations:
@@ -813,16 +874,16 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 			}, f.AliceCookie, headers)
 			waitDriveMutationSettled(t, f, res, raw, http.StatusOK)
 
-			// 3. Rename an item that was already returned on page 1 (if one was non-Notes).
-			if earlyRename.ID != "" {
-				res, raw = apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+earlyRename.ID,
-					map[string]string{"name": "Page1Renamed"}, f.AliceCookie, headers)
-				waitDriveMutationSettled(t, f, res, raw, http.StatusOK)
-			}
+			// 3. Rename FolderA itself after FolderA AND seenChildOfA were already
+			// returned on earlier pages, making seenChildOfA's cached path stale until
+			// delta replay reconciles descendant upserts.
+			res, raw = apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+folderA.ID,
+				map[string]string{"name": "FolderARenamed"}, f.AliceCookie, headers)
+			waitDriveMutationSettled(t, f, res, raw, http.StatusOK)
 
 			// 4. Soft-trash one file mid-pagination.
 			res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveTrashPath, map[string]any{
-				"item_ids": []string{earlyTrash.ID},
+				"item_ids": []string{laterTrash.ID},
 			}, f.AliceCookie, headers)
 			waitDriveMutationSettled(t, f, res, raw, http.StatusNoContent)
 
@@ -831,13 +892,7 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 			apiclient.AssertStatus(t, res, raw, http.StatusCreated, "")
 			added := apiclient.Decode[drive.UploadResult](t, raw)
 
-			// Finish draining the remaining pages starting from page 1's cursor.
-			snapshot := make(map[string]drive.Item)
-			for _, item := range page1.Items {
-				snapshot[item.ID] = item
-			}
-			seenIDs := map[string]bool{page1.Items[0].ID: true, page1.Items[1].ID: true}
-			cursor := *page1.NextCursor
+			// Finish draining the remaining pages starting from the saved cursor.
 			for {
 				res, raw := apiclient.DoJSON(t, f.TI, http.MethodGet,
 					driveItemsPath+"?recursive=true&limit=2&cursor="+url.QueryEscape(cursor), nil, f.AliceCookie, nil)
@@ -866,9 +921,13 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 			if _, ok := snapshot[laterMove.ID]; !ok {
 				t.Fatalf("mid-pagination moved item %q was skipped during recursive pagination", laterMove.ID)
 			}
+			// Before delta replay, the already-returned child still has the stale FolderA/ prefix.
+			if got := snapshot[seenChildOfA.ID].Path; got != "FolderA/"+seenChildOfA.Name {
+				t.Fatalf("expected stale pre-replay path FolderA/%s, got %q", seenChildOfA.Name, got)
+			}
 
 			// Replay /api/v1/sync/changes?since=<page1_seq>&pillars=drive to reconcile
-			// all concurrent mutations (including page-1 edits, moves, adds, and deletes).
+			// all concurrent mutations (including renamed ancestor paths, moves, adds, and deletes).
 			since := page1Seq
 			for {
 				res, raw := apiclient.DoJSON(t, f.TI, http.MethodGet,
@@ -916,19 +975,21 @@ func TestDriveRecursiveListMidPaginationRenameMoveAndSyncCatchUp(t *testing.T) {
 						live.ID, got.Name, got.ParentID, got.Path, live.Name, live.ParentID, live.Path)
 				}
 			}
-			if _, ok := snapshot[earlyTrash.ID]; ok {
-				t.Fatalf("reconciled snapshot still contains trashed item %q", earlyTrash.ID)
+			if _, ok := snapshot[laterTrash.ID]; ok {
+				t.Fatalf("reconciled snapshot still contains trashed item %q", laterTrash.ID)
 			}
 			if got, ok := snapshot[added.ID]; !ok || got.Name != "AddedMidPage.txt" || got.ParentID != folderB.ID {
 				t.Fatalf("reconciled snapshot missing mid-pagination upload: %+v", got)
 			}
-			if got := snapshot[laterRename.ID]; got.Name != "000-RenamedFirst.txt" {
-				t.Fatalf("reconciled laterRename = %+v, want 000-RenamedFirst.txt", got)
+			if got := snapshot[seenChildOfA.ID]; got.Path != "FolderARenamed/"+seenChildOfA.Name {
+				t.Fatalf("reconciled seenChildOfA path = %q, want FolderARenamed/%s", got.Path, seenChildOfA.Name)
 			}
-			if got := snapshot[laterMove.ID]; got.ParentID != folderB.ID {
-				t.Fatalf("reconciled laterMove = %+v, want parent %s", got, folderB.ID)
+			if got := snapshot[laterRename.ID]; got.Name != "000-RenamedFirst.txt" || got.Path != "FolderARenamed/000-RenamedFirst.txt" {
+				t.Fatalf("reconciled laterRename = %+v, want FolderARenamed/000-RenamedFirst.txt", got)
 			}
-			_ = ctx
+			if got := snapshot[laterMove.ID]; got.ParentID != folderB.ID || got.Path != "FolderB/"+laterMove.Name {
+				t.Fatalf("reconciled laterMove = %+v, want FolderB/%s", got, laterMove.Name)
+			}
 		})
 	}
 }

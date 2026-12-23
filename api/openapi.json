@@ -40947,7 +40947,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List a folder in the authenticated Workspace",
+        "summary": "List Drive items in the authenticated Workspace",
         "tags": [
           "Drive"
         ]

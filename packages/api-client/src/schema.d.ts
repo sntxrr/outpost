@@ -2012,7 +2012,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List a folder in the authenticated Workspace */
+        /** List Drive items in the authenticated Workspace */
         get: operations["listDriveItems"];
         put?: never;
         post?: never;

@@ -94,7 +94,7 @@ type transferDriveItemsInput struct {
 }
 
 func registerDrive(api huma.API, deps Dependencies) {
-	list := accountOperation("listDriveItems", http.MethodGet, driveItemsPath, "List a folder in the authenticated Workspace", "Drive")
+	list := accountOperation("listDriveItems", http.MethodGet, driveItemsPath, "List Drive items in the authenticated Workspace", "Drive")
 	list.Errors = append(list.Errors, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
 	huma.Register(api, list, func(ctx context.Context, input *driveListInput) (*driveListOutput, error) {
 		svc, principal, err := driveRequest(ctx, deps)
