@@ -20,6 +20,46 @@ pub const DEFAULT_DRIVE_SCOPES: &str = "drive:read drive:write offline_access";
 /// Error code returned by Outpost on HTTP 426 Upgrade Required.
 pub const CODE_APP_TOO_OLD: &str = "app_too_old";
 
+/// Error code returned by `GET /api/v1/sync/changes` on HTTP 410 Gone when the
+/// client's sync cursor predates the retained change-log horizon.
+pub const CODE_SYNC_CURSOR_EXPIRED: &str = "sync_cursor_expired";
+
+/// HTTP response header carrying the latest `workspace_changes` sequence number
+/// visible in a Drive listing snapshot or SSE registration.
+pub const HEADER_LATEST_SEQ: &str = "X-Outpost-Latest-Seq";
+
+/// Client-side revocation disposition confirmed by `POST /api/v1/oauth/token`
+/// (`revocation_action` on `400 invalid_grant`, ADR-0039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RevocationAction {
+    /// Terminal remote wipe: drop credentials, disposable cache, and durable tier completely.
+    Wipe,
+    /// Lock drive: drop credentials, disposable cache, and synced `Available Offline` bytes
+    /// while preserving `Available Offline` marks, `Pending Changes`, and unresolved conflicts.
+    Lock,
+}
+
+impl RevocationAction {
+    /// Parses a wire `revocation_action` string (`"wipe"` or `"lock"`).
+    /// Unknown or absent values return `None` so callers fail safe to `Lock`.
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "wipe" => Some(Self::Wipe),
+            "lock" => Some(Self::Lock),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire representation (`"wipe"` or `"lock"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wipe => "wipe",
+            Self::Lock => "lock",
+        }
+    }
+}
+
 /// Result of comparing this client's `drive_protocol_revision` against an Instance's
 /// advertised `min_drive_protocol_revision` and `warn_drive_protocol_revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

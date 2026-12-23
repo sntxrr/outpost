@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -544,16 +545,43 @@ pub async fn refresh_tokens(
     client.post_oauth_form_json(OAUTH_TOKEN_PATH, &form).await
 }
 
-/// Durably refreshes the stored credentials for `key`:
-/// 1. Reuses `pending_refresh_attempt_id` if a previous attempt was interrupted, or
+/// Returns the per-account async mutex serializing all refresh grants for `key`
+/// within this process so normal token renewal and revocation verification can never
+/// race with distinct `attempt_id` values and trigger refresh-token reuse revocation.
+pub(crate) fn account_refresh_lock(key: &AccountKey) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key.storage_id())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+/// Durably refreshes the stored credentials for `key` (serialized per account):
+/// 1. Acquires the per-account refresh lock so concurrent refreshes or revocation
+///    checks never send conflicting `attempt_id`s.
+/// 2. Reuses `pending_refresh_attempt_id` if a previous attempt was interrupted, or
 ///    generates a fresh UUID v4 and persists it to `keystore` **before** sending
 ///    the refresh request.
-/// 2. Calls [`refresh_tokens`] with that `attempt_id`.
-/// 3. Saves the rotated token pair with `pending_refresh_attempt_id: None`.
+/// 3. Calls [`refresh_tokens`] with that `attempt_id`.
+/// 4. Saves the rotated token pair with `pending_refresh_attempt_id: None`.
 ///
 /// On `426 app_too_old` or transient network errors, the existing credentials and
 /// `pending_refresh_attempt_id` remain intact so a retry safely reuses the same ID.
 pub async fn refresh_and_persist(
+    client: &DriveHttpClient,
+    keystore: &dyn CredentialStore,
+    key: &AccountKey,
+) -> Result<StoredCredentials> {
+    let lock = account_refresh_lock(key);
+    let _guard = lock.lock().await;
+    refresh_and_persist_locked(client, keystore, key).await
+}
+
+pub(crate) async fn refresh_and_persist_locked(
     client: &DriveHttpClient,
     keystore: &dyn CredentialStore,
     key: &AccountKey,
