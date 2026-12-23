@@ -19,6 +19,7 @@ android {
 
 dependencies {
   implementation project(':outpost-auth-store')
+  implementation project(':outpost-background-refresh')
   implementation 'androidx.work:work-runtime:2.11.2'
   // Supplied at runtime by expo-notifications (Firebase Messaging 25.0.1).
   compileOnly 'com.google.firebase:firebase-messaging:25.0.1'

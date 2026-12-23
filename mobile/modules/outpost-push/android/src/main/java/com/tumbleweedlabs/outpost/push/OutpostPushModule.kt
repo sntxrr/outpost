@@ -261,6 +261,7 @@ class OutpostPushModule : Module() {
         try {
           val appCtx = context.applicationContext
           WorkManagerHydrationScheduler(appCtx).cancelAll()
+          WorkManagerMailSyncWakeScheduler(appCtx).cancelAll()
           AndroidPushNotificationPresenter(appCtx).cancelAllNotifications()
           OutpostPushEventBus.shared.clearPendingTaps()
           promise.resolve(null)

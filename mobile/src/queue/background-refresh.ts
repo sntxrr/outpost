@@ -40,23 +40,73 @@ export const BACKGROUND_REFRESH_LOCK_TIMEOUT_MS = 3_000;
 /** Below this battery level (when not charging) background reads wait for the foreground. */
 export const BACKGROUND_REFRESH_LOW_BATTERY_LEVEL = 0.2;
 
-export type BackgroundRefreshTrigger = 'app_refresh' | 'processing' | 'periodic' | 'unknown';
+export type BackgroundRefreshTrigger =
+  | 'app_refresh'
+  | 'processing'
+  | 'periodic'
+  | 'push_new_mail'
+  | 'unknown';
 export type BackgroundRefreshBudget = 'short' | 'full';
+
+export interface PushNewMailWakePayload {
+  readonly reference: string;
+  readonly collapseId: string | null;
+  readonly eventType: 'mail';
+}
 
 export function parseBackgroundRefreshTrigger(data: unknown): BackgroundRefreshTrigger {
   if (data !== null && typeof data === 'object' && 'trigger' in data) {
     const raw = (data as { readonly trigger?: unknown }).trigger;
-    if (raw === 'app_refresh' || raw === 'processing' || raw === 'periodic') {
+    if (
+      raw === 'app_refresh' ||
+      raw === 'processing' ||
+      raw === 'periodic' ||
+      raw === 'push_new_mail'
+    ) {
       return raw;
     }
   }
   return 'unknown';
 }
 
+export function parsePushNewMailWakePayload(data: unknown): PushNewMailWakePayload | null {
+  if (data === null || typeof data !== 'object') {
+    return null;
+  }
+  const record = data as Record<string, unknown>;
+  if (record.trigger !== 'push_new_mail') {
+    return null;
+  }
+  const rawReference = typeof record.reference === 'string' ? record.reference.trim() : '';
+  if (!rawReference || /[\s\r\n#?/]/.test(rawReference)) {
+    return null;
+  }
+  const rawEventType =
+    typeof record.eventType === 'string'
+      ? record.eventType.trim().toLowerCase()
+      : typeof record.event_type === 'string'
+        ? record.event_type.trim().toLowerCase()
+        : 'mail';
+  if (rawEventType && rawEventType !== 'mail') {
+    return null;
+  }
+  const rawCollapseId =
+    typeof record.collapseId === 'string'
+      ? record.collapseId.trim()
+      : typeof record.collapse_id === 'string'
+        ? record.collapse_id.trim()
+        : '';
+  return {
+    reference: rawReference,
+    collapseId: rawCollapseId || null,
+    eventType: 'mail',
+  };
+}
+
 export function resolveBackgroundRefreshBudget(
   trigger: BackgroundRefreshTrigger,
 ): BackgroundRefreshBudget {
-  return trigger === 'app_refresh' ? 'short' : 'full';
+  return trigger === 'app_refresh' || trigger === 'push_new_mail' ? 'short' : 'full';
 }
 
 export type BackgroundRefreshStepName =

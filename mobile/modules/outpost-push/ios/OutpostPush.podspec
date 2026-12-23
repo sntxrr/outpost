@@ -28,7 +28,7 @@ Pod::Spec.new do |s|
 
   # Expo Modules Core bridge and AppDelegate subscriber used by the main app target.
   s.subspec 'Expo' do |expo|
-    expo.source_files = 'Expo/**/*.swift'
+    expo.source_files = 'Expo/**/*.{swift,h,m}'
     expo.frameworks   = 'Foundation', 'Security', 'UIKit', 'UserNotifications'
     expo.dependency   'OutpostPush/Core'
     expo.dependency   'OutpostAuthStore/Core'

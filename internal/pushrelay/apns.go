@@ -200,10 +200,11 @@ type apnsAlert struct {
 }
 
 type apnsNotifyAPS struct {
-	Alert          apnsAlert `json:"alert"`
-	MutableContent int       `json:"mutable-content"`
-	Sound          string    `json:"sound"`
-	Badge          *int      `json:"badge,omitempty"`
+	Alert            apnsAlert `json:"alert"`
+	MutableContent   int       `json:"mutable-content"`
+	ContentAvailable int       `json:"content-available,omitempty"`
+	Sound            string    `json:"sound"`
+	Badge            *int      `json:"badge,omitempty"`
 }
 
 type apnsNotifyPayload struct {
@@ -276,12 +277,17 @@ func (c *APNsClient) Send(ctx context.Context, msg UpstreamMessage) error {
 		priority = "10"
 		expiration = strconv.FormatInt(expUnix, 10)
 		collapseID = msg.CollapseID
+		var contentAvailable int
+		if msg.EventType == wire.EventTypeMail {
+			contentAvailable = 1
+		}
 		payload = apnsNotifyPayload{
 			APS: apnsNotifyAPS{
-				Alert:          alert,
-				MutableContent: 1,
-				Sound:          "default",
-				Badge:          msg.Badge,
+				Alert:            alert,
+				MutableContent:   1,
+				ContentAvailable: contentAvailable,
+				Sound:            "default",
+				Badge:            msg.Badge,
 			},
 			Op:         wire.OpNotify,
 			EventType:  msg.EventType,

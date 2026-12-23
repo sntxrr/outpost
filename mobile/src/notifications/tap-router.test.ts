@@ -1,4 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
 
 import { createMemoryOutpostPushBridge } from '../../modules/outpost-push/src';
 import type { WipeInProgressMarkerStore } from '../auth/signout';
@@ -11,6 +16,13 @@ import {
   subscribeOverlayOpenInApp,
   type WorkspaceLinkTarget,
 } from '../navigation/link-router';
+import { MAIL_QUERY_KEYS } from '../screens/email/mail-queries';
+import {
+  getCachedMailConversation,
+  getCachedMailMessage,
+  openCacheDatabase,
+} from '../storage';
+import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import {
   createNotificationTapRouter,
   normalizeLocalNotificationTap,
@@ -1301,5 +1313,155 @@ describe('notification tap-router', () => {
     detachGuard();
     expect(await router.flushPendingTap()).toBeNull();
     expect(openedTargets.map((t) => t.id)).toEqual(['thr_locked_1']);
+  });
+
+  it('seeds QueryClient directly and persists to cache.db with fetched conversation and message payloads before opening so the reader never double-fetches and stays readable offline (#1333)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tap-seed-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const conversationPayload = {
+      id: 'thr_seed_1',
+      account_id: 'acc_1',
+      subject: 'Quarterly review',
+      messages: [
+        {
+          id: 'msg_seed_1',
+          thread_id: 'thr_seed_1',
+          account_id: 'acc_1',
+          folder_id: 'fld_inbox',
+          subject: 'Quarterly review',
+          snippet: 'Notes attached',
+          received_at: '2026-12-23T10:00:00Z',
+          is_read: false,
+          is_flagged: false,
+          has_html: true,
+        },
+      ],
+    };
+    const messagePayload = {
+      id: 'msg_seed_2',
+      thread_id: 'thr_seed_2',
+      account_id: 'acc_1',
+      folder_id: 'fld_inbox',
+      subject: 'Flight confirmation',
+      text_body: 'Gate 12B',
+      received_at: '2026-12-23T10:05:00Z',
+      is_read: false,
+      is_flagged: false,
+      has_html: false,
+    };
+
+    const apiClient = createFakeApiClient(async (routePath, init) => {
+      const id = (init as { params?: { path?: { id?: string } } })?.params?.path?.id;
+      if (routePath === '/api/v1/mail/conversations/{id}' && id === 'thr_seed_1') {
+        return {
+          response: new Response(null, { status: 200, headers: { 'X-Outpost-Seq': '42' } }),
+          data: conversationPayload,
+        };
+      }
+      if (routePath === '/api/v1/mail/messages/{id}' && id === 'msg_seed_2') {
+        return {
+          response: new Response(null, { status: 200, headers: { 'X-Outpost-Seq': '43' } }),
+          data: messagePayload,
+        };
+      }
+      return { response: { ok: false, status: 404 }, error: { status: 404 } };
+    });
+
+    let cachedConvAtOpen: unknown = null;
+    let cachedMsgAtOpen: unknown = null;
+
+    const router = createNotificationTapRouter({
+      getApiClient: () => apiClient,
+      queryClient,
+      getCacheStore: () => cacheStore,
+      isOffline: () => false,
+      navigateToApp: () => undefined,
+      openTarget: (target) => {
+        if (target.kind === 'email-thread') {
+          cachedConvAtOpen = queryClient.getQueryData(MAIL_QUERY_KEYS.conversation(target.id));
+        } else if (target.kind === 'email-message') {
+          cachedMsgAtOpen = queryClient.getQueryData(MAIL_QUERY_KEYS.message(target.id));
+        }
+      },
+    });
+
+    try {
+      // 1. Thread tap seeds MAIL_QUERY_KEYS.conversation(id) BEFORE openTarget runs.
+      const threadRes = await router.handleTap({
+        launchMode: 'warm_tap',
+        eventType: 'mail',
+        targetKind: 'mail_thread',
+        targetId: 'thr_seed_1',
+        url: '/mail?message=thr_seed_1',
+      });
+      expect(threadRes).toMatchObject({ status: 'opened_item', target: { kind: 'email-thread', id: 'thr_seed_1' } });
+      expect(cachedConvAtOpen).toEqual(conversationPayload);
+
+      // Reader query with 20s staleTime hits the seeded QueryClient entry without a second GET!
+      const readerConvFetch = jest.fn(async () => ({ id: 'should_not_fetch' }));
+      const resolvedConv = await queryClient.fetchQuery({
+        queryKey: MAIL_QUERY_KEYS.conversation('thr_seed_1'),
+        staleTime: 20_000,
+        queryFn: readerConvFetch,
+      });
+      expect(resolvedConv).toEqual(conversationPayload);
+      expect(readerConvFetch).not.toHaveBeenCalled();
+
+      // 2. Message tap seeds MAIL_QUERY_KEYS.message(id) BEFORE openTarget runs.
+      const msgRes = await router.handleTap({
+        launchMode: 'warm_tap',
+        eventType: 'mail',
+        targetKind: 'mail_message',
+        targetId: 'msg_seed_2',
+        url: '/mail?message=msg_seed_2',
+      });
+      expect(msgRes).toMatchObject({ status: 'opened_item', target: { kind: 'email-message', id: 'msg_seed_2' } });
+      expect(cachedMsgAtOpen).toEqual(messagePayload);
+
+      const readerMsgFetch = jest.fn(async () => ({ id: 'should_not_fetch' }));
+      const resolvedMsg = await queryClient.fetchQuery({
+        queryKey: MAIL_QUERY_KEYS.message('msg_seed_2'),
+        staleTime: 20_000,
+        queryFn: readerMsgFetch,
+      });
+      expect(resolvedMsg).toEqual(messagePayload);
+      expect(readerMsgFetch).not.toHaveBeenCalled();
+
+      // Background cache.db persistence keeps tapped emails readable offline after restart.
+      await expect(
+        (async () => {
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            const convRow = await getCachedMailConversation(cacheStore, 'thr_seed_1');
+            const msgRow = await getCachedMailMessage(cacheStore, 'msg_seed_2');
+            if (convRow?.detail && msgRow?.detail) {
+              return { conv: convRow.detail, msg: msgRow.detail };
+            }
+            await Promise.resolve();
+          }
+          return null;
+        })(),
+      ).resolves.toEqual({ conv: conversationPayload, msg: messagePayload });
+
+      // 3. Unavailable 404 target does NOT seed QueryClient.
+      const missingRes = await router.handleTap({
+        launchMode: 'warm_tap',
+        eventType: 'mail',
+        targetKind: 'mail_message',
+        targetId: 'msg_missing_9',
+        url: '/mail?message=msg_missing_9',
+      });
+      expect(missingRes).toMatchObject({ status: 'target_unavailable' });
+      expect(queryClient.getQueryData(MAIL_QUERY_KEYS.message('msg_missing_9'))).toBeUndefined();
+    } finally {
+      queryClient.clear();
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

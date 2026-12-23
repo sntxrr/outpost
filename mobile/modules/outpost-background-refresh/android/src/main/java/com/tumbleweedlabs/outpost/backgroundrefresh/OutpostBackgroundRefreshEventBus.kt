@@ -2,7 +2,7 @@ package com.tumbleweedlabs.outpost.backgroundrefresh
 
 import java.util.concurrent.CopyOnWriteArraySet
 
-internal object OutpostBackgroundRefreshEventBus {
+object OutpostBackgroundRefreshEventBus {
   private val expirationListeners = CopyOnWriteArraySet<(String) -> Unit>()
 
   fun addExpirationListener(listener: (String) -> Unit) {

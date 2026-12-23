@@ -186,6 +186,14 @@ public final class OutpostPushCore: @unchecked Sendable {
     eventRouter.consumeInitialNotificationTap()
   }
 
+  /// Routes incoming APNs background wakes (`challenge`, `sweep`, or visible
+  /// new-mail `notify` carrying `"content-available": 1`).
+  public func routeRemoteNotification(
+    userInfo: [AnyHashable: Any]
+  ) -> PushRemoteNotificationRoute {
+    PushEventRouter.routeRemoteNotification(from: userInfo)
+  }
+
   /// Routes silent remote APNs payloads (`op: "challenge"` and `op: "sweep"`).
   public func handleSilentRemoteNotification(
     userInfo: [AnyHashable: Any],

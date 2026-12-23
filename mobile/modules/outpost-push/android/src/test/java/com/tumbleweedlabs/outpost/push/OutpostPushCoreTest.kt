@@ -9,6 +9,8 @@ import com.tumbleweedlabs.outpost.authstore.InstallMarkerStorage
 import com.tumbleweedlabs.outpost.authstore.OutpostAuthStoreCore
 import com.tumbleweedlabs.outpost.authstore.SignInMarker
 import com.tumbleweedlabs.outpost.authstore.SignInMarkerStorage
+import com.tumbleweedlabs.outpost.backgroundrefresh.BackgroundTaskRunOutcome
+import com.tumbleweedlabs.outpost.backgroundrefresh.WorkerExecutionOutcome
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -182,6 +184,19 @@ private class FakeHydrationScheduler : PushHydrationScheduler {
 
   override fun cancel(collapseId: String) {
     cancelledCollapseIds.add(collapseId)
+  }
+
+  override fun cancelAll() {
+    cancelAllCount += 1
+  }
+}
+
+private class FakeMailSyncWakeScheduler : PushMailSyncWakeScheduler {
+  val enqueued = mutableListOf<PushMailSyncWakeRequest>()
+  var cancelAllCount = 0
+
+  override fun enqueueNewMailWake(request: PushMailSyncWakeRequest) {
+    enqueued.add(request)
   }
 
   override fun cancelAll() {
@@ -1598,5 +1613,212 @@ class OutpostPushCoreTest {
     assertEquals("android", emitted[0].second["platform"])
     assertEquals("fcm_rotated_100", emitted[0].second["token"])
     assertNull(emitted[0].second["apnsEnvironment"])
+  }
+
+  @Test
+  fun newMailNotifyEnqueuesLightweightMailSyncWakeAndSkipsNonMailForegroundResolvedAndSignedOut() = runTest {
+    val state = FilePushStateStorage(tempDir)
+    val presenter = FakeNotificationPresenter()
+    val hydrationScheduler = FakeHydrationScheduler()
+    val wakeScheduler = FakeMailSyncWakeScheduler()
+    val eventBus = OutpostPushEventBus { baseTimeMs }
+    var httpStatus = 200
+    var resolved = false
+    val httpClient = FakePushHttpClient {
+      PushHttpResponse(
+        statusCode = httpStatus,
+        body = """{"type":"mail","event_type":"mail","id":"msg_900","target_kind":"mail_message","target_id":"msg_900","title":"Alice","body":"Lunch?","url":"/mail?message=msg_900","tag":"outpost-mail-msg_900","resolved":$resolved}"""
+      )
+    }
+
+    var cachedToken: CachedTokenCheck = CachedTokenCheck.Valid("https://outpost.example.com", "at_valid")
+    val authBridge = object : PushAuthBridge {
+      override suspend fun inspectCachedToken(leewaySeconds: Long): CachedTokenCheck = cachedToken
+      override suspend fun acquireAccessToken(
+        force: Boolean,
+        staleAccessToken: String?,
+        staleTokenSha256: String?,
+        lockTimeoutMs: Long?
+      ): PushAuthTokenResult = PushAuthTokenResult.Ok("https://outpost.example.com", "at_valid")
+    }
+
+    val sweeper = OutpostPushSweeper(authBridge, httpClient, presenter, hydrationScheduler)
+    val processor = OutpostPushMessageProcessor(
+      authBridge = authBridge,
+      httpClient = httpClient,
+      presenter = presenter,
+      hydrationScheduler = hydrationScheduler,
+      sweeper = sweeper,
+      crypto = OutpostPushCrypto(JvmDevicePushKeyProvider(), state),
+      stateStorage = state,
+      foregroundState = eventBus,
+      eventSink = eventBus,
+      clock = { baseTimeMs },
+      mailSyncWakeScheduler = wakeScheduler
+    )
+
+    // 1. Backgrounded fast-path hydrated new-mail notify -> enqueues lightweight mail sync wake.
+    val fastOutcome = processor.handleMessage(
+      mapOf(
+        "op" to "notify",
+        "event_type" to "mail",
+        "reference" to "prf_mail_fast_1",
+        "collapse_id" to "op_mail_fast_1"
+      )
+    )
+    assertEquals(MessageHandlingOutcome.FAST_PATH_POSTED, fastOutcome)
+    assertEquals(1, wakeScheduler.enqueued.size)
+    assertEquals(
+      PushMailSyncWakeRequest("prf_mail_fast_1", "op_mail_fast_1", OutpostPushExtras.EVENT_MAIL),
+      wakeScheduler.enqueued[0]
+    )
+
+    // 2. Backgrounded NeedsRefresh fallback new-mail notify -> ALSO enqueues mail sync wake.
+    cachedToken = CachedTokenCheck.NeedsRefresh("https://outpost.example.com")
+    val refreshOutcome = processor.handleMessage(
+      mapOf(
+        "op" to "notify",
+        "event_type" to "mail",
+        "reference" to "prf_mail_refresh_2",
+        "collapse_id" to "op_mail_refresh_2"
+      )
+    )
+    assertEquals(MessageHandlingOutcome.FALLBACK_AND_ENQUEUED, refreshOutcome)
+    assertEquals(2, wakeScheduler.enqueued.size)
+    assertEquals("prf_mail_refresh_2", wakeScheduler.enqueued[1].reference)
+
+    // 3. Non-mail event types must NEVER enqueue mail sync wake.
+    cachedToken = CachedTokenCheck.Valid("https://outpost.example.com", "at_valid")
+    for (eventType in listOf("mail_followup", "calendar_reminder", "task_reminder")) {
+      processor.handleMessage(
+        mapOf(
+          "op" to "notify",
+          "event_type" to eventType,
+          "reference" to "prf_$eventType",
+          "collapse_id" to "op_$eventType"
+        )
+      )
+    }
+    assertEquals(2, wakeScheduler.enqueued.size)
+
+    // 4. Resolved mail push (already read elsewhere) must NOT enqueue mail sync wake.
+    resolved = true
+    assertEquals(
+      MessageHandlingOutcome.FAST_PATH_SKIPPED_RESOLVED,
+      processor.handleMessage(
+        mapOf(
+          "op" to "notify",
+          "event_type" to "mail",
+          "reference" to "prf_mail_resolved_3",
+          "collapse_id" to "op_mail_resolved_3"
+        )
+      )
+    )
+    assertEquals(2, wakeScheduler.enqueued.size)
+
+    // 5. Signed-out device must NOT enqueue mail sync wake.
+    resolved = false
+    cachedToken = CachedTokenCheck.SignedOut
+    assertEquals(
+      MessageHandlingOutcome.FALLBACK_ONLY,
+      processor.handleMessage(
+        mapOf(
+          "op" to "notify",
+          "event_type" to "mail",
+          "reference" to "prf_mail_signedout_4",
+          "collapse_id" to "op_mail_signedout_4"
+        )
+      )
+    )
+    assertEquals(2, wakeScheduler.enqueued.size)
+
+    // 6. Foregrounded app emits in-app alert and does NOT enqueue background WorkManager wake.
+    cachedToken = CachedTokenCheck.Valid("https://outpost.example.com", "at_valid")
+    eventBus.setAppForegrounded(true)
+    eventBus.attachEventEmitter { _, _ -> }
+    assertEquals(
+      MessageHandlingOutcome.FOREGROUND_EMITTED,
+      processor.handleMessage(
+        mapOf(
+          "op" to "notify",
+          "event_type" to "mail",
+          "reference" to "prf_mail_fg_5",
+          "collapse_id" to "op_mail_fg_5"
+        )
+      )
+    )
+    assertEquals(2, wakeScheduler.enqueued.size)
+  }
+
+  @Test
+  fun mailSyncWakeCoreBuildsCanonicalPayloadAndRetriesTransientFailuresBoundedly() = runTest {
+    val core = OutpostPushMailSyncWakeCore()
+    val req = PushMailSyncWakeRequest(
+      reference = "prf_wake_abc123",
+      collapseId = "op_wake_xyz789",
+      eventType = OutpostPushExtras.EVENT_MAIL
+    )
+
+    val payload = OutpostPushMailSyncWakeCore.buildTaskPayloadMap(req)
+    assertEquals(OutpostPushExtras.TRIGGER_PUSH_NEW_MAIL, payload["trigger"])
+    assertEquals("android", payload["platform"])
+    assertEquals("prf_wake_abc123", payload["reference"])
+    assertEquals("op_wake_xyz789", payload["collapseId"])
+    assertEquals("mail", payload["eventType"])
+
+    val seen = mutableListOf<Pair<String, PushMailSyncWakeRequest>>()
+    val okRunner = object : PushMailSyncWakeRunner {
+      override suspend fun executeNewMailWake(
+        appScopeKey: String,
+        request: PushMailSyncWakeRequest
+      ): BackgroundTaskRunOutcome {
+        seen.add(appScopeKey to request)
+        return BackgroundTaskRunOutcome.CompletedSuccess
+      }
+    }
+
+    assertEquals(
+      WorkerExecutionOutcome.SUCCESS,
+      core.runWake("com.tumbleweedlabs.outpost", req, runAttemptCount = 0, runner = okRunner)
+    )
+    assertEquals(1, seen.size)
+    assertEquals("com.tumbleweedlabs.outpost" to req, seen[0])
+
+    // Non-mail event types or blank references are ignored without invoking JS.
+    assertEquals(
+      WorkerExecutionOutcome.SUCCESS,
+      core.runWake(
+        "com.tumbleweedlabs.outpost",
+        PushMailSyncWakeRequest("prf_cal_1", "op_cal_1", OutpostPushExtras.EVENT_CALENDAR_REMINDER),
+        runAttemptCount = 0,
+        runner = okRunner
+      )
+    )
+    assertEquals(1, seen.size)
+
+    // Transient failures retry up to MAX_TRANSIENT_RETRIES, then settle cleanly as SUCCESS.
+    val failingRunner = object : PushMailSyncWakeRunner {
+      override suspend fun executeNewMailWake(
+        appScopeKey: String,
+        request: PushMailSyncWakeRequest
+      ): BackgroundTaskRunOutcome = BackgroundTaskRunOutcome.CompletedFailed("transient")
+    }
+    assertEquals(
+      WorkerExecutionOutcome.RETRY,
+      core.runWake("com.tumbleweedlabs.outpost", req, runAttemptCount = 0, runner = failingRunner)
+    )
+    assertEquals(
+      WorkerExecutionOutcome.RETRY,
+      core.runWake("com.tumbleweedlabs.outpost", req, runAttemptCount = 1, runner = failingRunner)
+    )
+    assertEquals(
+      WorkerExecutionOutcome.SUCCESS,
+      core.runWake(
+        "com.tumbleweedlabs.outpost",
+        req,
+        runAttemptCount = OutpostPushMailSyncWakeCore.MAX_TRANSIENT_RETRIES,
+        runner = failingRunner
+      )
+    )
   }
 }
