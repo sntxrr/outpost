@@ -1,0 +1,37 @@
+name: "outpost-drive-nautilus"
+arch: "all"
+platform: "linux"
+version: "${OUTPOST_DRIVE_VERSION}"
+release: "${OUTPOST_DRIVE_RELEASE}"
+section: "gnome"
+priority: "optional"
+maintainer: "Tumbleweed Labs <hello@tumbleweedlabs.com>"
+description: |
+  GNOME Nautilus sync overlay and context menu extension for Outpost Drive
+  Non-blocking Python extension supporting both Nautilus API 4.0 and Nautilus
+  49+ API 4.1 with theme-aware symbolic emblems and multi-select context menus.
+homepage: "https://github.com/tumbleweedlabs/outpost"
+license: "Apache-2.0"
+
+contents:
+  - src: "${OUTPOST_DRIVE_STAGE_DIR}/outpost-drive-nautilus/usr"
+    dst: /usr
+    type: tree
+
+overrides:
+  deb:
+    depends:
+      - "outpost-drive (= ${OUTPOST_DRIVE_FULL_VERSION})"
+      - python3
+      - python3-gi
+      - python3-nautilus
+    recommends:
+      - nautilus
+  rpm:
+    depends:
+      - "outpost-drive = ${OUTPOST_DRIVE_FULL_VERSION}"
+      - python3
+      - python3-gobject
+      - nautilus-python
+    recommends:
+      - nautilus

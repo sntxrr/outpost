@@ -1,0 +1,26 @@
+#!/bin/sh
+# Portable AppImage entry point for Outpost Drive (ADR-0039).
+#
+# Usage:
+#   Outpost-Drive.AppImage                   Open/focus the Offline Manager UI
+#   Outpost-Drive.AppImage ui [args...]      Invoke bundled outpost-drive-ui directly
+#   Outpost-Drive.AppImage <cli-args...>     Run bundled outpost-drive CLI or daemon
+set -eu
+
+APPDIR="${APPDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}"
+
+export PATH="${APPDIR}/usr/bin:${PATH:-/usr/bin:/bin}"
+export OUTPOST_DRIVE_UI_BIN="${APPDIR}/usr/bin/outpost-drive-ui"
+export OUTPOST_DRIVE_ICON_THEME_PATH="${APPDIR}/usr/share/icons"
+export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+if [ "$#" -eq 0 ]; then
+    exec "${APPDIR}/usr/bin/outpost-drive" open-ui
+fi
+
+if [ "$1" = "ui" ]; then
+    shift
+    exec "${APPDIR}/usr/bin/outpost-drive-ui" "$@"
+fi
+
+exec "${APPDIR}/usr/bin/outpost-drive" "$@"
