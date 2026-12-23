@@ -143,11 +143,11 @@ export function buildBirthdayFollowQuickAddExtra({
 }
 
 export function deleteEventWithFollowingTasksLabel(count: number): string {
-  return count === 1 ? 'Delete event and task' : `Delete event and ${count} tasks`;
+  return count === 1 ? 'Move event and task to Trash' : `Move event and ${count} tasks to Trash`;
 }
 
 export function deleteContactWithFollowingTasksLabel(count: number): string {
-  return count === 1 ? 'Delete contact and task' : `Delete contact and ${count} tasks`;
+  return count === 1 ? 'Move contact and task to Trash' : `Move contact and ${count} tasks to Trash`;
 }
 
 export function eventDeletedBannerText(task: Pick<Task, 'links'>): string {

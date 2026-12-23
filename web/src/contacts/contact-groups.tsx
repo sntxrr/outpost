@@ -130,7 +130,7 @@ const groupContextActions = defineContextMenuActions<GroupMenuTarget>([
   },
   {
     id: 'delete',
-    label: 'Delete…',
+    label: 'Delete permanently…',
     tone: 'danger',
     separatorBefore: true,
     visible: ({ target }) => !target.readOnly,
@@ -302,8 +302,8 @@ function GroupDialog({ scope, action, synced, close, deleted }: {
   const pendingCreate = useRef<{ name: string; key: string }>(undefined);
   const fieldID = useId();
   const stale = groupChanged(mutation.error);
-  const title = action.kind === 'create' ? 'New group' : action.kind === 'rename' ? 'Rename group' : 'Delete group';
-  const submitLabel = action.kind === 'create' ? 'Create group' : action.kind === 'rename' ? 'Save name' : 'Delete group';
+  const title = action.kind === 'create' ? 'New group' : action.kind === 'rename' ? 'Rename group' : 'Delete group permanently';
+  const submitLabel = action.kind === 'create' ? 'Create group' : action.kind === 'rename' ? 'Save name' : 'Delete group permanently';
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -328,7 +328,7 @@ function GroupDialog({ scope, action, synced, close, deleted }: {
     <Dialog title={title} testID="contact-group-dialog" variant="account"
       initialFocus={action.kind === 'delete' ? undefined : field} close={() => { if (!mutation.isPending) close(); }}>
       <form className="account-form" onSubmit={submit}>
-        {action.kind === 'delete' ? <p>Delete “{action.group.name}”? Its Contacts will stay in this Address Book.
+        {action.kind === 'delete' ? <p>Delete “{action.group.name}” permanently? Its Contacts will stay in this Address Book.
           {synced && ' The Group will also be deleted from the provider account this Address Book syncs with.'}</p> : (
           <div className="account-field">
             <label htmlFor={fieldID}>Group name</label>

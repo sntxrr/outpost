@@ -17,7 +17,7 @@ export interface ShareableNote {
   name: string;
 }
 
-/** Whether a Note menu may offer Share (hidden in Recently deleted and when Admin has paused sharing). */
+/** Whether a Note menu may offer Share (hidden in Trash and when Admin has paused sharing). */
 export function canShareNote({ sharingEnabled, deleted = false }: {
   sharingEnabled: boolean;
   deleted?: boolean;
@@ -111,7 +111,7 @@ export const noteMenuActionTable = defineContextMenuActions<NoteMenuActions>([
   },
   {
     id: 'remove',
-    label: 'Delete',
+    label: 'Move to Trash',
     scope: 'batch',
     tone: 'danger',
     separatorBefore: true,

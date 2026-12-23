@@ -148,7 +148,7 @@ describe('declarative action table resolution', () => {
       'Move…',
       'Show in Drive',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
 
     const batch = resolveContextMenuEntries(noteMenuActionTable, { target: { ...noteActions, pinned: true }, count: 2 });
@@ -156,7 +156,7 @@ describe('declarative action table resolution', () => {
       'Unpin',
       'Move…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
   });
 });

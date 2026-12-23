@@ -408,10 +408,10 @@ test('creates, edits, and deletes named Workspace signatures in Settings -> Mail
   await expect(section.getByTestId('mail-signature-item').nth(0)).toContainText('Best, Alice <https://work.example.test> (Team)');
 
   // Delete the second signature via ConfirmDialog.
-  await section.getByRole('button', { name: 'Delete Personal' }).click();
+  await section.getByRole('button', { name: 'Delete Personal permanently' }).click();
   const confirmDialog = page.getByTestId('confirm-dialog');
-  await expect(confirmDialog).toContainText('Delete "Personal"?');
-  await confirmDialog.getByRole('button', { name: 'Delete signature' }).click();
+  await expect(confirmDialog).toContainText('Delete "Personal" permanently?');
+  await confirmDialog.getByRole('button', { name: 'Delete signature permanently' }).click();
   await expect(confirmDialog).toHaveCount(0);
   await expect(section.getByTestId('mail-signature-item')).toHaveCount(1);
 

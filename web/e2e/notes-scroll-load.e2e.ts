@@ -257,7 +257,7 @@ test.describe('Notes scroll auto-load', () => {
     }
   });
 
-  test('auto-loads Recently Deleted past the initial cap and Move dialog destination folders on scroll with inline retry', async ({
+  test('auto-loads Trash past the initial cap and Move dialog destination folders on scroll with inline retry', async ({
     page,
     context,
     origin,

@@ -386,14 +386,18 @@ export function showNotesTrashOutcomeToast(options: {
 }): void {
   const { ctx, getCtx, targets, outcome, onBeforeUndo } = options;
   const currentCtx = () => getCtx?.() ?? ctx;
-  if (outcome.kind === 'job') {
-    showToast({ message: 'Delete queued in Activity & Uploads.' });
-    return;
-  }
-
   const single = targets.length === 1;
   const singleTitle = targets[0]?.title.trim() || 'Untitled Note';
   const toastId = single ? `notes-delete-${targets[0]!.id}` : 'notes-delete-bulk';
+  if (outcome.kind === 'job') {
+    showToast({
+      id: toastId,
+      message: single
+        ? `Moving "${singleTitle}" to Trash…`
+        : `Moving ${targets.length} notes to Trash…`,
+    });
+    return;
+  }
   const formatError = (error: unknown, failedResults?: readonly unknown[]) => {
     if (error instanceof NotesNeedsConnectionError) {
       return NEEDS_CONNECTION_LABEL;

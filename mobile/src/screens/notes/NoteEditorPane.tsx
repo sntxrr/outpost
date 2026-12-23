@@ -627,7 +627,7 @@ export function NoteEditorPane({
     {
       id: 'delete',
       testID: 'note-actions-sheet-delete',
-      label: 'Delete',
+      label: 'Move to Trash',
       icon: Trash2,
       tone: 'danger',
       onPress: () => {

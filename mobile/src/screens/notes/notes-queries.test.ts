@@ -242,7 +242,7 @@ describe('applyInlineNoteTags', () => {
   });
 });
 
-describe('Recently deleted entries', () => {
+describe('Trash entries', () => {
   it('keeps notes and folders, drops attachments, and names them like web', () => {
     const md = { id: 't1', kind: 'file' as const, original_path: 'Notes/Work/Plan.md', expires_at: '', size_bytes: 1 };
     const img = { ...md, id: 't2', original_path: 'Notes/Work/photo.png' };

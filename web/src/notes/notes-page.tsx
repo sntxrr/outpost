@@ -859,7 +859,14 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       void refresh();
       if (fromList && next) setRowFocus(next);
       if (queued) {
-        showToast({ message: 'Delete queued in Activity & Uploads.', detail: 'Restore them from Drive Trash if you need them back.' });
+        const count = targetNotes.length;
+        const singleTitle = count === 1 ? targetNotes[0]!.title.trim() : '';
+        showToast({
+          message: singleTitle
+            ? `Moving "${singleTitle}" to Trash…`
+            : `Moving ${count} ${count === 1 ? 'note' : 'notes'} to Trash…`,
+          detail: count === 1 ? 'Restore it from Trash if you need it back.' : 'Restore them from Trash if you need them back.',
+        });
         return;
       }
       const snapshot = targetNotes.map((note) => ({ id: note.id, title: note.title }));
@@ -924,8 +931,12 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     void refresh();
     if (fromList && next) setRowFocus(next);
     if (queued) {
-      // Storage finishes the delete later, so there is nothing to restore yet.
-      showToast({ message: 'Delete queued in Activity & Uploads.', detail: 'Restore it from Drive Trash if you need it back.' });
+      // Storage finishes moving it later, so there is nothing to restore yet.
+      const noteTitle = note.title.trim();
+      showToast({
+        message: noteTitle ? `Moving "${noteTitle}" to Trash…` : 'Moving 1 note to Trash…',
+        detail: 'Restore it from Trash if you need it back.',
+      });
       return;
     }
     showToast({
@@ -964,7 +975,11 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     }
     void refresh();
     if (queued) {
-      showToast({ message: 'Delete queued in Activity & Uploads.', detail: 'Restore it from Recently deleted if you need it back.' });
+      const folderName = folder.name.trim();
+      showToast({
+        message: folderName ? `Moving "${folderName}" to Trash…` : 'Moving 1 folder to Trash…',
+        detail: 'Restore it from Trash if you need it back.',
+      });
       return;
     }
     showToast({
@@ -1245,7 +1260,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
 
   // While searching, the list shows results, not the selected folder's notes.
   const title = deletedView
-    ? 'Recently deleted'
+    ? 'Trash'
     : searching
       ? 'Search'
       : view.kind === 'all'
@@ -1352,7 +1367,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
             {canDelete && (
               <IconButton
                 icon={Trash2}
-                label="Delete"
+                label="Move to Trash"
                 shortcut={shortcutBinding('notes.trash', noteShortcuts)}
                 className="notes-bulk-delete"
                 onClick={() => void removeNotes(selection.selectedItems, true)}
@@ -1449,7 +1464,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
           noteID ? (
             <NoteEditorPane key={noteID} userID={userID} itemID={noteID} surface="notes" onOpen={revealNote} highlight={search.q}
               onFilterTag={(tag) => updateSearch({ ...search, tags: toggleNoteSearchTag(search.tags, tag) })}
-              back={phone ? { label: deletedView ? 'Recently deleted' : searching ? 'Search' : title || 'Notes', onBack: backToList } : undefined}
+              back={phone ? { label: deletedView ? 'Trash' : searching ? 'Search' : title || 'Notes', onBack: backToList } : undefined}
               autoFocusTitle={focusTitleID === noteID} onTitleFocused={() => setFocusTitleID(null)} handleRef={editor}
               menu={(doc) => menuFor(doc, listed(doc.id)?.pinned ?? false, false)} />
           ) : scratchpadView ? (

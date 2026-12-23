@@ -670,8 +670,13 @@ describe('NotesScreen (live Notes App)', () => {
     expect(screen.getByTestId('notes-view-all')).toBeTruthy();
     expect(screen.getByTestId('notes-view-scratchpad')).toBeTruthy();
     expect(screen.getByTestId('notes-view-deleted')).toBeTruthy();
-    await waitFor(() => expect(screen.getByTestId('notes-view-pinned-badge')).toBeTruthy());
-    expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+    expect(within(screen.getByTestId('notes-view-deleted')).getByText('Trash')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('notes-view-pinned-count')).toBeTruthy());
+    expect(screen.queryByTestId('notes-view-pinned-badge')).toBeNull();
+    expect(screen.getByTestId('notes-view-pinned-count').props.children).toBe(1);
+    expect(StyleSheet.flatten(screen.getByTestId('notes-view-pinned-count').props.style)).toEqual(
+      StyleSheet.flatten(screen.getByTestId('notes-folder-itm_work-count').props.style),
+    );
     expect(screen.getByTestId('notes-view-all-count').props.children).toBe(3);
     // Folders inside the Notes folder (not the Notes folder itself) with counts.
     expect(screen.queryByTestId('notes-folder-itm_root')).toBeNull();
@@ -838,7 +843,7 @@ describe('NotesScreen (live Notes App)', () => {
     );
   });
 
-  it('shows Recently deleted online with Restore and a shared ConfirmSheet for Delete forever', async () => {
+  it('shows Trash online with Restore and a shared ConfirmSheet for Delete permanently', async () => {
     const server = createFakeNotesServer();
     await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
     await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
@@ -853,6 +858,9 @@ describe('NotesScreen (live Notes App)', () => {
     await fireEvent.press(screen.getByTestId('notes-trash-delete-nte_old'));
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(0);
     await waitFor(() => expect(screen.getByTestId('notes-trash-delete-confirm-sheet')).toBeTruthy());
+    expect(
+      within(screen.getByTestId('notes-trash-delete-confirm-sheet-confirm')).getByText('Delete permanently'),
+    ).toBeTruthy();
     await fireEvent.press(screen.getByTestId('notes-trash-delete-confirm-sheet-confirm'));
     await waitFor(() => expect(screen.queryByTestId('notes-trash-row-nte_old')).toBeNull());
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(1);
@@ -894,7 +902,8 @@ describe('NotesScreen (live Notes App)', () => {
 
       // Offline counts and tags come from the store too.
       await fireEvent.press(screen.getByTestId('notes-folder-picker'));
-      expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+      expect(screen.queryByTestId('notes-view-pinned-badge')).toBeNull();
+      expect(screen.getByTestId('notes-view-pinned-count').props.children).toBe(1);
       await fireEvent.press(screen.getByTestId('notes-drawer-tag-work'));
       await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_pitch']));
       // Folder management needs a connection.
@@ -1440,20 +1449,20 @@ describe('NotesScreen (live Notes App)', () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+      expect(screen.getByText('Moving "Pitch ideas" to Trash…')).toBeTruthy(),
     );
     expect(screen.queryByTestId('toast-action')).toBeNull();
     // Row is restored (not left collapsed at height 0 while the S3 job runs).
     const afterJobStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
     expect(afterJobStyle.height).not.toBe(0);
 
-    // Folder delete returning 202 also shows Activity & Uploads notice with NO Undo.
+    // Folder delete returning 202 also shows ADR-0038 moving-to-Trash notice with NO Undo.
     await act(async () => resetToastStore());
     await fireEvent.press(screen.getByTestId('notes-folder-picker'));
     await fireEvent(screen.getByTestId('notes-folder-itm_ideas'), 'longPress');
     await fireEvent.press(screen.getByTestId('notes-folder-delete-itm_ideas'));
     await waitFor(() =>
-      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+      expect(screen.getByText('Moving "Ideas" to Trash…')).toBeTruthy(),
     );
     expect(screen.queryByTestId('toast-action')).toBeNull();
   });

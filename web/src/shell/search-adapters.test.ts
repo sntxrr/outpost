@@ -398,7 +398,7 @@ describe('driveSearchAdapter', () => {
 });
 
 describe('notesSearchAdapter', () => {
-  it('detects active text/tag/folder search, preserves open note route, and leaves Recently deleted', () => {
+  it('detects active text/tag/folder search, preserves open note route, and leaves Trash', () => {
     expect(notesSearchAdapter.extractQuery({ q: 'zebra', in: 'fld_1' })).toBe('zebra');
     expect(notesSearchAdapter.isResultsOpen({ tag: 'alpha' })).toBe(true);
     expect(notesSearchAdapter.isResultsOpen({ tags: ['alpha', 'beta'] })).toBe(true);

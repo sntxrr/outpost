@@ -209,9 +209,9 @@ export function MailDialogs({
       )}
       {confirmDelete && (
         <ConfirmDialog
-          title="Delete forever?"
+          title="Delete permanently?"
           message={`${confirmDelete.rows.length === 1 ? `This ${rowNoun(confirmDelete.rows)} is` : `These ${confirmDelete.rows.length} ${rowNoun(confirmDelete.rows)}s are`} deleted for good. You can’t undo this.`}
-          confirmLabel="Delete forever"
+          confirmLabel="Delete permanently"
           destructive
           testID="mail-delete-confirm"
           onConfirm={() => {

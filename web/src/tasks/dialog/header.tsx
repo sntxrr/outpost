@@ -309,7 +309,7 @@ export function TaskDialogBanners({
               disabled={deletingTask || conflict}
               onClick={onDelete}
             >
-              Delete
+              Move to Trash
             </button>
           </div>
         </div>

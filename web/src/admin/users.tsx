@@ -730,7 +730,7 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
             <button type="button" className="secondary-button" data-tone="danger" disabled={Boolean(locked)}
               onClick={() => setConfirming('suspend')}>{active ? 'Suspend' : 'Unsuspend'}</button>
             <button type="button" className="secondary-button" data-tone="danger" disabled={Boolean(locked)}
-              onClick={() => setConfirming('delete')}>Delete</button>
+              onClick={() => setConfirming('delete')}>Delete permanently</button>
           </div>
         </section>
       </div>
@@ -758,7 +758,7 @@ function UserSheet({ user, adminID, users, storage, smtpConfigured, smtpLoaded, 
           onConfirm={() => update({ status: active ? 'suspended' : 'active' })} close={() => setConfirming(null)} />
       )}
       {confirming === 'delete' && (
-        <ConfirmDialog title={`Delete ${name}?`} confirmLabel="Delete user" destructive typeToConfirm={user.email}
+        <ConfirmDialog title={`Delete ${name} permanently?`} confirmLabel="Delete user permanently" destructive typeToConfirm={user.email}
           message={`${name}’s account, mail, files, notes, calendars and contacts are deleted for good. This can’t be undone.`}
           finalFocus={() => (deletedRef.current ? false : true)}
           onConfirm={() => stepUp(async () => {

@@ -203,7 +203,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await bravoMenu.focus();
     await page.keyboard.press('Enter');
     const menu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     // The menu names its note, and the note's row stays marked while it is open.
     await expect(menu.locator('.notes-menu-heading')).toHaveText('Bravo');
     // CSS locators: an open menu hides the rest of the page from role queries.
@@ -230,7 +230,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(page.getByTestId('note-path')).toHaveText('Notes/Trashy/Bravo.md');
     const order = await titles();
     const afterBravo = order[order.indexOf('Bravo') + 1];
-    await pane.getByRole('button', { name: 'Delete note' }).click();
+    await pane.getByRole('button', { name: 'Move to Trash' }).click();
     const toast = page.getByTestId('toast').filter({ hasText: 'Moved "Bravo" to Trash' });
     await expect(toast).toBeVisible();
     await expect(list.getByRole('link', { name: /^Bravo/ })).toHaveCount(0);
@@ -268,7 +268,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const menuRows = await titles();
     const menuVictim = menuRows[menuRows.length - 2];
     await list.getByRole('button', { name: `Actions for ${menuVictim}`, exact: true }).click();
-    await page.getByRole('menu', { name: `Actions for ${menuVictim}` }).getByRole('menuitem', { name: 'Delete' }).click();
+    await page.getByRole('menu', { name: `Actions for ${menuVictim}` }).getByRole('menuitem', { name: 'Move to Trash' }).click();
     await expect(list.getByRole('link', { name: new RegExp(`^${menuRows.at(-1)}`) })).toBeFocused();
     await page.keyboard.press('ControlOrMeta+z');
     await expect(list.getByRole('link', { name: new RegExp(`^${menuVictim}`) })).toBeFocused();
@@ -288,7 +288,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
 
     // Right-click on a row offers the same actions; Duplicate opens the copy.
     await charlieLink.click({ button: 'right' });
-    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     await expect(contextMenu.locator('.notes-menu-heading')).toHaveText('Charlie');
     await expect.poll(() => outline('Charlie')).toBe('solid');
     await contextMenu.getByRole('menuitem', { name: 'Duplicate' }).click();
@@ -355,7 +355,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.getByRole('navigation', { name: 'Notes list' }).getByRole('link', { name: /^Keep/ }).click();
     await expect(page.getByTestId('note-path')).toHaveText('Notes/Keep.md');
     const keepPath = new URL(page.url()).pathname;
-    const opener = page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' });
+    const opener = page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true });
     await opener.click();
     await expect(page).toHaveURL(/\/notes\?in=deleted$/);
     // The open note closes, so nothing live sits beside the deleted notes.
@@ -388,7 +388,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.keyboard.press('Delete');
     await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Keep" to Trash' })).toBeVisible();
     await page.getByRole('button', { name: 'Folders', exact: true }).click();
-    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
+    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true }).click();
     await expect(deleted.locator('.notes-list-title')).toHaveCount(3);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     // On coarse touch pointers, Restore and Delete permanently are full-size 44px targets apart from each other.
@@ -433,7 +433,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const dialog = page.getByRole('alertdialog');
     await expect(dialog).toContainText('Delete “Old” permanently?');
     await dialog.getByRole('button', { name: 'Delete permanently' }).click();
-    await expect(page.getByText('No recently deleted notes')).toBeVisible();
+    await expect(page.getByText('Trash is empty.')).toBeVisible();
     const trash = await context.request.get(`${origin}/api/v1/drive/trash`);
     const left = (await trash.json() as components['schemas']['TrashListing']).items ?? [];
     expect(left.map((item) => item.original_path)).toEqual(['Outside.md']);
@@ -549,7 +549,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.getByTestId('notes-folders-pane').getByRole('button', { name: /^All notes/ }).click();
     await expect(page.getByTestId('note-path')).toHaveText('Notes/New name/Inside.md');
     await folders.getByRole('button', { name: 'Actions for folder New name' }).click();
-    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    await page.getByRole('menuitem', { name: 'Move to Trash' }).click();
     const toast = page.getByTestId('toast').filter({ hasText: 'Moved "New name" to Trash' });
     await expect(toast).toBeVisible();
     await expect(folders.getByRole('button', { name: 'New name', exact: true })).toHaveCount(0);
@@ -1810,14 +1810,14 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const batchMenu = page.getByRole('menu', { name: 'Actions for 2 notes' });
     await expect(batchMenu).toBeVisible();
     await expect(batchMenu.locator('.notes-menu-heading')).toHaveText('2 notes');
-    await expect(batchMenu.getByRole('menuitem')).toHaveText(['Pin', 'Move…', 'Delete']);
+    await expect(batchMenu.getByRole('menuitem')).toHaveText(['Pin', 'Move…', 'Move to Trash']);
     await batchMenu.getByRole('menuitem', { name: 'Pin' }).click();
     await expect(list.getByRole('region', { name: 'Pinned' }).getByRole('link')).toHaveCount(2);
 
     // Right-clicking an unselected row selects only that row and offers single-note actions.
     await linkOf('Bravo').click({ button: 'right' });
     const bravoMenu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     await page.keyboard.press('Escape');
     await expect(bravoMenu).toBeHidden();
     await expect(rowOf('Bravo')).toHaveAttribute('data-selected', 'true');
@@ -1877,7 +1877,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await linkOf('Alpha').click();
     await linkOf('Bravo').click({ modifiers: ['ControlOrMeta'] });
     await expect(bulkBar.getByRole('status')).toHaveText('2 selected');
-    await bulkBar.getByRole('button', { name: 'Delete', exact: true }).click();
+    await bulkBar.getByRole('button', { name: 'Move to Trash', exact: true }).click();
     const deleteToast = page.getByTestId('toast').filter({ hasText: 'Moved 2 notes to Trash' });
     await expect(deleteToast).toBeVisible();
     await expect(list.getByRole('link')).toHaveCount(2);
@@ -2043,7 +2043,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Right-click on a subfolder offers full folder actions; Rename works inline and Delete removes the folder & parent's chevron.
     await firstSubBtn.click({ button: 'right' });
     const subMenu = page.getByRole('menu', { name: 'Actions for folder FirstSub' });
-    await expect(subMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Delete']);
+    await expect(subMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Move to Trash']);
     await subMenu.getByRole('menuitem', { name: 'Rename' }).click();
     const renameInput = tree.getByRole('textbox', { name: 'Rename folder FirstSub' });
     await expect(renameInput).toBeFocused();
@@ -2054,7 +2054,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
 
     await renamedBtn.click({ button: 'right' });
     const renamedMenu = page.getByRole('menu', { name: 'Actions for folder RenamedSub' });
-    await renamedMenu.getByRole('menuitem', { name: 'Delete' }).click();
+    await renamedMenu.getByRole('menuitem', { name: 'Move to Trash' }).click();
     await expect(page.getByTestId('toast').filter({ hasText: 'Moved "RenamedSub" to Trash' })).toBeVisible();
     await expect(renamedBtn).toHaveCount(0);
     await expect(tree.getByRole('button', { name: /^(Expand|Collapse) Leaf$/ })).toHaveCount(0);
@@ -2364,8 +2364,8 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Right-clicking a subfolder offers all 6 actions with Delete marked danger.
     await workBtn.click({ button: 'right' });
     const workMenu = page.getByRole('menu', { name: 'Actions for folder Work' });
-    await expect(workMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Delete']);
-    await expect(workMenu.getByRole('menuitem', { name: 'Delete' })).toHaveAttribute('data-tone', 'danger');
+    await expect(workMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Move to Trash']);
+    await expect(workMenu.getByRole('menuitem', { name: 'Move to Trash' })).toHaveAttribute('data-tone', 'danger');
 
     // Subfolder Move… opens NoteMoveDialog, disables current parent, self, and descendants, and moves with Undo.
     await workMenu.getByRole('menuitem', { name: 'Move…' }).click();
@@ -2707,7 +2707,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     trashRequests.length = 0;
 
     // Recently deleted view treats Delete, Backspace, and Meta+Backspace on a focused deleted row as no-ops.
-    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
+    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true }).click();
     const deletedList = page.getByTestId('notes-deleted-list');
     const restoreAlpha = deletedList.getByRole('button', { name: 'Restore Alpha', exact: true });
     await expect(restoreAlpha).toBeVisible();

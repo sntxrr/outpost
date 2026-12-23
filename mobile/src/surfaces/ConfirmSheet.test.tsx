@@ -35,7 +35,7 @@ describe('ConfirmSheet', () => {
         visible
         title="Empty Trash?"
         message="All messages in Trash will be permanently deleted. This cannot be undone."
-        confirmLabel="Empty permanently"
+        confirmLabel="Empty Trash"
         cancelLabel="Cancel"
         tone="danger"
         onConfirm={onConfirm}
@@ -72,8 +72,8 @@ describe('ConfirmSheet', () => {
     await renderWithProviders(
       <ConfirmSheet
         visible
-        title="Delete folder?"
-        confirmLabel="Delete"
+        title="Delete folder permanently?"
+        confirmLabel="Delete permanently"
         destructive
         busy
         error="Could not reach Instance."

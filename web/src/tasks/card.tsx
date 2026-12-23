@@ -63,7 +63,7 @@ export function EventDeletedBanner({
             disabled={pending}
             onClick={() => onDelete(task)}
           >
-            Delete
+            Trash
           </button>
         )}
       </span>

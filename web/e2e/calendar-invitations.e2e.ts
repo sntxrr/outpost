@@ -696,8 +696,8 @@ test('treats solo events with self ATTENDEE as Events, promotes/reverts cleanly 
   // Deleting the reverted solo Event deletes straight to Trash with Undo — no confirmation or email prompt.
   await page.getByRole('button', { name: 'Solo focus block', exact: true }).click();
   await expect(details.getByTestId('calendar-attendee-statuses')).toHaveCount(0);
-  await details.getByRole('button', { name: 'Delete event' }).click();
-  await expect(page.getByRole('dialog', { name: 'Delete event?' })).toHaveCount(0);
+  await details.getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(page.getByRole('dialog', { name: 'Move event to Trash?' })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: 'Email the attendees?' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Solo focus block', exact: true })).toHaveCount(0);
   await expect(page.getByText('Moved "Solo focus block" to Trash')).toBeVisible();
@@ -762,8 +762,8 @@ test('treats solo events with self ATTENDEE as Events, promotes/reverts cleanly 
   await expect(receivedDetails.getByTestId('calendar-attendee-statuses')).toContainText(me);
 
   // Deleting a 1-on-1 received invitation opens confirmation instead of deleting silently.
-  await receivedDetails.getByRole('button', { name: 'Delete event' }).click();
-  const confirmDelete = page.getByRole('dialog', { name: 'Delete event?' });
+  await receivedDetails.getByRole('button', { name: 'Move to Trash' }).click();
+  const confirmDelete = page.getByRole('dialog', { name: 'Move event to Trash?' });
   await expect(confirmDelete).toBeVisible();
   await confirmDelete.getByRole('button', { name: 'Cancel' }).click();
 });
@@ -846,8 +846,8 @@ test('treats a synced Google/CalDAV solo event with participation=accepted as a 
   await expect(details.getByRole('group', { name: 'Your answer' })).toHaveCount(0);
 
   // Deletes straight to Trash with Undo — no confirmation dialog.
-  await details.getByRole('button', { name: 'Delete event' }).click();
-  await expect(page.getByRole('dialog', { name: 'Delete event?' })).toHaveCount(0);
+  await details.getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(page.getByRole('dialog', { name: 'Move event to Trash?' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Synced solo dentist', exact: true })).toHaveCount(0);
   await expect(page.getByText('Moved "Synced solo dentist" to Trash')).toBeVisible();
 });

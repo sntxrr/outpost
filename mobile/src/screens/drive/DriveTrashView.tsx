@@ -150,7 +150,7 @@ export function DriveTrashView({
               onPress={() => onDeleteForever(item)}
               disabled={actionsDisabled}
               accessibilityRole="button"
-              accessibilityLabel={`Delete ${trashItemName(item)} forever`}
+              accessibilityLabel={`Delete ${trashItemName(item)} permanently`}
               accessibilityState={{ disabled: actionsDisabled }}
               style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
             >

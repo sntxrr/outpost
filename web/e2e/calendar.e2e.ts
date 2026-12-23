@@ -252,13 +252,13 @@ test('creates, renames and uses a local Calendar in Agenda', async ({ page, cont
   await page.getByLabel('Event title').fill('Plant seedlings');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByRole('button', { name: 'Plant seedlings' }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByText('No events in this period.')).toBeVisible();
   await expect(page.locator('dialog[open]')).toHaveCount(0);
   await page.getByTestId('toast').filter({ hasText: 'Moved "Plant seedlings" to Trash' }).getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByRole('button', { name: 'Plant seedlings' })).toBeVisible();
   await page.getByRole('button', { name: 'Plant seedlings' }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByText('No events in this period.')).toBeVisible();
 });
 
@@ -536,7 +536,7 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   const workout = page.getByRole('button', { name: 'Workout', exact: true });
   await expect(workout).toHaveCount(3);
   await workout.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
   const remove = confirm.getByRole('button', { name: 'Move to Trash', exact: true });
@@ -759,7 +759,7 @@ test('authors and changes a recurring Calendar series from a later occurrence', 
   await expect(occurrence).toHaveCount(4);
 
   await occurrence.nth(3).click();
-  await details.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await details.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
   await expect(confirm.getByText('This moves every occurrence in the series to Trash for 30 days.')).toBeVisible();
@@ -808,13 +808,13 @@ test('changes and removes single and following Calendar occurrences', async ({ p
 
   const remove = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await exception.click();
-  await page.getByRole('dialog', { name: 'Workshop exception' }).getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('dialog', { name: 'Workshop exception' }).getByRole('button', { name: 'Move to Trash' }).click();
   await expect(remove.getByRole('radio', { name: 'This occurrence', exact: true })).toBeChecked();
   await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(exception).toHaveCount(0);
 
   await future.nth(1).click();
-  await page.getByRole('dialog', { name: 'Future workshop' }).getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('dialog', { name: 'Future workshop' }).getByRole('button', { name: 'Move to Trash' }).click();
   await remove.getByRole('radio', { name: 'This and following occurrences' }).check();
   await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(future).toHaveCount(1);
@@ -857,7 +857,7 @@ test('manages a read-only Calendar subscription from Sync & DAV', async ({ page,
   const details = page.getByRole('dialog', { name: 'Community concert' });
   await expect(details.getByText('Published schedule · Read only')).toBeVisible();
   await expect(details.getByRole('button', { name: 'Edit event' })).toHaveCount(0);
-  await expect(details.getByRole('button', { name: 'Delete event' })).toHaveCount(0);
+  await expect(details.getByRole('button', { name: 'Move to Trash' })).toHaveCount(0);
   await details.getByRole('button', { name: 'More event actions' }).click();
   await page.getByRole('menuitem', { name: 'Copy to Calendar' }).click();
   const copy = page.getByRole('dialog', { name: 'Copy to Calendar' });
@@ -1123,7 +1123,7 @@ test('names the period in one toolbar row, flags another time zone, and moves ar
     // Every Calendar key is in the shortcuts help.
     await page.keyboard.press('?');
     const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
-    for (const label of ['New event', 'Today', 'Previous period', 'Next period', 'Day view', 'Week view', 'Month view', 'Agenda view', 'Delete event', 'Focus filter']) {
+    for (const label of ['New event', 'Today', 'Previous period', 'Next period', 'Day view', 'Week view', 'Month view', 'Agenda view', 'Move to Trash', 'Focus filter']) {
       await expect(help.getByText(label, { exact: true })).toBeVisible();
     }
     await page.keyboard.press('Escape');
@@ -2200,7 +2200,7 @@ test('supports right-click actions on Calendar events across views with read-onl
   await expect(exportItem).toBeVisible();
   await expect(exportItem).toHaveAttribute('href', /\/api\/v1\/calendar\/events\/[^/]+\/export$/);
   await expect(exportItem).toHaveAttribute('download', '');
-  await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Move to Trash', exact: true })).toBeVisible();
   const joinItem = menu.getByRole('menuitem', { name: 'Join meeting', exact: true });
   await expect(joinItem).toBeVisible();
   await expect(joinItem).toHaveAttribute('href', 'https://video.selfhosted.test/design');
@@ -2241,7 +2241,7 @@ test('supports right-click actions on Calendar events across views with read-onl
 
   // Delete plain event immediately removes it with an Undo toast.
   await timed.getByRole('button', { name: 'Docs polish' }).first().click({ button: 'right' });
-  await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   await expect(timed.getByRole('button', { name: 'Docs polish' })).toHaveCount(1);
   const undoToast = page.getByTestId('toast').filter({ hasText: 'Moved "Docs polish" to Trash' });
   await expect(undoToast).toBeVisible();
@@ -2255,7 +2255,7 @@ test('supports right-click actions on Calendar events across views with read-onl
   await expect(roMenu).toBeVisible();
   await expect(roMenu.getByRole('menuitem', { name: 'Open', exact: true })).toBeVisible();
   await expect(roMenu.getByRole('menuitem', { name: 'Edit', exact: true })).toHaveCount(0);
-  await expect(roMenu.getByRole('menuitem', { name: 'Delete', exact: true })).toHaveCount(0);
+  await expect(roMenu.getByRole('menuitem', { name: 'Move to Trash', exact: true })).toHaveCount(0);
   const roJoin = roMenu.getByRole('menuitem', { name: 'Join meeting', exact: true });
   await expect(roJoin).toBeVisible();
   await expect(roJoin).toHaveAttribute('href', 'https://meet.google.com/abc-defg-hij');
@@ -2279,7 +2279,7 @@ test('supports right-click actions on Calendar events across views with read-onl
     'href',
     'https://us02web.zoom.us/j/555444333',
   );
-  await seriesMenu.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+  await seriesMenu.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   const deleteScope = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await expect(deleteScope).toBeVisible();
   await expect(deleteScope.getByRole('radio', { name: 'This occurrence' })).toBeChecked();

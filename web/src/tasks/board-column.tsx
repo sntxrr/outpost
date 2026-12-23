@@ -382,7 +382,7 @@ export function BoardColumn({
                 className="menu-item tasks-menu-danger"
                 onClick={() => onRequestDeleteColumn(column, cards.length)}
               >
-                Delete stage…
+                Delete stage permanently…
               </MenuItem>
             </>
           )}

@@ -225,7 +225,7 @@ export function splitHttpsLocationSegments(text: string): readonly LocationTextS
 
 /** Web-parity label for deleting an event together with its event-following Tasks. */
 export function deleteEventWithFollowingTasksLabel(count: number): string {
-  return count === 1 ? 'Delete event and task' : `Delete event and ${count} tasks`;
+  return count === 1 ? 'Move event and task to Trash' : `Move event and ${count} tasks to Trash`;
 }
 
 function attendeeStatusLabel(status: CalendarAttendeeStatus['status']): string {
@@ -2126,7 +2126,7 @@ export function CalendarEventDetailPane({
               disabled={!hasFullEventDocument || Boolean(busyAction)}
               onPress={handleRequestDelete}
               accessibilityRole="button"
-              accessibilityLabel="Delete event"
+              accessibilityLabel="Move to Trash"
               accessibilityState={{ disabled: !hasFullEventDocument || Boolean(busyAction) }}
               hitSlop={6}
               style={({ pressed }) => [
@@ -3171,9 +3171,9 @@ export function CalendarEventDetailPane({
       <ConfirmSheet
         visible={deletePromptMode === 'confirm'}
         destructive
-        title="Delete event?"
+        title="Move event to Trash?"
         message={`“${activeDoc.summary || '(Untitled event)'}” will be moved to Calendar Trash.`}
-        confirmLabel="Delete"
+        confirmLabel="Move to Trash"
         busy={busyAction === 'delete'}
         onConfirm={() => void performDelete({ scope: pendingDeleteScope })}
         onDismiss={() => setDeletePromptMode(null)}
@@ -3235,7 +3235,7 @@ export function CalendarEventDetailPane({
           {deletePromptMode === 'following_tasks' ? (
             <>
               <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Delete event with following {followingTaskCount === 1 ? 'task' : 'tasks'}?
+                Move event with following {followingTaskCount === 1 ? 'task' : 'tasks'} to Trash?
               </Text>
               <Text style={[typography.secondary, { color: colors.textSecondary }]}>
                 {followingTaskCount === 1
@@ -3276,7 +3276,7 @@ export function CalendarEventDetailPane({
                   ]}
                 >
                   <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Delete event only
+                    Move event only
                   </Text>
                 </Pressable>
                 <Pressable

@@ -129,9 +129,9 @@ export function MailSignatures({ userID }: { userID: string }) {
 
       {deleting && (
         <ConfirmDialog
-          title={`Delete "${deleting.name}"?`}
+          title={`Delete "${deleting.name}" permanently?`}
           message="Any mail address using this signature will stop adding it automatically."
-          confirmLabel="Delete signature"
+          confirmLabel="Delete signature permanently"
           destructive
           pending={deleteMutation.isPending}
           error={deleteMutation.error?.message}
@@ -188,9 +188,9 @@ function SignatureRow({
           className="secondary-button"
           disabled={disabled}
           onClick={onDelete}
-          aria-label={`Delete ${signature.name}`}
+          aria-label={`Delete ${signature.name} permanently`}
         >
-          Delete
+          Delete permanently
         </button>
       </div>
     </div>

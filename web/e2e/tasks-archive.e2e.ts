@@ -365,7 +365,7 @@ test('Trash view shows standalone Subtask parent info, Restore with Undo, Delete
 
   await page.getByTestId(`tasks-delete-forever-${taskB.ref}`).click();
   await expect(deleteDialog).toBeVisible();
-  await deleteDialog.getByRole('button', { name: 'Delete forever' }).click();
+  await deleteDialog.getByRole('button', { name: 'Delete permanently' }).click();
   await expect(deleteDialog).toBeHidden();
   await expect(page.getByTestId(`tasks-trash-row-${taskB.ref}`)).toHaveCount(0);
 
@@ -438,7 +438,7 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
   await card3.click({ button: 'right' });
   const ctxMenu = page.getByRole('menu', { name: `Actions for ${t3.ref}` });
   await expect(ctxMenu.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
-  await expect(ctxMenu.getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+  await expect(ctxMenu.getByRole('menuitem', { name: 'Move to Trash' })).toBeVisible();
   await ctxMenu.getByRole('menuitem', { name: 'Archive' }).click();
   await expect(card3).toHaveCount(0);
   await page

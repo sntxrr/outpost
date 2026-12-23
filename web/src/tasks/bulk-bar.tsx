@@ -201,7 +201,7 @@ export function TasksBulkBar({
             onClick={() => void actionExtensions.onDelete?.(selectedTasks)}
           >
             <Trash2 size={14} aria-hidden="true" />
-            <span>Delete</span>
+            <span>Move to Trash</span>
           </button>
         )}
 

@@ -8,7 +8,7 @@ import { NoteFolderTree, type FolderNavigation } from './navigation';
 
 /**
  * The folders pane: All notes, Recent, Pinned, Scratchpad, the folder tree with note counts,
- * an inline New folder row, Tags, then Recently deleted. On narrow screens the same pane
+ * an inline New folder row, Tags, then Trash. On narrow screens the same pane
  * opens from the folder picker at the top of the note list.
  */
 export function NotesFolderPane({
@@ -27,7 +27,7 @@ export function NotesFolderPane({
   scratchpadSelected: boolean;
   onScratchpad: () => void;
   deletedSelected: boolean;
-  /** Shows Recently deleted; omitted until the Notes folder is known. */
+  /** Shows Trash; omitted until the Notes folder is known. */
   onDeleted?: () => void;
   /** Where New folder creates the folder; omitted when the Workspace is read-only. */
   newFolderParent?: NoteFolder;
@@ -101,7 +101,7 @@ export function NotesFolderPane({
         <li>
           <div className="notes-tree-row" aria-current={deletedSelected || undefined}>
             <button type="button" className="notes-folder-button notes-folder-top" aria-current={deletedSelected || undefined} onClick={onDeleted}>
-              <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /><span>Recently deleted</span>
+              <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /><span>Trash</span>
             </button>
           </div>
         </li>

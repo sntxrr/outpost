@@ -49,7 +49,7 @@ test('moves Contacts to Trash, previews details and former groups in two-pane Tr
   for (const fullName of ['Ada Lovelace', 'Grace Hopper', 'Alan Turing']) {
     await page.locator('.contacts-list-scroll').getByRole('button', { name: fullName }).click();
     await page.getByRole('button', { name: 'Actions for this contact' }).click();
-    await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
     await expect(page.getByTestId('toast').filter({ hasText: `Moved "${fullName}" to Trash` })).toBeVisible();
   }
 

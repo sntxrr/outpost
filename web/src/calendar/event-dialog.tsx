@@ -99,7 +99,7 @@ import {
 
 type EventDocument = components['schemas']['CalendarEventDocument'];
 const editorTitles = {
-  quick: 'New event', create: 'Event options', edit: 'Edit event', quickEdit: 'Edit event', duplicate: 'Duplicate event', delete: 'Delete event?',
+  quick: 'New event', create: 'Event options', edit: 'Edit event', quickEdit: 'Edit event', duplicate: 'Duplicate event', delete: 'Move event to Trash?',
 };
 type Mode = keyof typeof editorTitles | 'details' | 'editScope' | 'respondScope' | 'invite';
 
@@ -1374,7 +1374,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       )}
       {event && !readOnly && <IconButton icon={Pencil} label="Edit event" ref={editButton} disabled={!actionRules?.canEdit}
         onClick={() => openAction('edit')} />}
-      {event && !readOnly && <IconButton icon={Trash2} label="Delete event" tone="danger" ref={deleteButton} disabled={!actionRules?.canDelete}
+      {event && !readOnly && <IconButton icon={Trash2} label="Move to Trash" tone="danger" ref={deleteButton} disabled={!actionRules?.canDelete}
         onClick={() => openAction('delete')} />}
       {event && <Menu side="bottom" finalFocus={isPhone ? undefined : heading} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More event actions" disabled={pending} />} />}>
         {actionRules?.hasWritableCalendar && <MenuItem className="menu-item" onClick={() => openAction('duplicate')}>{duplicateLabel}</MenuItem>}
@@ -2025,7 +2025,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                 disabled={readOnly}
                 onClick={() => triggerFollowingDelete('keep')}
               >
-                Delete event only
+                Move event only
               </button>
               <button
                 className="primary-button"

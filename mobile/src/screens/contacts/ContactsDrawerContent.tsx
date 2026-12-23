@@ -729,7 +729,7 @@ export function ContactsDrawerContent({
                   ? 'New Contact Group'
                   : groupForm.mode === 'rename'
                     ? 'Rename Contact Group'
-                    : `Delete "${groupForm.group.name}"?`}
+                    : `Delete "${groupForm.group.name}" permanently?`}
               </Text>
               <Pressable
                 testID="drawer-group-form-cancel"
@@ -803,7 +803,7 @@ export function ContactsDrawerContent({
                 onPress={() => void handleSaveGroupForm()}
                 accessibilityRole="button"
                 accessibilityLabel={
-                  groupForm.mode === 'confirm-delete' ? 'Confirm delete group' : 'Save group'
+                  groupForm.mode === 'confirm-delete' ? 'Confirm delete group permanently' : 'Save group'
                 }
                 style={({ pressed }) => [
                   styles.primaryButton,
@@ -819,7 +819,7 @@ export function ContactsDrawerContent({
                 ]}
               >
                 <Text style={[typography.caption, { color: colors.accentFg }]}>
-                  {groupForm.mode === 'confirm-delete' ? 'Delete' : 'Save'}
+                  {groupForm.mode === 'confirm-delete' ? 'Delete permanently' : 'Save'}
                 </Text>
               </Pressable>
             </View>
@@ -968,7 +968,7 @@ export function ContactsDrawerContent({
                             })
                           }
                           accessibilityRole="button"
-                          accessibilityLabel={`Delete group ${group.name}`}
+                          accessibilityLabel={`Delete group ${group.name} permanently`}
                           style={({ pressed }) => [
                             styles.menuItem,
                             pressed && { backgroundColor: colors.bgHover },
@@ -976,7 +976,7 @@ export function ContactsDrawerContent({
                         >
                           <Trash2 size={14} color={colors.statusErr} />
                           <Text style={[typography.caption, { color: colors.statusErr }]}>
-                            Delete
+                            Delete permanently
                           </Text>
                         </Pressable>
                       </>

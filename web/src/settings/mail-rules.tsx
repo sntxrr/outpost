@@ -414,13 +414,13 @@ export function MailRules({ userID }: { userID: string }) {
                     <button
                       type="button"
                       className="secondary-button"
-                      aria-label={`Delete ${rule.name}`}
+                      aria-label={`Delete ${rule.name} permanently`}
                       onClick={() => {
                         deleteMutation.reset();
                         setDeleting(rule);
                       }}
                     >
-                      Delete
+                      Delete permanently
                     </button>
                   </div>
                 </div>
@@ -461,13 +461,13 @@ export function MailRules({ userID }: { userID: string }) {
 
       {deleting && (
         <ConfirmDialog
-          title={`Delete "${deleting.name}"?`}
+          title={`Delete "${deleting.name}" permanently?`}
           message={
             deleting.show_as_view
               ? 'Future incoming messages will no longer match this rule, and its Mail View will be removed. Messages already filed are not changed.'
               : 'Future incoming messages will no longer match this rule. Messages already filed are not changed.'
           }
-          confirmLabel="Delete rule"
+          confirmLabel="Delete rule permanently"
           destructive
           pending={deleteMutation.isPending}
           error={deleteMutation.error?.message}

@@ -287,7 +287,7 @@ export const calendarEventContextActions: readonly ContextMenuEntry<CalendarEven
     },
     {
       id: 'delete',
-      label: 'Delete',
+      label: 'Move to Trash',
       scope: 'single',
       tone: 'danger',
       separatorBefore: true,

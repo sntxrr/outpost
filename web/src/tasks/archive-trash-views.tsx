@@ -400,12 +400,12 @@ export function TrashView({
                   type="button"
                   className="secondary-button tasks-row-action"
                   data-tone="danger"
-                  aria-label={`Delete ${task.title} forever`}
+                  aria-label={`Delete ${task.title} permanently`}
                   data-testid={`tasks-delete-forever-${task.ref}`}
                   disabled={busy}
                   onClick={() => setConfirmAction({ kind: 'item', task })}
                 >
-                  <span>Delete forever</span>
+                  <span>Delete permanently</span>
                 </button>
               </div>
             </li>
@@ -423,8 +423,8 @@ export function TrashView({
 
       {confirmAction?.kind === 'item' && (
         <ConfirmDialog
-          title="Delete forever?"
-          confirmLabel="Delete forever"
+          title="Delete permanently?"
+          confirmLabel="Delete permanently"
           destructive
           testID="tasks-delete-forever-dialog"
           message={

@@ -50,11 +50,11 @@ export function BulkContactDialog({ action, count, bookName, synced, destination
         <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="contact-bulk-dialog-handle" />
       )}
       <div className="contact-native-sheet-body">
-        <h2 id={headingID}>{move ? `${verb} ${selectionLabel(count)}` : `Delete ${selectionLabel(count)}${bookName ? ' from ' + bookName : ''}?`}</h2>
+        <h2 id={headingID}>{move ? `${verb} ${selectionLabel(count)}` : `Move ${selectionLabel(count)}${bookName ? ' from ' + bookName : ''} to Trash?`}</h2>
         <p id={descriptionID}>{action === 'copy'
           ? 'Each copy is a new, editable Contact with the same details. Group memberships are not copied.'
           : move ? 'Moving removes the selected Contacts from their Groups in this Address Book.'
-            : 'The selected Contacts and their Group memberships are deleted. You can undo it for a few seconds.'}
+            : 'The selected Contacts and their Group memberships will move to Trash.'}
           {synced && action !== 'copy' && ' They will also be deleted from the provider account this Address Book syncs with.'}
           {move && destination?.sync_connection_id && ` They will be added to the provider account ${destination.name} syncs with.`}</p>
         <form aria-labelledby={headingID} onSubmit={(event) => {
@@ -73,7 +73,7 @@ export function BulkContactDialog({ action, count, bookName, synced, destination
           <div className="contact-bulk-dialog-actions">
             <button type="button" onClick={modal.closeDialog}>Cancel</button>
             <button type="submit" disabled={move && !destination}>
-              {move ? `${verb} Contacts` : 'Delete Contacts'}
+              {move ? `${verb} Contacts` : 'Move to Trash'}
             </button>
           </div>
         </form>

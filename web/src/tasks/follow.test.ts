@@ -114,10 +114,10 @@ describe('event & birthday following helpers', () => {
   });
 
   it('formats singular and plural local delete labels for events and contacts', () => {
-    expect(deleteEventWithFollowingTasksLabel(1)).toBe('Delete event and task');
-    expect(deleteEventWithFollowingTasksLabel(3)).toBe('Delete event and 3 tasks');
-    expect(deleteContactWithFollowingTasksLabel(1)).toBe('Delete contact and task');
-    expect(deleteContactWithFollowingTasksLabel(2)).toBe('Delete contact and 2 tasks');
+    expect(deleteEventWithFollowingTasksLabel(1)).toBe('Move event and task to Trash');
+    expect(deleteEventWithFollowingTasksLabel(3)).toBe('Move event and 3 tasks to Trash');
+    expect(deleteContactWithFollowingTasksLabel(1)).toBe('Move contact and task to Trash');
+    expect(deleteContactWithFollowingTasksLabel(2)).toBe('Move contact and 2 tasks to Trash');
   });
 
   it('derives deleted-event banner text and Notification Bell entries for active flagged tasks only', () => {

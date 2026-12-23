@@ -1186,7 +1186,7 @@ describe('DriveScreen (live Drive browser)', () => {
     await view.unmount();
   });
 
-  it('uses shared ConfirmSheet (never Alert.alert) for Delete forever, Empty Trash, and active Share Link warnings', async () => {
+  it('uses shared ConfirmSheet (never Alert.alert) for Delete permanently, Empty Trash, and active Share Link warnings', async () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     try {
       const server = createFakeDriveServer({ trashImpactShares: 2 });
@@ -1211,7 +1211,7 @@ describe('DriveScreen (live Drive browser)', () => {
 
       await fireEvent.press(screen.getByTestId('drive-trash-row-itm_old-delete'));
       expect(await screen.findByTestId('drive-confirm-sheet')).toBeTruthy();
-      expect(screen.getByText('Delete “Old draft.txt” forever?')).toBeTruthy();
+      expect(screen.getByText('Delete “Old draft.txt” permanently?')).toBeTruthy();
       expect(alertSpy).not.toHaveBeenCalled();
       await fireEvent.press(screen.getByTestId('drive-confirm-sheet-cancel'));
       await waitFor(() => expect(screen.queryByTestId('drive-confirm-sheet')).toBeNull());
