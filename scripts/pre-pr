@@ -42,8 +42,9 @@ uncommitted and untracked files) against its merge base with <base-ref>
   6. make ci-mobile-checks (if mobile/*, packages/*, or shared appearance palettes changed)
   7. npm --prefix mobile run test:integration (if mobile/*, packages/api-client/*, or
      server auth/sync/httpapi packages changed and mobile/node_modules is present)
-  8. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
-  9. scripts/check-new-tests --fast --no-build <base-ref>
+  8. make ci-drive-checks (if drive/* or Drive-facing auth/protocol/CI files changed)
+  9. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
+  10. scripts/check-new-tests --fast --no-build <base-ref>
 
 Options:
   --list      Print the planned steps and targets, then exit without running.
@@ -289,6 +290,7 @@ unknown_packages=()
 has_web_cross_pillar=0
 mobile_selected=0
 mobile_integration_selected=0
+drive_selected=0
 
 add_e2e_patterns() {
     local had_nullglob=0 pat match
@@ -324,11 +326,18 @@ add_shared_fallback_e2e() {
 while IFS= read -r file; do
     [[ -n $file ]] || continue
     case "$file" in
+        drive/* | internal/version/*)
+            drive_selected=1
+            ;;
         mobile/*)
             mobile_selected=1
             mobile_integration_selected=1
             ;;
-        internal/auth/* | internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
+        internal/auth/* | internal/httpapi/drive_protocol.go | internal/httpapi/drive_scope.go | internal/httpapi/oauth*.go | internal/httpapi/meta.go)
+            mobile_integration_selected=1
+            drive_selected=1
+            ;;
+        internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
             mobile_integration_selected=1
             ;;
         packages/*)
@@ -531,6 +540,11 @@ if ((mobile_integration_selected)); then
 else
     printf '  [mobile-int] (skip: mobile integration not affected)\n'
 fi
+if ((drive_selected)); then
+    printf '  [drive]      make ci-drive-checks\n'
+else
+    printf '  [drive]      (skip: drive not affected)\n'
+fi
 if ((e2e_all)); then
     printf '  [e2e]        npm --prefix web run test:e2e (all specs)\n'
 elif ((${#e2e_specs[@]} > 0)); then
@@ -615,6 +629,15 @@ if ((mobile_selected)); then
         record_pass "ci-mobile-checks"
     else
         record_fail "ci-mobile-checks"
+    fi
+fi
+
+if ((drive_selected)); then
+    printf '\n=== [drive] make ci-drive-checks\n'
+    if make ci-drive-checks; then
+        record_pass "ci-drive-checks"
+    else
+        record_fail "ci-drive-checks"
     fi
 fi
 

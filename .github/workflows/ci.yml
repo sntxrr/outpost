@@ -328,11 +328,131 @@ jobs:
           node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
           (cd mobile/android && ./gradlew --no-daemon :outpost-auth-store:testDebugUnitTest :outpost-push:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest :outpost-documents-provider:testDebugUnitTest)
 
-  # Required check for contract checks, mobile checks, and browser scenarios;
-  # see the note on all-go.
+  # Always-running PR Outpost Drive gate integrated into all-contract (ADR-0039).
+  # Exits early cleanly when nothing under drive/ changed; otherwise installs
+  # Linux FUSE3/Qt6/Python/Tauri build deps and runs every executable drive/ci/*.sh
+  # script so later Drive tickets add checks under drive/ci/ without touching ci.yml.
+  drive-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect Outpost Drive changes
+        id: changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "run_drive=true" >> "$GITHUB_OUTPUT"
+            echo "Manual workflow_dispatch: running Outpost Drive checks."
+            exit 0
+          fi
+
+          base=""
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(git rev-parse HEAD^1)"
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != 0000000000000000000000000000000000000000 ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              base="$BEFORE_SHA"
+            elif git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              base="$(git rev-parse HEAD^1)"
+            fi
+          fi
+
+          if [ -z "$base" ]; then
+            echo "run_drive=true" >> "$GITHUB_OUTPUT"
+            echo "Unable to determine base commit: running Outpost Drive checks."
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$base" HEAD -- \
+            drive/ \
+            internal/auth/ \
+            internal/httpapi/drive_protocol.go \
+            internal/httpapi/drive_scope.go \
+            internal/httpapi/meta.go \
+            internal/httpapi/oauth.go \
+            internal/httpapi/oauth_consent.go \
+            internal/httpapi/oauth_discovery.go \
+            internal/version/ \
+            .github/workflows/ci.yml \
+            Makefile)"
+          if [ -n "$changed" ]; then
+            echo "run_drive=true" >> "$GITHUB_OUTPUT"
+            echo "Detected Outpost Drive or Drive-facing auth/protocol changes:"
+            printf '%s\n' "$changed"
+          else
+            echo "run_drive=false" >> "$GITHUB_OUTPUT"
+            echo "No Outpost Drive or Drive-facing auth/protocol changes; exiting early."
+          fi
+      - uses: actions/setup-go@v6
+        if: steps.changes.outputs.run_drive == 'true'
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.changes.outputs.run_drive == 'true'
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.run_drive == 'true'
+        with:
+          workspaces: drive -> target
+      - uses: taiki-e/install-action@v2
+        if: steps.changes.outputs.run_drive == 'true'
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Install Linux FUSE3, Qt6/KF6, Python GI, and Tauri dependencies
+        if: steps.changes.outputs.run_drive == 'true'
+        run: |
+          sudo apt-get update
+          pkgs=(
+            cmake
+            extra-cmake-modules
+            fuse3
+            gir1.2-glib-2.0
+            gir1.2-gtk-4.0
+            libayatana-appindicator3-dev
+            libdbus-1-dev
+            libfuse3-dev
+            libgtk-3-dev
+            librsvg2-dev
+            libsecret-1-dev
+            libssl-dev
+            libwebkit2gtk-4.1-dev
+            ninja-build
+            patchelf
+            pkg-config
+            python3-gi
+            python3-pytest
+            qml6-module-qtquick
+            qt6-base-dev
+            qt6-declarative-dev
+            qt6-declarative-dev-tools
+          )
+          missing_kf6=()
+          for kf6_pkg in libkf6coreaddons-dev libkf6kio-dev libkf6widgetsaddons-dev; do
+            if apt-cache show "$kf6_pkg" >/dev/null 2>&1; then
+              pkgs+=("$kf6_pkg")
+            else
+              missing_kf6+=("$kf6_pkg")
+            fi
+          done
+          if [ "${#missing_kf6[@]}" -gt 0 ]; then
+            echo "::warning::KF6 packages unavailable on this runner (${missing_kf6[*]}). Dolphin KF6 checks require a KF6-capable runner or drive/ci/linux-test-env.sh."
+          fi
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+      - name: Run Outpost Drive CI checks
+        if: steps.changes.outputs.run_drive == 'true'
+        run: make ci-drive-checks
+
+  # Required check for contract checks, mobile checks, Drive checks, and browser
+  # scenarios; see the note on all-go.
   all-contract:
     if: ${{ always() }}
-    needs: [contract-checks, mobile-checks, mobile-native-tests, e2e]
+    needs: [contract-checks, mobile-checks, mobile-native-tests, drive-checks, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -342,12 +462,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
-          PATTERN: '^(contract-checks$|mobile-checks$|mobile-native-tests$|e2e )'
-          # contract-checks, mobile-checks, mobile-native-tests, and the ten e2e
-          # slices. Change it when the e2e matrix gains or loses a slice.
-          EXPECTED: 13
+          PATTERN: '^(contract-checks$|mobile-checks$|mobile-native-tests$|drive-checks$|e2e )'
+          # contract-checks, mobile-checks, mobile-native-tests, drive-checks,
+          # and the ten e2e slices. Change it when the e2e matrix gains or loses
+          # a slice.
+          EXPECTED: 14
         run: |
-          echo "contract-checks, mobile-checks, mobile-native-tests, e2e: $RESULTS"
+          echo "contract-checks, mobile-checks, mobile-native-tests, drive-checks, e2e: $RESULTS"
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done

@@ -1097,6 +1097,42 @@ test_mobile_integration_selection_and_binary_reuse() {
     assert_contains "$int_line" "npm --prefix mobile run test:integration"
 }
 
+test_drive_selection_and_execution() {
+    new_repo
+    local out drive_line calls status
+
+    # Unrelated change skips [drive].
+    printf 'docs tweak\n' >>README.md
+    out=$("$script" --list main 2>&1)
+    drive_line=$(plan_line "$out" "drive")
+    assert_contains "$drive_line" "(skip: drive not affected)"
+    git checkout -q -- README.md
+
+    # Changing a file under drive/ selects [drive] -> make ci-drive-checks without web E2E or Go.
+    mkdir -p drive/crates/outpost-drive-core/src
+    printf 'pub fn ping() {}\n' >drive/crates/outpost-drive-core/src/lib.rs
+    out=$("$script" --list main 2>&1)
+    drive_line=$(plan_line "$out" "drive")
+    assert_contains "$drive_line" "make ci-drive-checks"
+    assert_contains "$(plan_line "$out" "go-test")" "(skip: no affected Go packages)"
+    assert_contains "$(plan_line "$out" "e2e")" "(skip: no affected E2E specs)"
+
+    stub_tools
+    out=$(PATH="$t/bin:$PATH" "$script" main 2>&1)
+    calls=$(cat "$t/calls.log")
+    assert_contains "$calls" "make ci-drive-checks"
+    assert_contains "$out" "PASS  ci-drive-checks"
+    assert_contains "$out" "Result: PASS (5 of 5 steps passed)"
+
+    # Failure in ci-drive-checks is reported without aborting remaining steps.
+    : >"$t/calls.log"
+    status=0
+    out=$(FAIL_MAKE_TARGETS=ci-drive-checks PATH="$t/bin:$PATH" "$script" main 2>&1) || status=$?
+    ((status != 0)) || fail "expected non-zero exit when ci-drive-checks fails; got: $out"
+    assert_contains "$out" "FAIL  ci-drive-checks"
+    assert_contains "$(cat "$t/calls.log")" "check-new-tests --fast --no-build main"
+}
+
 lint
 run test_go_changes_and_direct_reverse_deps
 run test_test_only_reverse_deps
@@ -1111,6 +1147,7 @@ run test_execution_reuses_binary_and_runs_all_steps_on_failure
 run test_usage_unknown_ref_and_subdirectory
 run test_packages_and_mobile_mappings
 run test_mobile_integration_selection_and_binary_reuse
+run test_drive_selection_and_execution
 wait_all
 
 if ((failures > 0)); then
