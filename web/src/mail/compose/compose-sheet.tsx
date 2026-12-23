@@ -1,7 +1,7 @@
 import { ArrowLeft, CalendarPlus, Clock, ExternalLink, Maximize2, Minimize2, Minus, Smile, Trash2, X } from 'lucide-react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation } from '@tanstack/react-router';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { apiClient } from '../../api/client';
 import { preferencesQuery, useCapabilities } from '../../api/queries';
 import { requireData } from '../../api/result';
@@ -42,6 +42,14 @@ import {
 import { ComposeDriveActions } from './drive-attach';
 import { SaveConflict, SaveStatus, useAutosave, useDraft } from './autosave';
 import { ComposeEditor, SignatureMenu } from './editor';
+import {
+  clampExpandedHeight,
+  defaultExpandedHeight,
+  expandedHeightBounds,
+  expandedResizeKeyAction,
+  symmetricExpandedHeight,
+  type VerticalResizeEdge,
+} from './expanded-resize';
 import { resolveEmojiPickerFinalFocus } from './compose-emoji';
 import { chosenIdentity, defaultFromAccountID, FromPicker, type FromChoice } from './from-picker';
 import { cannotSendReason, useMailIdentities, useOwnName } from '../identities';
@@ -91,7 +99,7 @@ import { ScheduleMenu, type FollowUpCustomPromptOptions } from '../scheduled/sch
 import { scheduledKey } from '../scheduled/scheduled';
 import { formatScheduledTime, userTimeZone } from '../time-presets';
 import {
-  announceSent, openCompose, openDraft, resolveComposeMinimized, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
+  announceSent, hasInlineHost, openCompose, openDraft, resolveComposeMinimized, subscribeDiscardedDrafts, takeUndoRequest, useCompose,
   type ComposeSeed, type ComposeSession, type ReplyKind, type ReplyOrigin,
 } from './store';
 import { composeSeedFromMailto, MAILTO_HANDLER_PATH, type ParsedMailto } from '../mailto';
@@ -176,10 +184,21 @@ function initialFields(session: ComposeSession): ComposeFields {
 const inlineImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
 // What an inline reply hands the docked sheet when the user leaves its
-// conversation, so nothing typed is lost.
-function seedFromFields(fields: ComposeFields, session: ComposeSession): ComposeSeed {
+// conversation, minimizes, or expands it, so nothing typed is lost.
+function seedFromFields(
+  fields: ComposeFields,
+  session: ComposeSession,
+  draftRef?: DraftRef | null,
+  editorSelection?: { from: number; to: number },
+): ComposeSeed {
   const { source: _source, ...rest } = fields;
-  return { ...session.seed, ...rest, startWithInvite: undefined, draft: undefined };
+  return {
+    ...session.seed,
+    ...rest,
+    startWithInvite: undefined,
+    draft: draftRef ?? undefined,
+    editorSelection,
+  };
 }
 
 const replyTitles: Record<ReplyKind, string> = { reply: 'Reply', reply_all: 'Reply all', forward: 'Forward' };
@@ -210,7 +229,7 @@ type Status = { text: string; error?: boolean } | null;
 // The composer. Docked, it is a non-modal popover dialog in the bottom-right
 // corner of the workspace shell, so the rest of the app stays usable beside
 // it and it stays open when the user switches pillars. Inline, a reply sits
-// below the message it answers. Popped out, the same form fills
+// above the message it answers. Popped out, the same form fills
 // its own browser window.
 export function ComposeSheet({
   userID, session, mode = 'docked', isNewSession, isPopoutWindow = false, onDone, onInlineMount,
@@ -228,6 +247,8 @@ export function ComposeSheet({
   const pathname = useLocation({ select: (location) => location.pathname });
   const storedView = useCompose((s) => s.view);
   const setView = useCompose((s) => s.setView);
+  const expandedHeight = useCompose((s) => s.expandedHeight);
+  const setExpandedHeight = useCompose((s) => s.setExpandedHeight);
   const closeSession = useCompose((s) => s.close);
   const setFlush = useCompose((s) => s.setFlush);
   const setSending = useCompose((s) => s.setSending);
@@ -259,8 +280,114 @@ export function ComposeSheet({
   const followUpCustomRef = useRef<((options?: FollowUpCustomPromptOptions) => void) | null>(null);
   const checkStripRef = useRef<HTMLDivElement>(null);
   const insertedShareURLsRef = useRef<Set<string>>(new Set());
+  const sheetID = useId();
   const titleID = useId();
   const bodyLabelID = useId();
+
+  // Symmetric vertical resize for desktop/tablet expanded mode.
+  const readViewportMetrics = useCallback(() => {
+    if (typeof window === 'undefined') return { height: 900, remPx: 16 };
+    const remPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    return { height: window.innerHeight || 900, remPx };
+  }, []);
+  const [viewportMetrics, setViewportMetrics] = useState(readViewportMetrics);
+  const [resizingEdge, setResizingEdge] = useState<VerticalResizeEdge | null>(null);
+  const resizingRef = useRef(false);
+  const resizePointerIDRef = useRef<number | null>(null);
+  const resizeEdgeRef = useRef<VerticalResizeEdge | null>(null);
+  const resizeStartYRef = useRef(0);
+  const resizeStartHeightRef = useRef(0);
+  const resizePrevFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (isPhone || mode !== 'docked' || view !== 'expanded') return undefined;
+    const onResize = () => setViewportMetrics(readViewportMetrics());
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [isPhone, mode, readViewportMetrics, view]);
+  useEffect(() => {
+    if (view !== 'expanded' && resizingRef.current) {
+      resizingRef.current = false;
+      resizePointerIDRef.current = null;
+      resizeEdgeRef.current = null;
+      resizePrevFocusRef.current = null;
+      setResizingEdge(null);
+    }
+  }, [view]);
+  const expandedBounds = useMemo(
+    () => expandedHeightBounds(viewportMetrics.height, viewportMetrics.remPx),
+    [viewportMetrics.height, viewportMetrics.remPx],
+  );
+  const effectiveExpandedHeight = expandedHeight === null
+    ? defaultExpandedHeight(viewportMetrics.height, viewportMetrics.remPx)
+    : clampExpandedHeight(expandedHeight, viewportMetrics.height, viewportMetrics.remPx);
+  const handleResizePointerDown = useCallback((edge: VerticalResizeEdge, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || resizingRef.current) return;
+    event.preventDefault();
+    const activeEl = document.activeElement;
+    resizePrevFocusRef.current =
+      activeEl instanceof HTMLElement
+      && dialogRef.current?.contains(activeEl)
+      && !activeEl.classList.contains('compose-resize-handle')
+        ? activeEl
+        : null;
+    const { height: vh, remPx } = readViewportMetrics();
+    const measured = dialogRef.current?.getBoundingClientRect().height;
+    const startHeight = measured && measured > 0
+      ? measured
+      : (expandedHeight ?? defaultExpandedHeight(vh, remPx));
+    resizePointerIDRef.current = event.pointerId;
+    resizeEdgeRef.current = edge;
+    resizeStartYRef.current = event.clientY;
+    resizeStartHeightRef.current = startHeight;
+    resizingRef.current = true;
+    setResizingEdge(edge);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic pointer events in unit tests may not have an active pointer ID.
+    }
+  }, [expandedHeight, readViewportMetrics]);
+  const handleResizePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!resizingRef.current || !resizeEdgeRef.current) return;
+    if (resizePointerIDRef.current !== null && event.pointerId !== resizePointerIDRef.current) return;
+    const { height: vh, remPx } = readViewportMetrics();
+    const deltaY = event.clientY - resizeStartYRef.current;
+    const raw = symmetricExpandedHeight(resizeEdgeRef.current, resizeStartHeightRef.current, deltaY);
+    setExpandedHeight(clampExpandedHeight(raw, vh, remPx));
+  }, [readViewportMetrics, setExpandedHeight]);
+  const finishResize = useCallback((event?: ReactPointerEvent<HTMLDivElement>) => {
+    if (!resizingRef.current) return;
+    if (event && resizePointerIDRef.current !== null && event.pointerId !== resizePointerIDRef.current) return;
+    resizingRef.current = false;
+    resizePointerIDRef.current = null;
+    resizeEdgeRef.current = null;
+    setResizingEdge(null);
+    const prevFocus = resizePrevFocusRef.current;
+    resizePrevFocusRef.current = null;
+    if (prevFocus && prevFocus.isConnected) {
+      prevFocus.focus({ preventScroll: true });
+    }
+  }, []);
+  const handleResizeKeyDown = useCallback((edge: VerticalResizeEdge, event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const { height: vh, remPx } = readViewportMetrics();
+    const bounds = expandedHeightBounds(vh, remPx);
+    const measured = dialogRef.current?.getBoundingClientRect().height;
+    const currentHeight = expandedHeight !== null
+      ? clampExpandedHeight(expandedHeight, vh, remPx)
+      : Math.round(measured && measured > 0 ? measured : defaultExpandedHeight(vh, remPx));
+    const result = expandedResizeKeyAction(event.key, {
+      edge,
+      current: currentHeight,
+      bounds,
+      shiftKey: event.shiftKey,
+    });
+    if (!result.handled) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setExpandedHeight(result.next);
+  }, [expandedHeight, readViewportMetrics, setExpandedHeight]);
   const accounts = useMailAccounts(userID).data;
   const sendable = (accounts ?? []).filter((account) => account.has_smtp);
 
@@ -475,14 +602,13 @@ export function ComposeSheet({
       ? document.activeElement
       : null,
   );
-  // Focus To on a fresh open unless a reply with recipients is going straight
-  // to the body; never steal focus when an inline reply/forward docks on
-  // navigation or restores into a minimised bar.
-  const focusToOnMount = useRef(
-    !session.movedFromInline &&
-    !minimized &&
-    !(session.seed.reply !== undefined && fields.to.length > 0),
-  );
+  // Focus To on a fresh open (or when explicitly expanding a forward/reply
+  // without recipients) unless a reply with recipients is going straight to
+  // the body; never steal focus when an inline reply/forward passively docks
+  // on navigation or minimizes.
+  const shouldAutoFocusOnMount = !minimized && (!session.movedFromInline || view === 'expanded');
+  const focusBodyOnMount = shouldAutoFocusOnMount && session.seed.reply !== undefined && fields.to.length > 0;
+  const focusToOnMount = useRef(shouldAutoFocusOnMount && !focusBodyOnMount);
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.matches(':popover-open')) dialog.showPopover();
@@ -492,8 +618,8 @@ export function ComposeSheet({
     toInputRef.current?.focus();
   }, []);
 
-  // Inline, the reply scrolls into view below the message it answers,
-  // keeping as much of that message on screen as fits.
+  // Inline, the reply scrolls into view above the message it answers,
+  // keeping the top of that message on screen below it.
   const inlineRef = useRef<HTMLElement>(null);
 
   const isBlankNewDraft = useCallback((root?: HTMLElement | null) => {
@@ -543,6 +669,19 @@ export function ComposeSheet({
     return () => setFlush(null);
   }, [draft, isBlankNewDraft, mode, setFlush]);
 
+  const readCurrentSelection = useCallback((): { from: number; to: number } | undefined => {
+    if (plainRef.current) {
+      const el = plainBodyRef.current?.getElement();
+      if (el) return { from: el.selectionStart ?? el.value.length, to: el.selectionEnd ?? el.value.length };
+      return undefined;
+    }
+    const editor = editorRef.current;
+    if (editor && !editor.isDestroyed) {
+      return { from: editor.state.selection.from, to: editor.state.selection.to };
+    }
+    return undefined;
+  }, []);
+
   // Leaving the conversation moves an inline reply to the docked sheet with
   // what was typed. The store ignores this once the message is closed, sent
   // or replaced.
@@ -553,11 +692,12 @@ export function ComposeSheet({
     onInlineMount?.(session.key);
     return () => {
       mounted.current = false;
+      const selection = readCurrentSelection();
       queueMicrotask(() => {
-        if (!mounted.current) dock(session.key, seedFromFields(latest.current, session));
+        if (!mounted.current) dock(session.key, seedFromFields(latest.current, session, draft.currentRef(), selection));
       });
     };
-  }, [dock, mode, onInlineMount, session]);
+  }, [dock, draft, mode, onInlineMount, readCurrentSelection, session]);
 
   useEffect(() => {
     if (mode === 'inline') inlineRef.current?.scrollIntoView({ block: 'nearest' });
@@ -567,12 +707,12 @@ export function ComposeSheet({
   // inline when the user returns to the conversation.
   useEffect(() => {
     if (mode !== 'docked') return undefined;
-    const capture = () => seedFromFields(latest.current, session);
+    const capture = () => seedFromFields(latest.current, session, draft.currentRef(), readCurrentSelection());
     setCapture(capture);
     return () => {
       if (useCompose.getState().capture === capture) setCapture(null);
     };
-  }, [mode, session, setCapture]);
+  }, [draft, mode, readCurrentSelection, session, setCapture]);
 
   useEffect(() => {
     const onHide = () => {
@@ -1395,9 +1535,21 @@ export function ComposeSheet({
   });
 
   const changeView = useCallback((next: 'docked' | 'minimized' | 'expanded') => {
+    // Returning to 'docked' while on the reply's conversation re-attaches inline
+    // and remounts the sheet; refuse while uploads are still in flight so they
+    // are never silently cancelled.
+    if (
+      next === 'docked'
+      && uploading.current > 0
+      && session.seed.reply?.threadID
+      && hasInlineHost(session.seed.reply.threadID)
+    ) {
+      setStatus({ text: 'Wait for the files to finish attaching.', error: true });
+      return;
+    }
     setView(next);
     if (next === 'minimized') void draft.save(latest.current).catch(() => undefined);
-  }, [draft, setView]);
+  }, [draft, session.seed.reply?.threadID, setView]);
 
   const popOut = useCallback(async () => {
     if (uploading.current > 0) return setStatus({ text: 'Wait for the files to finish attaching.', error: true });
@@ -1440,8 +1592,12 @@ export function ComposeSheet({
     }
     if (mode === 'window' || minimized) return false;
     if (mode === 'inline') {
+      if (uploading.current > 0) {
+        setStatus({ text: 'Wait for the files to finish attaching.', error: true });
+        return true;
+      }
       void draft.save(latest.current).catch(() => undefined);
-      dock(session.key, seedFromFields(latest.current, session), 'minimized');
+      dock(session.key, seedFromFields(latest.current, session, draft.currentRef(), readCurrentSelection()), 'minimized');
       return true;
     }
     if (isBlankNewDraft(root)) {
@@ -1798,6 +1954,41 @@ export function ComposeSheet({
             </button>
           </>
         )}
+        {mode === 'inline' && (
+          <>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Minimize"
+              title="Minimize"
+              onClick={() => {
+                if (uploading.current > 0) {
+                  setStatus({ text: 'Wait for the files to finish attaching.', error: true });
+                  return;
+                }
+                void draft.save(latest.current).catch(() => undefined);
+                dock(session.key, seedFromFields(latest.current, session, draft.currentRef(), readCurrentSelection()), 'minimized');
+              }}
+            >
+              <Minus size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Expand"
+              title="Expand"
+              onClick={() => {
+                if (uploading.current > 0) {
+                  setStatus({ text: 'Wait for the files to finish attaching.', error: true });
+                  return;
+                }
+                dock(session.key, seedFromFields(latest.current, session, draft.currentRef(), readCurrentSelection()), 'expanded');
+              }}
+            >
+              <Maximize2 size={14} aria-hidden="true" />
+            </button>
+          </>
+        )}
         {mode !== 'window' && (
           <button type="button" className="icon-button" aria-label="Pop out" title="Pop out" onClick={() => void popOut()}>
             <ExternalLink size={14} aria-hidden="true" />
@@ -1893,14 +2084,14 @@ export function ComposeSheet({
         />
       )}
       {plain ? (
-        <PlainTextBody ref={plainBodyRef} value={fields.bodyText} labelledBy={bodyLabelID}
-          autoFocus={replyKind !== undefined && fields.to.length > 0}
+        <PlainTextBody ref={plainBodyRef} value={fields.bodyText} initialSelection={session.seed.editorSelection} labelledBy={bodyLabelID}
+          autoFocus={focusBodyOnMount}
           onChange={(bodyText) => update(latest.current.plainText === null && latest.current.bodyHTML !== ''
             ? { bodyText, bodyHTML: '' }
             : { bodyText })} onSubmit={handlePrimarySubmit} />
       ) : (
-        <ComposeEditor key={editorKey} initialHTML={fields.bodyHTML} labelledBy={bodyLabelID}
-          autoFocus={replyKind !== undefined && fields.to.length > 0}
+        <ComposeEditor key={editorKey} initialHTML={fields.bodyHTML} initialSelection={session.seed.editorSelection} labelledBy={bodyLabelID}
+          autoFocus={focusBodyOnMount}
           onChange={(bodyHTML) => update(latest.current.plainText === null && latest.current.bodyText !== ''
             ? { bodyHTML, bodyText: '' }
             : { bodyHTML })} onSubmit={handlePrimarySubmit}
@@ -2078,20 +2269,56 @@ export function ComposeSheet({
       </section>
     );
   }
+  const expandedDialogStyle: CSSProperties | undefined =
+    !isPhone && view === 'expanded' && expandedHeight !== null
+      ? ({ '--compose-expanded-height': `${effectiveExpandedHeight}px` } as CSSProperties)
+      : undefined;
+  const showExpandedResizeHandles = !isPhone && view === 'expanded';
+  const renderResizeHandle = (edge: VerticalResizeEdge) => (
+    <div
+      className="compose-resize-handle"
+      role="separator"
+      tabIndex={0}
+      aria-label={edge === 'top' ? 'Resize composer top edge' : 'Resize composer bottom edge'}
+      aria-controls={sheetID}
+      aria-orientation="horizontal"
+      aria-valuemin={expandedBounds.min}
+      aria-valuemax={expandedBounds.max}
+      aria-valuenow={effectiveExpandedHeight}
+      aria-valuetext={`${effectiveExpandedHeight} pixels`}
+      title="Drag to resize. Double-click to reset."
+      data-edge={edge}
+      data-active={resizingEdge === edge ? 'true' : undefined}
+      data-testid={edge === 'top' ? 'compose-resize-top' : 'compose-resize-bottom'}
+      onPointerDown={(event) => handleResizePointerDown(edge, event)}
+      onPointerMove={handleResizePointerMove}
+      onPointerUp={finishResize}
+      onPointerCancel={finishResize}
+      onLostPointerCapture={finishResize}
+      onDoubleClick={() => setExpandedHeight(null)}
+      onKeyDown={(event) => handleResizeKeyDown(edge, event)}
+    />
+  );
+
   return (
     <dialog
       ref={dialogRef}
+      id={sheetID}
       popover="manual"
       tabIndex={-1}
       className="compose-sheet"
       data-view={view}
+      data-resizing={resizingEdge ? 'true' : undefined}
       data-testid="compose-sheet"
       data-dropping={drop.over ? '' : undefined}
       aria-labelledby={titleID}
+      style={expandedDialogStyle}
       onKeyDown={onKeyDown}
     >
+      {showExpandedResizeHandles && renderResizeHandle('top')}
       {header}
       {form}
+      {showExpandedResizeHandles && renderResizeHandle('bottom')}
     </dialog>
   );
 }

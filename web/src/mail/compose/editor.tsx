@@ -7,6 +7,7 @@ import {
   Check,
   Code,
   Heading,
+  ImagePlus,
   Italic,
   Link2,
   List,
@@ -77,6 +78,7 @@ function extensions(
 
 export function ComposeEditor({
   initialHTML,
+  initialSelection,
   onChange,
   onSubmit,
   onEscape,
@@ -89,6 +91,7 @@ export function ComposeEditor({
   toolbarTrailing,
 }: {
   initialHTML: string;
+  initialSelection?: { from: number; to: number } | null;
   onChange: (html: string) => void;
   onSubmit: () => void;
   onEscape?: () => boolean;
@@ -108,6 +111,9 @@ export function ComposeEditor({
   const onEscapeRef = useRef(onEscape);
   const onImagesRef = useRef(onImages);
   const imageBarRef = useRef<InlineImageBarHandle>(null);
+  const initialSelectionRef = useRef(initialSelection ?? null);
+  const autoFocusRef = useRef(autoFocus);
+  const appliedInitialFocusRef = useRef(false);
   useEffect(() => {
     onChangeRef.current = onChange;
     onSubmitRef.current = onSubmit;
@@ -144,7 +150,7 @@ export function ComposeEditor({
     ),
     content: initialHTML,
     immediatelyRender: true,
-    autofocus: autoFocus ? 'start' : false,
+    autofocus: autoFocus && !initialSelection ? 'start' : false,
     editorProps: {
       attributes: {
         class: 'compose-editor-content',
@@ -207,6 +213,28 @@ export function ComposeEditor({
     };
   }, [bindEditor, editor]);
 
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || appliedInitialFocusRef.current) return;
+    appliedInitialFocusRef.current = true;
+    const saved = initialSelectionRef.current;
+    if (saved) {
+      const size = editor.state.doc.content.size;
+      const from = Math.max(0, Math.min(saved.from, size));
+      const to = Math.max(from, Math.min(saved.to, size));
+      const selection = from === to
+        ? TextSelection.near(editor.state.doc.resolve(from))
+        : TextSelection.between(editor.state.doc.resolve(from), editor.state.doc.resolve(to));
+      if (!selection.eq(editor.state.selection)) {
+        editor.view.dispatch(editor.state.tr.setSelection(selection));
+      }
+      if (autoFocusRef.current) {
+        editor.commands.focus();
+      }
+    } else if (autoFocusRef.current && document.activeElement !== editor.view.dom) {
+      editor.commands.focus('start');
+    }
+  }, [editor]);
+
   return (
     <div className="compose-editor">
       <EditorContent editor={editor} className="compose-editor-scroll" />
@@ -220,7 +248,12 @@ export function ComposeEditor({
         controller={emojiShortcode.controller}
         anchorRect={emojiShortcode.anchorRect}
       />
-      <Toolbar editor={editor} trailing={toolbarTrailing} onPickerOpen={emojiShortcode.closeMenu} />
+      <Toolbar
+        editor={editor}
+        onImages={onImages}
+        trailing={toolbarTrailing}
+        onPickerOpen={emojiShortcode.closeMenu}
+      />
     </div>
   );
 }
@@ -247,10 +280,12 @@ const buttons: readonly MarkButton[] = [
 
 export function Toolbar({
   editor,
+  onImages,
   trailing,
   onPickerOpen,
 }: {
   editor: Editor;
+  onImages?: (files: File[]) => void;
   trailing?: ReactNode;
   onPickerOpen?: () => void;
 }) {
@@ -263,10 +298,66 @@ export function Toolbar({
   });
   const [linkOpen, setLinkOpen] = useState(false);
   const [href, setHref] = useState('');
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const savedSelectionRef = useRef<{ from: number; to: number } | null>(null);
+
+  useEffect(() => {
+    if (!onImages || !editor || editor.isDestroyed) return undefined;
+    const onTransaction = ({ transaction }: { transaction: { docChanged: boolean; mapping: { map: (pos: number, assoc?: number) => number } } }) => {
+      const saved = savedSelectionRef.current;
+      if (!saved || !transaction.docChanged) return;
+      savedSelectionRef.current = {
+        from: transaction.mapping.map(saved.from, -1),
+        to: transaction.mapping.map(saved.to, -1),
+      };
+    };
+    editor.on('transaction', onTransaction);
+    return () => {
+      editor.off('transaction', onTransaction);
+    };
+  }, [editor, onImages]);
+
+  useEffect(() => {
+    const input = imageInputRef.current;
+    if (!onImages || !input) return undefined;
+    const onCancel = () => {
+      savedSelectionRef.current = null;
+    };
+    input.addEventListener('cancel', onCancel);
+    return () => input.removeEventListener('cancel', onCancel);
+  }, [onImages]);
 
   const keepFocus = (event: MouseEvent) => {
     if (event.button === 0) event.preventDefault();
   };
+
+  function openImagePicker() {
+    setLinkOpen(false);
+    onPickerOpen?.();
+    if (editor && !editor.isDestroyed) {
+      const { from, to } = editor.state.selection;
+      savedSelectionRef.current = { from, to };
+    }
+    imageInputRef.current?.click();
+  }
+
+  function handleImageFilesSelected(files: File[]) {
+    const saved = savedSelectionRef.current;
+    savedSelectionRef.current = null;
+    if (files.length === 0 || !onImages) return;
+    if (saved && editor && !editor.isDestroyed) {
+      const size = editor.state.doc.content.size;
+      const from = Math.max(0, Math.min(saved.from, size));
+      const to = Math.max(from, Math.min(saved.to, size));
+      const selection = from === to
+        ? TextSelection.near(editor.state.doc.resolve(from))
+        : TextSelection.between(editor.state.doc.resolve(from), editor.state.doc.resolve(to));
+      if (!selection.eq(editor.state.selection)) {
+        editor.view.dispatch(editor.state.tr.setSelection(selection));
+      }
+    }
+    onImages(files);
+  }
 
   function applyLink() {
     const value = href.trim();
@@ -308,6 +399,32 @@ export function Toolbar({
         }}>
         <Link2 size={15} aria-hidden="true" />
       </button>
+      {onImages && (
+        <>
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            multiple
+            hidden
+            data-testid="compose-insert-image-input"
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              handleImageFilesSelected(files);
+            }}
+          />
+          <IconButton
+            icon={ImagePlus}
+            label="Insert image"
+            size={15}
+            className="compose-tool"
+            data-testid="compose-insert-image"
+            onMouseDown={keepFocus}
+            onClick={openImagePicker}
+          />
+        </>
+      )}
       <EmojiPickerPopover
         label="Insert emoji"
         side="top"

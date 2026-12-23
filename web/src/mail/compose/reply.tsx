@@ -28,7 +28,7 @@ const replyShortcuts: Partial<Record<ShortcutActionId, ReplyKind>> = {
 // with grouping off it is the open message.
 export type ReplySource = { id: string; is_draft?: boolean };
 
-// openReply opens a reply, reply all or forward inline below the message it
+// openReply opens a reply, reply all or forward inline above the message it
 // answers, starting from what the server builds for it.
 // When the User has left that conversation by the time the server answers
 // (stillHere is false), it opens docked instead of hidden.
@@ -163,7 +163,7 @@ export function useInlineReplyFor(threadID: string) {
   return useCompose((s) => (threadID && s.session?.seed.reply?.threadID === threadID ? s.session.seed.reply.messageID : null));
 }
 
-// The reply being written to this conversation, inline below the message it
+// The reply being written to this conversation, inline above the message it
 // answers. A reply docked when the User left comes back here, with what was
 // typed meanwhile.
 export function InlineReply({ userID, threadID }: { userID: string; threadID: string }) {
@@ -199,7 +199,7 @@ export function InlineReply({ userID, threadID }: { userID: string; threadID: st
     };
   }, [isPhone, threadID, undock]);
   useEffect(() => {
-    if (!isPhone && view !== 'minimized') undock(threadID);
+    if (!isPhone && view === 'docked') undock(threadID);
   }, [isPhone, threadID, undock, view]);
   if (isPhone || session?.placement !== 'inline' || session.seed.reply?.threadID !== threadID) return null;
   return (

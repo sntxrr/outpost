@@ -329,6 +329,137 @@ test('preserves imported custom widths verbatim and skips Signature images in th
   await expect(bar).toHaveCount(0);
 });
 
+test('inserts inline images via toolbar Insert image button while preserving cursor selection, and omits the button in plain text and SignatureEditor', async ({ page, context, origin, fakeMail }) => {
+  await connectSendingAccount(context, origin, fakeMail);
+  const sheet = await startMessage(page, 'Toolbar insert image');
+  const body = sheet.getByTestId('compose-body');
+
+  // Verify button and hidden file input attributes in rich-text mode.
+  const insertBtn = sheet.getByTestId('compose-insert-image');
+  const insertInput = sheet.getByTestId('compose-insert-image-input');
+  await expect(insertBtn).toBeVisible();
+  await expect(insertBtn).toHaveAttribute('aria-label', 'Insert image');
+  await expect(insertInput).toHaveAttribute('accept', 'image/png,image/jpeg,image/gif,image/webp');
+  await expect(insertInput).toHaveAttribute('multiple', '');
+
+  // Type two words and position the cursor between them before opening the file chooser.
+  await body.click();
+  await page.keyboard.type('Before after');
+  for (let i = 0; i < 'after'.length; i += 1) {
+    await page.keyboard.press('ArrowLeft');
+  }
+
+  // Trigger real file-picker chooser via the toolbar button and pick two images.
+  const firstUpload = page.waitForResponse((res) =>
+    res.url().includes('/attachments?') && res.url().includes('name=first-pick.png') && res.status() === 201,
+  );
+  const secondUpload = page.waitForResponse((res) =>
+    res.url().includes('/attachments?') && res.url().includes('name=second-pick.png') && res.status() === 201,
+  );
+  const chooserPromise = page.waitForEvent('filechooser');
+  await insertBtn.click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles([
+    { name: 'first-pick.png', mimeType: 'image/png', buffer: makePNG(1000, 500) },
+    { name: 'second-pick.png', mimeType: 'image/png', buffer: makePNG(800, 400) },
+  ]);
+  const firstURL = ((await (await firstUpload).json()) as { content_url: string }).content_url;
+  const secondURL = ((await (await secondUpload).json()) as { content_url: string }).content_url;
+
+  const firstImg = body.locator(`img.compose-inline-image[src="${firstURL}"]`);
+  const secondImg = body.locator(`img.compose-inline-image[src="${secondURL}"]`);
+  await expect(firstImg).toHaveAttribute('width', '640');
+  await expect(secondImg).toHaveAttribute('width', '640');
+
+  // Verify the images landed between "Before " and "after" (selection preserved across file picker).
+  const bodyOrder = await body.evaluate((el) => {
+    const parts: string[] = [];
+    const walk = (node: Node) => {
+      if (node.nodeType === Node.TEXT_NODE && node.textContent) {
+        parts.push(node.textContent);
+      } else if (node instanceof HTMLImageElement && node.classList.contains('compose-inline-image')) {
+        parts.push('[IMG]');
+      } else {
+        for (const child of node.childNodes) walk(child);
+      }
+    };
+    walk(el);
+    return parts.join('');
+  });
+  expect(bodyOrder).toBe('Before [IMG][IMG]after');
+
+  // Plain-text mode omits the rich-text toolbar and Insert image control.
+  await sheet.getByRole('switch', { name: 'Plain text', exact: true }).click();
+  await sheet.getByRole('button', { name: 'Switch to plain text', exact: true }).click();
+  await expect(sheet.getByTestId('compose-insert-image')).toHaveCount(0);
+  await expect(sheet.getByTestId('compose-insert-image-input')).toHaveCount(0);
+
+  // Discard draft and verify Settings -> Mail SignatureEditor omits Insert image too.
+  await sheet.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await expect(sheet).toHaveCount(0);
+
+  await page.goto('/settings/mail');
+  await page.getByRole('button', { name: 'New signature', exact: true }).click();
+  const sigForm = page.getByTestId('mail-signature-form');
+  await expect(sigForm).toBeVisible();
+  await expect(sigForm.getByTestId('identity-signature')).toBeVisible();
+  await expect(sigForm.getByTestId('compose-insert-emoji')).toBeVisible();
+  await expect(sigForm.getByTestId('compose-insert-image')).toHaveCount(0);
+  await expect(sigForm.getByTestId('compose-insert-image-input')).toHaveCount(0);
+});
+
+test('refuses inline Expand while an inline image upload is still in flight so the upload is not dropped', async ({ page, context, origin, fakeMail }) => {
+  await fakeMail.deliverMessage({
+    from: 'Samira Chen <samira@studio.example>',
+    to: [fakeMail.username],
+    subject: 'Ridge photos',
+    body: 'Send over the trail photo when ready.',
+    headers: { 'Message-ID': '<ridge-photo@studio.example>' },
+  });
+  await connectSendingAccount(context, origin, fakeMail);
+
+  let releaseUpload!: () => void;
+  const uploadHeld = new Promise<void>((resolve) => {
+    releaseUpload = resolve;
+  });
+  let uploadStarted!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    uploadStarted = resolve;
+  });
+
+  await page.route((url) => url.pathname.includes('/attachments') && url.search.includes('name=inflight.png'), async (route) => {
+    uploadStarted();
+    await uploadHeld;
+    await route.continue();
+  });
+
+  await page.goto('/mail');
+  await page.getByTestId('mail-list-pane').getByRole('button', { name: /Ridge photos/ }).click();
+  await expect(page.getByTestId('mail-reading-pane').getByRole('heading', { name: 'Ridge photos', exact: true })).toBeVisible();
+
+  await page.keyboard.press('r');
+  const sheet = page.getByTestId('compose-sheet');
+  await expect(sheet).toHaveAttribute('data-view', 'inline');
+
+  const chooserPromise = page.waitForEvent('filechooser');
+  await sheet.getByTestId('compose-insert-image').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles([{ name: 'inflight.png', mimeType: 'image/png', buffer: makePNG(800, 400) }]);
+  await startedPromise;
+
+  // Clicking Expand while the upload is still in flight refuses instead of remounting and dropping it.
+  await sheet.getByRole('button', { name: 'Expand', exact: true }).click();
+  await expect(sheet).toHaveAttribute('data-view', 'inline');
+  await expect(sheet.locator('.compose-status')).toContainText('Wait for the files to finish attaching.');
+
+  // Once the upload finishes, the image lands in the body and Expand succeeds with it intact.
+  releaseUpload();
+  await expect(sheet.getByTestId('compose-body').locator('img.compose-inline-image')).toHaveCount(1);
+  await sheet.getByRole('button', { name: 'Expand', exact: true }).click();
+  await expect(sheet).toHaveAttribute('data-view', 'expanded');
+  await expect(sheet.getByTestId('compose-body').locator('img.compose-inline-image')).toHaveCount(1);
+});
+
 test.describe('estimated payload size warning', () => {
   test.use({ driveMaxSimpleUploadBytes: 30_000, fakeMailSMTPMaxMessageBytes: 12_000 });
 

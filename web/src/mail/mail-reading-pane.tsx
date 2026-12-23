@@ -414,6 +414,7 @@ export function MailReadingPane({
                   drafts={flatDrafts}
                 />
               )}
+              <InlineReply userID={userID} threadID={selectedSummary.id} />
               <header className="mail-message-header">
                 <h2 className="mail-message-subject">{activeMessage.subject || '(No subject)'}</h2>
                 <div className="mail-sender-bar">
@@ -473,7 +474,6 @@ export function MailReadingPane({
                 </div>
               )}
               <MailAttachments userID={userID} messageID={activeMessage.id} attachments={activeMessage.attachments} />
-              <InlineReply userID={userID} threadID={selectedSummary.id} />
             </div>
           )}
         </article>
