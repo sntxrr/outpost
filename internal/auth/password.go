@@ -302,11 +302,11 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	}
 
 	for _, sid := range revokedIDs {
-		s.disconnectCredential(sid)
+		s.disconnectCredential(sid, OAuthTeardownReasonPasswordChanged)
 	}
 	s.finishOAuthFamilyTeardown(revokedFamilies)
 	for _, family := range revokedMCPFamilies {
-		s.disconnectCredential(family)
+		s.disconnectCredential(family, OAuthTeardownReasonPasswordChanged)
 	}
 	return nil
 }

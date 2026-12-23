@@ -92,34 +92,107 @@ WHERE id = sqlc.arg(id);
 -- name: DeleteOAuthFamilyReturning :one
 DELETE FROM oauth_families
 WHERE id = ?
-RETURNING id, client_id, user_id, purpose, device_platform;
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
 
 -- name: DeleteUserAPIOAuthFamilyReturning :one
 DELETE FROM oauth_families
 WHERE id = ? AND user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform;
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
 
--- name: DeleteUserMobileOAuthFamilyReturning :one
+-- name: DeleteUserLongLivedOAuthFamilyReturning :one
 DELETE FROM oauth_families
-WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id = 'outpost-mobile'
-RETURNING id, client_id, user_id, purpose, device_platform;
+WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id IN ('outpost-mobile', 'outpost-drive')
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
 
 -- name: DeleteOAuthFamiliesForSession :many
 DELETE FROM oauth_families
 WHERE session_id = ? AND user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform;
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
 
 -- name: DeleteOtherOAuthFamiliesForUser :many
 DELETE FROM oauth_families
 WHERE user_id = sqlc.arg(user_id)
   AND purpose = 'api'
   AND (session_id IS NULL OR session_id != CAST(sqlc.arg(session_id) AS TEXT))
-RETURNING id, client_id, user_id, purpose, device_platform;
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
+
+-- name: DeleteOtherAPIOAuthFamiliesExceptFamily :many
+DELETE FROM oauth_families
+WHERE user_id = sqlc.arg(user_id)
+  AND purpose = 'api'
+  AND id != CAST(sqlc.arg(keep_family_id) AS TEXT)
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
 
 -- name: DeleteAPIOAuthFamiliesForUser :many
 DELETE FROM oauth_families
 WHERE user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform;
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at;
+
+-- name: ListDriveRefreshTokenHashesByFamily :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE t.family_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC;
+
+-- name: ListDriveRefreshTokenHashesByUser :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE f.user_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC;
+
+-- name: InsertOAuthDriveRevocation :exec
+INSERT OR REPLACE INTO oauth_drive_revocations (
+    family_id, user_id, token_lookup_hash, action, listed,
+    device_name, device_platform, app_version, last_seen_at, created_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: InsertOAuthDriveRevocationToken :exec
+INSERT OR REPLACE INTO oauth_drive_revocation_tokens (
+    token_lookup_hash, family_id, created_at
+)
+VALUES (?, ?, ?);
+
+-- name: LookupOAuthDriveRevocationAction :one
+SELECT r.action
+FROM oauth_drive_revocations r
+WHERE r.created_at > CAST(sqlc.arg(cutoff) AS TEXT)
+  AND (
+      r.token_lookup_hash = CAST(sqlc.arg(token_lookup_hash) AS TEXT)
+      OR EXISTS (
+          SELECT 1 FROM oauth_drive_revocation_tokens t
+          WHERE t.family_id = r.family_id
+            AND t.token_lookup_hash = CAST(sqlc.arg(token_lookup_hash) AS TEXT)
+      )
+  )
+LIMIT 1;
+
+-- name: UpgradeLockedDriveRevocationToWipe :one
+UPDATE oauth_drive_revocations
+SET action = 'wipe', listed = 0
+WHERE family_id = CAST(sqlc.arg(family_id) AS TEXT)
+  AND user_id = CAST(sqlc.arg(user_id) AS TEXT)
+  AND action = 'lock'
+  AND listed = 1
+  AND created_at > CAST(sqlc.arg(cutoff) AS TEXT)
+RETURNING family_id, device_platform;
+
+-- name: UnlistLockedDriveRevocationsForDevice :exec
+UPDATE oauth_drive_revocations
+SET listed = 0
+WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+  AND action = 'lock'
+  AND listed = 1
+  AND device_name = CAST(sqlc.arg(device_name) AS TEXT)
+  AND device_platform = CAST(sqlc.arg(device_platform) AS TEXT);
+
+-- name: DeleteExpiredOAuthDriveRevocations :execrows
+DELETE FROM oauth_drive_revocations WHERE created_at <= ?;
+
+-- name: DeleteExpiredOAuthDriveRevocationTokens :execrows
+DELETE FROM oauth_drive_revocation_tokens WHERE created_at <= ?;
 
 -- name: DeleteExpiredOAuthCodes :execrows
 DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
@@ -128,8 +201,9 @@ DELETE FROM oauth_auth_codes WHERE expires_at <= ?;
 DELETE FROM oauth_tokens WHERE kind = 'access' AND expires_at <= ?;
 
 -- Daily expiry pruning silently deletes expired desktop and MCP OAuth families
--- (without audit logs or Push Relay hooks). Mobile offline_access families store
--- NULL idle/absolute expiry columns and are never pruned here.
+-- (without audit logs or Push Relay hooks). Long-lived device (outpost-mobile
+-- and outpost-drive) offline_access families store NULL idle/absolute expiry
+-- columns and are never pruned here.
 -- name: DeleteExpiredOAuthFamilies :execrows
 DELETE FROM oauth_families
 WHERE (
@@ -145,11 +219,11 @@ WHERE retry_envelope IS NOT NULL
   AND rotated_at IS NOT NULL
   AND (
       (
-          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
-          AND rotated_at <= CAST(sqlc.arg(mobile_before) AS TEXT)
+          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id IN ('outpost-mobile', 'outpost-drive'))
+          AND rotated_at <= CAST(sqlc.arg(long_lived_before) AS TEXT)
       )
       OR (
-          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id IN ('outpost-mobile', 'outpost-drive'))
           AND rotated_at <= CAST(sqlc.arg(default_before) AS TEXT)
       )
   );

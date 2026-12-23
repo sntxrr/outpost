@@ -5633,7 +5633,7 @@
         "additionalProperties": false,
         "properties": {
           "absolute_expires_at": {
-            "description": "Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "description": "Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.",
             "format": "date-time",
             "type": [
               "string",
@@ -5641,24 +5641,24 @@
             ]
           },
           "app_version": {
-            "description": "Optional mobile application version string.",
+            "description": "Optional mobile or Outpost Drive application version string.",
             "type": "string"
           },
           "client_ip": {
-            "description": "Last observed trusted client IP.",
+            "description": "Last observed trusted client IP (empty for locked Outpost Drive entries).",
             "type": "string"
           },
           "created_at": {
-            "description": "Sign-in creation timestamp (UTC RFC 3339).",
+            "description": "Sign-in creation timestamp (or lock timestamp for locked Outpost Drive entries) in UTC RFC 3339.",
             "format": "date-time",
             "type": "string"
           },
           "id": {
-            "description": "Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile devices).",
+            "description": "Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile and Outpost Drive devices).",
             "type": "string"
           },
           "idle_expires_at": {
-            "description": "Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "description": "Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.",
             "format": "date-time",
             "type": [
               "string",
@@ -5666,14 +5666,15 @@
             ]
           },
           "is_current": {
-            "description": "True when this device matches the caller's active browser session or mobile OAuth token family.",
+            "description": "True when this device matches the caller's active browser session or long-lived OAuth token family.",
             "type": "boolean"
           },
           "kind": {
-            "description": "Device credential kind (browser session or mobile app sign-in).",
+            "description": "Device credential kind (browser session, mobile app sign-in, or Outpost Drive sign-in).",
             "enum": [
               "browser",
-              "mobile"
+              "mobile",
+              "drive"
             ],
             "type": "string"
           },
@@ -5683,11 +5684,19 @@
             "type": "string"
           },
           "name": {
-            "description": "Human-readable device label (User-Agent for browsers, sanitized device_name for mobile devices).",
+            "description": "Human-readable device label (User-Agent for browsers, sanitized device_name for mobile and Outpost Drive devices).",
             "type": "string"
           },
           "platform": {
-            "description": "Device platform identifier (e.g. ios, android; empty for browser sessions).",
+            "description": "Device platform identifier (e.g. ios, android, linux, macos, windows; empty for browser sessions).",
+            "type": "string"
+          },
+          "status": {
+            "description": "Device lifecycle status (active for signed-in devices, locked for recently locked Outpost Drive devices pending re-sign-in or remote wipe).",
+            "enum": [
+              "active",
+              "locked"
+            ],
             "type": "string"
           }
         },
@@ -64682,7 +64691,7 @@
     },
     "/api/v1/me/devices": {
       "get": {
-        "description": "Returns opaque keyset-paginated active browser sessions (ses_...) and mobile app sign-ins (oaf_...) ordered by creation time descending, marking the caller's current device.",
+        "description": "Returns opaque keyset-paginated active browser sessions (ses_...), mobile and Outpost Drive sign-ins (oaf_...), and recently locked Outpost Drive devices (up to 90 days) ordered by creation time descending, marking the caller's current device.",
         "operationId": "listMyDevices",
         "parameters": [
           {
@@ -64750,7 +64759,43 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List active browser and mobile devices for the authenticated User",
+        "summary": "List active browser, mobile, and Outpost Drive devices (plus recently locked Drive devices) for the authenticated User",
+        "tags": [
+          "Security"
+        ]
+      }
+    },
+    "/api/v1/me/devices/sign-out-others": {
+      "post": {
+        "description": "Revokes every active browser session and non-MCP API OAuth family except the caller's own credential with reason bulk_devices_revoked. Outpost Drive computers transition to locked (preserving unsent edits until re-sign-in or explicit Remote wipe) while other browsers and mobile devices sign out immediately.",
+        "operationId": "signOutOtherDevices",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Sign out all other devices for the authenticated User (locking Outpost Drive computers)",
         "tags": [
           "Security"
         ]
@@ -64758,16 +64803,16 @@
     },
     "/api/v1/me/devices/{id}": {
       "delete": {
-        "description": "Revokes the specified browser session (ses_...) or mobile OAuth token family (oaf_...) through unified teardown, writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, or cross-User device IDs return 404.",
+        "description": "Revokes the specified browser session (ses_...) or mobile/Outpost Drive OAuth token family (oaf_...) through unified teardown (triggering terminal remote wipe for Outpost Drive), writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, locked, or cross-User device IDs return 404.",
         "operationId": "revokeMyDevice",
         "parameters": [
           {
-            "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+            "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile or Outpost Drive device).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+              "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile or Outpost Drive device).",
               "type": "string"
             }
           }
@@ -64799,6 +64844,54 @@
           }
         ],
         "summary": "Sign out one of the authenticated User's active devices",
+        "tags": [
+          "Security"
+        ]
+      }
+    },
+    "/api/v1/me/devices/{id}/wipe": {
+      "post": {
+        "description": "Upgrades a recently locked Outpost Drive device (status: locked, within the 90-day revocation window) from lock to wipe and clears it from Signed-in devices so it executes a full terminal wipe on reconnect. Unknown, active, already-wiped, expired, or cross-User device IDs return 404.",
+        "operationId": "wipeLockedDriveDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed OAuth family identifier (oaf_...) of a recently locked Outpost Drive device.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed OAuth family identifier (oaf_...) of a recently locked Outpost Drive device.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Upgrade a recently locked Outpost Drive device to remote wipe",
         "tags": [
           "Security"
         ]
@@ -69760,6 +69853,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69787,6 +69888,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69814,6 +69923,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69841,6 +69958,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69868,6 +69993,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69937,6 +70070,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69984,6 +70125,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70011,6 +70160,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70432,6 +70589,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70459,6 +70624,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70496,6 +70669,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70523,6 +70704,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70550,6 +70739,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70617,6 +70814,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70644,6 +70849,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70671,6 +70884,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70719,7 +70940,7 @@
                     "type": "string"
                   },
                   "attempt_id": {
-                    "description": "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window.",
+                    "description": "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile and outpost-drive refresh_token grants to bind the 72-hour retry window.",
                     "maxLength": 128,
                     "type": "string"
                   },
@@ -70799,6 +71020,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70826,6 +71055,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70853,6 +71090,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70880,6 +71125,14 @@
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [

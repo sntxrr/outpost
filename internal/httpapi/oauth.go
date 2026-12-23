@@ -364,6 +364,14 @@ func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS,
 			if rateLimitAuthFailures && (errors.Is(err, auth.ErrOAuthGrant) || errors.Is(err, auth.ErrOAuthClient)) {
 				svc.RecordMCPAuthFailure(clientIP)
 			}
+			var revokedErr *auth.OAuthGrantRevokedError
+			if errors.As(err, &revokedErr) && revokedErr.Action != "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error":             "invalid_grant",
+					"revocation_action": string(revokedErr.Action),
+				})
+				return
+			}
 			status, code := oauthError(err)
 			writeOAuthError(w, status, code)
 			return

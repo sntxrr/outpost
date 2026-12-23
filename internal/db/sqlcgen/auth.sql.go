@@ -599,11 +599,12 @@ func (q *Queries) InsertWorkspace(ctx context.Context, arg InsertWorkspaceParams
 }
 
 const listActiveDevicesAfterCursor = `-- name: ListActiveDevicesAfterCursor :many
-SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+SELECT id, kind, status, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
 FROM (
     SELECT
         id,
-        CAST('mobile' AS TEXT) AS kind,
+        CAST(CASE WHEN client_id = 'outpost-drive' THEN 'drive' ELSE 'mobile' END AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         device_name AS name,
         device_platform AS platform,
         app_version,
@@ -615,15 +616,36 @@ FROM (
     FROM oauth_families
     WHERE user_id = CAST(?1 AS TEXT)
       AND purpose = 'api'
-      AND client_id = 'outpost-mobile'
+      AND client_id IN ('outpost-mobile', 'outpost-drive')
       AND (idle_expires_at IS NULL OR idle_expires_at > CAST(?2 AS TEXT))
       AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(?2 AS TEXT))
       AND (created_at < CAST(?3 AS TEXT)
            OR (created_at = CAST(?3 AS TEXT) AND id < CAST(?4 AS TEXT)))
     UNION ALL
     SELECT
+        family_id AS id,
+        CAST('drive' AS TEXT) AS kind,
+        CAST('locked' AS TEXT) AS status,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        CAST('' AS TEXT) AS client_ip,
+        created_at,
+        CAST(COALESCE(NULLIF(last_seen_at, ''), created_at) AS TEXT) AS last_seen_at,
+        CAST(NULL AS TEXT) AS idle_expires_at,
+        CAST(NULL AS TEXT) AS absolute_expires_at
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?5 AS TEXT)
+      AND (created_at < CAST(?3 AS TEXT)
+           OR (created_at = CAST(?3 AS TEXT) AND family_id < CAST(?4 AS TEXT)))
+    UNION ALL
+    SELECT
         id,
         CAST('browser' AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         user_agent AS name,
         CAST('' AS TEXT) AS platform,
         CAST('' AS TEXT) AS app_version,
@@ -641,20 +663,22 @@ FROM (
            OR (created_at = CAST(?3 AS TEXT) AND id < CAST(?4 AS TEXT)))
 ) AS devices
 ORDER BY created_at DESC, id DESC
-LIMIT ?5
+LIMIT ?6
 `
 
 type ListActiveDevicesAfterCursorParams struct {
-	UserID          string `json:"user_id"`
-	Now             string `json:"now"`
-	CursorCreatedAt string `json:"cursor_created_at"`
-	CursorID        string `json:"cursor_id"`
-	PageLimit       int64  `json:"page_limit"`
+	UserID           string `json:"user_id"`
+	Now              string `json:"now"`
+	CursorCreatedAt  string `json:"cursor_created_at"`
+	CursorID         string `json:"cursor_id"`
+	RevocationCutoff string `json:"revocation_cutoff"`
+	PageLimit        int64  `json:"page_limit"`
 }
 
 type ListActiveDevicesAfterCursorRow struct {
 	ID                string         `json:"id"`
 	Kind              string         `json:"kind"`
+	Status            string         `json:"status"`
 	Name              string         `json:"name"`
 	Platform          string         `json:"platform"`
 	AppVersion        string         `json:"app_version"`
@@ -671,6 +695,7 @@ func (q *Queries) ListActiveDevicesAfterCursor(ctx context.Context, arg ListActi
 		arg.Now,
 		arg.CursorCreatedAt,
 		arg.CursorID,
+		arg.RevocationCutoff,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -683,6 +708,7 @@ func (q *Queries) ListActiveDevicesAfterCursor(ctx context.Context, arg ListActi
 		if err := rows.Scan(
 			&i.ID,
 			&i.Kind,
+			&i.Status,
 			&i.Name,
 			&i.Platform,
 			&i.AppVersion,
@@ -706,11 +732,12 @@ func (q *Queries) ListActiveDevicesAfterCursor(ctx context.Context, arg ListActi
 }
 
 const listActiveDevicesFirstPage = `-- name: ListActiveDevicesFirstPage :many
-SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+SELECT id, kind, status, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
 FROM (
     SELECT
         id,
-        CAST('mobile' AS TEXT) AS kind,
+        CAST(CASE WHEN client_id = 'outpost-drive' THEN 'drive' ELSE 'mobile' END AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         device_name AS name,
         device_platform AS platform,
         app_version,
@@ -722,13 +749,32 @@ FROM (
     FROM oauth_families
     WHERE user_id = CAST(?1 AS TEXT)
       AND purpose = 'api'
-      AND client_id = 'outpost-mobile'
+      AND client_id IN ('outpost-mobile', 'outpost-drive')
       AND (idle_expires_at IS NULL OR idle_expires_at > CAST(?2 AS TEXT))
       AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(?2 AS TEXT))
     UNION ALL
     SELECT
+        family_id AS id,
+        CAST('drive' AS TEXT) AS kind,
+        CAST('locked' AS TEXT) AS status,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        CAST('' AS TEXT) AS client_ip,
+        created_at,
+        CAST(COALESCE(NULLIF(last_seen_at, ''), created_at) AS TEXT) AS last_seen_at,
+        CAST(NULL AS TEXT) AS idle_expires_at,
+        CAST(NULL AS TEXT) AS absolute_expires_at
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?3 AS TEXT)
+    UNION ALL
+    SELECT
         id,
         CAST('browser' AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         user_agent AS name,
         CAST('' AS TEXT) AS platform,
         CAST('' AS TEXT) AS app_version,
@@ -744,18 +790,20 @@ FROM (
       AND absolute_expires_at > CAST(?2 AS TEXT)
 ) AS devices
 ORDER BY created_at DESC, id DESC
-LIMIT ?3
+LIMIT ?4
 `
 
 type ListActiveDevicesFirstPageParams struct {
-	UserID    string `json:"user_id"`
-	Now       string `json:"now"`
-	PageLimit int64  `json:"page_limit"`
+	UserID           string `json:"user_id"`
+	Now              string `json:"now"`
+	RevocationCutoff string `json:"revocation_cutoff"`
+	PageLimit        int64  `json:"page_limit"`
 }
 
 type ListActiveDevicesFirstPageRow struct {
 	ID                string         `json:"id"`
 	Kind              string         `json:"kind"`
+	Status            string         `json:"status"`
 	Name              string         `json:"name"`
 	Platform          string         `json:"platform"`
 	AppVersion        string         `json:"app_version"`
@@ -767,7 +815,12 @@ type ListActiveDevicesFirstPageRow struct {
 }
 
 func (q *Queries) ListActiveDevicesFirstPage(ctx context.Context, arg ListActiveDevicesFirstPageParams) ([]ListActiveDevicesFirstPageRow, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveDevicesFirstPage, arg.UserID, arg.Now, arg.PageLimit)
+	rows, err := q.db.QueryContext(ctx, listActiveDevicesFirstPage,
+		arg.UserID,
+		arg.Now,
+		arg.RevocationCutoff,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -778,6 +831,7 @@ func (q *Queries) ListActiveDevicesFirstPage(ctx context.Context, arg ListActive
 		if err := rows.Scan(
 			&i.ID,
 			&i.Kind,
+			&i.Status,
 			&i.Name,
 			&i.Platform,
 			&i.AppVersion,

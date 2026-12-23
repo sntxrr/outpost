@@ -1484,6 +1484,25 @@ type OauthClient struct {
 	LastUsedAt       sql.NullString `json:"last_used_at"`
 }
 
+type OauthDriveRevocation struct {
+	FamilyID        string `json:"family_id"`
+	UserID          string `json:"user_id"`
+	TokenLookupHash string `json:"token_lookup_hash"`
+	Action          string `json:"action"`
+	Listed          int64  `json:"listed"`
+	DeviceName      string `json:"device_name"`
+	DevicePlatform  string `json:"device_platform"`
+	AppVersion      string `json:"app_version"`
+	LastSeenAt      string `json:"last_seen_at"`
+	CreatedAt       string `json:"created_at"`
+}
+
+type OauthDriveRevocationToken struct {
+	TokenLookupHash string `json:"token_lookup_hash"`
+	FamilyID        string `json:"family_id"`
+	CreatedAt       string `json:"created_at"`
+}
+
 type OauthFamily struct {
 	ID                string         `json:"id"`
 	ClientID          string         `json:"client_id"`

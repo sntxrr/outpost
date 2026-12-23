@@ -205,7 +205,7 @@ type Options struct {
 	PasswordResetRateLimit         PasswordResetRateLimitConfig
 	ResetRedeemRateLimit           IPRateLimitConfig
 	MobilePairingExchangeRateLimit IPRateLimitConfig
-	OnSessionRevoked               func(sessionID string)
+	OnSessionRevoked               func(sessionID string, reason OAuthTeardownReason)
 	OnWorkspaceRevoked             func(workspaceID string)
 	OnAdminRevoked                 func(workspaceID string)
 	OnWorkspaceChange              func(wsync.Change)
@@ -272,7 +272,7 @@ type Service struct {
 	cimdFetcher            *outbound.CIMDFetcher
 	mcpLastTouchMu         sync.Mutex
 	mcpLastTouch           map[string]time.Time
-	onSessionRevoked       func(sessionID string)
+	onSessionRevoked       func(sessionID string, reason OAuthTeardownReason)
 	onWorkspaceRevoked     func(workspaceID string)
 	onAdminRevoked         func(workspaceID string)
 	onWorkspaceChange      func(wsync.Change)
@@ -542,13 +542,23 @@ func (s *Service) PruneExpiredAuthState(ctx context.Context) (int64, error) {
 		}
 		total += nUnapprovedDCR + nIdleDCR
 		n, err := q.ClearOAuthRetryEnvelopes(ctx, sqlcgen.ClearOAuthRetryEnvelopesParams{
-			MobileBefore:  db.FormatTime(now.Add(-mobileRefreshGrace)),
-			DefaultBefore: db.FormatTime(now.Add(-refreshGrace)),
+			LongLivedBefore: db.FormatTime(now.Add(-longLivedRefreshGrace)),
+			DefaultBefore:   db.FormatTime(now.Add(-refreshGrace)),
 		})
 		if err != nil {
 			return err
 		}
 		total += n
+		driveRevCutoff := db.FormatTime(now.Add(-driveRevocationRetention))
+		nDriveRev, err := q.DeleteExpiredOAuthDriveRevocations(ctx, driveRevCutoff)
+		if err != nil {
+			return err
+		}
+		nDriveRevTok, err := q.DeleteExpiredOAuthDriveRevocationTokens(ctx, driveRevCutoff)
+		if err != nil {
+			return err
+		}
+		total += nDriveRev + nDriveRevTok
 		nInviteStorage, err := q.DeleteExpiredInviteStorageAssignments(ctx, db.FormatTime(now.Add(-inviteStoragePruneGrace)))
 		total += nInviteStorage
 		return err

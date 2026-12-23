@@ -400,7 +400,7 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 	if err == nil && suspended {
 		s.finishOAuthFamilyTeardown(revokedAPI)
 		for _, fam := range revokedMCP {
-			s.disconnectCredential(fam)
+			s.disconnectCredential(fam, OAuthTeardownReasonUserSuspended)
 		}
 		s.disconnectWorkspace(user.WorkspaceID)
 	}
@@ -491,7 +491,7 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 		}
 		s.finishOAuthFamilyTeardown(revokedAPI)
 		for _, fam := range revokedMCP {
-			s.disconnectCredential(fam)
+			s.disconnectCredential(fam, OAuthTeardownReasonUserDeleted)
 		}
 		s.disconnectWorkspace(workspaceID)
 	}

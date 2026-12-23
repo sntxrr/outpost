@@ -146,21 +146,26 @@ type outboundMessage struct {
 }
 
 type subscriber struct {
-	workspaceID string
-	tokenID     string
-	pillars     map[string]struct{} // empty => all pillars
-	driveOnly   bool
-	send        chan outboundMessage
-	done        <-chan struct{}
-	cancel      context.CancelFunc
-	revoked     atomic.Bool
+	workspaceID  string
+	tokenID      string
+	pillars      map[string]struct{} // empty => all pillars
+	driveOnly    bool
+	send         chan outboundMessage
+	done         <-chan struct{}
+	cancel       context.CancelFunc
+	revoked      atomic.Bool
+	revokeReason atomic.Pointer[string]
 }
 
 func (s *subscriber) disconnect() {
 	s.cancel()
 }
 
-func (s *subscriber) revoke() {
+func (s *subscriber) revoke(reason string) {
+	if reason == "" {
+		reason = "token_revoked"
+	}
+	s.revokeReason.Store(&reason)
 	s.revoked.Store(true)
 	s.cancel()
 }
@@ -355,7 +360,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	emitRevokedIfNeeded := func() {
 		if sub.revoked.Load() {
-			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: "token_revoked"}))
+			reason := "token_revoked"
+			if ptr := sub.revokeReason.Load(); ptr != nil && *ptr != "" {
+				reason = *ptr
+			}
+			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: reason}))
 		}
 	}
 	wroteAnyFrame := false
@@ -584,8 +593,8 @@ func (h *Hub) DisconnectWorkspace(workspaceID string) {
 
 // DisconnectToken immediately terminates all active SSE streams authenticated
 // with tokenID (session ID or OAuth family ID), emitting a terminal auth.revoked
-// frame before closing.
-func (h *Hub) DisconnectToken(tokenID string) {
+// frame carrying reason (defaulting to "token_revoked" when empty) before closing.
+func (h *Hub) DisconnectToken(tokenID, reason string) {
 	if tokenID == "" {
 		return
 	}
@@ -604,7 +613,7 @@ func (h *Hub) DisconnectToken(tokenID string) {
 	h.mu.Unlock()
 
 	for _, sub := range toDisconnect {
-		sub.revoke()
+		sub.revoke(reason)
 	}
 	h.notifyPresence(emptied...)
 }

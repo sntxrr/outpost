@@ -448,11 +448,30 @@ func TestValidOAuthAttemptID(t *testing.T) {
 	}
 }
 
+func TestIsLongLivedDeviceClient(t *testing.T) {
+	t.Parallel()
+
+	if !IsLongLivedDeviceClient(ClientIDMobile) {
+		t.Fatal("IsLongLivedDeviceClient(outpost-mobile) = false, want true")
+	}
+	if !IsLongLivedDeviceClient(ClientIDDrive) {
+		t.Fatal("IsLongLivedDeviceClient(outpost-drive) = false, want true")
+	}
+	for _, other := range []string{"", ClientIDDesktop, "https://claude.ai/oauth/client-metadata.json"} {
+		if IsLongLivedDeviceClient(other) {
+			t.Fatalf("IsLongLivedDeviceClient(%q) = true, want false", other)
+		}
+	}
+}
+
 func TestRetryGraceForClient(t *testing.T) {
 	t.Parallel()
 
 	if got := retryGraceForClient(ClientIDMobile); got != 72*time.Hour {
 		t.Fatalf("retryGraceForClient(mobile) = %v, want 72h", got)
+	}
+	if got := retryGraceForClient(ClientIDDrive); got != 72*time.Hour {
+		t.Fatalf("retryGraceForClient(drive) = %v, want 72h", got)
 	}
 	if got := retryGraceForClient(ClientIDDesktop); got != 20*time.Second {
 		t.Fatalf("retryGraceForClient(desktop) = %v, want 20s", got)

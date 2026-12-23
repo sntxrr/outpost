@@ -433,7 +433,7 @@ func TestMobileDevicesRemoteSignOutUnifiedTeardownAndSSE(t *testing.T) {
 	delResp, delBody := doJSONReq(t, ti, http.MethodDelete, devicePath+"/"+mobTarget.FamilyID, nil, adminCookie, delHeaders)
 	assertAccountStatus(t, delResp, delBody, http.StatusNoContent, "")
 
-	assertSSERevokedAndClosed(t, mobTargetStream)
+	assertSSERevokedAndClosed(t, mobTargetStream, auth.OAuthTeardownReasonDeviceRevoked)
 	assertOAuthFamilyRemoved(t, ti, mobTarget.FamilyID)
 	assertSingleOAuthActionAudit(t, ti, mobTarget.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonDeviceRevoked), auth.ClientIDMobile, "ios", "user", admin.ID, "203.0.113.55", mobTarget.AccessToken, mobTarget.RefreshToken, refTarget.Access, refTarget.Refresh, "Secret Remote Phone", workspaceSecret)
 	assertPushRelaySawFamily(t, pushHook, mobTarget.FamilyID, auth.OAuthTeardownReasonDeviceRevoked)
@@ -459,8 +459,8 @@ func TestMobileDevicesRemoteSignOutUnifiedTeardownAndSSE(t *testing.T) {
 	delSessResp, delSessBody := doJSONReq(t, ti, http.MethodDelete, devicePath+"/"+sess2ID, nil, nil, mobDelHeaders)
 	assertAccountStatus(t, delSessResp, delSessBody, http.StatusNoContent, "")
 
-	assertSSERevokedAndClosed(t, sess2Stream)
-	assertSSERevokedAndClosed(t, deskS2Stream)
+	assertSSERevokedAndClosed(t, sess2Stream, auth.OAuthTeardownReasonSessionRevoked)
+	assertSSERevokedAndClosed(t, deskS2Stream, auth.OAuthTeardownReasonSessionRevoked)
 	assertOAuthFamilyRemoved(t, ti, deskOnSess2.FamilyID)
 	assertSingleOAuthTeardownAudit(t, ti, deskOnSess2.FamilyID, auth.AuditActionOAuthFamilyRevoked, string(auth.OAuthTeardownReasonSessionRevoked), "outpost-desktop", "", "user", admin.ID)
 

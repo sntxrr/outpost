@@ -254,7 +254,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 	if err != nil {
 		return err
 	}
-	s.disconnectCredential(sessionID)
+	s.disconnectCredential(sessionID, OAuthTeardownReasonLogout)
 	s.finishOAuthFamilyTeardown(families)
 	return nil
 }
@@ -373,7 +373,7 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 	if err != nil {
 		return err
 	}
-	s.disconnectCredential(sessionID)
+	s.disconnectCredential(sessionID, OAuthTeardownReasonSessionRevoked)
 	s.finishOAuthFamilyTeardown(families)
 	return nil
 }

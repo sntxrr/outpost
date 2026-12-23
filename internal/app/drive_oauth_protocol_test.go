@@ -320,6 +320,8 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 		{http.MethodPost, "/api/v1/shares/{id}/password/reveal"}:  false,
 		{http.MethodGet, "/api/v1/me/devices"}:                    false,
 		{http.MethodDelete, "/api/v1/me/devices/{id}"}:            false,
+		{http.MethodPost, "/api/v1/me/devices/sign-out-others"}:   false,
+		{http.MethodPost, "/api/v1/me/devices/{id}/wipe"}:         false,
 		{http.MethodPost, "/api/v1/auth/logout"}:                  false,
 		{http.MethodGet, "/api/v1/mail/accounts"}:                 false,
 		{http.MethodGet, "/api/v1/calendars"}:                     false,
