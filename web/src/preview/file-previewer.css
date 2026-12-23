@@ -124,6 +124,7 @@
   }
 
   .file-previewer .preview-download-link {
+    color: var(--text-primary);
     text-decoration: none;
   }
 

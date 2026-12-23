@@ -8,6 +8,10 @@ export function sharePageURL(token: string, relative = '', kind: 'folder' | 'fil
   return relative ? base + '?' + new URLSearchParams({ [kind]: relative }) : base;
 }
 
+export function withShareVersion(href: string, etag: string) {
+  return href + (href.includes('?') ? '&' : '?') + 'version=' + encodeURIComponent(etag);
+}
+
 export function parentFolder(relative: string) {
   return relative.slice(0, Math.max(0, relative.lastIndexOf('/')));
 }

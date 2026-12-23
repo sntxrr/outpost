@@ -2,7 +2,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, blockExternalRequests, expect, newTestContext, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, setPreferences, test, trackCSPViolations } from './instance';
+import { admin, blockExternalRequests, expect, newTestContext, openAdminUser, pickDate, pickTime, post, previewPDF, regularUser, searchableMultiPagePDF, setPreferences, test, trackCSPViolations } from './instance';
+import { surfaceStyles, type SurfaceStyle } from './surface-manifest';
 import type { components } from '../src/api/schema';
 
 async function listDriveItemsWhenReady(
@@ -170,9 +171,17 @@ test.describe('Read-only Share Links', () => {
       const range = recipient.waitForResponse((res) => res.url().includes('/public/shares/' + pdfPage.slice(3) + '/content') && res.status() === 206);
       await recipient.goto(pdfPage);
       expect(Number((await range).headers()['content-length'])).toBeLessThan(pdf.length);
-      await expect(recipient.getByRole('img', { name: 'PDF page 1', exact: true })).toBeVisible();
-      await recipient.getByRole('button', { name: 'Next page' }).click();
-      await expect(recipient.getByText('Page 2 of 2', { exact: true })).toBeVisible();
+      const pdfView = recipient.getByTestId('public-share-view');
+      await expect(pdfView).toBeVisible();
+      await expect(pdfView.getByRole('button', { name: 'Close preview' })).toHaveCount(0);
+      await expect(pdfView.getByRole('button', { name: 'Next page' })).toHaveCount(0);
+      await expect(pdfView.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
+      await expect(pdfView.getByRole('img', { name: 'PDF page 1', exact: true })).toBeVisible();
+      await expect(pdfView.getByRole('img', { name: 'PDF page 2', exact: true })).toBeAttached();
+      await pdfView.getByRole('button', { name: 'Zoom in', exact: true }).click();
+      await expect(pdfView.getByTestId('preview-zoom-level')).toHaveText('110%');
+      await pdfView.getByRole('button', { name: 'Fit', exact: true }).click();
+      await expect(pdfView.getByTestId('preview-zoom-level')).toHaveText('100%');
 
       const videoPage = new URL(shareVideo.url!).pathname;
       const videoRange = recipient.waitForResponse((res) => res.url().includes('/public/shares/' + videoPage.slice(3) + '/content') && res.status() === 206);
@@ -298,7 +307,9 @@ test.describe('Read-only Share Links', () => {
       await anon.unroute(/\/entries(?:\?|$)/);
       await recipient.getByRole('link', { name: 'Field trip', exact: true }).click();
       await recipient.getByRole('link', { name: 'Journal.md', exact: true }).click();
-      const rendered = recipient.getByRole('article', { name: 'Shared Markdown' });
+      const lightbox = recipient.getByTestId('public-share-lightbox');
+      await expect(lightbox).toBeVisible();
+      const rendered = lightbox.getByRole('article', { name: 'Shared Markdown' });
       await expect(rendered.getByRole('heading', { name: 'A shared journal' })).toBeVisible();
       await expect(rendered.getByRole('img', { name: 'Permit', exact: true })).toBeVisible();
       await expect(rendered.getByRole('img', { name: 'Permit wiki embed', exact: true })).toBeVisible();
@@ -311,13 +322,15 @@ test.describe('Read-only Share Links', () => {
       expect(externalRequests).toEqual([]);
 
       await rendered.getByRole('link', { name: 'Travel plan' }).click();
-      await expect(recipient.getByRole('heading', { name: 'Route plan' })).toBeVisible();
+      await expect(lightbox).toBeVisible();
+      await expect(lightbox.getByRole('heading', { name: 'Route plan' })).toBeVisible();
       const fileDownload = recipient.waitForEvent('download');
-      await recipient.getByRole('link', { name: 'Download file' }).click();
+      await lightbox.getByRole('link', { name: 'Download', exact: true }).click();
       const downloaded = await fileDownload;
       expect(downloaded.suggestedFilename()).toBe('Plan.md');
       expect(await readFile((await downloaded.path())!, 'utf8')).toBe('# Route plan');
-      await recipient.getByRole('navigation', { name: 'Shared folder path' }).getByRole('link', { name: 'Notes', exact: true }).click();
+      await lightbox.getByRole('navigation', { name: 'Shared folder path' }).getByRole('link', { name: 'Notes', exact: true }).click();
+      await expect(lightbox).toBeHidden();
       const zip = recipient.waitForEvent('download');
       await recipient.getByRole('button', { name: 'Download ZIP' }).click();
       expect((await zip).suggestedFilename()).toBe('Notes.zip');
@@ -327,10 +340,14 @@ test.describe('Read-only Share Links', () => {
         return url.pathname.endsWith('/preview') && url.searchParams.get('path') === largePhoto && response.status() === 200;
       });
       await recipient.getByRole('link', { name: largePhoto, exact: true }).click();
+      await expect(lightbox).toBeVisible();
       const derived = await display;
       expect(new URL(derived.url()).searchParams.get('version')).toBeTruthy();
       expect(derived.headers()['content-type']).toBe('image/webp');
-      await expect(recipient.getByRole('img', { name: largePhoto, exact: true })).toHaveAttribute('src', /^blob:/);
+      await expect(lightbox.getByRole('img', { name: largePhoto, exact: true })).toHaveAttribute('src', /^blob:/);
+      await recipient.keyboard.press('Escape');
+      await expect(lightbox).toBeHidden();
+      await expect(recipient.getByTestId('public-share-folder-view')).toBeVisible();
       expect(externalRequests).toEqual([]);
     } finally {
       await anon.close();
@@ -516,7 +533,7 @@ test.describe('Read-only Share Links', () => {
         window.dispatchEvent(new Event('online'));
       });
       const downloadPromise = recipientPage.waitForEvent('download');
-      await recipientPage.getByRole('link', { name: 'Download file' }).click();
+      await recipientPage.getByRole('link', { name: 'Download', exact: true }).click();
       const download = await downloadPromise;
       expect(download.suggestedFilename()).toBe('Release notes.txt');
       const dlResponse = await anonContext.request.get(origin + '/api/v1/public/shares/' + firstPath.slice(3) + '/download');
@@ -697,16 +714,27 @@ test.describe('Read-only Share Links', () => {
     expect(editedLinks[0]?.expires_at).toBe(`${futureDate2}T16:15:00Z`);
   });
 
-  test('/s/:token requests no Workspace, Pillar chunks, or drive.css', async ({ context, browser, origin, dataDir }) => {
+  test('/s/:token requests no Workspace, Drive, Tasks, Pillar chunks, or eager PDF bundles, and lazy-loads PDF only on PDF open', async ({ context, browser, origin, dataDir }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const root = join(dataDir, 'storage', 'users', 'drive-smoke');
     await writeFile(join(root, 'Notes', 'ChunkCheck.txt'), 'Public share chunk isolation check');
+    await writeFile(
+      join(root, 'Notes', 'LazyCheck.pdf'),
+      searchableMultiPagePDF(['Lazy PDF Page One', 'Lazy PDF Page Two']),
+    );
 
     const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
     const folder = (await driveItems()).find((item) => item.name === 'Notes')!;
-    await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toContain('ChunkCheck.txt');
-    const target = (await driveItems(folder.id)).find((item) => item.name === 'ChunkCheck.txt')!;
-    const share = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: target.id });
+    await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toEqual(
+      expect.arrayContaining(['ChunkCheck.txt', 'LazyCheck.pdf']),
+    );
+    const noteItems = await driveItems(folder.id);
+    const txtShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', {
+      item_id: noteItems.find((item) => item.name === 'ChunkCheck.txt')!.id,
+    });
+    const pdfShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', {
+      item_id: noteItems.find((item) => item.name === 'LazyCheck.pdf')!.id,
+    });
 
     const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
     try {
@@ -718,20 +746,34 @@ test.describe('Read-only Share Links', () => {
         if (pathname.startsWith('/assets/')) assetRequests.push(pathname);
       });
 
-      await recipient.goto(new URL(share.url!).pathname);
+      await recipient.goto(new URL(txtShare.url!).pathname);
       await expect(recipient.getByRole('heading', { name: 'ChunkCheck.txt', exact: true })).toBeVisible();
       await expect(recipient.getByText('Public share chunk isolation check')).toBeVisible();
 
       expect(assetRequests.some((path) => /^\/assets\/public-[^/]+\.js$/.test(path))).toBe(true);
+      expect(assetRequests.some((path) => /^\/assets\/file-previewer-[^/]+\.js$/.test(path))).toBe(true);
       expect(
         assetRequests.filter((path) =>
-          /^\/assets\/(workspace|mail-page|mail|agenda|calendar|contacts-page|tasks-page|task-dialog|workbench-drawer|tasks|notes-page|notes|browser|drive|markdown-editor|compose|compose-sheet|compose-window|pdf|layout|users|general|system|jobs|logs|audit|backups|smtp|oidc|connected-accounts|sync-dav|security|shortcuts|notifications|storage|kit)-[^/]+\.(js|css)$/.test(path),
+          /^\/assets\/(workspace|mail-page|mail|agenda|calendar|contacts-page|tasks-page|task-dialog|workbench-drawer|tasks|notes-page|notes|browser|drive|drive-previewer|markdown-editor|compose|compose-sheet|compose-window|pdf|pdf\.worker|layout|users|general|system|jobs|logs|audit|backups|smtp|oidc|connected-accounts|sync-dav|security|shortcuts|notifications|storage|kit)-[^/]+\.(js|css|mjs)$/.test(path),
         ),
-        'Public share page must not fetch Workspace, Pillar, Settings, Admin, or heavy vendor chunks',
+        'Non-PDF public share page must not fetch Workspace, Drive, Tasks, Pillar, Settings, Admin, or PDF chunks',
       ).toEqual([]);
       expect(
-        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|https-refusal|icon-button|key-chips|list-end|preview-text|public|shares|thumbnails|views)-[^/]+\.css$/.test(path)),
+        assetRequests.filter((path) => path.endsWith('.css') && !/^\/assets\/(index|controls|file-previewer|https-refusal|icon-button|key-chips|list-end|public|shares)-[^/]+\.css$/.test(path)),
         'Public share page must not fetch drive.css or other Pillar/Settings/Admin stylesheets',
+      ).toEqual([]);
+
+      // Opening a shared PDF lazily fetches pdfjs-dist & worker while still excluding Workspace/Drive/Tasks.
+      assetRequests.length = 0;
+      await recipient.goto(new URL(pdfShare.url!).pathname);
+      await expect(recipient.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
+      await expect(recipient.getByRole('img', { name: 'PDF page 1', exact: true })).toBeVisible();
+      expect(assetRequests.some((path) => /pdf\.worker/.test(path))).toBe(true);
+      expect(
+        assetRequests.filter((path) =>
+          /^\/assets\/(workspace|mail-page|mail|agenda|calendar|contacts-page|tasks-page|task-dialog|workbench-drawer|tasks|notes-page|notes|browser|drive|drive-previewer|markdown-editor|compose|compose-sheet|compose-window|layout|users|general|system|jobs|logs|audit|backups|smtp|oidc|connected-accounts|sync-dav|security|shortcuts|notifications|storage|kit)-[^/]+\.(js|css)$/.test(path),
+        ),
+        'PDF public share page must still exclude Workspace, Drive, Tasks, and Pillar chunks',
       ).toEqual([]);
       expect(cspViolations).toEqual([]);
     } finally {
@@ -739,21 +781,323 @@ test.describe('Read-only Share Links', () => {
     }
   });
 
-  test('/s/:token renders full width with no card shadow/border and 16px side gutter on upright and sideways phone, while keeping the card on desktop', async ({ context, browser, origin, dataDir }) => {
+  test('folder Share Link lightbox supports code highlighting, CSV Table/Raw toggle, SVG <img> isolation, continuous-scroll PDF search/zoom, and Prev/Next sibling stepping', async ({ context, browser, origin, dataDir }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const root = join(dataDir, 'storage', 'users', 'drive-smoke');
+    const showcaseDir = join(root, 'Files', 'SharePreviewShowcase');
+    await mkdir(showcaseDir, { recursive: true });
     await writeFile(
-      join(root, 'Notes', 'PhoneShare.md'),
-      '# Shared on phone\n\nA public read-only note with a long identifier `outpost_public_share_phone_layout_check_without_breaks`.',
+      join(showcaseDir, '01-code.ts'),
+      'export function greet(name: string): string {\n  const count = 42;\n  return `Hello, ${name} (${count})`;\n}\n',
     );
+    await writeFile(
+      join(showcaseDir, '02-metrics.csv'),
+      'Quarter,Revenue,Notes\nQ1,1200,Launch\nQ2,1850,Growth\n',
+    );
+    await writeFile(
+      join(showcaseDir, '03-vector.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><script>document.body.dataset.svgRan="1"</script><rect width="80" height="40" fill="#2563eb"/></svg>',
+    );
+    await writeFile(
+      join(showcaseDir, '04-report.pdf'),
+      searchableMultiPagePDF([
+        'Public Share Report Page One Alpha',
+        'Public Share Report Page Two OutpostNeedle',
+        'Public Share Report Page Three OutpostNeedle',
+      ]),
+    );
+    await post(context, origin, '/drive/rescan');
 
     const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
-    const folder = (await driveItems()).find((item) => item.name === 'Notes')!;
-    await expect.poll(async () => (await driveItems(folder.id)).map(({ name }) => name)).toContain('PhoneShare.md');
-    const target = (await driveItems(folder.id)).find((item) => item.name === 'PhoneShare.md')!;
-    const share = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: target.id });
-    const sharePath = new URL(share.url!).pathname;
+    const filesFolder = (await driveItems()).find((item) => item.name === 'Files')!;
+    await expect.poll(async () => (await driveItems(filesFolder.id)).map(({ name }) => name)).toContain('SharePreviewShowcase');
+    const showcaseFolder = (await driveItems(filesFolder.id)).find((item) => item.name === 'SharePreviewShowcase')!;
+    const folderShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', { item_id: showcaseFolder.id });
 
+    const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
+    try {
+      const recipient = await anon.newPage();
+      const cspViolations = trackCSPViolations(recipient);
+      await recipient.goto(new URL(folderShare.url!).pathname);
+      await expect(recipient.getByTestId('public-share-folder-view')).toBeVisible();
+
+      // Open the first file in the full-screen modal lightbox over the folder list.
+      await recipient.getByRole('link', { name: '01-code.ts', exact: true }).click();
+      const lightbox = recipient.getByTestId('public-share-lightbox');
+      await expect(lightbox).toBeVisible();
+      await expect(lightbox.getByRole('heading', { level: 1, name: '01-code.ts', exact: true })).toBeVisible();
+      await expect(lightbox.locator('.drive-lightbox-position')).toHaveText('1 of 4');
+      await expect(lightbox.locator('.drive-code-text [data-token="keyword"]').first()).toBeVisible();
+      await expect(lightbox.locator('.drive-code-gutter').first()).toHaveText('1');
+
+      // Step Next to CSV and verify Table/Raw toggle.
+      await lightbox.getByRole('button', { name: 'Next file', exact: true }).click();
+      await expect(lightbox.getByRole('heading', { level: 1, name: '02-metrics.csv', exact: true })).toBeVisible();
+      await expect(lightbox.locator('.drive-lightbox-position')).toHaveText('2 of 4');
+      const tableBtn = lightbox.getByRole('button', { name: 'Table', exact: true });
+      const rawBtn = lightbox.getByRole('button', { name: 'Raw', exact: true });
+      await expect(tableBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(lightbox.locator('table.drive-preview-table')).toBeVisible();
+      await expect(lightbox.locator('table.drive-preview-table')).toContainText('1850');
+      await rawBtn.click();
+      await expect(rawBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(lightbox.locator('table.drive-preview-table')).toHaveCount(0);
+      await expect(lightbox.locator('pre.drive-preview-code')).toContainText('Quarter,Revenue,Notes');
+      await tableBtn.click();
+      await expect(lightbox.locator('table.drive-preview-table')).toBeVisible();
+
+      // Step Next via ArrowRight to SVG and verify <img> isolation.
+      await recipient.keyboard.press('ArrowRight');
+      await expect(lightbox.getByRole('heading', { level: 1, name: '03-vector.svg', exact: true })).toBeVisible();
+      await expect(lightbox.locator('img.drive-lightbox-svg')).toBeVisible();
+      await expect(lightbox.getByText('Rendered safely as a static image with scripts disabled.')).toBeVisible();
+      await expect(recipient.locator('body')).not.toHaveAttribute('data-svg-ran');
+
+      // Step Next to PDF and verify continuous-scroll pages, Ctrl+F all-page search, and zoom.
+      await recipient.keyboard.press('ArrowRight');
+      await expect(lightbox.getByRole('heading', { level: 1, name: '04-report.pdf', exact: true })).toBeVisible();
+      const pageIndicator = lightbox.getByTestId('preview-pdf-page-indicator');
+      await expect(pageIndicator).toHaveText('Page 1 of 3');
+      await expect(lightbox.getByRole('img', { name: 'PDF page 1', exact: true })).toBeVisible();
+
+      await recipient.keyboard.press('Control+f');
+      const findBar = lightbox.getByTestId('preview-pdf-find-bar');
+      await expect(findBar).toBeVisible();
+      await findBar.getByLabel('Find in PDF').fill('OutpostNeedle');
+      await expect(findBar.getByTestId('preview-pdf-find-count')).toHaveText('1 of 2');
+      await expect(pageIndicator).toHaveText('Page 2 of 3');
+      await findBar.getByRole('button', { name: 'Next match', exact: true }).click();
+      await expect(findBar.getByTestId('preview-pdf-find-count')).toHaveText('2 of 2');
+      await expect(pageIndicator).toHaveText('Page 3 of 3');
+
+      // First Esc closes only Find bar; zoom works; ArrowLeft steps back; × closes back to folder list.
+      await recipient.keyboard.press('Escape');
+      await expect(findBar).toHaveCount(0);
+      await expect(lightbox).toBeVisible();
+
+      await lightbox.getByRole('button', { name: 'Zoom in', exact: true }).click();
+      await expect(lightbox.getByTestId('preview-zoom-level')).toHaveText('110%');
+      await lightbox.getByRole('button', { name: 'Fit', exact: true }).click();
+      await expect(lightbox.getByTestId('preview-zoom-level')).toHaveText('100%');
+
+      await lightbox.getByRole('button', { name: 'Previous file', exact: true }).click();
+      await expect(lightbox.getByRole('heading', { level: 1, name: '03-vector.svg', exact: true })).toBeVisible();
+
+      await lightbox.getByRole('button', { name: 'Close preview', exact: true }).click();
+      await expect(lightbox).toBeHidden();
+      await expect(recipient.getByTestId('public-share-folder-view')).toBeVisible();
+      await expect(recipient.getByRole('link', { name: '03-vector.svg', exact: true })).toBeFocused();
+      expect(cspViolations).toEqual([]);
+    } finally {
+      await anon.close();
+    }
+  });
+
+  test('single-file and folder Share Links render distinctly across inset, hybrid, and flat Surface styles in Light and Dark modes and use the edge-to-edge phone look', async ({ context, browser, origin, dataDir }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const root = join(dataDir, 'storage', 'users', 'drive-smoke');
+    const surfaceDir = join(root, 'Notes', 'SurfaceShare');
+    await mkdir(surfaceDir, { recursive: true });
+    await writeFile(
+      join(surfaceDir, 'SurfaceDoc.pdf'),
+      searchableMultiPagePDF(['Surface Share Page One', 'Surface Share Page Two']),
+    );
+    await writeFile(
+      join(surfaceDir, 'PhoneShare.md'),
+      '# Shared on phone\n\nA public read-only note with a long identifier `outpost_public_share_phone_layout_check_without_breaks`.',
+    );
+    await post(context, origin, '/drive/rescan');
+
+    const driveItems = (parent?: string) => listDriveItemsWhenReady(context, origin, parent);
+    const notesFolder = (await driveItems()).find((item) => item.name === 'Notes')!;
+    await expect.poll(async () => (await driveItems(notesFolder.id)).map(({ name }) => name)).toContain('SurfaceShare');
+    const surfaceFolder = (await driveItems(notesFolder.id)).find((item) => item.name === 'SurfaceShare')!;
+    await expect.poll(async () => (await driveItems(surfaceFolder.id)).map(({ name }) => name)).toEqual(
+      expect.arrayContaining(['SurfaceDoc.pdf', 'PhoneShare.md']),
+    );
+    const folderEntries = await driveItems(surfaceFolder.id);
+    const singleFileShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', {
+      item_id: folderEntries.find((item) => item.name === 'SurfaceDoc.pdf')!.id,
+    });
+    const singleMdShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', {
+      item_id: folderEntries.find((item) => item.name === 'PhoneShare.md')!.id,
+    });
+    const folderShare = await post<components['schemas']['ShareLink']>(context, origin, '/shares', {
+      item_id: surfaceFolder.id,
+    });
+
+    const singleFilePath = new URL(singleFileShare.url!).pathname;
+    const singleMdPath = new URL(singleMdShare.url!).pathname;
+    const folderSharePath = new URL(folderShare.url!).pathname;
+
+    // 1. Desktop Surface style matrix (inset, hybrid, flat) in Light and Dark modes for single-file Share Link.
+    const desktopAnon = await newTestContext(browser, {
+      baseURL: origin,
+      serviceWorkers: 'block',
+      viewport: { width: 1440, height: 900 },
+    });
+    try {
+      const page = await desktopAnon.newPage();
+      await page.goto(singleFilePath);
+      const viewer = page.getByTestId('public-share-view');
+      await expect(viewer).toBeVisible();
+      await expect(viewer.getByRole('button', { name: 'Close preview' })).toHaveCount(0);
+      await expect(viewer.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
+      await page.keyboard.press('Control+f');
+      await expect(viewer.getByTestId('preview-pdf-find-bar')).toBeVisible();
+
+      const readPreviewMetrics = (testID: string) =>
+        page.evaluate((id) => {
+          const rootEl = document.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
+          const header = rootEl.querySelector<HTMLElement>('.drive-lightbox-header')!;
+          const body = rootEl.querySelector<HTMLElement>('.drive-lightbox-body')!;
+          const footer = rootEl.querySelector<HTMLElement>('.drive-lightbox-footer')!;
+          const stage = rootEl.querySelector<HTMLElement>('.drive-lightbox-stage')!;
+          const zoomControls = rootEl.querySelector<HTMLElement>('.preview-zoom-controls')!;
+          const findBar = rootEl.querySelector<HTMLElement>('.preview-pdf-find');
+          const rect = rootEl.getBoundingClientRect();
+          const bodyRect = body.getBoundingClientRect();
+          const footerRect = footer.getBoundingClientRect();
+          const h = getComputedStyle(header);
+          const s = getComputedStyle(stage);
+          const f = getComputedStyle(footer);
+          const z = getComputedStyle(zoomControls);
+          return {
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+            bodyBottom: Math.round(bodyRect.bottom),
+            footerTop: Math.round(footerRect.top),
+            overflowX: document.documentElement.scrollWidth - window.innerWidth,
+            headerBg: h.backgroundColor,
+            headerBorderBottom: `${h.borderBottomWidth} ${h.borderBottomColor}`,
+            footerBg: f.backgroundColor,
+            stageMargin: s.margin,
+            stageRadius: s.borderTopLeftRadius,
+            stageShadow: s.boxShadow,
+            stageBg: s.backgroundColor,
+            zoomRadius: z.borderTopLeftRadius,
+            findRadius: findBar ? getComputedStyle(findBar).borderTopLeftRadius : '',
+          };
+        }, testID);
+
+      for (const mode of ['light', 'dark'] as const) {
+        const bySurface: Record<SurfaceStyle, Awaited<ReturnType<typeof readPreviewMetrics>>> = {} as never;
+        for (const surface of surfaceStyles) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          const m = await readPreviewMetrics('public-share-view');
+          expect(Math.abs(m.width - m.vw), `single-file ${surface}/${mode} full-width`).toBeLessThanOrEqual(1);
+          expect(Math.abs(m.height - m.vh), `single-file ${surface}/${mode} full-height`).toBeLessThanOrEqual(1);
+          expect(m.footerTop, `single-file ${surface}/${mode} footer below body`).toBeGreaterThanOrEqual(m.bodyBottom - 1);
+          expect(m.overflowX, `single-file ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+          bySurface[surface] = m;
+        }
+        expect(bySurface.inset.headerBg, `single-file ${mode}: inset vs hybrid headerBg`).not.toBe(bySurface.hybrid.headerBg);
+        expect(bySurface.inset.footerBg, `single-file ${mode}: inset vs hybrid footerBg`).not.toBe(bySurface.hybrid.footerBg);
+        expect(bySurface.hybrid.stageMargin, `single-file ${mode}: hybrid vs flat stageMargin`).not.toBe(bySurface.flat.stageMargin);
+        expect(bySurface.hybrid.stageRadius, `single-file ${mode}: hybrid vs flat stageRadius`).not.toBe(bySurface.flat.stageRadius);
+        expect(bySurface.hybrid.stageShadow, `single-file ${mode}: hybrid vs flat stageShadow`).not.toBe(bySurface.flat.stageShadow);
+        expect(bySurface.hybrid.zoomRadius, `single-file ${mode}: hybrid vs flat zoomRadius`).not.toBe(bySurface.flat.zoomRadius);
+        expect(bySurface.hybrid.findRadius, `single-file ${mode}: hybrid vs flat findRadius`).not.toBe(bySurface.flat.findRadius);
+        expect(bySurface.flat.stageMargin).toBe('0px');
+        expect(bySurface.flat.stageRadius).toBe('0px');
+        expect(bySurface.flat.stageShadow).toBe('none');
+      }
+
+      // Light vs Dark background contrast check on single-file Share Link.
+      await page.evaluate(() => {
+        document.documentElement.dataset.surface = 'flat';
+        document.documentElement.dataset.mode = 'light';
+      });
+      const singleLightBg = (await readPreviewMetrics('public-share-view')).stageBg;
+      await page.evaluate(() => { document.documentElement.dataset.mode = 'dark'; });
+      const singleDarkBg = (await readPreviewMetrics('public-share-view')).stageBg;
+      expect(singleLightBg).not.toBe(singleDarkBg);
+
+      // 2. Desktop Surface style matrix (inset, hybrid, flat) in Light and Dark modes for folder Share Link (listing + modal lightbox).
+      await page.goto(folderSharePath);
+      await expect(page.getByTestId('public-share-folder-view')).toBeVisible();
+
+      const readFolderPanelMetrics = () =>
+        page.evaluate(() => {
+          const shell = document.querySelector<HTMLElement>('.standalone')!;
+          const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
+          const ss = getComputedStyle(shell);
+          const ps = getComputedStyle(panel);
+          return {
+            shellBg: ss.backgroundColor,
+            panelBg: ps.backgroundColor,
+            panelRadius: ps.borderTopLeftRadius,
+            panelShadow: ps.boxShadow,
+            panelBorder: `${ps.borderTopWidth} ${ps.borderTopColor}`,
+            overflowX: document.documentElement.scrollWidth - window.innerWidth,
+          };
+        });
+
+      for (const mode of ['light', 'dark'] as const) {
+        const panelBySurface: Record<SurfaceStyle, Awaited<ReturnType<typeof readFolderPanelMetrics>>> = {} as never;
+        for (const surface of surfaceStyles) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          const m = await readFolderPanelMetrics();
+          expect(m.overflowX, `folder listing ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+          panelBySurface[surface] = m;
+        }
+        expect(panelBySurface.inset.panelShadow, `folder listing ${mode}: inset vs hybrid shadow`).not.toBe(panelBySurface.hybrid.panelShadow);
+        expect(panelBySurface.hybrid.panelRadius, `folder listing ${mode}: hybrid vs flat radius`).not.toBe(panelBySurface.flat.panelRadius);
+        expect(panelBySurface.hybrid.panelBorder, `folder listing ${mode}: hybrid vs flat border`).not.toBe(panelBySurface.flat.panelBorder);
+        expect(panelBySurface.flat.panelShadow).toBe('none');
+      }
+
+      // Open the PDF inside the folder share modal lightbox and check inset / hybrid / flat in Light & Dark modes.
+      await page.getByRole('link', { name: 'SurfaceDoc.pdf', exact: true }).click();
+      const lightbox = page.getByTestId('public-share-lightbox');
+      await expect(lightbox).toBeVisible();
+      await expect(lightbox.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
+      await expect(lightbox.getByRole('button', { name: 'Close preview', exact: true })).toBeVisible();
+
+      for (const mode of ['light', 'dark'] as const) {
+        const bySurface: Record<SurfaceStyle, Awaited<ReturnType<typeof readPreviewMetrics>>> = {} as never;
+        for (const surface of surfaceStyles) {
+          await page.evaluate(
+            ([s, m]) => {
+              document.documentElement.dataset.surface = s;
+              document.documentElement.dataset.mode = m;
+            },
+            [surface, mode] as const,
+          );
+          const m = await readPreviewMetrics('public-share-lightbox');
+          expect(Math.abs(m.width - m.vw), `folder lightbox ${surface}/${mode} full-width`).toBeLessThanOrEqual(1);
+          expect(Math.abs(m.height - m.vh), `folder lightbox ${surface}/${mode} full-height`).toBeLessThanOrEqual(1);
+          expect(m.overflowX, `folder lightbox ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+          bySurface[surface] = m;
+        }
+        expect(bySurface.inset.headerBg, `folder lightbox ${mode}: inset vs hybrid headerBg`).not.toBe(bySurface.hybrid.headerBg);
+        expect(bySurface.hybrid.stageMargin, `folder lightbox ${mode}: hybrid vs flat stageMargin`).not.toBe(bySurface.flat.stageMargin);
+        expect(bySurface.hybrid.stageRadius, `folder lightbox ${mode}: hybrid vs flat stageRadius`).not.toBe(bySurface.flat.stageRadius);
+        expect(bySurface.flat.stageMargin).toBe('0px');
+        expect(bySurface.flat.stageRadius).toBe('0px');
+        expect(bySurface.flat.stageShadow).toBe('none');
+      }
+      await page.keyboard.press('Escape');
+      await expect(lightbox).toBeHidden();
+    } finally {
+      await desktopAnon.close();
+    }
+
+    // 3. Phone look (upright 390×800 and sideways 844×390) on both single-file and folder Share Links.
     const phoneViewports = [
       { viewport: { width: 390, height: 800 }, hasTouch: true },
       { viewport: { width: 844, height: 390 }, hasTouch: true },
@@ -763,21 +1107,49 @@ test.describe('Read-only Share Links', () => {
       const anon = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block', ...options });
       try {
         const recipient = await anon.newPage();
-        await recipient.goto(sharePath);
+        await recipient.goto(singleMdPath);
         await expect(recipient.getByTestId('public-share-view')).toBeVisible();
         await expect(recipient.getByRole('heading', { name: 'Shared on phone', exact: true })).toBeVisible();
         await expect(recipient.locator('html')).toHaveAttribute('data-surface', 'phone');
 
-        const metrics = await recipient.evaluate(() => {
+        const singlePhone = await recipient.evaluate(() => {
+          const viewer = document.querySelector<HTMLElement>('[data-testid="public-share-view"]')!;
+          const header = viewer.querySelector<HTMLElement>('.drive-lightbox-header')!;
+          const stage = viewer.querySelector<HTMLElement>('.drive-lightbox-stage')!;
+          const rect = viewer.getBoundingClientRect();
+          const hs = getComputedStyle(header);
+          const ss = getComputedStyle(stage);
+          return {
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            scrollWidth: document.documentElement.scrollWidth,
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            headerPaddingLeft: hs.paddingLeft,
+            headerPaddingRight: hs.paddingRight,
+            stageMargin: ss.margin,
+            stageRadius: ss.borderTopLeftRadius,
+            stageShadow: ss.boxShadow,
+          };
+        });
+        expect(singlePhone.scrollWidth).toBeLessThanOrEqual(singlePhone.innerWidth);
+        expect(Math.abs(singlePhone.width - singlePhone.innerWidth)).toBeLessThanOrEqual(1);
+        expect(Math.abs(singlePhone.height - singlePhone.innerHeight)).toBeLessThanOrEqual(1);
+        expect(singlePhone.headerPaddingLeft).toBe('16px');
+        expect(singlePhone.headerPaddingRight).toBe('16px');
+        expect(singlePhone.stageMargin).toBe('0px');
+        expect(singlePhone.stageRadius).toBe('0px');
+        expect(singlePhone.stageShadow).toBe('none');
+
+        await recipient.goto(folderSharePath);
+        await expect(recipient.getByTestId('public-share-folder-view')).toBeVisible();
+        await expect(recipient.locator('html')).toHaveAttribute('data-surface', 'phone');
+        const folderPhone = await recipient.evaluate(() => {
           const shell = document.querySelector<HTMLElement>('.standalone')!;
           const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
-          const preview = document.querySelector<HTMLElement>('.public-share-preview')!;
-          const download = document.querySelector<HTMLElement>('.share-download-button')!;
           const shellStyle = getComputedStyle(shell);
           const panelStyle = getComputedStyle(panel);
-          const previewStyle = getComputedStyle(preview);
           const panelBox = panel.getBoundingClientRect();
-          const downloadBox = download.getBoundingClientRect();
           return {
             innerWidth: window.innerWidth,
             scrollWidth: document.documentElement.scrollWidth,
@@ -785,66 +1157,36 @@ test.describe('Read-only Share Links', () => {
             shellBg: shellStyle.backgroundColor,
             panelBg: panelStyle.backgroundColor,
             panelShadow: panelStyle.boxShadow,
-            panelBorders: [panelStyle.borderTopWidth, panelStyle.borderRightWidth, panelStyle.borderBottomWidth, panelStyle.borderLeftWidth],
             panelRadius: panelStyle.borderRadius,
             panelPaddingLeft: panelStyle.paddingLeft,
             panelPaddingRight: panelStyle.paddingRight,
-            panelLeft: panelBox.left,
             panelWidth: panelBox.width,
-            previewBorderLeft: previewStyle.borderLeftWidth,
-            previewBorderRight: previewStyle.borderRightWidth,
-            previewRadius: previewStyle.borderRadius,
-            downloadWidth: downloadBox.width,
-            downloadHeight: downloadBox.height,
           };
         });
+        expect(folderPhone.scrollWidth).toBeLessThanOrEqual(folderPhone.innerWidth);
+        expect(folderPhone.shellPadding).toEqual(['0px', '0px', '0px', '0px']);
+        expect(folderPhone.shellBg).toBe(folderPhone.panelBg);
+        expect(folderPhone.panelShadow).toBe('none');
+        expect(folderPhone.panelRadius).toBe('0px');
+        expect(folderPhone.panelPaddingLeft).toBe('16px');
+        expect(folderPhone.panelPaddingRight).toBe('16px');
+        expect(Math.abs(folderPhone.panelWidth - folderPhone.innerWidth)).toBeLessThanOrEqual(1);
 
-        expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
-        expect(metrics.shellPadding).toEqual(['0px', '0px', '0px', '0px']);
-        expect(metrics.shellBg).toBe(metrics.panelBg);
-        expect(metrics.panelShadow).toBe('none');
-        expect(metrics.panelBorders).toEqual(['0px', '0px', '0px', '0px']);
-        expect(metrics.panelRadius).toBe('0px');
-        expect(metrics.panelPaddingLeft).toBe('16px');
-        expect(metrics.panelPaddingRight).toBe('16px');
-        expect(Math.abs(metrics.panelLeft)).toBeLessThanOrEqual(1);
-        expect(Math.abs(metrics.panelWidth - metrics.innerWidth)).toBeLessThanOrEqual(1);
-        expect(metrics.previewBorderLeft).toBe('0px');
-        expect(metrics.previewBorderRight).toBe('0px');
-        expect(metrics.previewRadius).toBe('0px');
-        expect(Math.abs(metrics.downloadWidth - (metrics.innerWidth - 32))).toBeLessThanOrEqual(1);
-        expect(metrics.downloadHeight).toBeGreaterThanOrEqual(44);
+        // Phone deep-link (?file=): closing with × strips ?file= from the base entry
+        // so pressing Back afterward leaves the share instead of reopening the file.
+        await recipient.goto(folderSharePath + '?file=' + encodeURIComponent('PhoneShare.md'));
+        const phoneLightbox = recipient.getByTestId('public-share-lightbox');
+        await expect(phoneLightbox).toBeVisible();
+        await expect(phoneLightbox.getByRole('heading', { name: 'Shared on phone', exact: true })).toBeVisible();
+        await phoneLightbox.getByRole('button', { name: 'Close preview', exact: true }).click();
+        await expect(phoneLightbox).toBeHidden();
+        await expect.poll(() => new URL(recipient.url()).searchParams.has('file')).toBe(false);
+        await recipient.goBack();
+        await expect(phoneLightbox).toHaveCount(0);
+        expect(new URL(recipient.url()).searchParams.has('file')).toBe(false);
       } finally {
         await anon.close();
       }
-    }
-
-    const desktopAnon = await newTestContext(browser, {
-      baseURL: origin,
-      serviceWorkers: 'block',
-      viewport: { width: 1280, height: 800 },
-    });
-    try {
-      const desktopRecipient = await desktopAnon.newPage();
-      await desktopRecipient.goto(sharePath);
-      await expect(desktopRecipient.getByTestId('public-share-view')).toBeVisible();
-      await expect(desktopRecipient.locator('html')).not.toHaveAttribute('data-surface', 'phone');
-      const desktopPanel = await desktopRecipient.evaluate(() => {
-        const panel = document.querySelector<HTMLElement>('.standalone-panel')!;
-        const style = getComputedStyle(panel);
-        const box = panel.getBoundingClientRect();
-        return {
-          shadow: style.boxShadow,
-          radius: style.borderRadius,
-          width: box.width,
-          innerWidth: window.innerWidth,
-        };
-      });
-      expect(desktopPanel.shadow).not.toBe('none');
-      expect(desktopPanel.radius).not.toBe('0px');
-      expect(desktopPanel.width).toBeLessThan(desktopPanel.innerWidth - 100);
-    } finally {
-      await desktopAnon.close();
     }
   });
 });
