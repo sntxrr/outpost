@@ -6,22 +6,24 @@
 //!   and disposable auto-cache block directory (`blocks/`). Rebuildable cleanly on
 //!   `410 sync_cursor_expired` or cache schema bump without touching durable state.
 //! - **Forward-only migrated durable tier** (`$XDG_DATA_HOME/outpost-drive/<account_key>/`):
-//!   forward-only migrated SQLite DB (`durable.sqlite`) holding `Available Offline`
-//!   marks, `Pending Changes`, unresolved conflicts, and lock status, plus the
-//!   `offline/` directory for `Available Offline` file bytes (immune to cache wipes),
-//!   `staged/` for unsent payloads, and `conflicts/` for read-only server copies.
+//!   forward-only migrated SQLite DB (`durable.sqlite`) holding account identity,
+//!   `Available Offline` marks, `Pending Changes`, unresolved conflicts, lock status,
+//!   and durable revocation recovery state, plus the `offline/` directory for
+//!   `Available Offline` file bytes (immune to cache wipes), `staged/` for unsent
+//!   payloads, and `conflicts/` for read-only server copies.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::config::AccountKey;
+use crate::config::{AccountKey, InstanceUrl};
 use crate::error::{DriveError, Result};
+use crate::protocol::RevocationAction;
 
 /// Exact 43-byte FreeDesktop Cache Directory Tagging Standard header.
 pub const CACHEDIR_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
@@ -37,9 +39,14 @@ pub const CACHE_SCHEMA_VERSION: u32 = 1;
 pub const DURABLE_SCHEMA_VERSION: u32 = 1;
 
 const APP_DIR_NAME: &str = "outpost-drive";
+const ACCOUNT_STATE_INSTANCE_URL: &str = "instance_url";
+const ACCOUNT_STATE_USER_ID: &str = "user_id";
 const ACCOUNT_STATE_LOCKED: &str = "locked";
 const ACCOUNT_STATE_LOCK_REASON: &str = "lock_reason";
 const ACCOUNT_STATE_LOCKED_AT: &str = "locked_at";
+const ACCOUNT_STATE_PENDING_REVOCATION_ACTION: &str = "pending_revocation_action";
+const ACCOUNT_STATE_PENDING_REVOCATION_REASON: &str = "pending_revocation_reason";
+const ACCOUNT_STATE_VERIFICATION_PENDING_REASON: &str = "revocation_verification_pending_reason";
 
 /// Root directories for the disposable cache tier and durable data tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +55,15 @@ pub struct StorageRoots {
     pub cache_root: PathBuf,
     /// Base directory for durable state (`$XDG_DATA_HOME/outpost-drive`).
     pub data_root: PathBuf,
+}
+
+/// Summary of an account discovered on disk in the durable tier (used to detect
+/// when a different User signs in to an Instance with a locked previous User's data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAccountMetadata {
+    pub account_key: AccountKey,
+    pub lock_status: LockStatus,
+    pub pending_revocation: Option<PendingRevocation>,
 }
 
 impl StorageRoots {
@@ -110,6 +126,61 @@ impl StorageRoots {
             data_app_dir,
             data_dir,
         }
+    }
+
+    /// Scans the durable root for stored account databases and returns their recorded
+    /// `(instance_url, user_id)` identity, lock status, and any pending revocation.
+    /// Enables detecting and wiping another User's locked local state on sign-in (ADR-0039).
+    pub fn list_stored_accounts(&self) -> Result<Vec<StoredAccountMetadata>> {
+        let entries = match fs::read_dir(&self.data_root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(DriveError::Io {
+                    path: self.data_root.clone(),
+                    source,
+                });
+            }
+        };
+
+        let mut accounts = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| DriveError::Io {
+                path: self.data_root.clone(),
+                source,
+            })?;
+            let db_path = entry.path().join("durable.sqlite");
+            if !db_path.is_file() {
+                continue;
+            }
+            let conn = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(map_db_err)?;
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            let Some(url_raw) = get_account_state(&conn, ACCOUNT_STATE_INSTANCE_URL)? else {
+                continue;
+            };
+            let Some(user_id) = get_account_state(&conn, ACCOUNT_STATE_USER_ID)? else {
+                continue;
+            };
+            let Ok(instance_url) = InstanceUrl::parse(&url_raw) else {
+                continue;
+            };
+            let Ok(account_key) = AccountKey::new(instance_url, user_id) else {
+                continue;
+            };
+            let lock_status = read_lock_status(&conn)?;
+            let pending_revocation = read_pending_revocation(&conn)?;
+            accounts.push(StoredAccountMetadata {
+                account_key,
+                lock_status,
+                pending_revocation,
+            });
+        }
+        Ok(accounts)
     }
 }
 
@@ -211,6 +282,18 @@ pub struct RemoteDriveItem {
     pub hidden: bool,
 }
 
+impl RemoteDriveItem {
+    /// Returns `true` when the content version metadata differs between two snapshots
+    /// of the same file (ignoring renames, moves, stars, or device-attribution-only changes).
+    pub fn content_version_differs(&self, other: &Self) -> bool {
+        self.kind != other.kind
+            || self.size_bytes != other.size_bytes
+            || self.write_etag != other.write_etag
+            || self.content_sha256 != other.content_sha256
+            || self.modified_at != other.modified_at
+    }
+}
+
 /// Sync cursor and snapshot state persisted in the disposable cache DB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyncState {
@@ -224,6 +307,10 @@ pub struct AvailableOfflineMark {
     pub item_id: String,
     pub marked_at: i64,
     pub recursive: bool,
+    #[serde(default)]
+    pub synced_write_etag: Option<String>,
+    #[serde(default)]
+    pub synced_content_sha256: Option<String>,
 }
 
 /// Durable `Pending Changes` queue record (preserved across cache resets and `lock`).
@@ -266,6 +353,14 @@ pub struct LockStatus {
     pub locked_at: Option<i64>,
 }
 
+/// Durable record of a confirmed revocation action (`wipe` or `lock`) persisted before
+/// teardown begins so a crash mid-wipe resumes as `wipe` rather than degrading to `lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRevocation {
+    pub action: RevocationAction,
+    pub reason: Option<String>,
+}
+
 /// Thread-safe facade over both the disposable cache tier and forward-only durable tier
 /// for one `(instance_url, user_id)` account.
 pub struct AccountStorage {
@@ -275,15 +370,19 @@ pub struct AccountStorage {
 }
 
 impl AccountStorage {
-    /// Opens (and initializes/migrates) both the disposable cache tier and durable tier.
+    /// Opens (and initializes/migrates) both the forward-only durable tier and the
+    /// disposable cache tier.
+    ///
+    /// Opens and validates the durable tier FIRST so a newer durable schema version
+    /// fails closed before creating or modifying any cache-tier directories or files.
     pub fn open(roots: &StorageRoots, key: &AccountKey) -> Result<Self> {
         let paths = roots.account_paths(key);
-        ensure_cache_dirs_and_tags(&paths)?;
-        ensure_durable_dirs(&paths)?;
 
-        // Open durable tier FIRST so a newer durable schema fails closed before
-        // making any cache-tier mutations.
-        let durable = open_and_migrate_durable_db(&paths.durable_db_path)?;
+        // Open and migrate durable tier FIRST before touching the cache tier.
+        ensure_durable_dirs(&paths)?;
+        let durable = open_and_migrate_durable_db(&paths.durable_db_path, key)?;
+
+        ensure_cache_dirs_and_tags(&paths)?;
         let cache = open_or_rebuild_cache_db(&paths)?;
 
         Ok(Self {
@@ -371,6 +470,65 @@ impl AccountStorage {
             }
             tx.execute(
                 "UPDATE sync_meta SET cursor_seq = ?1, snapshot_complete = 1, updated_at = ?2 WHERE id = 1",
+                params![cursor_seq, now],
+            )
+            .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically applies a batch of remote upserts and deletes into `cache.sqlite`
+    /// and advances `cursor_seq`.
+    pub fn apply_remote_batch(
+        &self,
+        upserts: &[RemoteDriveItem],
+        deletes: &[String],
+        cursor_seq: i64,
+    ) -> Result<()> {
+        let now = now_unix_secs();
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            if !upserts.is_empty() {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO remote_items (
+                            id, parent_id, name, kind, size_bytes, modified_at, rel_path,
+                            mime_type, write_etag, content_sha256,
+                            last_modified_device_name, last_modified_source, starred, hidden
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    )
+                    .map_err(map_db_err)?;
+                for item in upserts {
+                    stmt.execute(params![
+                        item.id,
+                        item.parent_id,
+                        item.name,
+                        item.kind,
+                        item.size_bytes,
+                        item.modified_at,
+                        item.path,
+                        item.mime_type,
+                        item.write_etag,
+                        item.content_sha256,
+                        item.last_modified_device_name,
+                        item.last_modified_source,
+                        i64::from(item.starred),
+                        i64::from(item.hidden),
+                    ])
+                    .map_err(map_db_err)?;
+                }
+            }
+            if !deletes.is_empty() {
+                let mut del_stmt = tx
+                    .prepare("DELETE FROM remote_items WHERE id = ?1")
+                    .map_err(map_db_err)?;
+                for id in deletes {
+                    del_stmt.execute(params![id]).map_err(map_db_err)?;
+                }
+            }
+            tx.execute(
+                "UPDATE sync_meta SET cursor_seq = MAX(cursor_seq, ?1), updated_at = ?2 WHERE id = 1",
                 params![cursor_seq, now],
             )
             .map_err(map_db_err)?;
@@ -541,9 +699,16 @@ impl AccountStorage {
     pub fn set_available_offline_mark(&self, mark: &AvailableOfflineMark) -> Result<()> {
         self.with_durable(|conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO available_offline_marks (item_id, marked_at, recursive)
-                 VALUES (?1, ?2, ?3)",
-                params![mark.item_id, mark.marked_at, i64::from(mark.recursive)],
+                "INSERT OR REPLACE INTO available_offline_marks (
+                    item_id, marked_at, recursive, synced_write_etag, synced_content_sha256
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    mark.item_id,
+                    mark.marked_at,
+                    i64::from(mark.recursive),
+                    mark.synced_write_etag,
+                    mark.synced_content_sha256,
+                ],
             )
             .map_err(map_db_err)?;
             Ok(())
@@ -567,7 +732,7 @@ impl AccountStorage {
         self.with_durable(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT item_id, marked_at, recursive
+                    "SELECT item_id, marked_at, recursive, synced_write_etag, synced_content_sha256
                      FROM available_offline_marks ORDER BY marked_at ASC, item_id ASC",
                 )
                 .map_err(map_db_err)?;
@@ -577,6 +742,8 @@ impl AccountStorage {
                         item_id: r.get(0)?,
                         marked_at: r.get(1)?,
                         recursive: r.get::<_, i64>(2)? != 0,
+                        synced_write_etag: r.get(3)?,
+                        synced_content_sha256: r.get(4)?,
                     })
                 })
                 .map_err(map_db_err)?
@@ -712,19 +879,7 @@ impl AccountStorage {
 
     /// Reads the durable account lock status.
     pub fn lock_status(&self) -> Result<LockStatus> {
-        self.with_durable(|conn| {
-            let locked = get_account_state(conn, ACCOUNT_STATE_LOCKED)?
-                .map(|v| v == "true")
-                .unwrap_or(false);
-            let reason = get_account_state(conn, ACCOUNT_STATE_LOCK_REASON)?;
-            let locked_at = get_account_state(conn, ACCOUNT_STATE_LOCKED_AT)?
-                .and_then(|v| v.parse::<i64>().ok());
-            Ok(LockStatus {
-                locked,
-                reason,
-                locked_at,
-            })
-        })
+        self.with_durable(|conn| read_lock_status(conn))
     }
 
     /// Marks the account as locked in `durable.sqlite` while preserving durable state.
@@ -765,6 +920,84 @@ impl AccountStorage {
         })
     }
 
+    /// Durably records a confirmed revocation action (`wipe` or `lock`) BEFORE
+    /// deleting credentials or local state so an interrupted wipe resumes as `wipe`.
+    pub fn set_pending_revocation(
+        &self,
+        action: RevocationAction,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            set_account_state(
+                &tx,
+                ACCOUNT_STATE_PENDING_REVOCATION_ACTION,
+                action.as_str(),
+            )?;
+            if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                set_account_state(&tx, ACCOUNT_STATE_PENDING_REVOCATION_REASON, r.trim())?;
+            } else {
+                tx.execute(
+                    "DELETE FROM account_state WHERE key = ?1",
+                    params![ACCOUNT_STATE_PENDING_REVOCATION_REASON],
+                )
+                .map_err(map_db_err)?;
+            }
+            tx.commit().map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Reads any interrupted revocation action persisted in `durable.sqlite`.
+    pub fn pending_revocation(&self) -> Result<Option<PendingRevocation>> {
+        self.with_durable(|conn| read_pending_revocation(conn))
+    }
+
+    /// Clears the pending revocation marker after teardown finishes.
+    pub fn clear_pending_revocation(&self) -> Result<()> {
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            for key in [
+                ACCOUNT_STATE_PENDING_REVOCATION_ACTION,
+                ACCOUNT_STATE_PENDING_REVOCATION_REASON,
+            ] {
+                tx.execute("DELETE FROM account_state WHERE key = ?1", params![key])
+                    .map_err(map_db_err)?;
+            }
+            tx.commit().map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Records that an SSE `auth.revoked` signal is awaiting server confirmation via
+    /// `POST /api/v1/oauth/token` (persisted across transient network/5xx retries).
+    pub fn set_revocation_verification_pending(&self, reason: Option<&str>) -> Result<()> {
+        self.with_durable(|conn| {
+            set_account_state(
+                conn,
+                ACCOUNT_STATE_VERIFICATION_PENDING_REASON,
+                reason.unwrap_or(""),
+            )
+        })
+    }
+
+    /// Returns `Some(reason)` when an unconfirmed revocation signal is still pending verification.
+    pub fn revocation_verification_pending(&self) -> Result<Option<String>> {
+        self.with_durable(|conn| get_account_state(conn, ACCOUNT_STATE_VERIFICATION_PENDING_REASON))
+    }
+
+    /// Clears the pending verification marker once the server confirms `StillValid`, `Lock`, or `Wipe`.
+    pub fn clear_revocation_verification_pending(&self) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute(
+                "DELETE FROM account_state WHERE key = ?1",
+                params![ACCOUNT_STATE_VERIFICATION_PENDING_REASON],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
     fn with_cache<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = lock_mutex(&self.cache_conn, "cache_conn")?;
         let conn = guard.as_mut().ok_or_else(|| {
@@ -786,6 +1019,31 @@ fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, 
     mutex
         .lock()
         .map_err(|_| DriveError::StorageDb(format!("storage mutex poisoned ({label})")))
+}
+
+fn read_lock_status(conn: &Connection) -> Result<LockStatus> {
+    let locked = get_account_state(conn, ACCOUNT_STATE_LOCKED)?
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let reason = get_account_state(conn, ACCOUNT_STATE_LOCK_REASON)?;
+    let locked_at =
+        get_account_state(conn, ACCOUNT_STATE_LOCKED_AT)?.and_then(|v| v.parse::<i64>().ok());
+    Ok(LockStatus {
+        locked,
+        reason,
+        locked_at,
+    })
+}
+
+fn read_pending_revocation(conn: &Connection) -> Result<Option<PendingRevocation>> {
+    let Some(raw) = get_account_state(conn, ACCOUNT_STATE_PENDING_REVOCATION_ACTION)? else {
+        return Ok(None);
+    };
+    let Some(action) = RevocationAction::parse_wire(&raw) else {
+        return Ok(None);
+    };
+    let reason = get_account_state(conn, ACCOUNT_STATE_PENDING_REVOCATION_REASON)?;
+    Ok(Some(PendingRevocation { action, reason }))
 }
 
 fn get_account_state(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -844,7 +1102,7 @@ fn ensure_durable_dirs(paths: &AccountStoragePaths) -> Result<()> {
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|source| DriveError::Io {
         path: path.to_path_buf(),
         source,
@@ -862,21 +1120,30 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_private_file_permissions(path: &Path) -> Result<()> {
+/// Ensures `path` exists with `0600` permissions on Unix BEFORE SQLite opens it,
+/// closing any brief window where a newly created DB file inherits default umask perms.
+fn ensure_private_db_file(path: &Path) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|source| DriveError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-                DriveError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            DriveError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -886,11 +1153,24 @@ fn write_cachedir_tag(path: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    fs::write(path, CACHEDIR_TAG_BODY).map_err(|source| DriveError::Io {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts.open(path).map_err(|source| DriveError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    set_private_file_permissions(path)
+    f.write_all(CACHEDIR_TAG_BODY.as_bytes())
+        .map_err(|source| DriveError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(())
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -922,12 +1202,24 @@ fn remove_sqlite_files(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+enum CacheOpenOutcome {
+    Ready(Connection),
+    RebuildRequired,
+}
+
 fn open_or_rebuild_cache_db(paths: &AccountStoragePaths) -> Result<Connection> {
-    match try_open_cache_db(&paths.cache_db_path) {
-        Ok(Some(conn)) => Ok(conn),
-        Ok(None) | Err(_) => {
-            // Disposable cache tier: schema version mismatch or corruption resets
-            // cleanly without touching the durable tier.
+    match try_open_cache_db(&paths.cache_db_path)? {
+        CacheOpenOutcome::Ready(conn) => Ok(conn),
+        CacheOpenOutcome::RebuildRequired => {
+            // Rebuild disposable cache ONLY when missing, schema version mismatched,
+            // missing tables, or confirmed SQLite corruption (never on busy/permission/disk-full).
             remove_sqlite_files(&paths.cache_db_path)?;
             ensure_cache_dirs_and_tags(paths)?;
             init_fresh_cache_db(&paths.cache_db_path)
@@ -935,37 +1227,49 @@ fn open_or_rebuild_cache_db(paths: &AccountStoragePaths) -> Result<Connection> {
     }
 }
 
-fn try_open_cache_db(db_path: &Path) -> Result<Option<Connection>> {
+fn try_open_cache_db(db_path: &Path) -> Result<CacheOpenOutcome> {
     if !db_path.exists() {
-        return Ok(None);
+        return Ok(CacheOpenOutcome::RebuildRequired);
     }
-    let conn = Connection::open(db_path).map_err(map_db_err)?;
-    configure_sqlite(&conn, "NORMAL")?;
-    set_private_file_permissions(db_path)?;
-    let version: u32 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(map_db_err)?;
+    let conn = match Connection::open(db_path) {
+        Ok(c) => c,
+        Err(err) if is_sqlite_corruption(&err) => return Ok(CacheOpenOutcome::RebuildRequired),
+        Err(err) => return Err(map_db_err(err)),
+    };
+    if let Err(err) = configure_sqlite_raw(&conn, "NORMAL") {
+        if is_sqlite_corruption(&err) {
+            return Ok(CacheOpenOutcome::RebuildRequired);
+        }
+        return Err(map_db_err(err));
+    }
+    ensure_private_db_file(db_path)?;
+    let version: u32 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(err) if is_sqlite_corruption(&err) => return Ok(CacheOpenOutcome::RebuildRequired),
+        Err(err) => return Err(map_db_err(err)),
+    };
     if version != CACHE_SCHEMA_VERSION {
-        return Ok(None);
+        return Ok(CacheOpenOutcome::RebuildRequired);
     }
-    // Sanity-check that expected core tables exist.
-    let table_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sync_meta', 'remote_items')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_db_err)?;
+    let table_count: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sync_meta', 'remote_items')",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(c) => c,
+        Err(err) if is_sqlite_corruption(&err) => return Ok(CacheOpenOutcome::RebuildRequired),
+        Err(err) => return Err(map_db_err(err)),
+    };
     if table_count != 2 {
-        return Ok(None);
+        return Ok(CacheOpenOutcome::RebuildRequired);
     }
-    Ok(Some(conn))
+    Ok(CacheOpenOutcome::Ready(conn))
 }
 
 fn init_fresh_cache_db(db_path: &Path) -> Result<Connection> {
+    ensure_private_db_file(db_path)?;
     let mut conn = Connection::open(db_path).map_err(map_db_err)?;
     configure_sqlite(&conn, "NORMAL")?;
-    set_private_file_permissions(db_path)?;
     let now = now_unix_secs();
     let tx = conn.transaction().map_err(map_db_err)?;
     tx.execute_batch(
@@ -1006,10 +1310,10 @@ fn init_fresh_cache_db(db_path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn open_and_migrate_durable_db(db_path: &Path) -> Result<Connection> {
+fn open_and_migrate_durable_db(db_path: &Path, key: &AccountKey) -> Result<Connection> {
+    ensure_private_db_file(db_path)?;
     let mut conn = Connection::open(db_path).map_err(map_db_err)?;
     configure_sqlite(&conn, "FULL")?;
-    set_private_file_permissions(db_path)?;
 
     let current_version: u32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -1034,7 +1338,9 @@ fn open_and_migrate_durable_db(db_path: &Path) -> Result<Connection> {
             CREATE TABLE IF NOT EXISTS available_offline_marks (
                 item_id TEXT PRIMARY KEY,
                 marked_at INTEGER NOT NULL,
-                recursive INTEGER NOT NULL DEFAULT 1
+                recursive INTEGER NOT NULL DEFAULT 1,
+                synced_write_etag TEXT,
+                synced_content_sha256 TEXT
             );
             CREATE TABLE IF NOT EXISTS pending_changes (
                 id TEXT PRIMARY KEY,
@@ -1079,17 +1385,41 @@ fn open_and_migrate_durable_db(db_path: &Path) -> Result<Connection> {
         tx.commit().map_err(map_db_err)?;
     }
 
+    // Record (or verify) the (instance_url, user_id) identity inside durable.sqlite so
+    // callers can discover locked state belonging to another User on the same Instance.
+    let existing_url = get_account_state(&conn, ACCOUNT_STATE_INSTANCE_URL)?;
+    let existing_uid = get_account_state(&conn, ACCOUNT_STATE_USER_ID)?;
+    match (existing_url, existing_uid) {
+        (Some(u), Some(uid)) => {
+            if u != key.instance_url.as_str() || uid != key.user_id {
+                return Err(DriveError::StorageDb(format!(
+                    "durable database identity mismatch: expected ({}, {}), found ({u}, {uid})",
+                    key.instance_url, key.user_id
+                )));
+            }
+        }
+        _ => {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            set_account_state(&tx, ACCOUNT_STATE_INSTANCE_URL, key.instance_url.as_str())?;
+            set_account_state(&tx, ACCOUNT_STATE_USER_ID, &key.user_id)?;
+            tx.commit().map_err(map_db_err)?;
+        }
+    }
+
     Ok(conn)
 }
 
 fn configure_sqlite(conn: &Connection, synchronous: &str) -> Result<()> {
+    configure_sqlite_raw(conn, synchronous).map_err(map_db_err)
+}
+
+fn configure_sqlite_raw(conn: &Connection, synchronous: &str) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = {synchronous};
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;"
     ))
-    .map_err(map_db_err)
 }
 
 fn now_unix_secs() -> i64 {
@@ -1158,7 +1488,6 @@ mod tests {
             PathBuf::from("/var/data/custom/outpost-drive")
         );
 
-        // Relative or empty XDG vars must be ignored per FreeDesktop XDG spec.
         let fallback = StorageRoots::resolve_from_env_values(
             Some(OsStr::new("relative/cache")),
             Some(OsStr::new("")),
@@ -1176,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_are_isolated_by_instance_url_and_user_id_with_valid_cachedir_tag() {
+    fn accounts_are_isolated_discoverable_and_tagged_with_cachedir_tag() {
         let tmp = tempfile::tempdir().unwrap();
         let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
 
@@ -1190,8 +1519,8 @@ mod tests {
 
         let store_a = AccountStorage::open(&roots, &key_a).unwrap();
         let store_b = AccountStorage::open(&roots, &key_b).unwrap();
+        store_a.mark_locked(Some("password_changed")).unwrap();
 
-        // Both cache app root and account cache dir carry the exact FreeDesktop CACHEDIR.TAG header.
         for tag_path in [
             &store_a.paths().app_cache_tag_path,
             &store_a.paths().cache_tag_path,
@@ -1211,7 +1540,6 @@ mod tests {
         assert!(store_a.paths().staged_dir.is_dir());
         assert!(store_a.paths().conflicts_dir.is_dir());
 
-        // Data written to account A is never visible in account B.
         store_a
             .replace_remote_tree(
                 &[sample_item("drv_1", "", "readme.md", "file", "readme.md")],
@@ -1220,27 +1548,40 @@ mod tests {
             .unwrap();
         assert_eq!(store_a.list_remote_items().unwrap().len(), 1);
         assert!(store_b.list_remote_items().unwrap().is_empty());
+
+        // Discovery finds both stored accounts with their (instance_url, user_id) and lock status.
+        let discovered = roots.list_stored_accounts().unwrap();
+        assert_eq!(discovered.len(), 2);
+        let found_a = discovered
+            .iter()
+            .find(|a| a.account_key == key_a)
+            .expect("key_a discovered");
+        assert!(found_a.lock_status.locked);
+        assert_eq!(
+            found_a.lock_status.reason.as_deref(),
+            Some("password_changed")
+        );
     }
 
     #[test]
-    fn cache_reset_and_schema_bump_rebuild_disposable_tier_without_touching_durable_tier() {
+    fn cache_reset_schema_bump_and_corrupt_cache_rebuild_without_touching_durable_tier() {
         let tmp = tempfile::tempdir().unwrap();
         let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
         let key = sample_key("https://cloud.example.test", "usr_42");
         let store = AccountStorage::open(&roots, &key).unwrap();
 
-        // Populate cache tier.
         let item = sample_item("drv_1", "", "notes.md", "file", "notes.md");
         store.replace_remote_tree(&[item], 55).unwrap();
         let block_file = store.paths().blocks_dir.join("drv_1.0.blk");
         fs::write(&block_file, b"cached-block-bytes").unwrap();
 
-        // Populate durable tier (marks, offline bytes, pending changes, conflicts).
         store
             .set_available_offline_mark(&AvailableOfflineMark {
                 item_id: "drv_1".to_string(),
                 marked_at: 100,
                 recursive: true,
+                synced_write_etag: Some("etag-1".to_string()),
+                synced_content_sha256: None,
             })
             .unwrap();
         let offline_file = store.paths().offline_file_path("drv_1").unwrap();
@@ -1276,7 +1617,6 @@ mod tests {
             })
             .unwrap();
 
-        // Resetting disposable cache clears remote tree, cursor, and blocks/ but preserves ALL durable state!
         store.reset_disposable_cache().unwrap();
         assert_eq!(store.sync_state().unwrap(), SyncState::default());
         assert!(store.list_remote_items().unwrap().is_empty());
@@ -1288,12 +1628,13 @@ mod tests {
         assert_eq!(store.list_pending_changes().unwrap().len(), 1);
         assert_eq!(store.list_conflicts().unwrap().len(), 1);
 
-        // Simulate a cache schema version mismatch on reopen: cache resets cleanly, durable remains intact.
+        // Corrupt cache.sqlite (NotADatabase) rebuilds cleanly without touching durable tier.
         drop(store);
-        {
-            let conn = Connection::open(&roots.account_paths(&key).cache_db_path).unwrap();
-            conn.pragma_update(None, "user_version", 999u32).unwrap();
-        }
+        fs::write(
+            &roots.account_paths(&key).cache_db_path,
+            b"not a valid sqlite file at all",
+        )
+        .unwrap();
         let reopened = AccountStorage::open(&roots, &key).unwrap();
         assert_eq!(reopened.sync_state().unwrap(), SyncState::default());
         assert_eq!(reopened.list_available_offline_marks().unwrap().len(), 1);
@@ -1301,7 +1642,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_db_refuses_future_schema_version_rather_than_discarding_data() {
+    fn durable_db_refuses_future_schema_version_before_touching_cache_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
         let key = sample_key("https://cloud.example.test", "usr_99");
@@ -1311,8 +1652,11 @@ mod tests {
             DURABLE_SCHEMA_VERSION
         );
         let durable_path = store.paths().durable_db_path.clone();
+        let cache_dir = store.paths().cache_dir.clone();
         drop(store);
 
+        // Remove cache_dir and bump durable user_version to simulate a newer client's durable DB.
+        fs::remove_dir_all(&cache_dir).unwrap();
         {
             let conn = Connection::open(&durable_path).unwrap();
             conn.pragma_update(None, "user_version", DURABLE_SCHEMA_VERSION + 5)
@@ -1329,6 +1673,10 @@ mod tests {
                 supported: DURABLE_SCHEMA_VERSION
             } if found == DURABLE_SCHEMA_VERSION + 5
         ));
+        assert!(
+            !cache_dir.exists(),
+            "future durable schema failure must not create cache directories"
+        );
     }
 
     #[test]

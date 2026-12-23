@@ -10,11 +10,16 @@
 //! - **Wave 3 (Windows `CldApi.dll`)**: pairs Sync & Policy Core with a Cloud Files API
 //!   placeholder `ContentStore` / `OsSyncAdapter`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::error::{DriveError, Result};
-use crate::storage::{validate_safe_item_filename, AccountStoragePaths, RemoteDriveItem};
+use crate::storage::{
+    ensure_private_dir, validate_safe_item_filename, AccountStoragePaths, RemoteDriveItem,
+};
 
 /// Summary of remote Drive tree changes reconciled in one snapshot or delta/SSE batch.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -31,7 +36,7 @@ pub struct TreeChangeBatch {
 
 /// Byte-storage seam separating Sync & Policy Core from local or OS-managed file bytes.
 pub trait ContentStore: Send + Sync {
-    /// Called when a remote Drive item's metadata or version changed so stale cached
+    /// Called when a remote Drive item's content version changed so stale cached
     /// blocks can be invalidated.
     fn on_remote_item_updated(&self, item: &RemoteDriveItem) -> Result<()>;
 
@@ -44,13 +49,14 @@ pub trait ContentStore: Send + Sync {
     fn on_cache_reset(&self) -> Result<()>;
 
     /// Called during `RevocationAction::Lock`.
-    /// Must delete disposable auto-cache bytes AND already-synced `Available Offline`
-    /// bytes while preserving `Available Offline` marks, staged `Pending Changes`,
-    /// and unresolved conflicts.
+    /// Must gate against concurrent writers, delete disposable auto-cache bytes AND
+    /// already-synced `Available Offline` bytes while preserving `Available Offline`
+    /// marks, staged `Pending Changes`, and unresolved conflicts.
     fn purge_synced_offline_bytes(&self) -> Result<()>;
 
     /// Called during `RevocationAction::Wipe`.
-    /// Must delete all byte caches and offline copies owned by this store.
+    /// Must gate against concurrent writers and delete all byte caches and offline
+    /// copies owned by this store.
     fn purge_all_bytes(&self) -> Result<()>;
 
     /// Reports whether durable `Available Offline` bytes are currently stored locally
@@ -66,7 +72,17 @@ pub trait OsSyncAdapter: Send + Sync {
 
     /// Called immediately on SSE `auth.revoked` or before destructive teardown so the OS
     /// layer unmounts/detaches the virtual drive before confirming `wipe` vs. `lock`.
+    ///
+    /// **Implementations MUST be idempotent**: this may be invoked more than once for
+    /// the same revocation event (e.g. on SSE receipt and again on teardown execution),
+    /// and returning an error will NOT abort security lock/wipe teardown.
     fn on_revocation_started(&self, reason: Option<&str>) -> Result<()>;
+
+    /// Called when server verification against `POST /api/v1/oauth/token` proved the
+    /// session is still valid (false-alarm SSE disconnect), allowing the OS mount to resume.
+    fn on_revocation_aborted(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Called after `RevocationAction::Lock` completes.
     fn on_account_locked(&self, reason: Option<&str>) -> Result<()>;
@@ -81,42 +97,70 @@ pub trait OsSyncAdapter: Send + Sync {
 
 /// Local filesystem [`ContentStore`] used on Wave 1 Linux: stores disposable blocks
 /// under `cache/blocks/` and durable `Available Offline` copies under `data/offline/`.
+///
+/// Includes a revocation gate (`revoked` + `RwLock`) so concurrent in-flight downloads
+/// drain before purge and can never recreate `offline/` files after `lock` or `wipe`.
 #[derive(Debug, Clone)]
 pub struct LocalContentStore {
     paths: AccountStoragePaths,
+    revoked: Arc<AtomicBool>,
+    io_gate: Arc<RwLock<()>>,
 }
 
 impl LocalContentStore {
     /// Creates a `LocalContentStore` bound to an account's two-tier paths.
     pub fn new(paths: AccountStoragePaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            revoked: Arc::new(AtomicBool::new(false)),
+            io_gate: Arc::new(RwLock::new(())),
+        }
     }
 
-    /// Writes `Available Offline` bytes for `item_id` atomically into the durable `offline/` tier.
+    /// Re-enables offline writes after a locked account re-authenticates.
+    pub fn clear_revoked_gate(&self) {
+        self.revoked.store(false, Ordering::SeqCst);
+    }
+
+    /// Writes `Available Offline` bytes for `item_id` atomically into the durable `offline/`
+    /// tier (`0700` directory, `0600` temp file from creation, `sync_all`, atomic rename).
+    /// Fails with [`DriveError::ContentStoreRevoked`] once `lock` or `wipe` has started.
     pub fn write_offline_bytes(&self, item_id: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let _read_guard = self
+            .io_gate
+            .read()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(DriveError::ContentStoreRevoked);
+        }
+
         let target = self.paths.offline_file_path(item_id)?;
-        fs::create_dir_all(&self.paths.offline_dir).map_err(|source| DriveError::Io {
-            path: self.paths.offline_dir.clone(),
-            source,
-        })?;
+        ensure_private_dir(&self.paths.offline_dir)?;
+
         let tmp = self
             .paths
             .offline_dir
             .join(format!(".{item_id}.{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&tmp, bytes).map_err(|source| DriveError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|source| {
-                DriveError::Io {
-                    path: tmp.clone(),
-                    source,
-                }
-            })?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(DriveError::Io { path: tmp, source });
         }
+
         fs::rename(&tmp, &target).map_err(|source| {
             let _ = fs::remove_file(&tmp);
             DriveError::Io {
@@ -184,11 +228,21 @@ impl ContentStore for LocalContentStore {
     }
 
     fn purge_synced_offline_bytes(&self) -> Result<()> {
+        self.revoked.store(true, Ordering::SeqCst);
+        let _write_guard = self
+            .io_gate
+            .write()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
         clear_dir_contents(&self.paths.blocks_dir)?;
         clear_dir_contents(&self.paths.offline_dir)
     }
 
     fn purge_all_bytes(&self) -> Result<()> {
+        self.revoked.store(true, Ordering::SeqCst);
+        let _write_guard = self
+            .io_gate
+            .write()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
         clear_dir_contents(&self.paths.blocks_dir)?;
         clear_dir_contents(&self.paths.offline_dir)
     }
@@ -319,11 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn local_content_store_isolates_cache_reset_from_durable_offline_and_lock_from_staged() {
+    fn local_content_store_isolates_cache_reset_from_durable_offline_and_gates_post_revocation_writes(
+    ) {
         let (_tmp, storage) = test_storage();
         let store = LocalContentStore::new(storage.paths().clone());
 
-        // Populate disposable block cache, durable offline copy, and staged pending change.
         let blk = storage.paths().blocks_dir.join("drv_1.0.blk");
         fs::write(&blk, b"auto-cache-block").unwrap();
         store.write_offline_bytes("drv_1", b"offline-body").unwrap();
@@ -343,13 +397,20 @@ mod tests {
         assert!(!blk.exists());
         assert!(store.has_offline_bytes("drv_1").unwrap());
 
-        // Lock purges synced offline bytes + blocks, while keeping staged Pending Changes & conflicts!
+        // Lock purges synced offline bytes + blocks, keeps staged Pending Changes & conflicts,
+        // and blocks late concurrent downloads from recreating offline bytes!
         fs::write(&blk, b"auto-cache-block-2").unwrap();
         store.purge_synced_offline_bytes().unwrap();
         assert!(!blk.exists());
         assert!(!store.has_offline_bytes("drv_1").unwrap());
         assert_eq!(fs::read(&staged).unwrap(), b"unsent-local-edit");
         assert_eq!(fs::read(&conflict).unwrap(), b"server-conflict-copy");
+
+        let err = store
+            .write_offline_bytes("drv_late", b"should-not-write")
+            .expect_err("post-revocation write must be rejected");
+        assert!(matches!(err, DriveError::ContentStoreRevoked));
+        assert!(!store.has_offline_bytes("drv_late").unwrap());
     }
 
     #[test]

@@ -20,6 +20,9 @@ use crate::tls::build_tls_client_config;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-read idle timeout for SSE streams (server sends `: ping` every 25s, so
+/// 75s catches dead/half-open connections after sleep or network changes).
+const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// OAuth discovery endpoints advertised in `GET /api/v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +96,6 @@ pub struct RecursiveListingPage {
 
 #[derive(Debug, Deserialize)]
 struct RecursiveListingBody {
-    #[serde(default)]
     items: Vec<RemoteDriveItem>,
     #[serde(default)]
     next_cursor: Option<String>,
@@ -198,6 +200,7 @@ impl DriveHttpClient {
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_SSE_READ_TIMEOUT)
             .user_agent(user_agent);
 
         // Never route same-machine loopback http:// traffic through ambient HTTP_PROXY
@@ -328,8 +331,9 @@ impl DriveHttpClient {
     }
 
     /// Fetches one browsable Drive item via `GET /api/v1/drive/items/{id}?show_hidden=<bool>`.
-    /// Returns `Ok(None)` when the server responds with `404 Not Found` (e.g. item was
-    /// trashed or deleted between a change-log entry and hydration).
+    /// Returns `Ok(None)` ONLY when Outpost returns HTTP `404 Not Found` with RFC 9457
+    /// JSON `code == "not_found"` (preventing a misconfigured proxy 404 from deleting
+    /// durable `Available Offline` files).
     pub async fn get_drive_item(
         &self,
         access_token: &str,
@@ -358,11 +362,15 @@ impl DriveHttpClient {
             .header(AUTHORIZATION, bearer)
             .send()
             .await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+        match decode_json_response::<RemoteDriveItem>(resp, false).await {
+            Ok(item) => Ok(Some(item)),
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => Ok(None),
+            Err(err) => Err(err),
         }
-        let item: RemoteDriveItem = decode_json_response(resp, false).await?;
-        Ok(Some(item))
     }
 
     /// Fetches Drive delta changes strictly after `since` via
@@ -407,7 +415,7 @@ impl DriveHttpClient {
             .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
             .header(AUTHORIZATION, bearer);
-        if let Some(seq) = last_event_id.filter(|&s| s > 0) {
+        if let Some(seq) = last_event_id.filter(|&s| s >= 0) {
             req = req.header("Last-Event-ID", seq.to_string());
         }
 

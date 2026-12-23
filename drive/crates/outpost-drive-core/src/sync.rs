@@ -55,18 +55,19 @@ pub enum SyncStepResult {
 /// Outcome of processing one SSE event from `GET /api/v1/events?pillars=drive`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEventOutcome {
-    /// Applied a live Drive item upsert/delete or advanced the sync cursor.
+    /// Applied live Drive item changes via sequential delta catch-up from the saved cursor.
     Applied(TreeChangeBatch),
     /// Skipped an already-applied `item.changed` sequence number (idempotent replay).
     IgnoredDuplicate { seq: i64 },
-    /// Rebuilt ONLY the disposable cache tier in response to `event: resync.required`.
+    /// Rebuilt ONLY the disposable cache tier in response to `event: resync.required`
+    /// or `410 sync_cursor_expired` during SSE catch-up.
     Resynced {
         reason: String,
         batch: TreeChangeBatch,
     },
     /// Server closed the stream with `event: auth.revoked` (real `OAuthTeardownReason`).
-    /// `OsSyncAdapter::on_revocation_started` has already been invoked; callers MUST
-    /// now confirm `wipe` vs. `lock` via [`crate::revocation::RevocationCoordinator`].
+    /// `OsSyncAdapter::on_revocation_started` has already been invoked best-effort; callers
+    /// MUST now confirm `wipe` vs. `lock` via [`crate::revocation::RevocationCoordinator`].
     AuthRevoked { reason: String },
     /// Server closed the stream with `event: auth.expired`; caller should refresh tokens.
     AuthExpired { reason: String },
@@ -123,10 +124,26 @@ impl SyncEngine {
         &self.storage
     }
 
+    fn ensure_not_locked(&self) -> Result<()> {
+        let status = self.storage.lock_status()?;
+        if status.locked {
+            return Err(DriveError::AccountLocked {
+                reason: status.reason,
+            });
+        }
+        Ok(())
+    }
+
+    fn notify_if_protocol_too_old(&self, err: &DriveError) {
+        if let DriveError::ProtocolTooOld { min_revision, .. } = err {
+            let _ = self.os_adapter.on_protocol_too_old(*min_revision);
+        }
+    }
+
     /// Performs a full recursive snapshot (`GET /api/v1/drive/items?recursive=true&show_hidden=...`),
-    /// captures **page 1's `X-Outpost-Latest-Seq`**, atomically replaces the disposable
-    /// remote tree snapshot (never touching durable state), and replays
-    /// `GET /api/v1/sync/changes?since=<page1_seq>&pillars=drive`.
+    /// captures **page 1's `X-Outpost-Latest-Seq`**, clears disposable auto-cache blocks
+    /// before atomically replacing the remote tree snapshot (never touching durable state),
+    /// and replays `GET /api/v1/sync/changes?since=<page1_seq>&pillars=drive`.
     pub async fn initial_sync(&self, access_token: &str) -> Result<TreeChangeBatch> {
         self.initial_sync_with_page_hook(access_token, |_page_num, _page| async { Ok(()) })
             .await
@@ -145,6 +162,7 @@ impl SyncEngine {
         F: FnMut(usize, &RecursiveListingPage) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
+        self.ensure_not_locked()?;
         self.full_snapshot_and_catchup_inner(access_token, &mut on_after_page, true)
             .await
     }
@@ -166,7 +184,7 @@ impl SyncEngine {
 
         loop {
             page_num += 1;
-            let page = match self
+            let page = self
                 .client
                 .list_drive_items_recursive(
                     access_token,
@@ -175,20 +193,7 @@ impl SyncEngine {
                     self.config.show_hidden,
                 )
                 .await
-            {
-                Ok(p) => p,
-                Err(DriveError::ProtocolTooOld {
-                    min_revision,
-                    message,
-                }) => {
-                    self.os_adapter.on_protocol_too_old(min_revision)?;
-                    return Err(DriveError::ProtocolTooOld {
-                        min_revision,
-                        message,
-                    });
-                }
-                Err(err) => return Err(err),
-            };
+                .inspect_err(|err| self.notify_if_protocol_too_old(err))?;
 
             if page_num == 1 {
                 page1_seq = Some(page.latest_seq);
@@ -213,11 +218,23 @@ impl SyncEngine {
 
         let baseline_seq = page1_seq.unwrap_or(0);
         let snapshot_items: Vec<RemoteDriveItem> = items_by_id.into_values().collect();
+
+        // Clear disposable auto-cache blocks BEFORE advancing cursor_seq/tree so a crash
+        // can never leave stale cached blocks under a newer cursor. Durable offline/,
+        // Pending Changes, and conflicts stay completely untouched.
+        self.content_store.on_cache_reset()?;
         self.storage
             .replace_remote_tree(&snapshot_items, baseline_seq)?;
-        // Clear disposable auto-cache blocks ONLY; durable offline/, Pending Changes,
-        // and conflicts stay completely untouched.
-        self.content_store.on_cache_reset()?;
+
+        // Announce the full snapshot immediately so even if post-snapshot delta fails
+        // mid-way, the OS adapter has already refreshed the full tree.
+        let snapshot_batch = TreeChangeBatch {
+            full_snapshot: true,
+            upserted: snapshot_items,
+            removed: Vec::new(),
+            cursor_seq: baseline_seq,
+        };
+        self.os_adapter.on_tree_reconciled(&snapshot_batch)?;
 
         // Immediately replay delta changes from page 1's X-Outpost-Latest-Seq.
         let delta_batch = match self
@@ -226,8 +243,6 @@ impl SyncEngine {
         {
             Ok(batch) => batch,
             Err(DriveError::SyncCursorExpired { .. }) if allow_retry_on_410 => {
-                // Rare case: server pruned baseline_seq while a large listing was in flight.
-                // Retry once without recursing infinitely.
                 return Box::pin(self.full_snapshot_and_catchup_inner(
                     access_token,
                     on_after_page,
@@ -235,25 +250,27 @@ impl SyncEngine {
                 ))
                 .await;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.notify_if_protocol_too_old(&err);
+                return Err(err);
+            }
         };
 
         let reconciled_items = self.storage.list_remote_items()?;
         let final_cursor = self.storage.sync_state()?.cursor_seq;
-        let full_batch = TreeChangeBatch {
+        Ok(TreeChangeBatch {
             full_snapshot: true,
             upserted: reconciled_items,
             removed: delta_batch.removed,
             cursor_seq: final_cursor,
-        };
-        self.os_adapter.on_tree_reconciled(&full_batch)?;
-        Ok(full_batch)
+        })
     }
 
     /// Runs incremental delta catch-up from the persisted sync cursor, automatically
     /// performing initial mount if no snapshot exists yet or full `410 sync_cursor_expired`
     /// recovery without touching durable state.
     pub async fn sync_delta_or_recover(&self, access_token: &str) -> Result<SyncStepResult> {
+        self.ensure_not_locked()?;
         let state = self.storage.sync_state()?;
         if !state.snapshot_complete {
             let batch = self.initial_sync(access_token).await?;
@@ -264,12 +281,7 @@ impl SyncEngine {
             .catch_up_delta_internal(access_token, state.cursor_seq)
             .await
         {
-            Ok(batch) => {
-                if !batch.upserted.is_empty() || !batch.removed.is_empty() {
-                    self.os_adapter.on_tree_reconciled(&batch)?;
-                }
-                Ok(SyncStepResult::Delta(batch))
-            }
+            Ok(batch) => Ok(SyncStepResult::Delta(batch)),
             Err(DriveError::SyncCursorExpired {
                 pruned_before_seq, ..
             }) => {
@@ -279,17 +291,10 @@ impl SyncEngine {
                     batch,
                 })
             }
-            Err(DriveError::ProtocolTooOld {
-                min_revision,
-                message,
-            }) => {
-                self.os_adapter.on_protocol_too_old(min_revision)?;
-                Err(DriveError::ProtocolTooOld {
-                    min_revision,
-                    message,
-                })
+            Err(err) => {
+                self.notify_if_protocol_too_old(&err);
+                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -299,30 +304,23 @@ impl SyncEngine {
         &self,
         access_token: &str,
     ) -> Result<(SyncStepResult, SseStream)> {
+        self.ensure_not_locked()?;
         let step = self.sync_delta_or_recover(access_token).await?;
         let cursor_seq = self.storage.sync_state()?.cursor_seq;
-        let stream = match self
+        let stream = self
             .client
             .open_events_stream(access_token, Some(cursor_seq))
             .await
-        {
-            Ok(s) => s,
-            Err(DriveError::ProtocolTooOld {
-                min_revision,
-                message,
-            }) => {
-                self.os_adapter.on_protocol_too_old(min_revision)?;
-                return Err(DriveError::ProtocolTooOld {
-                    min_revision,
-                    message,
-                });
-            }
-            Err(err) => return Err(err),
-        };
+            .inspect_err(|err| self.notify_if_protocol_too_old(err))?;
         Ok((step, stream))
     }
 
     /// Processes one event read from `GET /api/v1/events?pillars=drive`.
+    ///
+    /// Treats `event: item.changed` as a wake-up signal and runs sequential delta catch-up
+    /// from the persisted cursor (`GET /api/v1/sync/changes?since=<cursor>&pillars=drive`)
+    /// so out-of-order SSE deliveries or transient item-fetch errors can NEVER advance the
+    /// cursor past an unapplied change.
     pub async fn apply_sse_event(
         &self,
         access_token: &str,
@@ -335,58 +333,19 @@ impl SyncEngine {
                     return Ok(SseEventOutcome::IgnoredDuplicate { seq: ev.seq });
                 }
 
-                let mut upserted = Vec::new();
-                let mut removed = Vec::new();
-
-                if ev.pillar == PILLAR_DRIVE && ev.resource_type == RESOURCE_TYPE_ITEM {
-                    match ev.op.as_str() {
-                        "delete" => {
-                            self.storage
-                                .delete_remote_item(&ev.resource_id, Some(ev.seq))?;
-                            self.content_store.on_remote_item_removed(&ev.resource_id)?;
-                            removed.push(ev.resource_id);
-                        }
-                        "upsert" => {
-                            match self
-                                .client
-                                .get_drive_item(
-                                    access_token,
-                                    &ev.resource_id,
-                                    self.config.show_hidden,
-                                )
-                                .await?
-                            {
-                                Some(item) => {
-                                    self.storage.upsert_remote_item(&item, Some(ev.seq))?;
-                                    self.content_store.on_remote_item_updated(&item)?;
-                                    upserted.push(item);
-                                }
-                                None => {
-                                    self.storage
-                                        .delete_remote_item(&ev.resource_id, Some(ev.seq))?;
-                                    self.content_store.on_remote_item_removed(&ev.resource_id)?;
-                                    removed.push(ev.resource_id);
-                                }
-                            }
-                        }
-                        _ => {
-                            self.storage.set_cursor_seq(ev.seq)?;
-                        }
+                match self.sync_delta_or_recover(access_token).await? {
+                    SyncStepResult::Delta(batch) => Ok(SseEventOutcome::Applied(batch)),
+                    SyncStepResult::InitialSnapshot(batch) => Ok(SseEventOutcome::Resynced {
+                        reason: "initial_snapshot".to_string(),
+                        batch,
+                    }),
+                    SyncStepResult::RecoveredFromCursorExpired { batch, .. } => {
+                        Ok(SseEventOutcome::Resynced {
+                            reason: "cursor_expired".to_string(),
+                            batch,
+                        })
                     }
-                } else {
-                    self.storage.set_cursor_seq(ev.seq)?;
                 }
-
-                let batch = TreeChangeBatch {
-                    full_snapshot: false,
-                    upserted,
-                    removed,
-                    cursor_seq: ev.seq,
-                };
-                if !batch.upserted.is_empty() || !batch.removed.is_empty() {
-                    self.os_adapter.on_tree_reconciled(&batch)?;
-                }
-                Ok(SseEventOutcome::Applied(batch))
             }
             SseEvent::ResyncRequired(ev) => {
                 let batch = self.initial_sync(access_token).await?;
@@ -398,7 +357,8 @@ impl SyncEngine {
             SseEvent::AuthRevoked(ev) => {
                 let trimmed = ev.reason.trim();
                 let reason_opt = (!trimmed.is_empty()).then_some(trimmed);
-                self.os_adapter.on_revocation_started(reason_opt)?;
+                // Best-effort unmount signal; never block callers from confirming wipe vs. lock.
+                let _ = self.os_adapter.on_revocation_started(reason_opt);
                 Ok(SseEventOutcome::AuthRevoked { reason: ev.reason })
             }
             SseEvent::AuthExpired(ev) => Ok(SseEventOutcome::AuthExpired { reason: ev.reason }),
@@ -412,82 +372,117 @@ impl SyncEngine {
         start_since: i64,
     ) -> Result<TreeChangeBatch> {
         let mut since = start_since;
-        let mut upserted_map: BTreeMap<String, RemoteDriveItem> = BTreeMap::new();
-        let mut removed_set: BTreeSet<String> = BTreeSet::new();
+        let mut total_upserted: BTreeMap<String, RemoteDriveItem> = BTreeMap::new();
+        let mut total_removed: BTreeSet<String> = BTreeSet::new();
 
         loop {
             let page = self
                 .client
                 .list_sync_changes(access_token, since, Some(self.config.delta_page_limit))
-                .await?;
+                .await
+                .inspect_err(|err| self.notify_if_protocol_too_old(err))?;
 
             let mut page_max_seq = since;
+            // Coalesce multiple changes to the same item within a single delta page so
+            // repeated edits or upsert-then-delete skip redundant HTTP fetches.
+            let mut latest_op_by_item: BTreeMap<String, String> = BTreeMap::new();
             for ch in &page.items {
-                if ch.pillar == PILLAR_DRIVE && ch.resource_type == RESOURCE_TYPE_ITEM {
-                    match ch.op.as_str() {
-                        "delete" => {
-                            self.storage
-                                .delete_remote_item(&ch.resource_id, Some(ch.seq))?;
-                            self.content_store.on_remote_item_removed(&ch.resource_id)?;
-                            upserted_map.remove(&ch.resource_id);
-                            removed_set.insert(ch.resource_id.clone());
-                        }
-                        "upsert" => {
-                            match self
-                                .client
-                                .get_drive_item(
-                                    access_token,
-                                    &ch.resource_id,
-                                    self.config.show_hidden,
-                                )
-                                .await?
-                            {
-                                Some(item) => {
-                                    self.storage.upsert_remote_item(&item, Some(ch.seq))?;
-                                    self.content_store.on_remote_item_updated(&item)?;
-                                    removed_set.remove(&ch.resource_id);
-                                    upserted_map.insert(item.id.clone(), item);
-                                }
-                                None => {
-                                    self.storage
-                                        .delete_remote_item(&ch.resource_id, Some(ch.seq))?;
-                                    self.content_store.on_remote_item_removed(&ch.resource_id)?;
-                                    upserted_map.remove(&ch.resource_id);
-                                    removed_set.insert(ch.resource_id.clone());
-                                }
-                            }
-                        }
-                        _ => {
-                            self.storage.set_cursor_seq(ch.seq)?;
-                        }
-                    }
-                } else {
-                    self.storage.set_cursor_seq(ch.seq)?;
-                }
                 if ch.seq > page_max_seq {
                     page_max_seq = ch.seq;
                 }
+                if ch.pillar == PILLAR_DRIVE && ch.resource_type == RESOURCE_TYPE_ITEM {
+                    latest_op_by_item.insert(ch.resource_id.clone(), ch.op.clone());
+                }
             }
 
-            if page.has_more {
+            let mut page_upserts: Vec<RemoteDriveItem> = Vec::new();
+            let mut page_deletes: Vec<String> = Vec::new();
+
+            for (resource_id, op) in latest_op_by_item {
+                match op.as_str() {
+                    "delete" => {
+                        // Evict cached content BEFORE committing the new cursor.
+                        self.content_store.on_remote_item_removed(&resource_id)?;
+                        page_deletes.push(resource_id);
+                    }
+                    "upsert" => {
+                        let existing = self.storage.get_remote_item(&resource_id)?;
+                        match self
+                            .client
+                            .get_drive_item(access_token, &resource_id, self.config.show_hidden)
+                            .await
+                            .inspect_err(|err| self.notify_if_protocol_too_old(err))?
+                        {
+                            Some(item) => {
+                                // Only invalidate cached content blocks when content version
+                                // actually changed (renames/moves/stars keep cached blocks hot).
+                                let content_changed = existing
+                                    .as_ref()
+                                    .map(|prev| prev.content_version_differs(&item))
+                                    .unwrap_or(true);
+                                if content_changed {
+                                    self.content_store.on_remote_item_updated(&item)?;
+                                }
+                                page_upserts.push(item);
+                            }
+                            None => {
+                                // Outpost returned 404 code="not_found": item was removed.
+                                self.content_store.on_remote_item_removed(&resource_id)?;
+                                page_deletes.push(resource_id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let next_cursor = if page.has_more {
                 if page_max_seq <= since {
                     return Err(DriveError::InvalidResponse(
                         "sync changes reported has_more=true without advancing sequence number"
                             .to_string(),
                     ));
                 }
-                since = page_max_seq;
+                page_max_seq
             } else {
-                since = page_max_seq.max(page.latest_seq);
-                self.storage.set_cursor_seq(since)?;
+                page_max_seq.max(page.latest_seq)
+            };
+
+            // Atomically commit this page's upserts, deletes, and cursor_seq together,
+            // then notify the OS adapter immediately so partial later failures never hide
+            // committed pages.
+            self.storage
+                .apply_remote_batch(&page_upserts, &page_deletes, next_cursor)?;
+
+            if !page_upserts.is_empty() || !page_deletes.is_empty() {
+                let page_batch = TreeChangeBatch {
+                    full_snapshot: false,
+                    upserted: page_upserts.clone(),
+                    removed: page_deletes.clone(),
+                    cursor_seq: next_cursor,
+                };
+                self.os_adapter.on_tree_reconciled(&page_batch)?;
+            }
+
+            for item in page_upserts {
+                total_removed.remove(&item.id);
+                total_upserted.insert(item.id.clone(), item);
+            }
+            for id in page_deletes {
+                total_upserted.remove(&id);
+                total_removed.insert(id);
+            }
+
+            since = next_cursor;
+            if !page.has_more {
                 break;
             }
         }
 
         Ok(TreeChangeBatch {
             full_snapshot: false,
-            upserted: upserted_map.into_values().collect(),
-            removed: removed_set.into_iter().collect(),
+            upserted: total_upserted.into_values().collect(),
+            removed: total_removed.into_iter().collect(),
             cursor_seq: since,
         })
     }
@@ -505,6 +500,7 @@ mod tests {
 
     use crate::adapter::{LocalContentStore, NoopOsSyncAdapter};
     use crate::config::{AccountKey, DriveClientConfig, InstanceUrl};
+    use crate::sse::{ItemChangedEvent, ResyncRequiredEvent};
     use crate::storage::{AvailableOfflineMark, PendingChangeRecord, StorageRoots};
 
     struct ScriptedResponse {
@@ -550,8 +546,6 @@ mod tests {
 
     #[tokio::test]
     async fn initial_sync_captures_page1_seq_and_replays_delta_changes() {
-        // Page 1 returns seq=10, page 2 returns seq=15 (a newer seq!).
-        // SyncEngine MUST replay /api/v1/sync/changes?since=10 (NOT 15!).
         let responses = vec![
             ScriptedResponse {
                 status: "200 OK",
@@ -617,21 +611,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn out_of_order_sse_events_catch_up_via_delta_without_skipping_earlier_seq() {
+        // Cursor starts at 9. SSE delivers seq=11 BEFORE seq=10!
+        // Because apply_sse_event catches up via /api/v1/sync/changes?since=9, BOTH
+        // seq=10 (drv_10) AND seq=11 (drv_11) are applied cleanly, and the late seq=10
+        // SSE event is then ignored as an already-applied duplicate.
+        let responses = vec![
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: r#"{"items":[
+                    {"seq":10,"pillar":"drive","resource_type":"item","resource_id":"drv_10","op":"upsert","changed_at":"2026-12-22T00:00:00Z"},
+                    {"seq":11,"pillar":"drive","resource_type":"item","resource_id":"drv_11","op":"upsert","changed_at":"2026-12-22T00:00:01Z"}
+                ],"latest_seq":11,"has_more":false}"#.to_string(),
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![("X-Outpost-Latest-Seq", "11")],
+                body: r#"{"id":"drv_10","name":"ten.txt","kind":"file","path":"ten.txt","size_bytes":3}"#.to_string(),
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![("X-Outpost-Latest-Seq", "11")],
+                body: r#"{"id":"drv_11","name":"eleven.txt","kind":"file","path":"eleven.txt","size_bytes":6}"#.to_string(),
+            },
+        ];
+
+        let (base_url, _reqs) = spawn_scripted_http_server(responses).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let url = InstanceUrl::parse(&base_url).unwrap();
+        let key = AccountKey::new(url.clone(), "usr_1").unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let storage = Arc::new(AccountStorage::open(&roots, &key).unwrap());
+        storage.replace_remote_tree(&[], 9).unwrap();
+
+        let engine = SyncEngine::new(
+            DriveHttpClient::new(DriveClientConfig::new(url)).unwrap(),
+            Arc::clone(&storage),
+            Arc::new(LocalContentStore::new(storage.paths().clone())),
+            Arc::new(NoopOsSyncAdapter),
+        );
+
+        let ev_11 = SseEvent::ItemChanged(ItemChangedEvent {
+            seq: 11,
+            pillar: "drive".to_string(),
+            resource_type: "item".to_string(),
+            resource_id: "drv_11".to_string(),
+            parent_id: None,
+            etag: None,
+            op: "upsert".to_string(),
+        });
+        let outcome_11 = engine.apply_sse_event("tok", ev_11).await.unwrap();
+        assert!(matches!(outcome_11, SseEventOutcome::Applied(_)));
+        assert!(storage.get_remote_item("drv_10").unwrap().is_some());
+        assert!(storage.get_remote_item("drv_11").unwrap().is_some());
+        assert_eq!(storage.sync_state().unwrap().cursor_seq, 11);
+
+        // Late seq=10 arrives after seq=11 and is cleanly ignored without extra HTTP calls.
+        let ev_10 = SseEvent::ItemChanged(ItemChangedEvent {
+            seq: 10,
+            pillar: "drive".to_string(),
+            resource_type: "item".to_string(),
+            resource_id: "drv_10".to_string(),
+            parent_id: None,
+            etag: None,
+            op: "upsert".to_string(),
+        });
+        let outcome_10 = engine.apply_sse_event("tok", ev_10).await.unwrap();
+        assert_eq!(outcome_10, SseEventOutcome::IgnoredDuplicate { seq: 10 });
+    }
+
+    #[tokio::test]
+    async fn sse_resync_required_rebuilds_cache_and_locked_account_refuses_sync() {
+        let responses = vec![
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![("X-Outpost-Latest-Seq", "50")],
+                body: r#"{"items":[{"id":"drv_r","name":"resynced.md","kind":"file","path":"resynced.md","size_bytes":4}],"has_more":false}"#.to_string(),
+            },
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: r#"{"items":[],"latest_seq":50,"has_more":false}"#.to_string(),
+            },
+        ];
+
+        let (base_url, _reqs) = spawn_scripted_http_server(responses).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let url = InstanceUrl::parse(&base_url).unwrap();
+        let key = AccountKey::new(url.clone(), "usr_1").unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let storage = Arc::new(AccountStorage::open(&roots, &key).unwrap());
+        let local_content = LocalContentStore::new(storage.paths().clone());
+        local_content
+            .write_offline_bytes("drv_keep", b"durable-copy")
+            .unwrap();
+
+        let engine = SyncEngine::new(
+            DriveHttpClient::new(DriveClientConfig::new(url)).unwrap(),
+            Arc::clone(&storage),
+            Arc::new(local_content.clone()),
+            Arc::new(NoopOsSyncAdapter),
+        );
+
+        let resync = engine
+            .apply_sse_event(
+                "tok",
+                SseEvent::ResyncRequired(ResyncRequiredEvent {
+                    reason: "gap_too_large".to_string(),
+                    latest_seq: 50,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resync,
+            SseEventOutcome::Resynced { reason, .. } if reason == "gap_too_large"
+        ));
+        assert_eq!(storage.sync_state().unwrap().cursor_seq, 50);
+        assert!(local_content.has_offline_bytes("drv_keep").unwrap());
+
+        // Locked account MUST refuse to run sync until unlocked by the same User.
+        storage.mark_locked(Some("password_changed")).unwrap();
+        let err = engine
+            .sync_delta_or_recover("tok")
+            .await
+            .expect_err("locked account must refuse sync");
+        assert!(matches!(err, DriveError::AccountLocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn proxy_404_without_outpost_not_found_code_does_not_delete_offline_bytes() {
+        let responses = vec![
+            ScriptedResponse {
+                status: "200 OK",
+                headers: vec![],
+                body: r#"{"items":[{"seq":2,"pillar":"drive","resource_type":"item","resource_id":"drv_1","op":"upsert","changed_at":"2026-12-22T00:00:00Z"}],"latest_seq":2,"has_more":false}"#.to_string(),
+            },
+            // Reverse proxy returns HTML 404 (not Outpost's RFC 9457 code="not_found").
+            ScriptedResponse {
+                status: "404 Not Found",
+                headers: vec![],
+                body: "<html><body>404 nginx</body></html>".to_string(),
+            },
+        ];
+
+        let (base_url, _reqs) = spawn_scripted_http_server(responses).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let url = InstanceUrl::parse(&base_url).unwrap();
+        let key = AccountKey::new(url.clone(), "usr_1").unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let storage = Arc::new(AccountStorage::open(&roots, &key).unwrap());
+        storage.replace_remote_tree(&[], 1).unwrap();
+        let local_content = LocalContentStore::new(storage.paths().clone());
+        local_content
+            .write_offline_bytes("drv_1", b"do-not-delete")
+            .unwrap();
+
+        let engine = SyncEngine::new(
+            DriveHttpClient::new(DriveClientConfig::new(url)).unwrap(),
+            Arc::clone(&storage),
+            Arc::new(local_content.clone()),
+            Arc::new(NoopOsSyncAdapter),
+        );
+
+        let err = engine
+            .sync_delta_or_recover("tok")
+            .await
+            .expect_err("proxy 404 must error instead of deleting offline bytes");
+        assert!(matches!(err, DriveError::ApiError { status: 404, .. }));
+        assert!(local_content.has_offline_bytes("drv_1").unwrap());
+        assert_eq!(storage.sync_state().unwrap().cursor_seq, 1);
+    }
+
+    #[tokio::test]
     async fn cursor_expired_410_rebuilds_cache_while_preserving_durable_state() {
         let responses = vec![
-            // First delta call returns 410 sync_cursor_expired.
             ScriptedResponse {
                 status: "410 Gone",
                 headers: vec![],
                 body: r#"{"code":"sync_cursor_expired","detail":"pruned","pruned_before_seq":100,"latest_seq":120}"#.to_string(),
             },
-            // Recovery recursive snapshot page 1.
             ScriptedResponse {
                 status: "200 OK",
                 headers: vec![("X-Outpost-Latest-Seq", "120")],
                 body: r#"{"items":[{"id":"drv_new","name":"fresh.md","kind":"file","path":"fresh.md","size_bytes":9}],"has_more":false}"#.to_string(),
             },
-            // Post-snapshot delta catch-up.
             ScriptedResponse {
                 status: "200 OK",
                 headers: vec![],
@@ -646,7 +811,6 @@ mod tests {
         let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
         let storage = Arc::new(AccountStorage::open(&roots, &key).unwrap());
 
-        // Seed old snapshot + durable offline bytes + durable marks + pending changes.
         storage
             .replace_remote_tree(
                 &[RemoteDriveItem {
@@ -678,6 +842,8 @@ mod tests {
                 item_id: "drv_new".to_string(),
                 marked_at: 1,
                 recursive: false,
+                synced_write_etag: None,
+                synced_content_sha256: None,
             })
             .unwrap();
         storage
@@ -709,13 +875,11 @@ mod tests {
             }
         ));
 
-        // Cache tier updated to drv_new @ seq 120 and stale blocks cleared.
         assert_eq!(storage.sync_state().unwrap().cursor_seq, 120);
         assert!(storage.get_remote_item("drv_old").unwrap().is_none());
         assert!(storage.get_remote_item("drv_new").unwrap().is_some());
         assert!(!storage.paths().blocks_dir.join("drv_old.0.blk").exists());
 
-        // Durable tier completely untouched!
         assert_eq!(
             local_content
                 .read_offline_bytes("drv_new")

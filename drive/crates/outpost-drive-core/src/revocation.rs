@@ -4,7 +4,12 @@
 //! destructive wipe:
 //! - On SSE `event: auth.revoked` (or failed refresh), confirms
 //!   `revocation_action: "wipe" | "lock"` by calling `POST /api/v1/oauth/token`
-//!   with the stored refresh token.
+//!   with the stored refresh token, serialized through the same per-account refresh
+//!   lock as normal token renewal so concurrent refreshes can never collide on
+//!   `attempt_id`.
+//! - Persists the confirmed action (`pending_revocation`) durably BEFORE deleting
+//!   credentials or starting teardown so a crash mid-wipe resumes cleanly as `wipe`
+//!   rather than degrading to `lock`.
 //! - Defaults safely to `RevocationAction::Lock` when no revocation notice exists
 //!   (e.g. >90 days offline after `oauth_drive_revocations` pruning) or when the
 //!   field is absent.
@@ -12,16 +17,15 @@
 //!   `Available Offline` bytes while preserving `Available Offline` marks,
 //!   durable `Pending Changes`, and unresolved conflicts.
 //! - `wipe` drops credentials + disposable cache tier + durable tier completely.
+//! - Adapter callback failures (e.g. a busy mount failing to unmount) are recorded
+//!   best-effort and NEVER block security lock/wipe teardown.
 //! - HTTP `426 app_too_old` and transient transport/5xx errors NEVER trigger
 //!   a lock or wipe.
 
 use std::sync::Arc;
 
-use uuid::Uuid;
-use zeroize::Zeroizing;
-
 use crate::adapter::{ContentStore, OsSyncAdapter};
-use crate::auth::refresh_tokens;
+use crate::auth::{account_refresh_lock, refresh_and_persist_locked};
 use crate::config::AccountKey;
 use crate::error::{DriveError, Result};
 use crate::http::DriveHttpClient;
@@ -43,7 +47,8 @@ pub struct RevocationDecision {
 /// Result of checking a stored refresh token against `POST /api/v1/oauth/token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationVerification {
-    /// Server rejected the dead refresh token with `400 invalid_grant`.
+    /// Server rejected the dead refresh token with `400 invalid_grant` (or a prior
+    /// confirmed revocation was already persisted before an interrupted crash).
     Confirmed(RevocationDecision),
     /// Token exchange actually succeeded; credentials were rotated and persisted.
     StillValid(StoredCredentials),
@@ -108,58 +113,65 @@ impl<'a> RevocationCoordinator<'a> {
         }
     }
 
-    /// Calls `POST /api/v1/oauth/token` with the stored refresh token to confirm
-    /// whether the server recorded `revocation_action: "wipe"` or `"lock"`.
+    /// Resumes any previously confirmed revocation action (`wipe` or `lock`) that was
+    /// interrupted by a crash before completing, returning `Ok(None)` when none is pending.
+    pub fn resume_pending_revocation(&self) -> Result<Option<RevocationOutcome>> {
+        let Some(pending) = self.storage.pending_revocation()? else {
+            return Ok(None);
+        };
+        let reason_opt = pending.reason.as_deref();
+        let _ = self.os_adapter.on_revocation_started(reason_opt);
+        self.execute_action(pending.action, reason_opt)?;
+        Ok(Some(RevocationOutcome::Executed {
+            decision: RevocationDecision {
+                action: pending.action,
+                server_confirmed: true,
+            },
+            trigger_reason: pending.reason,
+        }))
+    }
+
+    /// Calls `POST /api/v1/oauth/token` with the stored refresh token (serialized behind
+    /// the shared per-account refresh lock) to confirm whether the server recorded
+    /// `revocation_action: "wipe"` or `"lock"`.
     ///
+    /// - If a confirmed `pending_revocation` is already persisted in `durable.sqlite`
+    ///   (e.g. crash mid-wipe after credentials were deleted), immediately returns that
+    ///   exact confirmed action rather than degrading to `Lock`.
     /// - Never executes a destructive wipe on network errors, 5xx errors, or
     ///   `426 app_too_old`.
-    /// - If no refresh token is stored locally, fails safe to `Lock` (`server_confirmed = false`).
+    /// - If no refresh token is stored locally and no pending revocation was recorded,
+    ///   fails safe to `Lock` (`server_confirmed = false`).
     pub async fn verify_with_token_endpoint(&self) -> Result<RevocationVerification> {
-        let Some(mut creds) = self.keystore.load(self.account_key)? else {
+        if let Some(pending) = self.storage.pending_revocation()? {
+            return Ok(RevocationVerification::Confirmed(RevocationDecision {
+                action: pending.action,
+                server_confirmed: true,
+            }));
+        }
+
+        let lock = account_refresh_lock(self.account_key);
+        let _guard = lock.lock().await;
+
+        let Some(creds) = self.keystore.load(self.account_key)? else {
             return Ok(RevocationVerification::Confirmed(classify_invalid_grant(
                 None,
             )));
         };
 
-        let Some(refresh_token) = creds
+        if creds
             .refresh_token
             .as_ref()
             .filter(|t| !t.is_empty())
-            .map(|t| Zeroizing::new(t.expose_secret().to_string()))
-        else {
+            .is_none()
+        {
             return Ok(RevocationVerification::Confirmed(classify_invalid_grant(
                 None,
             )));
-        };
+        }
 
-        // Persist attempt_id before sending so if the refresh token turns out to be
-        // still valid, Outpost's 72-hour retry grace window stays intact.
-        let attempt_id = match creds.pending_refresh_attempt_id.clone() {
-            Some(existing) if !existing.trim().is_empty() => existing,
-            _ => {
-                let new_id = Uuid::new_v4().to_string();
-                creds.pending_refresh_attempt_id = Some(new_id.clone());
-                self.keystore.save(self.account_key, &creds)?;
-                new_id
-            }
-        };
-
-        match refresh_tokens(self.client, refresh_token.as_str(), &attempt_id).await {
-            Ok(resp) => {
-                let mut updated = resp.into_stored_credentials(
-                    self.account_key.instance_url.clone(),
-                    &self.account_key.user_id,
-                );
-                if updated.family_id.is_none() {
-                    updated.family_id = creds.family_id;
-                }
-                if updated.refresh_token.is_none() {
-                    updated.refresh_token = creds.refresh_token;
-                }
-                updated.pending_refresh_attempt_id = None;
-                self.keystore.save(self.account_key, &updated)?;
-                Ok(RevocationVerification::StillValid(updated))
-            }
+        match refresh_and_persist_locked(self.client, self.keystore, self.account_key).await {
+            Ok(updated) => Ok(RevocationVerification::StillValid(updated)),
             Err(DriveError::OAuthInvalidGrant {
                 revocation_action, ..
             }) => Ok(RevocationVerification::Confirmed(classify_invalid_grant(
@@ -169,7 +181,7 @@ impl<'a> RevocationCoordinator<'a> {
                 min_revision,
                 message,
             }) => {
-                self.os_adapter.on_protocol_too_old(min_revision)?;
+                let _ = self.os_adapter.on_protocol_too_old(min_revision);
                 Err(DriveError::ProtocolTooOld {
                     min_revision,
                     message,
@@ -180,18 +192,24 @@ impl<'a> RevocationCoordinator<'a> {
     }
 
     /// Handles an online SSE `event: auth.revoked` notification:
-    /// 1. Immediately notifies `OsSyncAdapter::on_revocation_started` (unmounts drive).
+    /// 1. Persists `revocation_verification_pending` durably and immediately notifies
+    ///    `OsSyncAdapter::on_revocation_started` best-effort (unmounts drive without
+    ///    letting an adapter error block teardown).
     /// 2. Confirms `revocation_action: "wipe" | "lock"` via `POST /api/v1/oauth/token`
     ///    using the stored refresh token.
-    /// 3. Executes `lock` or `wipe` only after confirmation (defaulting to `lock` if no
-    ///    notice exists).
+    /// 3. If still valid (false alarm), clears pending verification, notifies
+    ///    `OsSyncAdapter::on_revocation_aborted`, and preserves all data.
+    /// 4. If confirmed, executes `lock` or `wipe` (defaulting to `lock` if no notice exists).
     pub async fn handle_sse_auth_revoked(&self, reason: &str) -> Result<RevocationOutcome> {
         let trimmed = reason.trim();
         let reason_opt = (!trimmed.is_empty()).then_some(trimmed);
-        self.os_adapter.on_revocation_started(reason_opt)?;
+        let _ = self.storage.set_revocation_verification_pending(reason_opt);
+        let _ = self.os_adapter.on_revocation_started(reason_opt);
 
         match self.verify_with_token_endpoint().await? {
             RevocationVerification::StillValid(creds) => {
+                let _ = self.storage.clear_revocation_verification_pending();
+                let _ = self.os_adapter.on_revocation_aborted();
                 Ok(RevocationOutcome::TokenStillValid(creds))
             }
             RevocationVerification::Confirmed(decision) => {
@@ -211,8 +229,15 @@ impl<'a> RevocationCoordinator<'a> {
         revocation_action: Option<RevocationAction>,
         reason: Option<&str>,
     ) -> Result<RevocationOutcome> {
-        let decision = classify_invalid_grant(revocation_action);
-        self.os_adapter.on_revocation_started(reason)?;
+        let decision = if let Some(pending) = self.storage.pending_revocation()? {
+            RevocationDecision {
+                action: pending.action,
+                server_confirmed: true,
+            }
+        } else {
+            classify_invalid_grant(revocation_action)
+        };
+        let _ = self.os_adapter.on_revocation_started(reason);
         self.execute_action(decision.action, reason)?;
         Ok(RevocationOutcome::Executed {
             decision,
@@ -220,24 +245,33 @@ impl<'a> RevocationCoordinator<'a> {
         })
     }
 
-    /// Executes the confirmed `RevocationAction` (`Lock` or `Wipe`) across credentials,
-    /// byte caches, two-tier SQLite storage, and the OS adapter.
+    /// Executes the confirmed `RevocationAction` (`Lock` or `Wipe`) across durable intent
+    /// persistence, byte caches, two-tier SQLite storage, credentials, and the OS adapter.
+    ///
+    /// Order guarantees crash safety:
+    /// - `pending_revocation` is committed to `durable.sqlite` BEFORE credentials are
+    ///   deleted so an interrupted wipe always resumes as `Wipe`.
+    /// - Adapter notifications are best-effort and never block deletion of credentials/data.
     pub fn execute_action(&self, action: RevocationAction, reason: Option<&str>) -> Result<()> {
         match action {
             RevocationAction::Lock => {
-                self.keystore.delete(self.account_key)?;
+                self.storage.set_pending_revocation(action, reason)?;
+                self.storage.mark_locked(reason)?;
                 self.content_store.purge_synced_offline_bytes()?;
                 self.storage.delete_cache_tier()?;
-                self.storage.mark_locked(reason)?;
-                self.os_adapter.on_account_locked(reason)?;
+                self.keystore.delete(self.account_key)?;
+                self.storage.clear_pending_revocation()?;
+                let _ = self.storage.clear_revocation_verification_pending();
+                let _ = self.os_adapter.on_account_locked(reason);
                 Ok(())
             }
             RevocationAction::Wipe => {
-                self.keystore.delete(self.account_key)?;
+                self.storage.set_pending_revocation(action, reason)?;
                 self.content_store.purge_all_bytes()?;
                 self.storage.delete_cache_tier()?;
+                self.keystore.delete(self.account_key)?;
                 self.storage.delete_durable_tier()?;
-                self.os_adapter.on_account_wiped(reason)?;
+                let _ = self.os_adapter.on_account_wiped(reason);
                 Ok(())
             }
         }
@@ -264,6 +298,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingOsAdapter {
         events: Mutex<Vec<String>>,
+        fail_on_revocation_started: bool,
     }
 
     impl RecordingOsAdapter {
@@ -283,6 +318,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("started:{}", reason.unwrap_or("")));
+            if self.fail_on_revocation_started {
+                return Err(DriveError::InvalidConfig("mount busy".to_string()));
+            }
+            Ok(())
+        }
+
+        fn on_revocation_aborted(&self) -> Result<()> {
+            self.events.lock().unwrap().push("aborted".to_string());
             Ok(())
         }
 
@@ -330,6 +373,7 @@ mod tests {
 
     struct Fixture {
         _tmp: tempfile::TempDir,
+        roots: StorageRoots,
         client: DriveHttpClient,
         keystore: FileKeystore,
         account_key: AccountKey,
@@ -340,7 +384,7 @@ mod tests {
         os_adapter_dyn: Arc<dyn OsSyncAdapter>,
     }
 
-    fn setup_fixture(base_url: &str) -> Fixture {
+    fn setup_fixture_with_adapter(base_url: &str, adapter: RecordingOsAdapter) -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let url = InstanceUrl::parse(base_url).unwrap();
         let account_key = AccountKey::new(url.clone(), "usr_1").unwrap();
@@ -396,6 +440,8 @@ mod tests {
                 item_id: "drv_1".to_string(),
                 marked_at: 10,
                 recursive: false,
+                synced_write_etag: Some("etag-1".to_string()),
+                synced_content_sha256: None,
             })
             .unwrap();
         storage
@@ -436,11 +482,12 @@ mod tests {
         .unwrap();
 
         let content_store: Arc<dyn ContentStore> = Arc::new(local_content.clone());
-        let os_adapter = Arc::new(RecordingOsAdapter::default());
+        let os_adapter = Arc::new(adapter);
         let os_adapter_dyn: Arc<dyn OsSyncAdapter> = os_adapter.clone();
 
         Fixture {
             _tmp: tmp,
+            roots,
             client,
             keystore,
             account_key,
@@ -452,14 +499,24 @@ mod tests {
         }
     }
 
+    fn setup_fixture(base_url: &str) -> Fixture {
+        setup_fixture_with_adapter(base_url, RecordingOsAdapter::default())
+    }
+
     #[tokio::test]
-    async fn sse_revoked_confirms_wipe_via_token_endpoint_and_deletes_both_tiers() {
+    async fn sse_revoked_confirms_wipe_even_when_unmount_adapter_errors() {
         let url = spawn_token_server(
             "400 Bad Request",
             r#"{"error":"invalid_grant","revocation_action":"wipe"}"#,
         )
         .await;
-        let f = setup_fixture(&url);
+        let f = setup_fixture_with_adapter(
+            &url,
+            RecordingOsAdapter {
+                events: Mutex::new(Vec::new()),
+                fail_on_revocation_started: true,
+            },
+        );
         let coord = RevocationCoordinator::new(
             &f.client,
             &f.keystore,
@@ -484,7 +541,6 @@ mod tests {
             }
         );
 
-        // Credentials, cache tier, AND durable tier must all be completely removed.
         assert_eq!(f.keystore.load(&f.account_key).unwrap(), None);
         assert!(!f.storage.paths().cache_dir.exists());
         assert!(!f.storage.paths().data_dir.exists());
@@ -496,7 +552,6 @@ mod tests {
 
     #[tokio::test]
     async fn sse_revoked_lock_and_no_notice_default_preserve_marks_pending_and_conflicts() {
-        // Empty revocation_action (e.g. >90 days pruned) must default safely to Lock.
         let url = spawn_token_server("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
         let f = setup_fixture(&url);
         let coord = RevocationCoordinator::new(
@@ -523,17 +578,12 @@ mod tests {
             }
         );
 
-        // Credentials, disposable cache, and synced offline bytes are dropped.
         assert_eq!(f.keystore.load(&f.account_key).unwrap(), None);
         assert!(!f.storage.paths().cache_dir.exists());
         assert!(!f.local_content.has_offline_bytes("drv_1").unwrap());
-
-        // Durable tier preserves marks, Pending Changes (+ staged payload), conflicts (+ server copy), and lock status.
         assert!(f.storage.lock_status().unwrap().locked);
-        assert_eq!(
-            f.storage.lock_status().unwrap().reason.as_deref(),
-            Some("password_changed")
-        );
+        assert_eq!(f.storage.pending_revocation().unwrap(), None);
+        assert_eq!(f.storage.revocation_verification_pending().unwrap(), None);
         assert_eq!(f.storage.list_available_offline_marks().unwrap().len(), 1);
         assert_eq!(f.storage.list_pending_changes().unwrap().len(), 1);
         assert_eq!(
@@ -548,6 +598,117 @@ mod tests {
         assert_eq!(
             f.os_adapter.events(),
             vec!["started:password_changed", "locked:password_changed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn false_alarm_still_valid_persists_rotated_tokens_and_aborts_revocation() {
+        let url = spawn_token_server(
+            "200 OK",
+            r#"{"access_token":"acc_fresh","token_type":"Bearer","expires_in":3600,"refresh_token":"ref_fresh","scope":"drive:read drive:write offline_access","family_id":"oaf_1"}"#,
+        )
+        .await;
+        let f = setup_fixture(&url);
+        let coord = RevocationCoordinator::new(
+            &f.client,
+            &f.keystore,
+            &f.account_key,
+            &f.storage,
+            &f.content_store,
+            &f.os_adapter_dyn,
+        );
+
+        let outcome = coord
+            .handle_sse_auth_revoked("device_revoked")
+            .await
+            .unwrap();
+        match outcome {
+            RevocationOutcome::TokenStillValid(creds) => {
+                assert_eq!(creds.access_token.expose_secret(), "acc_fresh");
+                assert_eq!(
+                    creds.refresh_token.as_ref().unwrap().expose_secret(),
+                    "ref_fresh"
+                );
+            }
+            other => panic!("expected TokenStillValid, got {other:?}"),
+        }
+
+        // Everything stays intact and mount gets on_revocation_aborted.
+        assert!(f.storage.paths().cache_dir.exists());
+        assert!(f.local_content.has_offline_bytes("drv_1").unwrap());
+        assert!(!f.storage.lock_status().unwrap().locked);
+        assert_eq!(f.storage.revocation_verification_pending().unwrap(), None);
+        assert_eq!(
+            f.os_adapter.events(),
+            vec!["started:device_revoked", "aborted"]
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_wipe_resumes_as_wipe_even_after_credentials_are_deleted() {
+        let url = spawn_token_server("500 Internal Server Error", "{}").await;
+        let f = setup_fixture(&url);
+
+        // Simulate crash mid-wipe: pending_revocation=wipe recorded, credentials already gone,
+        // but durable tier still exists on disk.
+        f.storage
+            .set_pending_revocation(RevocationAction::Wipe, Some("device_revoked"))
+            .unwrap();
+        f.keystore.delete(&f.account_key).unwrap();
+        assert!(f.storage.paths().data_dir.exists());
+
+        // Reopen storage and resume pending revocation -> MUST complete full Wipe (not Lock!).
+        let reopened = Arc::new(AccountStorage::open(&f.roots, &f.account_key).unwrap());
+        let content_store: Arc<dyn ContentStore> =
+            Arc::new(LocalContentStore::new(reopened.paths().clone()));
+        let coord = RevocationCoordinator::new(
+            &f.client,
+            &f.keystore,
+            &f.account_key,
+            &reopened,
+            &content_store,
+            &f.os_adapter_dyn,
+        );
+
+        let resumed = coord
+            .resume_pending_revocation()
+            .unwrap()
+            .expect("pending wipe must resume");
+        assert_eq!(
+            resumed,
+            RevocationOutcome::Executed {
+                decision: RevocationDecision {
+                    action: RevocationAction::Wipe,
+                    server_confirmed: true,
+                },
+                trigger_reason: Some("device_revoked".to_string()),
+            }
+        );
+        assert!(!reopened.paths().cache_dir.exists());
+        assert!(!reopened.paths().data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_without_pending_wipe_fails_safe_to_lock() {
+        let url = spawn_token_server("500 Internal Server Error", "{}").await;
+        let f = setup_fixture(&url);
+        f.keystore.delete(&f.account_key).unwrap();
+
+        let coord = RevocationCoordinator::new(
+            &f.client,
+            &f.keystore,
+            &f.account_key,
+            &f.storage,
+            &f.content_store,
+            &f.os_adapter_dyn,
+        );
+        let verified = coord.verify_with_token_endpoint().await.unwrap();
+        assert_eq!(
+            verified,
+            RevocationVerification::Confirmed(RevocationDecision {
+                action: RevocationAction::Lock,
+                server_confirmed: false,
+            })
         );
     }
 
@@ -575,6 +736,14 @@ mod tests {
         assert!(f.keystore.load(&f.account_key).unwrap().is_some());
         assert!(f.storage.paths().data_dir.exists());
         assert!(f.local_content.has_offline_bytes("drv_1").unwrap());
+        // Verification pending stays persisted so the daemon knows to re-verify on reconnect.
+        assert_eq!(
+            f.storage
+                .revocation_verification_pending()
+                .unwrap()
+                .as_deref(),
+            Some("device_revoked")
+        );
 
         let url_426 = spawn_token_server(
             "426 Upgrade Required",

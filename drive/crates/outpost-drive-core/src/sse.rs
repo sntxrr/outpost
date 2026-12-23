@@ -97,10 +97,12 @@ pub struct SseFrame {
     pub data: String,
 }
 
-/// Incremental W3C Server-Sent Events frame parser.
+/// Incremental W3C Server-Sent Events frame parser supporting `\n`, `\r\n`, and bare `\r`
+/// line endings per the EventSource specification.
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    saw_trailing_cr: bool,
     current_id: Option<String>,
     current_event: Option<String>,
     current_data: Vec<String>,
@@ -120,20 +122,47 @@ impl SseParser {
                 "SSE line buffer exceeded maximum allowed size".to_string(),
             ));
         }
-        self.buf.extend_from_slice(chunk);
 
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            // Drop trailing '\n' and optional '\r'.
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
+        let mut slice = chunk;
+        if self.saw_trailing_cr {
+            self.saw_trailing_cr = false;
+            if slice.first() == Some(&b'\n') {
+                slice = &slice[1..];
             }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
+        }
+        self.buf.extend_from_slice(slice);
+
+        let mut i = 0;
+        while i < self.buf.len() {
+            match self.buf[i] {
+                b'\n' => {
+                    let line_bytes = self.buf.drain(..i).collect::<Vec<u8>>();
+                    self.buf.remove(0); // drop '\n'
+                    let line = String::from_utf8(line_bytes).map_err(|e| {
+                        DriveError::Sse(format!("SSE stream contained invalid UTF-8: {e}"))
+                    })?;
+                    self.process_line(&line);
+                    i = 0;
+                }
+                b'\r' => {
+                    let line_bytes = self.buf.drain(..i).collect::<Vec<u8>>();
+                    self.buf.remove(0); // drop '\r'
+                    if self.buf.first() == Some(&b'\n') {
+                        self.buf.remove(0); // drop paired '\n'
+                    } else if self.buf.is_empty() {
+                        // '\r' fell right at chunk boundary; swallow '\n' if it starts the next chunk.
+                        self.saw_trailing_cr = true;
+                    }
+                    let line = String::from_utf8(line_bytes).map_err(|e| {
+                        DriveError::Sse(format!("SSE stream contained invalid UTF-8: {e}"))
+                    })?;
+                    self.process_line(&line);
+                    i = 0;
+                }
+                _ => {
+                    i += 1;
+                }
             }
-            let line = String::from_utf8(line_bytes)
-                .map_err(|e| DriveError::Sse(format!("SSE stream contained invalid UTF-8: {e}")))?;
-            self.process_line(&line);
         }
 
         Ok(())
@@ -286,8 +315,8 @@ mod tests {
             "data: {\"seq\":42,\"pillar\":\"drive\",\"resource_type\":\"item\",\"resource_id\":\"drv_1\",\"op\":\"upsert\"}\n\n",
             "event: auth.revoked\r\n",
             "data: {\"reason\":\"device_revoked\"}\r\n\r\n",
-            "event: resync.required\n",
-            "data: {\"reason\":\"cursor_expired\",\"latest_seq\":99}\n\n"
+            "event: resync.required\r",
+            "data: {\"reason\":\"cursor_expired\",\"latest_seq\":99}\r\r"
         );
 
         // Feed 7 bytes at a time to exercise arbitrary TCP chunk splits.

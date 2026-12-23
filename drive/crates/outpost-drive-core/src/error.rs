@@ -89,6 +89,15 @@ pub enum DriveError {
     #[error("SSE stream error: {0}")]
     Sse(String),
 
+    /// Account is locked following a `lock` revocation and must be re-authenticated
+    /// by the same User before sync can resume.
+    #[error("account is locked pending re-sign-in{}", reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default())]
+    AccountLocked { reason: Option<String> },
+
+    /// Content store has been revoked (locked or wiped) and refuses new offline writes.
+    #[error("content store is revoked and no longer accepts writes")]
+    ContentStoreRevoked,
+
     /// Loopback callback listener failed or timed out waiting for browser redirect.
     #[error("OAuth callback failed: {0}")]
     OAuthCallback(String),

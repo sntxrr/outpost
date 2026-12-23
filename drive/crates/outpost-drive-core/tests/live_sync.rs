@@ -51,7 +51,6 @@ use outpost_drive_core::keystore::{
 use outpost_drive_core::revocation::{
     RevocationCoordinator, RevocationDecision, RevocationOutcome,
 };
-use outpost_drive_core::sse::SseEvent;
 use outpost_drive_core::storage::{
     AccountStorage, AvailableOfflineMark, ConflictRecord, PendingChangeRecord, StorageRoots,
     CACHEDIR_TAG_SIGNATURE,
@@ -717,6 +716,8 @@ fn seed_durable_state(
             item_id: item_id.to_string(),
             marked_at: 100,
             recursive: true,
+            synced_write_etag: Some("etag-live-1".to_string()),
+            synced_content_sha256: None,
         })
         .unwrap();
     let offline_file = local_content
@@ -1204,8 +1205,12 @@ async fn live_revocation_wipe_vs_lock_online_sse_and_offline_reconnect() {
                 .expect("timeout waiting for SSE auth.revoked")
                 .expect("SSE read")
                 .expect("SSE closed without auth.revoked");
-            if let SseEvent::AuthRevoked(rev) = ev {
-                break rev.reason;
+            if let SseEventOutcome::AuthRevoked { reason } = engine
+                .apply_sse_event(creds.access_token.expose_secret(), ev)
+                .await
+                .unwrap()
+            {
+                break reason;
             }
         };
         assert_eq!(revoked_reason, "device_revoked");
@@ -1276,8 +1281,12 @@ async fn live_revocation_wipe_vs_lock_online_sse_and_offline_reconnect() {
                 .expect("timeout waiting for bulk_devices_revoked SSE")
                 .expect("SSE read")
                 .expect("SSE closed without auth.revoked");
-            if let SseEvent::AuthRevoked(rev) = ev {
-                break rev.reason;
+            if let SseEventOutcome::AuthRevoked { reason } = engine
+                .apply_sse_event(creds.access_token.expose_secret(), ev)
+                .await
+                .unwrap()
+            {
+                break reason;
             }
         };
         assert_eq!(revoked_reason, "bulk_devices_revoked");
