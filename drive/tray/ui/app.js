@@ -1,6 +1,7 @@
 // Application controller & native <dialog> modals for Outpost Drive Offline Manager.
 
 import {
+  isTrashImpactHoldConflict,
   renderConflictsTab,
   renderOfflineTab,
   renderPreferencesTab,
@@ -793,7 +794,13 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       onError ? { onError } : {}
     );
     if (res) {
-      store.setNotice("ok", "Conflict resolved.");
+      const notice =
+        resolution === "confirm_trash_revoke_shares"
+          ? "Moved to Trash and revoked Share Links."
+          : resolution === "cancel_trash_keep_file"
+            ? "Kept file and preserved Share Links."
+            : "Conflict resolved.";
+      store.setNotice("ok", notice);
       await Promise.all([refreshStatus(), refreshConflicts()]);
       return true;
     }
@@ -924,7 +931,10 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       track(executeResolveOne(conflictId, resolution));
     },
     onResolveAll(resolution) {
-      const count = store.getState().conflicts.length;
+      const count = store
+        .getState()
+        .conflicts.filter((c) => !isTrashImpactHoldConflict(c)).length;
+      if (count === 0) return;
       const label =
         resolution === "keep_server"
           ? "Keep the server's (all)"

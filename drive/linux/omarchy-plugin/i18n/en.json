@@ -98,6 +98,9 @@
     "one": "%1 active Share Link will be revoked if trashed.",
     "other": "%1 active Share Links will be revoked if trashed."
   },
+  "conflicts.trashImpactDetail": "Moving this item to Trash will revoke its active Share Links.",
+  "conflicts.confirmTrashRevokeShares": "Move to Trash & revoke Share Links",
+  "conflicts.cancelTrashKeepFile": "Keep file",
   "conflicts.openMine": "Open mine",
   "conflicts.openServer": "Open server's",
   "conflicts.showInFolio": "Show in Folio",

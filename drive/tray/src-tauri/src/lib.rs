@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use outpost_drive_ipc::{
-    ConflictResolutionChoice, CreateShareResult, DaemonStatus, FreeUpSpaceResult, IpcEvent,
-    ListConflictsResult, ListSharesResult, OpenUiTarget, ResolveConflictResult, RevokeShareResult,
+    CreateShareResult, DaemonStatus, FreeUpSpaceResult, IpcEvent, ListConflictsResult,
+    ListSharesResult, OpenUiTarget, ResolveConflictResult, RevokeShareResult,
     SetAvailableOfflineResult, SyncControlCommand, SyncControlResult,
 };
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ipc_bridge::{
     control_sync, fetch_conflicts, fetch_offline_items, fetch_shares, fetch_status,
     mark_folder_offline, reload_account, resolve_conflicts, run_subscription_loop, set_cache_limit,
-    ConflictVersionSide, OfflineItemsResponse,
+    ConflictVersionSide, OfflineItemsResponse, UiConflictResolution,
 };
 use crate::lifecycle::{
     try_focus_or_acquire_instance, FocusDismissController, InstanceGuard, InstanceOutcome,
@@ -196,7 +196,7 @@ async fn resolve_conflict(
     state: State<'_, Arc<UiRuntimeState>>,
     conflict_id: Option<String>,
     all: bool,
-    resolution: ConflictResolutionChoice,
+    resolution: UiConflictResolution,
 ) -> Result<ResolveConflictResult, String> {
     resolve_conflicts(&state.socket_path, conflict_id, all, resolution)
         .await
@@ -512,23 +512,13 @@ async fn sign_in_with_browser(
     state: State<'_, Arc<UiRuntimeState>>,
     instance_url: Option<String>,
 ) -> Result<ActionMessage, String> {
-    // When unlocking a locked account, pass its `user_id` so `outpost-drive login` unlocks
-    // the preserved local Pending Changes and Available Offline marks cleanly.
-    let locked_user_id = fetch_status(&state.socket_path)
-        .await
-        .ok()
-        .filter(|s| s.account.locked)
-        .and_then(|s| s.account.user_id);
-
+    // Do NOT pass a locked account's `user_id` via `--user-id`: `outpost-drive login`
+    // verifies the authenticated account's `capabilities.user_id` returned by the server
+    // so a different user signing in through the browser can never bypass same-user unlock.
     let config_path = state.config_path.clone();
     let cli = state.cli.clone();
     let (msg, maybe_child) = tokio::task::spawn_blocking(move || {
-        start_browser_sign_in(
-            &config_path,
-            instance_url.as_deref(),
-            locked_user_id.as_deref(),
-            &cli,
-        )
+        start_browser_sign_in(&config_path, instance_url.as_deref(), &cli)
     })
     .await
     .map_err(|e| format!("sign-in task failed: {e}"))?

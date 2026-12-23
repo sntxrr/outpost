@@ -273,6 +273,27 @@ TestCase {
     compare(conflicts[0].canOpenMine, true)
     compare(conflicts[0].canOpenServer, true)
     compare(conflicts[0].activeShareCount, 2)
+    compare(conflicts[0].isTrashImpactHold, false)
+    compare(Model.hasStandardConflicts(conflicts), true)
+
+    // Share-Link Trash-impact hold reducer (both kind and reason forms)
+    var trashHolds = Model.reduceConflictList({
+      conflicts: [
+        {
+          id: "cnf_trash_1",
+          item_id: "i9",
+          kind: "trash_impact_hold",
+          local_path: "Shared/Plan.pdf",
+          active_share_count: 3,
+          affected_item_count: 1,
+          reason: "trash_share_link_impact",
+          created_at: 1734980000
+        }
+      ]
+    }, "/home/alice/Outpost Drive")
+    compare(trashHolds.length, 1)
+    compare(trashHolds[0].isTrashImpactHold, true)
+    compare(Model.hasStandardConflicts(trashHolds), false)
 
     var diff1 = Model.diffNewConflicts({}, conflicts)
     compare(diff1.newConflicts.length, 1)
@@ -311,6 +332,19 @@ TestCase {
     compare(shares[0].safeUrl, "https://cloud.example.test/s/abc123")
   }
 
+  function test_formatShortTimestamp_handles_unix_seconds_and_iso() {
+    var tsPattern = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/
+    var fromUnixStr = Model.formatShortTimestamp("1734980000")
+    var fromUnixNum = Model.formatShortTimestamp(1734980000)
+    var fromIso = Model.formatShortTimestamp("2024-12-23T18:53:20Z")
+    verify(tsPattern.test(fromUnixStr), "expected formatted timestamp, got: " + fromUnixStr)
+    compare(fromUnixStr, fromUnixNum)
+    compare(fromUnixStr, fromIso)
+    compare(Model.formatShortTimestamp("", "Unknown time"), "Unknown time")
+    compare(Model.formatShortTimestamp(null, "Unknown time"), "Unknown time")
+    compare(Model.formatShortTimestamp("bad-date"), "bad-date")
+  }
+
   function test_formatBytes_uses_iec_units() {
     compare(Model.formatBytes(0), "0 B")
     compare(Model.formatBytes(1024), "1 KiB")
@@ -344,6 +378,14 @@ TestCase {
     compare(Model.buildCliResolveConflictArgv("", true, "keep_server"), [
       "outpost-drive", "--json", "conflicts", "resolve", "--all", "--keep-server"
     ])
+    compare(Model.buildCliResolveConflictArgv("cnf_trash", false, "confirm_trash_revoke_shares"), [
+      "outpost-drive", "--json", "conflicts", "resolve", "--confirm-trash", "--", "cnf_trash"
+    ])
+    compare(Model.buildCliResolveConflictArgv("cnf_trash", false, "cancel_trash_keep_file"), [
+      "outpost-drive", "--json", "conflicts", "resolve", "--keep-file", "--", "cnf_trash"
+    ])
+    compare(Model.buildCliResolveConflictArgv("", true, "confirm_trash_revoke_shares"), [])
+    compare(Model.buildCliResolveConflictArgv("", true, "cancel_trash_keep_file"), [])
     compare(Model.buildCliFreeAutoCacheArgv(), ["outpost-drive", "--json", "free-up-space"])
     compare(Model.buildCliFreeItemArgv("-dash.txt"), ["outpost-drive", "--json", "free-up-space", "--", "-dash.txt"])
     compare(Model.buildCliFreeItemArgv("/home/alice/Outpost Drive/Trip "), ["outpost-drive", "--json", "free-up-space", "--", "/home/alice/Outpost Drive/Trip "])

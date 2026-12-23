@@ -355,3 +355,68 @@ test("App controller preserves load errors instead of all-clear, coalesces event
   await app.flushPending();
   assert.equal(bridge.calls.filter((c) => c.cmd === "resolve_conflict").length, 1);
 });
+
+test("App controller dispatches confirm_trash_revoke_shares and cancel_trash_keep_file for trash_impact_hold conflicts", async () => {
+  const doc = createFakeDocument();
+  buildHostDom(doc);
+  const bridge = makeFakeBridge();
+  const origInvoke = bridge.invoke;
+
+  bridge.invoke = async (cmd, args = {}) => {
+    if (cmd === "list_conflicts") {
+      bridge.calls.push({ cmd, args });
+      return {
+        conflicts: [
+          {
+            id: "conf_trash_1",
+            item_id: "itm_shared_1",
+            kind: "trash_impact_hold",
+            local_path: "Client/Proposal.pdf",
+            active_share_count: 3,
+            affected_item_count: 1,
+            reason: "trash_share_link_impact",
+            created_at: 1798013200,
+          },
+        ],
+      };
+    }
+    return origInvoke(cmd, args);
+  };
+
+  const app = createOfflineManagerApp({ doc, bridge, storage: null });
+  await app.start();
+  app.store.setActiveTab("conflicts");
+  await app.flushPending();
+
+  const confirmBtn = doc.querySelector(
+    '[data-action="resolve-confirm_trash_revoke_shares"][data-conflict-id="conf_trash_1"]'
+  );
+  const keepBtn = doc.querySelector(
+    '[data-action="resolve-cancel_trash_keep_file"][data-conflict-id="conf_trash_1"]'
+  );
+  assert.ok(confirmBtn);
+  assert.ok(keepBtn);
+
+  confirmBtn.click();
+  await app.flushPending();
+
+  keepBtn.click();
+  await app.flushPending();
+
+  const resolveCalls = bridge.calls.filter((c) => c.cmd === "resolve_conflict");
+  assert.deepEqual(
+    resolveCalls.map((c) => c.args),
+    [
+      {
+        conflictId: "conf_trash_1",
+        all: false,
+        resolution: "confirm_trash_revoke_shares",
+      },
+      {
+        conflictId: "conf_trash_1",
+        all: false,
+        resolution: "cancel_trash_keep_file",
+      },
+    ]
+  );
+});

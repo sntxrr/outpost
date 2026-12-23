@@ -23,6 +23,7 @@ Column {
 
   readonly property var conflicts: service ? service.conflicts : []
   readonly property int totalConflicts: service ? Number(service.conflictsTotalCount || 0) : 0
+  readonly property bool hasStandardConflicts: Model.hasStandardConflicts(root.conflicts)
   property string pendingBulkChoice: ""
 
   function bulkLabelFor(choice) {
@@ -34,9 +35,10 @@ Column {
 
   spacing: Style.space(10)
 
-  // Bulk resolution actions (two-step confirmation prevents accidental mass overwrites)
+  // Bulk resolution actions (two-step confirmation prevents accidental mass overwrites;
+  // excludes Share-Link Trash-impact holds which must be confirmed individually)
   Column {
-    visible: root.conflicts.length > 0
+    visible: root.hasStandardConflicts
     width: parent.width
     spacing: Style.space(6)
 
@@ -128,7 +130,7 @@ Column {
   }
 
   PanelSeparator {
-    visible: root.conflicts.length > 0
+    visible: root.hasStandardConflicts
     foreground: root.foreground
   }
 
@@ -183,6 +185,7 @@ Column {
           }
 
           RowLayout {
+            visible: !conflictCard.modelData.isTrashImpactHold
             width: parent.width
             spacing: Style.space(6)
             PlainText {
@@ -204,6 +207,7 @@ Column {
           }
 
           RowLayout {
+            visible: !conflictCard.modelData.isTrashImpactHold
             width: parent.width
             spacing: Style.space(6)
             PlainText {
@@ -226,18 +230,21 @@ Column {
           }
 
           PlainText {
-            visible: conflictCard.modelData.activeShareCount > 0
+            visible: conflictCard.modelData.activeShareCount > 0 || conflictCard.modelData.isTrashImpactHold
             width: parent.width
-            text: root.strings.tn("conflicts.activeSharesWarning", conflictCard.modelData.activeShareCount)
-              .arg(Commons.I18n.formatNumber(conflictCard.modelData.activeShareCount))
+            text: conflictCard.modelData.activeShareCount > 0
+              ? root.strings.tn("conflicts.activeSharesWarning", conflictCard.modelData.activeShareCount)
+                  .arg(Commons.I18n.formatNumber(conflictCard.modelData.activeShareCount))
+              : root.strings.t("conflicts.trashImpactDetail")
             color: root.warningColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
           }
 
-          // Compare actions
+          // Compare actions (standard three-way conflicts)
           RowLayout {
+            visible: !conflictCard.modelData.isTrashImpactHold
             width: parent.width
             spacing: Style.space(6)
 
@@ -281,8 +288,9 @@ Column {
             }
           }
 
-          // Resolve actions
+          // Resolve actions (standard three-way conflicts)
           RowLayout {
+            visible: !conflictCard.modelData.isTrashImpactHold
             width: parent.width
             spacing: Style.space(6)
 
@@ -323,6 +331,40 @@ Column {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "keep_both")
+            }
+          }
+
+          // Share-Link Trash-impact confirmation actions
+          Column {
+            visible: conflictCard.modelData.isTrashImpactHold
+            width: parent.width
+            spacing: Style.space(6)
+
+            Button {
+              width: parent.width
+              focusable: true
+              text: root.strings.t("conflicts.confirmTrashRevokeShares")
+              bordered: true
+              active: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.urgentColor
+              accent: root.urgentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "confirm_trash_revoke_shares")
+            }
+
+            Button {
+              width: parent.width
+              focusable: true
+              text: root.strings.t("conflicts.cancelTrashKeepFile")
+              bordered: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "cancel_trash_keep_file")
             }
           }
         }
