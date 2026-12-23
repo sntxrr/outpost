@@ -1,0 +1,57 @@
+[package]
+name = "outpost-drive-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Outpost Drive CLI, daemon host, live Omarchy tray_mode suppression, and single open-ui launcher"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-harness = [
+    "dep:rcgen",
+    "dep:reqwest",
+    "dep:tempfile",
+    "dep:url",
+]
+
+[[bin]]
+name = "outpost-drive"
+path = "src/main.rs"
+
+[[bin]]
+name = "outpost-drive-daemon-harness"
+path = "src/bin/outpost-drive-daemon-harness.rs"
+required-features = ["test-harness"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+outpost-drive-core = { version = "0.1.0", path = "../outpost-drive-core" }
+outpost-drive-fuse = { version = "0.1.0", path = "../outpost-drive-fuse" }
+outpost-drive-ipc = { version = "0.1.0", path = "../outpost-drive-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+zeroize = "1"
+
+# Optional dependencies used exclusively by the live Linux daemon harness (03-daemon.sh).
+rcgen = { version = "0.13", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "charset", "http2"], optional = true }
+tempfile = { version = "3", optional = true }
+url = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "event", "pipe"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"
