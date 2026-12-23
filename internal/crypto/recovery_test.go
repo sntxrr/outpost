@@ -1,6 +1,7 @@
 package crypto_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/crypto"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/id"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 func TestResetUnreadableKeepsDEKsWrappedBySurvivingKeys(t *testing.T) {
@@ -449,5 +452,129 @@ func TestResetUnreadableRevokesLostMCPAccessTokensAndKeepsSurvivingOnes(t *testi
 	res2, err := crypto.ResetUnreadableOffline(ctx, store, survivingRing)
 	if err != nil || res2 != (crypto.RecoveryResult{}) {
 		t.Fatalf("repeat recovery = (%+v, %v), want zero no-op", res2, err)
+	}
+}
+
+func TestResetUnreadableOfflineRecordsPushDeviceChanges(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openTestDB(t)
+	lock, err := db.LockDataDir(filepath.Dir(store.DBPath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	newService := func(keyRing string) *crypto.Service {
+		t.Helper()
+		ring, err := crypto.ParseKeyRing(keyRing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err := crypto.NewService(store, ring, nil)
+		if err != nil {
+			ring.Zeroize()
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+		return svc
+	}
+
+	lostKey := "lost:" + randomKeyBase64(t)
+	survKey := "surv:" + randomKeyBase64(t)
+	now := db.FormatTime(time.Now().UTC())
+
+	// Seed two users and their Workspaces.
+	userA, wsA := "usr_push_rec_a", "ws_push_rec_a"
+	userB, wsB := "usr_push_rec_b", "ws_push_rec_b"
+	if err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		for _, u := range []struct{ id, ws, name string }{
+			{userA, wsA, "rec-a"},
+			{userB, wsB, "rec-b"},
+		} {
+			if _, err := q.InsertUser(ctx, sqlcgen.InsertUserParams{
+				ID: u.id, Email: u.name + "@example.test", Username: u.name, DisplayName: u.name,
+				PasswordHash: sql.NullString{String: "hash", Valid: true},
+				Status:       "active", StorageSlug: u.name, CreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				return err
+			}
+			if _, err := q.InsertWorkspace(ctx, sqlcgen.InsertWorkspaceParams{
+				ID: u.ws, UserID: u.id, CreatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrap User A's DEK with lostKey, User B's DEK and Instance DEK with survKey.
+	lostSvc := newService(lostKey)
+	if _, err := lostSvc.EncryptForUser(ctx, userA, "r1", "p1", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	survSvc := newService(survKey)
+	if _, err := survSvc.EncryptForUser(ctx, userB, "r2", "p2", []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := survSvc.EnsureInstanceDEK(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	subA := id.MustNew(id.PrefixPushSub)
+	subB := id.MustNew(id.PrefixPushSub)
+	if err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if _, err := q.InsertPushSubscription(ctx, sqlcgen.InsertPushSubscriptionParams{
+			ID: subA, UserID: userA, WorkspaceID: wsA, SessionID: "ses_a",
+			Endpoint: "https://fcm.googleapis.com/fcm/send/rec-a", KeysCipher: "c", DeviceLabel: "A", CreatedAt: now, Timezone: "UTC",
+		}); err != nil {
+			return err
+		}
+		_, err := q.InsertPushSubscription(ctx, sqlcgen.InsertPushSubscriptionParams{
+			ID: subB, UserID: userB, WorkspaceID: wsB, SessionID: "ses_b",
+			Endpoint: "https://fcm.googleapis.com/fcm/send/rec-b", KeysCipher: "c", DeviceLabel: "B", CreatedAt: now, Timezone: "UTC",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. User A DEK unreadable (survKey still valid) -> only User A's push_subscription deleted & recorded.
+	if _, err := crypto.ResetUnreadableOffline(ctx, store, survSvc.Ring()); err != nil {
+		t.Fatalf("ResetUnreadableOffline(userA): %v", err)
+	}
+	changesA, err := store.Queries().ListWorkspaceChangesSince(ctx, sqlcgen.ListWorkspaceChangesSinceParams{
+		WorkspaceID: wsA, Seq: 0, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changesA) != 1 || changesA[0].Pillar != "settings" || changesA[0].ResourceType != "push_device" || changesA[0].ResourceID != subA || changesA[0].Op != string(wsync.OpDelete) {
+		t.Fatalf("wsA changes = %+v, want 1 push_device delete for %s", changesA, subA)
+	}
+	changesB, err := store.Queries().ListWorkspaceChangesSince(ctx, sqlcgen.ListWorkspaceChangesSinceParams{
+		WorkspaceID: wsB, Seq: 0, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changesB) != 0 {
+		t.Fatalf("wsB changes = %+v, want 0 while User B DEK survives", changesB)
+	}
+
+	// 2. Instance DEK unreadable (nil ring) -> DeleteAllPushSubscriptions removes subB and records wsB push_device delete.
+	if _, err := crypto.ResetUnreadableOffline(ctx, store, nil); err != nil {
+		t.Fatalf("ResetUnreadableOffline(instance): %v", err)
+	}
+	changesB, err = store.Queries().ListWorkspaceChangesSince(ctx, sqlcgen.ListWorkspaceChangesSinceParams{
+		WorkspaceID: wsB, Seq: 0, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changesB) != 1 || changesB[0].Pillar != "settings" || changesB[0].ResourceType != "push_device" || changesB[0].ResourceID != subB || changesB[0].Op != string(wsync.OpDelete) {
+		t.Fatalf("wsB changes after instance DEK loss = %+v, want 1 push_device delete for %s", changesB, subB)
 	}
 }

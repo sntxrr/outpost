@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -18,6 +19,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
@@ -432,5 +434,115 @@ func TestPushDevicesIsolationHTTP(t *testing.T) {
 	revokedView := decodeIsolation[httpapi.PushDevicesResponse](t, body)
 	if revokedView.MobilePushEnabled || !revokedView.MobilePushRevoked {
 		t.Fatalf("after revocation: mobile_push_enabled=%v mobile_push_revoked=%v, want false/true", revokedView.MobilePushEnabled, revokedView.MobilePushRevoked)
+	}
+}
+
+func readNextPushDeviceSSEEvent(t *testing.T, br *bufio.Reader) sse.ItemChangedEvent {
+	t.Helper()
+	for {
+		raw, err := readAdminSSEEvent(br)
+		if err != nil {
+			t.Fatalf("read SSE event: %v", err)
+		}
+		if raw.Event != sse.EventItemChanged {
+			continue
+		}
+		var ev sse.ItemChangedEvent
+		if err := json.Unmarshal([]byte(raw.Data), &ev); err != nil {
+			t.Fatalf("decode item.changed %q: %v", raw.Data, err)
+		}
+		if ev.Pillar == "settings" && ev.ResourceType == "push_device" {
+			return ev
+		}
+	}
+}
+
+func TestMobilePushDeviceSSEWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	startTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	relayClock := clock.NewFake(startTime)
+	relay := newAppLoopbackPushRelay(t, relayClock)
+
+	f := newIsolationFixture(t,
+		testutil.WithStartTime(startTime),
+		testutil.WithEnv(map[string]string{
+			"OUTPOST_MOBILE_PUSH_RELAY_URL":     relay.server.URL,
+			"OUTPOST_MOBILE_PUSH_RELAY_CA_FILE": relay.caFile,
+		}),
+	)
+
+	stepUpAccount(t, f.ti, f.adminCookie, isolationPassword)
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, "/api/v1/admin/mobile-push/enroll", map[string]any{}, f.adminCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	aliceMob := pairMobileDeviceHTTP(t, f.ti, f.aliceCookie, "Alice SSE iPhone", "ios", "1.0.0", "")
+	bobMob := pairMobileDeviceHTTP(t, f.ti, f.bobCookie, "Bob SSE Pixel", "android", "1.0.0", "")
+
+	sseCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	aliceResp, aliceReader := openSSEWithCookie(t, f.ti, sseCtx, "/api/v1/events?pillars=settings", f.aliceCookie)
+	defer aliceResp.Body.Close()
+	bobResp, bobReader := openSSEWithCookie(t, f.ti, sseCtx, "/api/v1/events?pillars=settings", f.bobCookie)
+	defer bobResp.Body.Close()
+
+	// 1. Alice registers, verifies, and patches her mobile device -> Alice receives 3 push_device upserts.
+	privA, pubA := newAppDeviceKey(t)
+	regA := registerMobileDeviceHTTP(t, f.ti, aliceMob.AccessToken, privA, pubA, wire.PlatformIOS, "apns-sse-alice-1", "com.tumbleweedlabs.outpost", wire.APNsEnvProduction, "Alice SSE iPhone", 1)
+	ev := readNextPushDeviceSSEEvent(t, aliceReader)
+	if ev.ResourceID != regA.Device.ID || ev.Op != "upsert" {
+		t.Fatalf("alice register SSE = %+v, want id=%s op=upsert", ev, regA.Device.ID)
+	}
+
+	chalA, _ := relay.upstream.lastChallenge()
+	verifyMobileDeviceHTTP(t, f.ti, aliceMob.AccessToken, regA.Device.ID, privA, pubA, chalA.ChallengeNonce, "apns-sse-alice-1", chalA.InstanceIDHash)
+	ev = readNextPushDeviceSSEEvent(t, aliceReader)
+	if ev.ResourceID != regA.Device.ID || ev.Op != "upsert" {
+		t.Fatalf("alice verify SSE = %+v, want id=%s op=upsert", ev, regA.Device.ID)
+	}
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, mobilePushDevicesPath+"/"+regA.Device.ID, map[string]any{"enabled": false}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	ev = readNextPushDeviceSSEEvent(t, aliceReader)
+	if ev.ResourceID != regA.Device.ID || ev.Op != "upsert" {
+		t.Fatalf("alice patch SSE = %+v, want id=%s op=upsert", ev, regA.Device.ID)
+	}
+
+	// 2. Bob registers his own device -> FIRST event on Bob's stream MUST be Bob's own device (proving zero Alice events leaked).
+	privB, pubB := newAppDeviceKey(t)
+	regB := registerMobileDeviceHTTP(t, f.ti, bobMob.AccessToken, privB, pubB, wire.PlatformAndroid, "fcm-sse-bob-1", "com.tumbleweedlabs.outpost", "", "Bob SSE Pixel", 1)
+	evB := readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != regB.Device.ID || evB.Op != "upsert" {
+		t.Fatalf("bob first SSE = %+v, want strictly bob's id=%s op=upsert (zero Alice leakage)", evB, regB.Device.ID)
+	}
+
+	// 3. Bulk MarkAllDevicesNeedsReregister -> Alice gets ONLY Alice's device, Bob gets ONLY Bob's device.
+	if n, err := f.ti.Instance.MobilePush().MarkAllDevicesNeedsReregister(t.Context()); err != nil || n != 2 {
+		t.Fatalf("MarkAllDevicesNeedsReregister = (%d, %v), want (2, nil)", n, err)
+	}
+	ev = readNextPushDeviceSSEEvent(t, aliceReader)
+	if ev.ResourceID != regA.Device.ID || ev.Op != "upsert" {
+		t.Fatalf("alice bulk reregister SSE = %+v, want id=%s op=upsert", ev, regA.Device.ID)
+	}
+	evB = readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != regB.Device.ID || evB.Op != "upsert" {
+		t.Fatalf("bob bulk reregister SSE = %+v, want id=%s op=upsert", evB, regB.Device.ID)
+	}
+
+	// 4. Alice deletes her mobile device -> Alice receives delete; Bob's next event on his own mobile logout is strictly Bob's device.
+	resp, body = doJSONReq(t, f.ti, http.MethodDelete, mobilePushDevicesPath+"/"+regA.Device.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	ev = readNextPushDeviceSSEEvent(t, aliceReader)
+	if ev.ResourceID != regA.Device.ID || ev.Op != "delete" {
+		t.Fatalf("alice delete SSE = %+v, want id=%s op=delete", ev, regA.Device.ID)
+	}
+
+	// Bob signs out of mobile OAuth -> Bob's open browser SSE stream receives Bob's mobile device delete (and zero Alice events).
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/auth/logout", nil, nil, map[string]string{
+		"Authorization": "Bearer " + bobMob.AccessToken,
+	})
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	evB = readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != regB.Device.ID || evB.Op != "delete" {
+		t.Fatalf("bob mobile logout SSE = %+v, want id=%s op=delete", evB, regB.Device.ID)
 	}
 }

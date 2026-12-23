@@ -22,6 +22,8 @@ import {
   type MailViewResource,
 } from '../mail/views-api';
 import { mailVIPsKey } from '../mail/vips-api';
+import { pushDevicesQueryKey, pushSubscriptionsQueryKey } from '../notifications/web-push';
+import { syncConnectionsKey } from '../settings/sync-queries';
 import { createWorkspaceEventDispatcher, type WorkspaceEventDispatcher } from './dispatcher';
 import { recordDriveQuerySeqValue } from './drive-seq';
 import { recordQuerySeqValue } from '../api/query-seq';
@@ -1987,5 +1989,79 @@ describe('WorkspaceEventDispatcher — preferences live refresh & sequence-gated
 
     expect(calls).toBe(2);
     expect(observer.getCurrentResult().data).toBe('v2');
+  });
+});
+
+describe('WorkspaceEventDispatcher — push_device targeted invalidation', () => {
+  it('invalidates pushDevicesQueryKey and pushSubscriptionsQueryKey without over-invalidating unrelated settings queries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const fetchDevices = vi.fn(async () => ({ items: [] }));
+    const fetchSubs = vi.fn(async () => ({ items: [] }));
+    const fetchOtherUserDevices = vi.fn(async () => ({ items: [] }));
+    const fetchPrefs = vi.fn(async () => ({ theme: 'system' }));
+    const fetchSyncConns = vi.fn(async () => ({ items: [] }));
+    const fetchSessions = vi.fn(async () => ({ items: [] }));
+
+    observeQuery(queryClient, pushDevicesQueryKey(userID), fetchDevices);
+    observeQuery(queryClient, pushSubscriptionsQueryKey(userID), fetchSubs);
+    observeQuery(queryClient, pushDevicesQueryKey('other-user'), fetchOtherUserDevices);
+    observeQuery(queryClient, preferencesQuery(userID).queryKey, fetchPrefs);
+    observeQuery(queryClient, syncConnectionsKey(userID), fetchSyncConns);
+    observeQuery(queryClient, ['settings', 'sessions', userID], fetchSessions);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchDevices).toHaveBeenCalledTimes(1);
+    expect(fetchSubs).toHaveBeenCalledTimes(1);
+    expect(fetchOtherUserDevices).toHaveBeenCalledTimes(1);
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+    expect(fetchSyncConns).toHaveBeenCalledTimes(1);
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open({ latestSeq: 1n });
+    await vi.advanceTimersByTimeAsync(250);
+
+    conn.emit('item.changed', {
+      pillar: 'settings',
+      resource_type: 'push_device',
+      resource_id: 'mpd_01234567-89ab-7cde-8f01-23456789abcd',
+      op: 'upsert',
+    });
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(fetchDevices).toHaveBeenCalledTimes(2);
+    expect(fetchSubs).toHaveBeenCalledTimes(2);
+    expect(fetchOtherUserDevices).toHaveBeenCalledTimes(1);
+    expect(fetchPrefs).toHaveBeenCalledTimes(1);
+    expect(fetchSyncConns).toHaveBeenCalledTimes(1);
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps fallback broad settings invalidation for unknown settings resource types', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { userID, queryClient, transport, dispatcher } = setupDispatcher();
+
+    const fetchSessions = vi.fn(async () => ({ items: [] }));
+    observeQuery(queryClient, ['settings', 'sessions', userID], fetchSessions);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    dispatcher.start();
+    const conn = transport.latest();
+    conn.open({ latestSeq: 1n });
+    await vi.advanceTimersByTimeAsync(0);
+
+    conn.emit('item.changed', {
+      pillar: 'settings',
+      resource_type: 'other_setting',
+      resource_id: userID,
+      op: 'upsert',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
   });
 });

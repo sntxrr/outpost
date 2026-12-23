@@ -35,16 +35,18 @@ func (i *Instance) startWebPush(
 	ctx context.Context,
 	store *db.Store,
 	cryptoSvc *crypto.Service,
+	syncSvc *wsync.Service,
 	jobsMgr *jobs.Manager,
 ) (*webpush.Service, error) {
 	webpushSvc, err := webpush.NewService(webpush.Options{
-		Store:           store,
-		Crypto:          cryptoSvc,
-		Jobs:            jobsMgr,
-		Config:          i.Config,
-		Clock:           i.clock,
-		Logger:          logging.WithSubsystem(i.logger, "webpush"),
-		ProviderNetwork: i.opts.ProviderNetwork,
+		Store:             store,
+		Crypto:            cryptoSvc,
+		Jobs:              jobsMgr,
+		Config:            i.Config,
+		Clock:             i.clock,
+		Logger:            logging.WithSubsystem(i.logger, "webpush"),
+		ProviderNetwork:   i.opts.ProviderNetwork,
+		OnWorkspaceChange: syncSvc.NotifyChange,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init web push service: %w", err)
@@ -63,6 +65,7 @@ func (i *Instance) startWebPush(
 func (i *Instance) startMobilePush(
 	store *db.Store,
 	cryptoSvc *crypto.Service,
+	syncSvc *wsync.Service,
 	jobsMgr *jobs.Manager,
 	settingsSvc *settings.Service,
 	adminStream *adminstream.Hub,
@@ -76,6 +79,7 @@ func (i *Instance) startMobilePush(
 		SettingsLock:      settingsSvc,
 		AuthorizeMutation: i.authorizeMutation,
 		AdminStream:       adminStream,
+		OnWorkspaceChange: syncSvc.NotifyChange,
 		Clock:             i.clock,
 		Logger:            logging.WithSubsystem(i.logger, "mobilepush"),
 		ProviderNetwork:   i.opts.ProviderNetwork,

@@ -10,21 +10,43 @@ import (
 	"database/sql"
 )
 
-const deleteAllPushSubscriptions = `-- name: DeleteAllPushSubscriptions :execrows
+const deleteAllPushSubscriptions = `-- name: DeleteAllPushSubscriptions :many
 DELETE FROM push_subscriptions
+RETURNING id, workspace_id
 `
 
-func (q *Queries) DeleteAllPushSubscriptions(ctx context.Context) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteAllPushSubscriptions)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+type DeleteAllPushSubscriptionsRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
 }
 
-const deleteOtherPushSubscriptionsForUser = `-- name: DeleteOtherPushSubscriptionsForUser :execrows
+func (q *Queries) DeleteAllPushSubscriptions(ctx context.Context) ([]DeleteAllPushSubscriptionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteAllPushSubscriptions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteAllPushSubscriptionsRow{}
+	for rows.Next() {
+		var i DeleteAllPushSubscriptionsRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deleteOtherPushSubscriptionsForUser = `-- name: DeleteOtherPushSubscriptionsForUser :many
 DELETE FROM push_subscriptions
 WHERE user_id = ? AND session_id <> '' AND session_id <> ?
+RETURNING id, workspace_id
 `
 
 type DeleteOtherPushSubscriptionsForUserParams struct {
@@ -32,12 +54,32 @@ type DeleteOtherPushSubscriptionsForUserParams struct {
 	SessionID string `json:"session_id"`
 }
 
-func (q *Queries) DeleteOtherPushSubscriptionsForUser(ctx context.Context, arg DeleteOtherPushSubscriptionsForUserParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteOtherPushSubscriptionsForUser, arg.UserID, arg.SessionID)
+type DeleteOtherPushSubscriptionsForUserRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteOtherPushSubscriptionsForUser(ctx context.Context, arg DeleteOtherPushSubscriptionsForUserParams) ([]DeleteOtherPushSubscriptionsForUserRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteOtherPushSubscriptionsForUser, arg.UserID, arg.SessionID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []DeleteOtherPushSubscriptionsForUserRow{}
+	for rows.Next() {
+		var i DeleteOtherPushSubscriptionsForUserRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deletePushSubscription = `-- name: DeletePushSubscription :execrows
@@ -77,9 +119,10 @@ func (q *Queries) DeletePushSubscriptionByID(ctx context.Context, arg DeletePush
 	return result.RowsAffected()
 }
 
-const deletePushSubscriptionsBySession = `-- name: DeletePushSubscriptionsBySession :execrows
+const deletePushSubscriptionsBySession = `-- name: DeletePushSubscriptionsBySession :many
 DELETE FROM push_subscriptions
 WHERE user_id = ? AND session_id = ?
+RETURNING id, workspace_id
 `
 
 type DeletePushSubscriptionsBySessionParams struct {
@@ -87,25 +130,66 @@ type DeletePushSubscriptionsBySessionParams struct {
 	SessionID string `json:"session_id"`
 }
 
-func (q *Queries) DeletePushSubscriptionsBySession(ctx context.Context, arg DeletePushSubscriptionsBySessionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deletePushSubscriptionsBySession, arg.UserID, arg.SessionID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+type DeletePushSubscriptionsBySessionRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
 }
 
-const deletePushSubscriptionsForUser = `-- name: DeletePushSubscriptionsForUser :execrows
+func (q *Queries) DeletePushSubscriptionsBySession(ctx context.Context, arg DeletePushSubscriptionsBySessionParams) ([]DeletePushSubscriptionsBySessionRow, error) {
+	rows, err := q.db.QueryContext(ctx, deletePushSubscriptionsBySession, arg.UserID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeletePushSubscriptionsBySessionRow{}
+	for rows.Next() {
+		var i DeletePushSubscriptionsBySessionRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deletePushSubscriptionsForUser = `-- name: DeletePushSubscriptionsForUser :many
 DELETE FROM push_subscriptions
 WHERE user_id = ?
+RETURNING id, workspace_id
 `
 
-func (q *Queries) DeletePushSubscriptionsForUser(ctx context.Context, userID string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deletePushSubscriptionsForUser, userID)
+type DeletePushSubscriptionsForUserRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeletePushSubscriptionsForUser(ctx context.Context, userID string) ([]DeletePushSubscriptionsForUserRow, error) {
+	rows, err := q.db.QueryContext(ctx, deletePushSubscriptionsForUser, userID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []DeletePushSubscriptionsForUserRow{}
+	for rows.Next() {
+		var i DeletePushSubscriptionsForUserRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getActivePushSubscription = `-- name: GetActivePushSubscription :one
@@ -427,17 +511,38 @@ func (q *Queries) PruneExpiredCalendarReminderPushes(ctx context.Context, dueAt 
 	return result.RowsAffected()
 }
 
-const pruneInactivePushSubscriptions = `-- name: PruneInactivePushSubscriptions :execrows
+const pruneInactivePushSubscriptions = `-- name: PruneInactivePushSubscriptions :many
 DELETE FROM push_subscriptions
 WHERE COALESCE(last_used_at, created_at) < ?1
+RETURNING id, workspace_id
 `
 
-func (q *Queries) PruneInactivePushSubscriptions(ctx context.Context, inactiveBefore sql.NullString) (int64, error) {
-	result, err := q.db.ExecContext(ctx, pruneInactivePushSubscriptions, inactiveBefore)
+type PruneInactivePushSubscriptionsRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) PruneInactivePushSubscriptions(ctx context.Context, inactiveBefore sql.NullString) ([]PruneInactivePushSubscriptionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, pruneInactivePushSubscriptions, inactiveBefore)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []PruneInactivePushSubscriptionsRow{}
+	for rows.Next() {
+		var i PruneInactivePushSubscriptionsRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const recordCalendarReminderPush = `-- name: RecordCalendarReminderPush :execrows

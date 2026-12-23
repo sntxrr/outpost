@@ -13,6 +13,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -30,7 +31,7 @@ type RecoveryResult struct {
 	AppPasswords     int64 `json:"app_passwords"`
 	MCPTokens        int64 `json:"mcp_tokens"`
 	ShareLinkCopies  int64 `json:"share_link_copies_cleared,omitempty"`
-	OIDCClientSecret bool `json:"oidc_client_secret_removed"`
+	OIDCClientSecret bool  `json:"oidc_client_secret_removed"`
 	// SMTPPassword reports whether a stored outbound SMTP password was removed.
 	SMTPPassword bool `json:"smtp_password_removed,omitempty"`
 	// AIEmbeddingsAPIKey reports whether a stored external embeddings API key was removed.
@@ -107,8 +108,20 @@ func ResetUnreadableOffline(ctx context.Context, store *db.Store, ring *KeyRing)
 				if err := q.DeleteSetting(ctx, config.WebPushVAPIDKeySetting); err != nil {
 					return err
 				}
-				if _, err := q.DeleteAllPushSubscriptions(ctx); err != nil {
+				deletedSubs, err := q.DeleteAllPushSubscriptions(ctx)
+				if err != nil {
 					return err
+				}
+				for _, sub := range deletedSubs {
+					if _, err := wsync.AppendChangeTx(ctx, q, nil, wsync.AppendInput{
+						WorkspaceID:  sub.WorkspaceID,
+						Pillar:       wsync.PillarSettings,
+						ResourceType: wsync.ResourcePushDevice,
+						ResourceID:   sub.ID,
+						Op:           wsync.OpDelete,
+					}); err != nil {
+						return err
+					}
 				}
 				result.AccountEmailJobs, err = q.DeleteUnreadableAccountEmailJobs(ctx)
 				if err != nil {
@@ -227,8 +240,20 @@ func resetUserCiphertext(ctx context.Context, q *sqlcgen.Queries, userID, now st
 	if err := q.InvalidateWorkspaceIdempotencyResponses(ctx, user.WorkspaceID); err != nil {
 		return 0, 0, 0, err
 	}
-	if _, err := q.DeletePushSubscriptionsForUser(ctx, userID); err != nil {
+	deletedSubs, err := q.DeletePushSubscriptionsForUser(ctx, userID)
+	if err != nil {
 		return 0, 0, 0, err
+	}
+	for _, sub := range deletedSubs {
+		if _, err := wsync.AppendChangeTx(ctx, q, nil, wsync.AppendInput{
+			WorkspaceID:  sub.WorkspaceID,
+			Pillar:       wsync.PillarSettings,
+			ResourceType: wsync.ResourcePushDevice,
+			ResourceID:   sub.ID,
+			Op:           wsync.OpDelete,
+		}); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	return n, clearedShares, resetMail, nil
 }

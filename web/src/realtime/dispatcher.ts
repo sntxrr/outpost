@@ -13,6 +13,7 @@ import {
   notifyMailUnsubscribeEvent,
 } from '../mail/unsubscribe-api';
 import { notificationDismissalsQueryKey, requestOSSweep } from '../notifications/dismissals';
+import { pushDevicesQueryKey, pushSubscriptionsQueryKey } from '../notifications/web-push';
 import { storageUsageKey } from '../settings/storage-queries';
 import { syncConnectionsKey } from '../settings/sync-queries';
 import { hasFlaggedEventDeletedNotices } from '../tasks/api/cache';
@@ -203,6 +204,11 @@ export function createDefaultPillarHandlers(): PillarEventHandlerRegistry {
     settings(eventName, payload, context) {
       if (eventName === 'item.changed' && payload.resource_type === 'preferences') {
         context.queuePreferencesRefresh();
+        return;
+      }
+      if (eventName === 'item.changed' && payload.resource_type === 'push_device') {
+        void context.queryClient.invalidateQueries({ queryKey: pushDevicesQueryKey(context.userID) });
+        void context.queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(context.userID) });
         return;
       }
       void context.queryClient.invalidateQueries({ queryKey: ['settings'] });
