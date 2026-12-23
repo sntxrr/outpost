@@ -242,6 +242,8 @@ class OutpostDocumentsProvider : DocumentsProvider() {
       throw UnsupportedOperationException(e.message, e)
     } catch (e: DocumentsProviderException.OfflineMutationNotSupported) {
       throw IllegalStateException(e.message, e)
+    } catch (e: DocumentsProviderException.ActiveShareLinksHold) {
+      throw IllegalStateException(e.message, e)
     } catch (e: DocumentsProviderException.InvalidName) {
       throw IllegalArgumentException(e.message, e)
     } catch (e: DocumentsProviderException.FilenameCollision) {
