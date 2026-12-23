@@ -1,0 +1,239 @@
+name: Outpost Drive Compatibility (ADR-0039)
+
+# Two-edge client-server compatibility CI gate for Outpost Drive, mirroring
+# ADR-0037 (12-month Drive-capable server floor, 6-month drive-v* client floor).
+#
+#   - Drive edge: resolves the oldest supported Drive-capable final `v*` server
+#     tag (within 12 months), compiles `./cmd/outpost` from that tag, probes
+#     `GET /api/v1/meta`, skips only non-baseline tests requiring newer
+#     capabilities, and runs the current `outpost-drive-core` live-TLS
+#     integration suite against it (clean no-op until the first Drive-capable
+#     server release tag exists).
+#   - Server edge: resolves the oldest supported final `drive-v*` client tag
+#     (within 6 months), checks it out into an isolated worktree, and runs that
+#     older client's live-TLS integration suite against the candidate server
+#     binary (clean no-op until the first final `drive-v*` tag exists).
+#   - Current self-test (on-demand via `edge: current`): verifies the entire
+#     live-TLS compatibility harness end-to-end against a compiled current
+#     `./cmd/outpost` binary before the first floor tag is cut.
+on:
+  schedule:
+    # 11:00 UTC nightly (staggered 1 hour after mobile-e2e.yml).
+    - cron: "0 11 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/drive-compat.yml"
+      - "drive/tests/compat/**"
+      - "drive/ci/11-compat.sh"
+  workflow_dispatch:
+    inputs:
+      edge:
+        description: "Compatibility edge to run (all, drive, server, or current)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - drive
+          - server
+          - current
+      ref:
+        description: "Optional git ref to check out (defaults to triggering ref)"
+        required: false
+        default: ""
+        type: string
+      min_server_version:
+        description: "Optional minimum final server version override for Drive edge (e.g. v1.1.0)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      edge:
+        description: "Compatibility edge to run (all, drive, server, or current)"
+        required: false
+        default: all
+        type: string
+      ref:
+        description: "Optional git ref to check out (defaults to caller ref)"
+        required: false
+        default: ""
+        type: string
+      min_server_version:
+        description: "Optional minimum final server version override for Drive edge"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: drive-compat-${{ github.workflow }}-${{ inputs.ref || github.ref }}-${{ inputs.edge || 'all' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compat-unit-tests:
+    name: Drive compat harness unit tests & lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate edge input
+        env:
+          EDGE: ${{ inputs.edge }}
+        run: |
+          case "$EDGE" in
+            "" | all | drive | server | current) ;;
+            *)
+              echo "drive-compat: invalid edge input '$EDGE' (must be all, drive, server, or current)" >&2
+              exit 1
+              ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-tags: true
+      - name: Run compat script lint and unit tests
+        run: drive/ci/11-compat.sh
+
+  drive-edge:
+    name: ADR-0039 Drive edge (oldest supported server floor)
+    if: >-
+      inputs.edge == '' || inputs.edge == 'all' || inputs.edge == 'drive'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Resolve oldest supported Drive-capable server floor tag
+        id: resolve
+        env:
+          MIN_SERVER_VERSION: ${{ inputs.min_server_version }}
+        run: |
+          args=(--edge drive)
+          if [[ -n "$MIN_SERVER_VERSION" ]]; then
+            args+=(--min-server-version "$MIN_SERVER_VERSION")
+          fi
+          tag=$(drive/tests/compat/select-floor-tag.sh "${args[@]}")
+          if [[ -n "$tag" && ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "drive-compat: unexpected resolved server tag: $tag" >&2
+            exit 1
+          fi
+          printf 'floor_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          workspaces: drive -> target
+      - name: Install Drive native build dependencies
+        if: steps.resolve.outputs.floor_tag != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            pkg-config
+      - name: Run current Drive live-TLS suite against oldest supported server floor
+        if: steps.resolve.outputs.floor_tag != ''
+        env:
+          MIN_SERVER_VERSION: ${{ inputs.min_server_version }}
+        run: |
+          args=(--edge drive)
+          if [[ -n "$MIN_SERVER_VERSION" ]]; then
+            args+=(--min-server-version "$MIN_SERVER_VERSION")
+          fi
+          drive/tests/compat/run-compat.sh "${args[@]}"
+
+  server-edge:
+    name: ADR-0039 Server edge (oldest supported drive-v* floor)
+    if: >-
+      inputs.edge == '' || inputs.edge == 'all' || inputs.edge == 'server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Resolve oldest supported drive-v* client floor tag
+        id: resolve
+        run: |
+          tag=$(drive/tests/compat/select-floor-tag.sh --edge server)
+          if [[ -n "$tag" && ! "$tag" =~ ^drive-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "drive-compat: unexpected resolved drive tag: $tag" >&2
+            exit 1
+          fi
+          printf 'floor_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.resolve.outputs.floor_tag != ''
+        with:
+          workspaces: drive -> target
+      - name: Install Drive native build dependencies
+        if: steps.resolve.outputs.floor_tag != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            pkg-config
+      - name: Run oldest supported drive-v* live-TLS suite against candidate server
+        if: steps.resolve.outputs.floor_tag != ''
+        run: drive/tests/compat/run-compat.sh --edge server
+
+  current-self-test:
+    name: ADR-0039 Drive compat self-test (current server)
+    if: >-
+      inputs.edge == 'current' ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: drive -> target
+      - name: Install Drive native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            pkg-config
+      - name: Run full live-TLS compatibility harness against compiled current server
+        run: drive/tests/compat/run-compat.sh --edge current
