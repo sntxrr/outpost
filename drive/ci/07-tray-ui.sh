@@ -60,3 +60,37 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo check --locked --bins
 cargo test --locked
+
+if command -v Xvfb >/dev/null 2>&1; then
+    echo "==> Running real Tauri v2 + WebKitGTK 4.1 window spawn/focus/destroy test under Xvfb"
+    xvfb_tmp=$(mktemp -d "${TMPDIR:-/tmp}/outpost-tray-xvfb.XXXXXX")
+    xvfb_fifo="$xvfb_tmp/display.fifo"
+    mkfifo "$xvfb_fifo"
+    xvfb_pid=""
+    cleanup_xvfb() {
+        if [[ -n $xvfb_pid ]]; then
+            kill "$xvfb_pid" 2>/dev/null || true
+            wait "$xvfb_pid" 2>/dev/null || true
+        fi
+        rm -rf -- "$xvfb_tmp"
+    }
+    trap cleanup_xvfb EXIT
+
+    # Open FIFO read-write on fd 3 so Xvfb -displayfd writes the ready display number
+    # without any sleep/polling race.
+    exec 3<>"$xvfb_fifo"
+    Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset >/dev/null 2>&1 &
+    xvfb_pid=$!
+    read -r -t 10 display_num <&3
+    exec 3>&-
+
+    DISPLAY=":${display_num}" \
+    OUTPOST_DRIVE_UI_REAL_WINDOW_TEST=1 \
+        cargo test --locked \
+            --test binary_single_instance \
+            real_tauri_window_boots_focuses_single_instance_and_destroys_cleanly_under_xvfb \
+            -- --nocapture
+else
+    echo "07-tray-ui: Xvfb is required for real Tauri window lifecycle verification" >&2
+    exit 1
+fi

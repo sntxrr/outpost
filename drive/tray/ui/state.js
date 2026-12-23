@@ -87,10 +87,15 @@ export function createAppStore(opts = {}) {
     status: null,
     cache: null,
     offlineItems: [],
+    offlineError: null,
     conflicts: [],
+    conflictsError: null,
     shares: [],
+    sharesError: null,
     sharesLifecycle: "current",
+    sharesLoaded: false,
     preferences: null,
+    preferencesError: null,
     lastRevocation: null,
   };
 
@@ -119,7 +124,7 @@ export function createAppStore(opts = {}) {
     setActiveTab(tab) {
       const next = normalizeTab(tab);
       if (next !== state.activeTab) {
-        patch({ activeTab: next });
+        patch({ activeTab: next, notice: null });
       }
     },
     setThemeMode(mode) {

@@ -257,6 +257,16 @@ test("App controller supports Add folder picker and Create Share Link modal with
   const dialog = doc.querySelector("dialog[open]");
   assert.ok(dialog, "expected Create Share Link <dialog> to open");
 
+  // Accessible name (Finding #17): aria-labelledby must point to a real heading with matching id
+  const labelledBy = dialog.getAttribute("aria-labelledby");
+  assert.ok(labelledBy && dialog.querySelector(`#${labelledBy}`), "dialog must have accessible title id");
+
+  // Opening a modal dialog must notify Rust to suppress focus-dismissal (Finding #18)
+  assert.ok(
+    bridge.calls.some((c) => c.cmd === "set_ui_dialog_open" && c.args.open === true),
+    "opening HTML dialog must suppress focus dismissal"
+  );
+
   // Pick file via native dialog
   dialog.querySelector('[data-action="pick-share-target"]').click();
   await app.flushPending();
@@ -276,4 +286,72 @@ test("App controller supports Add folder picker and Create Share Link modal with
     ),
     "expected created Share Link URL to be copied"
   );
+  assert.ok(
+    bridge.calls.some((c) => c.cmd === "set_ui_dialog_open" && c.args.open === false),
+    "closing HTML dialog must re-enable focus dismissal"
+  );
+});
+
+test("App controller preserves load errors instead of all-clear, coalesces events without hammering list_shares, and confirms Keep server's", async () => {
+  const doc = createFakeDocument();
+  buildHostDom(doc);
+  const bridge = makeFakeBridge();
+  const origInvoke = bridge.invoke;
+  let failConflicts = false;
+
+  bridge.invoke = async (cmd, args = {}) => {
+    if (cmd === "list_conflicts") {
+      bridge.calls.push({ cmd, args });
+      if (failConflicts) throw new Error("IPC timeout");
+      return {
+        conflicts: [
+          {
+            id: "conf_1",
+            item_id: "itm_1",
+            local_path: "Notes/a.md",
+            local_abs_path: "/home/alice/Outpost Drive/Notes/a.md",
+            server_copy_abs_path: "/tmp/conf_1.md",
+            local_modified_at: "1798012800",
+            server_modified_at: "1798013100",
+            reason: "412 version_conflict",
+            created_at: 1798013100,
+          },
+        ],
+      };
+    }
+    return origInvoke(cmd, args);
+  };
+
+  const app = createOfflineManagerApp({ doc, bridge, storage: null });
+  await app.start();
+
+  // Status burst must NOT trigger list_shares when on status tab (Finding #12)
+  const sharesBefore = bridge.calls.filter((c) => c.cmd === "list_shares").length;
+  bridge.listeners.get("drive://event")({ payload: { event: "status_changed", data: { state: "syncing" } } });
+  bridge.listeners.get("drive://event")({ payload: { event: "status_changed", data: { state: "idle" } } });
+  await app.flushPending();
+  assert.equal(
+    bridge.calls.filter((c) => c.cmd === "list_shares").length,
+    sharesBefore,
+    "status_changed must not refetch remote Share Links"
+  );
+
+  // Conflict load error must show error banner rather than "No sync conflicts" (Finding #9)
+  app.store.setActiveTab("conflicts");
+  failConflicts = true;
+  bridge.listeners.get("drive://event")({ payload: { event: "conflicts_changed", data: { conflicts_count: 1 } } });
+  await app.flushPending();
+  const panelText = doc.querySelector("#panel-conflicts").textContent;
+  assert.ok(panelText.includes("Could not load sync conflicts"));
+  assert.ok(!panelText.includes("No sync conflicts"));
+
+  // Destructive "Keep the server's" requires confirmation dialog before calling resolve_conflict (Finding #16)
+  failConflicts = false;
+  doc.querySelector('[data-action="resolve-keep_server"][data-conflict-id="conf_1"]').click();
+  const confirmDialog = doc.querySelector("dialog[open]");
+  assert.ok(confirmDialog, "Keep the server's must open a confirmation dialog");
+  assert.equal(bridge.calls.filter((c) => c.cmd === "resolve_conflict").length, 0);
+  confirmDialog.querySelector('[data-action="confirm-resolve-conflict"]').click();
+  await app.flushPending();
+  assert.equal(bridge.calls.filter((c) => c.cmd === "resolve_conflict").length, 1);
 });

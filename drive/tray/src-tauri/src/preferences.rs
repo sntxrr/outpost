@@ -1,16 +1,19 @@
 //! Preferences storage (`config.toml`), `systemd --user` launch-at-login,
-//! PEM CA certificate validation, safe OS opener, and browser OAuth / safe
-//! sign-out helpers (Ticket #1300 / ADR-0039).
+//! PEM CA certificate validation, persistent Linux clipboard helpers, safe OS
+//! opener, and browser OAuth / safe sign-out helpers (Ticket #1300 / ADR-0039).
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use outpost_drive_core::config::InstanceUrl;
+use outpost_drive_core::content::AutoCacheCap;
 use outpost_drive_core::tls::build_tls_client_config;
-use outpost_drive_ipc::{AsyncIpcClient, DaemonStatus, IpcRequest};
+use outpost_drive_ipc::{
+    AsyncIpcClient, CacheCapSpec, DaemonStatus, IpcRequest, LogoutParams, LogoutResult,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -19,7 +22,7 @@ use crate::error::{Result, UiError};
 /// Systemd user unit name installed by Outpost Drive.
 pub const SYSTEMD_SERVICE_NAME: &str = "outpost-drive.service";
 
-/// Default CLI binary used for browser OAuth login & safe logout flows.
+/// Default CLI binary used for browser OAuth login & offline logout fallback.
 pub const DEFAULT_CLI_BIN: &str = "outpost-drive";
 
 /// Environment variable overriding the `outpost-drive` CLI binary path.
@@ -31,7 +34,7 @@ pub const MIN_FIXED_CACHE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// Default auto-cache cap percentage (ADR-0039).
 pub const DEFAULT_CACHE_CAP_PERCENT: u8 = 20;
 
-/// User-facing auto-cache cap setting persisted under `[cache]` in `config.toml`.
+/// User-facing auto-cache cap setting exchanged with the frontend UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AutoCacheCapPref {
@@ -47,8 +50,26 @@ impl Default for AutoCacheCapPref {
     }
 }
 
+impl From<AutoCacheCap> for AutoCacheCapPref {
+    fn from(value: AutoCacheCap) -> Self {
+        match value {
+            AutoCacheCap::Percent(percent) => Self::Percent { percent },
+            AutoCacheCap::FixedBytes(bytes) => Self::Bytes { bytes },
+        }
+    }
+}
+
+impl From<CacheCapSpec> for AutoCacheCapPref {
+    fn from(value: CacheCapSpec) -> Self {
+        match value {
+            CacheCapSpec::Percent { percent } => Self::Percent { percent },
+            CacheCapSpec::FixedBytes { bytes } => Self::Bytes { bytes },
+        }
+    }
+}
+
 impl AutoCacheCapPref {
-    /// Validates bounds before writing to `config.toml`.
+    /// Validates bounds before applying or writing to `config.toml`.
     pub fn validate(&self) -> Result<()> {
         match *self {
             Self::Percent { percent } => {
@@ -67,6 +88,22 @@ impl AutoCacheCapPref {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Converts into `outpost_drive_core::content::AutoCacheCap` (matching `DriveAppConfig`).
+    pub fn to_core_cap(&self) -> AutoCacheCap {
+        match *self {
+            Self::Percent { percent } => AutoCacheCap::Percent(percent),
+            Self::Bytes { bytes } => AutoCacheCap::FixedBytes(bytes),
+        }
+    }
+
+    /// Converts into IPC `CacheCapSpec` for `IpcRequest::SetCacheLimit`.
+    pub fn to_ipc_spec(&self) -> CacheCapSpec {
+        match *self {
+            Self::Percent { percent } => CacheCapSpec::Percent { percent },
+            Self::Bytes { bytes } => CacheCapSpec::FixedBytes { bytes },
         }
     }
 }
@@ -151,7 +188,6 @@ impl SystemdController for OsSystemdController {
         } else if output.status.success() {
             Some(true)
         } else {
-            // Non-systemd environment or unit not installed -> unavailable.
             None
         }
     }
@@ -210,7 +246,6 @@ impl ProcessOpener for OsProcessOpener {
             .map_err(|e| {
                 UiError::CommandFailed(format!("failed to invoke {}: {e}", self.bin.display()))
             })?;
-        // Reap asynchronously on a detached thread so the UI never blocks or leaves zombies.
         let _ = std::thread::Builder::new()
             .name("outpost-ui-open-reap".to_string())
             .spawn(move || {
@@ -220,11 +255,75 @@ impl ProcessOpener for OsProcessOpener {
     }
 }
 
+/// Injectable seam for writing text to a Linux persistent clipboard helper (surviving
+/// `outpost-drive-ui` blur-exit) via stdin only (never passing tokens in argv).
+pub trait PersistentClipboardWriter: Send + Sync {
+    /// Returns `Ok(true)` if handed off to a persistent clipboard daemon helper,
+    /// or `Ok(false)` if no external helper is available and caller should fall back.
+    fn try_copy_persistent(&self, text: &str) -> Result<bool>;
+}
+
+/// Hands copied text via stdin to `wl-copy` (Wayland) or `xclip`/`xsel` (X11) so copied
+/// `Share Link`s survive when this compact floating window closes on blur.
+#[derive(Debug, Default, Clone)]
+pub struct LinuxClipboardHelper;
+
+impl LinuxClipboardHelper {
+    fn spawn_stdin_helper(bin: &str, args: &[&str], text: &str) -> std::io::Result<bool> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+            drop(stdin);
+        }
+        // `wl-copy`, `xclip`, and `xsel` fork a background selection owner and exit 0 quickly;
+        // wait on a detached thread if they hold foreground so we never block the UI.
+        let _ = std::thread::Builder::new()
+            .name("outpost-ui-clip-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(true)
+    }
+}
+
+impl PersistentClipboardWriter for LinuxClipboardHelper {
+    fn try_copy_persistent(&self, text: &str) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                && Self::spawn_stdin_helper("wl-copy", &[], text).is_ok()
+            {
+                return Ok(true);
+            }
+            if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+                if Self::spawn_stdin_helper("xclip", &["-selection", "clipboard"], text).is_ok() {
+                    return Ok(true);
+                }
+                if Self::spawn_stdin_helper("xsel", &["--clipboard", "--input"], text).is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = text;
+            Ok(false)
+        }
+    }
+}
+
 /// Injectable seam for invoking `outpost-drive login` / `outpost-drive logout`.
 pub trait CliRunner: Send + Sync {
-    /// Spawns browser OAuth/PKCE sign-in asynchronously (`outpost-drive login ...`).
-    fn spawn_login(&self, args: &[String]) -> Result<()>;
-    /// Runs `outpost-drive logout ...` and captures its exit status and output.
+    /// Spawns browser OAuth/PKCE sign-in (`outpost-drive login ...`) with piped stderr
+    /// so the caller can monitor exit status and surface errors instead of discarding them.
+    fn spawn_login(&self, args: &[String]) -> Result<Option<Child>>;
+    /// Runs `outpost-drive logout ...` (offline fallback when daemon is unreachable).
     fn run_logout(&self, args: &[String]) -> Result<String>;
 }
 
@@ -245,22 +344,17 @@ impl Default for OsCliRunner {
 }
 
 impl CliRunner for OsCliRunner {
-    fn spawn_login(&self, args: &[String]) -> Result<()> {
-        let mut child = Command::new(&self.bin)
+    fn spawn_login(&self, args: &[String]) -> Result<Option<Child>> {
+        let child = Command::new(&self.bin)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
                 UiError::CommandFailed(format!("failed to launch {}: {e}", self.bin.display()))
             })?;
-        let _ = std::thread::Builder::new()
-            .name("outpost-ui-login-reap".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        Ok(Some(child))
     }
 
     fn run_logout(&self, args: &[String]) -> Result<String> {
@@ -335,6 +429,47 @@ pub fn default_unsaved_backup_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Outpost Drive (Unsaved Backup)"))
 }
 
+/// Resolves symlink targets so editing a symlinked `config.toml` writes to the target
+/// rather than replacing the symlink itself.
+fn resolve_config_write_target(path: &Path) -> PathBuf {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Acquires an exclusive sibling lock file (`config.toml.lock`) around config read-modify-write.
+fn acquire_config_lock(target: &Path) -> Result<Option<File>> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_name = format!(
+        ".{}.lock",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml")
+    );
+    let lock_path = target.with_file_name(lock_name);
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{flock, FlockOperation};
+        flock(&file, FlockOperation::LockExclusive)
+            .map_err(|err| UiError::Io(std::io::Error::from_raw_os_error(err.raw_os_error())))?;
+    }
+    Ok(Some(file))
+}
+
 fn load_config_table(path: &Path) -> Result<toml::Table> {
     match fs::read_to_string(path) {
         Ok(raw) => toml::from_str(&raw).map_err(|e| {
@@ -345,8 +480,8 @@ fn load_config_table(path: &Path) -> Result<toml::Table> {
     }
 }
 
-fn save_config_table_atomic(path: &Path, table: &toml::Table) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn save_config_table_atomic(target: &Path, table: &toml::Table) -> Result<()> {
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let encoded = toml::to_string_pretty(table)
@@ -354,12 +489,13 @@ fn save_config_table_atomic(path: &Path, table: &toml::Table) -> Result<()> {
 
     let tmp_name = format!(
         ".{}.tmp.{}",
-        path.file_name()
+        target
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.toml"),
         std::process::id()
     );
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_path = target.with_file_name(tmp_name);
 
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(true).write(true);
@@ -372,14 +508,15 @@ fn save_config_table_atomic(path: &Path, table: &toml::Table) -> Result<()> {
     file.write_all(encoded.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp_path, path)?;
+    fs::rename(&tmp_path, target)?;
     Ok(())
 }
 
-/// Reads current Preferences snapshot from `config.toml` and `systemd`.
+/// Reads current Preferences snapshot from `config.toml`, `systemd`, and optional live daemon cap.
 pub fn load_preferences(
     config_path: &Path,
     systemd: &dyn SystemdController,
+    live_configured_cap: Option<CacheCapSpec>,
 ) -> Result<PreferencesSnapshot> {
     let table = load_config_table(config_path)?;
 
@@ -404,7 +541,9 @@ pub fn load_preferences(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let auto_cache_cap = parse_cache_cap_from_table(&table);
+    let auto_cache_cap = live_configured_cap
+        .map(AutoCacheCapPref::from)
+        .unwrap_or_else(|| parse_cache_cap_from_table(&table));
     let launch_state = systemd.is_enabled();
 
     Ok(PreferencesSnapshot {
@@ -422,25 +561,22 @@ fn parse_cache_cap_from_table(table: &toml::Table) -> AutoCacheCapPref {
     let Some(cache) = table.get("cache").and_then(|v| v.as_table()) else {
         return AutoCacheCapPref::default();
     };
-    if let Some(bytes) = cache.get("cap_bytes").and_then(|v| v.as_integer()) {
-        if let Ok(b) = u64::try_from(bytes) {
-            if b >= MIN_FIXED_CACHE_CAP_BYTES {
-                return AutoCacheCapPref::Bytes { bytes: b };
-            }
-        }
-    }
-    if let Some(pct) = cache.get("cap_percent").and_then(|v| v.as_integer()) {
-        if (1..=100).contains(&pct) {
-            return AutoCacheCapPref::Percent { percent: pct as u8 };
+    if let Some(cap_val) = cache.get("cap") {
+        if let Ok(parsed) = cap_val.clone().try_into::<AutoCacheCap>() {
+            return AutoCacheCapPref::from(parsed);
         }
     }
     AutoCacheCapPref::default()
 }
 
-/// Saves the user's auto-cache cap setting into `config.toml` while preserving all other keys.
+/// Saves the user's auto-cache cap setting into `config.toml` under `[cache] cap` matching
+/// `DriveAppConfig::cache.cap` (used when daemon is offline/signed-out; when signed in,
+/// callers prefer `IpcRequest::SetCacheLimit` which persists AND evicts live!).
 pub fn save_auto_cache_cap(config_path: &Path, cap: &AutoCacheCapPref) -> Result<()> {
     cap.validate()?;
-    let mut table = load_config_table(config_path)?;
+    let target = resolve_config_write_target(config_path);
+    let _lock = acquire_config_lock(&target)?;
+    let mut table = load_config_table(&target)?;
     let cache_tbl = table
         .entry("cache".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -449,55 +585,49 @@ pub fn save_auto_cache_cap(config_path: &Path, cap: &AutoCacheCapPref) -> Result
             "config.toml [cache] entry must be a TOML table".to_string(),
         ));
     };
-    match *cap {
-        AutoCacheCapPref::Percent { percent } => {
-            cache_map.remove("cap_bytes");
-            cache_map.insert(
-                "cap_percent".to_string(),
-                toml::Value::Integer(percent.into()),
-            );
-        }
-        AutoCacheCapPref::Bytes { bytes } => {
-            let as_i64 = i64::try_from(bytes).map_err(|_| {
-                UiError::InvalidConfig(
-                    "auto-cache cap bytes exceeds TOML integer range".to_string(),
-                )
-            })?;
-            cache_map.remove("cap_percent");
-            cache_map.insert("cap_bytes".to_string(), toml::Value::Integer(as_i64));
-        }
-    }
-    save_config_table_atomic(config_path, &table)
+    let encoded_cap = toml::Value::try_from(cap.to_core_cap())
+        .map_err(|e| UiError::InvalidConfig(format!("failed to encode auto-cache cap: {e}")))?;
+    cache_map.insert("cap".to_string(), encoded_cap);
+    save_config_table_atomic(&target, &table)
 }
 
 /// Validates and saves (or clears) the optional per-Instance PEM CA certificate pin.
 pub fn save_ca_cert_path(config_path: &Path, ca_cert_path: Option<&Path>) -> Result<()> {
-    let mut table = load_config_table(config_path)?;
+    if let Some(path) = ca_cert_path {
+        build_tls_client_config(Some(path)).map_err(|e| {
+            UiError::InvalidConfig(format!(
+                "invalid custom CA certificate PEM {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+    let target = resolve_config_write_target(config_path);
+    let _lock = acquire_config_lock(&target)?;
+    let mut table = load_config_table(&target)?;
     match ca_cert_path {
         Some(path) => {
-            // Strictly validate that the file exists and parses as valid PEM root CA cert(s)
-            // using outpost-drive-core's rustls TLS builder before persisting!
-            build_tls_client_config(Some(path)).map_err(|e| {
-                UiError::InvalidConfig(format!(
-                    "invalid custom CA certificate PEM {}: {e}",
-                    path.display()
-                ))
+            let as_str = path.to_str().ok_or_else(|| {
+                UiError::InvalidPath(
+                    "custom CA certificate path contains non-UTF-8 characters".to_string(),
+                )
             })?;
             table.insert(
                 "ca_cert_path".to_string(),
-                toml::Value::String(path.display().to_string()),
+                toml::Value::String(as_str.to_string()),
             );
         }
         None => {
             table.remove("ca_cert_path");
         }
     }
-    save_config_table_atomic(config_path, &table)
+    save_config_table_atomic(&target, &table)
 }
 
 /// Saves the opt-out passive update check preference (`updates.check_enabled`) in `config.toml`.
 pub fn save_update_check_enabled(config_path: &Path, enabled: bool) -> Result<()> {
-    let mut table = load_config_table(config_path)?;
+    let target = resolve_config_write_target(config_path);
+    let _lock = acquire_config_lock(&target)?;
+    let mut table = load_config_table(&target)?;
     let updates_tbl = table
         .entry("updates".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -507,7 +637,7 @@ pub fn save_update_check_enabled(config_path: &Path, enabled: bool) -> Result<()
         ));
     };
     updates_map.insert("check_enabled".to_string(), toml::Value::Boolean(enabled));
-    save_config_table_atomic(config_path, &table)
+    save_config_table_atomic(&target, &table)
 }
 
 /// Opens the Drive web app (`<instance_url>/drive`) after strictly validating `instance_url`
@@ -538,12 +668,14 @@ pub fn open_release_url(raw_url: &str, opener: &dyn ProcessOpener) -> Result<()>
     opener.open_target(trimmed)
 }
 
-/// Starts the browser OAuth/PKCE login flow via `outpost-drive login` (zero custom password form).
+/// Builds argv and starts browser OAuth/PKCE login via `outpost-drive login` (zero custom password form).
+/// Passes `--user-id` when unlocking a locked account so the CLI unlocks the preserved local state.
 pub fn start_browser_sign_in(
     config_path: &Path,
     instance_url_override: Option<&str>,
+    locked_user_id: Option<&str>,
     cli: &dyn CliRunner,
-) -> Result<ActionMessage> {
+) -> Result<(ActionMessage, Option<Child>)> {
     let table = load_config_table(config_path)?;
     let raw_url = instance_url_override
         .map(str::trim)
@@ -557,6 +689,10 @@ pub fn start_browser_sign_in(
         args.push("--server".to_string());
         args.push(validated.as_str().to_string());
     }
+    if let Some(uid) = locked_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--user-id".to_string());
+        args.push(uid.to_string());
+    }
     if let Some(ca) = table
         .get("ca_cert_path")
         .and_then(|v| v.as_str())
@@ -566,22 +702,27 @@ pub fn start_browser_sign_in(
         args.push(ca.to_string());
     }
 
-    cli.spawn_login(&args)?;
-    Ok(ActionMessage {
-        message: "Opened browser sign-in flow. Complete authentication in your browser."
-            .to_string(),
-    })
+    let child = cli.spawn_login(&args)?;
+    Ok((
+        ActionMessage {
+            message: "Opened browser sign-in flow. Complete authentication in your browser."
+                .to_string(),
+        },
+        child,
+    ))
 }
 
-/// Executes sign-out with ADR-0039 unsaved-changes safety guard matching `outpost-drive logout`.
+/// Executes sign-out with ADR-0039 unsaved-changes safety guard for both signed-in and
+/// locked accounts, preferring atomic daemon IPC (`IpcRequest::Logout`) and falling back
+/// to `outpost-drive logout` CLI only when the daemon socket is unreachable.
 pub async fn execute_sign_out(
     socket_path: &Path,
     mode: SignOutMode,
     export_dir: &Path,
     cli: &dyn CliRunner,
 ) -> Result<SignOutOutcome> {
-    if mode == SignOutMode::Standard {
-        if let Ok(mut client) = AsyncIpcClient::connect(socket_path).await {
+    if let Ok(mut client) = AsyncIpcClient::connect(socket_path).await {
+        if mode == SignOutMode::Standard {
             if let Ok(status) = client
                 .request_typed::<DaemonStatus>(IpcRequest::GetStatus)
                 .await
@@ -597,8 +738,34 @@ pub async fn execute_sign_out(
                 }
             }
         }
+
+        let params = match mode {
+            SignOutMode::Standard => LogoutParams {
+                export_unsaved_dir: None,
+                discard: false,
+            },
+            SignOutMode::ExportUnsaved => LogoutParams {
+                export_unsaved_dir: Some(export_dir.display().to_string()),
+                discard: false,
+            },
+            SignOutMode::Discard => LogoutParams {
+                export_unsaved_dir: None,
+                discard: true,
+            },
+        };
+        let res: LogoutResult = client.request_typed(IpcRequest::Logout(params)).await?;
+        let message = if let Some(dir) = res.exported_dir {
+            format!(
+                "Exported {} unsaved file(s) to {} and signed out.",
+                res.exported_files, dir
+            )
+        } else {
+            "Signed out of Outpost Drive.".to_string()
+        };
+        return Ok(SignOutOutcome::SignedOut { message });
     }
 
+    // Daemon socket unreachable -> fall back to local CLI logout.
     let args = match mode {
         SignOutMode::Standard => vec!["logout".to_string()],
         SignOutMode::ExportUnsaved => vec![
@@ -658,9 +825,9 @@ mod tests {
     }
 
     impl CliRunner for RecordingCli {
-        fn spawn_login(&self, args: &[String]) -> Result<()> {
+        fn spawn_login(&self, args: &[String]) -> Result<Option<Child>> {
             self.login_calls.lock().unwrap().push(args.to_vec());
-            Ok(())
+            Ok(None)
         }
         fn run_logout(&self, args: &[String]) -> Result<String> {
             self.logout_calls.lock().unwrap().push(args.to_vec());
@@ -669,45 +836,59 @@ mod tests {
     }
 
     #[test]
-    fn config_updates_preserve_existing_keys_and_validate_ca_pem_and_cache_cap() {
+    fn config_updates_match_daemon_cap_schema_preserve_symlinks_and_validate_ca_pem() {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg_path = tmp.path().join("config.toml");
+        let real_cfg = tmp.path().join("real-config.toml");
+        let link_cfg = tmp.path().join("config.toml");
         fs::write(
-            &cfg_path,
+            &real_cfg,
             "instance_url = \"https://cloud.example.com\"\nuser_id = \"usr_1\"\nallow_file_keystore = true\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+        #[cfg(not(unix))]
+        fs::copy(&real_cfg, &link_cfg).unwrap();
 
         let systemd = FakeSystemd {
             state: Mutex::new(Some(true)),
         };
 
-        // Valid percentage cap
-        save_auto_cache_cap(&cfg_path, &AutoCacheCapPref::Percent { percent: 35 }).unwrap();
-        // Invalid percentage rejected
-        assert!(save_auto_cache_cap(&cfg_path, &AutoCacheCapPref::Percent { percent: 0 }).is_err());
+        save_auto_cache_cap(&link_cfg, &AutoCacheCapPref::Percent { percent: 35 }).unwrap();
+        assert!(save_auto_cache_cap(&link_cfg, &AutoCacheCapPref::Percent { percent: 0 }).is_err());
         assert!(
-            save_auto_cache_cap(&cfg_path, &AutoCacheCapPref::Percent { percent: 101 }).is_err()
+            save_auto_cache_cap(&link_cfg, &AutoCacheCapPref::Percent { percent: 101 }).is_err()
         );
-        // Invalid tiny fixed cap rejected
-        assert!(save_auto_cache_cap(&cfg_path, &AutoCacheCapPref::Bytes { bytes: 1024 }).is_err());
+        assert!(save_auto_cache_cap(&link_cfg, &AutoCacheCapPref::Bytes { bytes: 1024 }).is_err());
+
+        // Verify symlink itself was NOT clobbered!
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&link_cfg)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Verify `[cache] cap` matches `AutoCacheCap` TOML schema!
+        let parsed_table = load_config_table(&real_cfg).unwrap();
+        let raw_cap = parsed_table["cache"]["cap"].clone();
+        let decoded_core: AutoCacheCap = raw_cap.try_into().unwrap();
+        assert_eq!(decoded_core, AutoCacheCap::Percent(35));
 
         // Invalid CA cert PEM rejected without mutating config
         let bad_pem = tmp.path().join("bad.pem");
         fs::write(&bad_pem, b"not a pem certificate").unwrap();
-        assert!(save_ca_cert_path(&cfg_path, Some(&bad_pem)).is_err());
+        assert!(save_ca_cert_path(&link_cfg, Some(&bad_pem)).is_err());
 
         // Valid self-signed CA cert PEM accepted
         let cert =
             rcgen::generate_simple_self_signed(vec!["cloud.example.test".to_string()]).unwrap();
         let good_pem = tmp.path().join("ca.pem");
         fs::write(&good_pem, cert.cert.pem()).unwrap();
-        save_ca_cert_path(&cfg_path, Some(&good_pem)).unwrap();
+        save_ca_cert_path(&link_cfg, Some(&good_pem)).unwrap();
 
-        // Update check toggle persisted
-        save_update_check_enabled(&cfg_path, false).unwrap();
+        save_update_check_enabled(&link_cfg, false).unwrap();
 
-        let snap = load_preferences(&cfg_path, &systemd).unwrap();
+        let snap = load_preferences(&link_cfg, &systemd, None).unwrap();
         assert!(snap.launch_at_login);
         assert!(snap.launch_at_login_available);
         assert_eq!(
@@ -721,14 +902,28 @@ mod tests {
             Some("https://cloud.example.com")
         );
 
-        // Existing unrelated keys (user_id, allow_file_keystore) are preserved!
-        let raw = fs::read_to_string(&cfg_path).unwrap();
+        // Live daemon configured_cap overrides file value when present
+        let snap_live = load_preferences(
+            &link_cfg,
+            &systemd,
+            Some(CacheCapSpec::FixedBytes {
+                bytes: 2 * 1024 * 1024 * 1024,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            snap_live.auto_cache_cap,
+            AutoCacheCapPref::Bytes {
+                bytes: 2 * 1024 * 1024 * 1024
+            }
+        );
+
+        let raw = fs::read_to_string(&real_cfg).unwrap();
         assert!(raw.contains("user_id = \"usr_1\""));
         assert!(raw.contains("allow_file_keystore = true"));
 
-        // Clearing CA cert removes ca_cert_path
-        save_ca_cert_path(&cfg_path, None).unwrap();
-        let after_clear = load_preferences(&cfg_path, &systemd).unwrap();
+        save_ca_cert_path(&link_cfg, None).unwrap();
+        let after_clear = load_preferences(&link_cfg, &systemd, None).unwrap();
         assert_eq!(after_clear.ca_cert_path, None);
     }
 
@@ -763,15 +958,23 @@ mod tests {
     }
 
     #[test]
-    fn browser_sign_in_passes_validated_server_and_ca_cert_via_argv() {
+    fn browser_sign_in_passes_validated_server_locked_user_id_and_ca_cert_via_argv() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         fs::write(&cfg_path, "ca_cert_path = \"/etc/ssl/private-ca.pem\"\n").unwrap();
 
         let cli = RecordingCli::default();
-        assert!(start_browser_sign_in(&cfg_path, Some("http://insecure.example"), &cli).is_err());
+        assert!(
+            start_browser_sign_in(&cfg_path, Some("http://insecure.example"), None, &cli).is_err()
+        );
 
-        start_browser_sign_in(&cfg_path, Some("https://cloud.example.com/"), &cli).unwrap();
+        start_browser_sign_in(
+            &cfg_path,
+            Some("https://cloud.example.com/"),
+            Some("usr_locked_1"),
+            &cli,
+        )
+        .unwrap();
         let calls = cli.login_calls.lock().unwrap().clone();
         assert_eq!(
             calls,
@@ -779,18 +982,21 @@ mod tests {
                 "login".to_string(),
                 "--server".to_string(),
                 "https://cloud.example.com".to_string(),
+                "--user-id".to_string(),
+                "usr_locked_1".to_string(),
                 "--ca-cert".to_string(),
                 "/etc/ssl/private-ca.pem".to_string(),
             ]]
         );
     }
 
-    struct StatusOnlyHandler {
+    struct StatusAndLogoutHandler {
         pending: usize,
         conflicts: usize,
+        logout_calls: Mutex<Vec<LogoutParams>>,
     }
 
-    impl IpcHandler for StatusOnlyHandler {
+    impl IpcHandler for StatusAndLogoutHandler {
         fn handle_request<'a>(
             &'a self,
             _ctx: RequestContext,
@@ -808,15 +1014,15 @@ mod tests {
                         mountpoint: "/home/alice/Outpost Drive".to_string(),
                         mounted: true,
                         account: AccountStatusSummary {
-                            signed_in: true,
+                            signed_in: false,
                             instance_url: Some("https://cloud.example.com".to_string()),
                             user_id: Some("usr_1".to_string()),
-                            locked: false,
-                            lock_reason: None,
+                            locked: true,
+                            lock_reason: Some("password_changed".to_string()),
                         },
                         sync: SyncStatusSummary {
-                            state: "idle".to_string(),
-                            online: true,
+                            state: "locked".to_string(),
+                            online: false,
                             paused: false,
                             cursor_seq: 1,
                             pending_changes_count: pending,
@@ -829,6 +1035,18 @@ mod tests {
                         cache: None,
                         updates: None,
                     })?),
+                    IpcRequest::Logout(params) => {
+                        self.logout_calls.lock().unwrap().push(params.clone());
+                        Ok(serde_json::to_value(LogoutResult {
+                            signed_out: true,
+                            unmounted: true,
+                            token_revoked: true,
+                            exported_dir: params.export_unsaved_dir,
+                            exported_files: 2,
+                            discarded_pending_changes: usize::from(params.discard),
+                            discarded_conflicts: 0,
+                        })?)
+                    }
                     _ => Err(IpcError::InvalidRequest("unexpected".to_string())),
                 }
             })
@@ -836,19 +1054,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_out_blocks_with_unsaved_warning_then_supports_export_and_discard() {
+    async fn sign_out_blocks_locked_unsaved_work_and_routes_export_and_discard_via_daemon_ipc() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("outpost-drive").join("ipc.sock");
         let export_dir = tmp.path().join("Outpost Drive (Unsaved Backup)");
-        let srv = IpcServer::start(
-            &sock,
-            Arc::new(StatusOnlyHandler {
-                pending: 2,
-                conflicts: 1,
-            }),
-            IpcServerConfig::default(),
-        )
-        .unwrap();
+        let handler = Arc::new(StatusAndLogoutHandler {
+            pending: 2,
+            conflicts: 1,
+            logout_calls: Mutex::new(Vec::new()),
+        });
+        let srv =
+            IpcServer::start(&sock, Arc::clone(&handler) as _, IpcServerConfig::default()).unwrap();
 
         let cli = RecordingCli::default();
         let standard = execute_sign_out(&sock, SignOutMode::Standard, &export_dir, &cli)
@@ -862,7 +1078,7 @@ mod tests {
                 default_export_dir: export_dir.display().to_string(),
             }
         );
-        assert!(cli.logout_calls.lock().unwrap().is_empty());
+        assert!(handler.logout_calls.lock().unwrap().is_empty());
 
         let exported = execute_sign_out(&sock, SignOutMode::ExportUnsaved, &export_dir, &cli)
             .await
@@ -874,17 +1090,14 @@ mod tests {
             .unwrap();
         assert!(matches!(discarded, SignOutOutcome::SignedOut { .. }));
 
+        let calls = handler.logout_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
         assert_eq!(
-            *cli.logout_calls.lock().unwrap(),
-            vec![
-                vec![
-                    "logout".to_string(),
-                    "--export-unsaved".to_string(),
-                    export_dir.display().to_string(),
-                ],
-                vec!["logout".to_string(), "--discard".to_string()],
-            ]
+            calls[0].export_unsaved_dir.as_deref(),
+            Some(export_dir.to_string_lossy().as_ref())
         );
+        assert!(!calls[0].discard);
+        assert!(calls[1].discard);
 
         srv.shutdown().await;
     }

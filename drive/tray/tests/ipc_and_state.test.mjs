@@ -65,6 +65,7 @@ test("ipcClient forwards every command to Tauri invoke bridge and subscribes to 
   const init = await client.getInitialState();
   assert.equal(init.initial_tab, "conflicts");
 
+  await client.setUiDialogOpen(true);
   await client.getStatus();
   await client.syncControl("pause");
   await client.syncControl("resume");
@@ -88,6 +89,7 @@ test("ipcClient forwards every command to Tauri invoke bridge and subscribes to 
   await client.revokeShare("shr_1");
   await client.pickOfflineFolder();
   await client.pickShareTarget();
+  await client.pickShareFolder();
   await client.pickCaCert();
   await client.getPreferences();
   await client.setLaunchAtLogin(true);
@@ -105,6 +107,7 @@ test("ipcClient forwards every command to Tauri invoke bridge and subscribes to 
   const commandNames = calls.map((c) => c.cmd);
   assert.deepEqual(commandNames, [
     "get_initial_state",
+    "set_ui_dialog_open",
     "get_status",
     "sync_control",
     "sync_control",
@@ -123,6 +126,7 @@ test("ipcClient forwards every command to Tauri invoke bridge and subscribes to 
     "revoke_share",
     "pick_offline_folder",
     "pick_share_target",
+    "pick_share_folder",
     "pick_ca_cert",
     "get_preferences",
     "set_launch_at_login",

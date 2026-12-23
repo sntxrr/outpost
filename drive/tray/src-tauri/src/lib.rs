@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use outpost_drive_ipc::{
     ConflictResolutionChoice, CreateShareResult, DaemonStatus, FreeUpSpaceResult, IpcEvent,
-    ListConflictsResult, ListSharesResult, OpenUiTarget, PerformActionResult,
-    ResolveConflictResult, RevokeShareResult, SyncControlCommand, SyncControlResult,
+    ListConflictsResult, ListSharesResult, OpenUiTarget, ResolveConflictResult, RevokeShareResult,
+    SetAvailableOfflineResult, SyncControlCommand, SyncControlResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -22,28 +22,28 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ipc_bridge::{
     control_sync, fetch_conflicts, fetch_offline_items, fetch_shares, fetch_status,
-    mark_folder_offline, resolve_conflicts, run_subscription_loop, ConflictVersionSide,
-    OfflineItemsResponse,
+    mark_folder_offline, reload_account, resolve_conflicts, run_subscription_loop, set_cache_limit,
+    ConflictVersionSide, OfflineItemsResponse,
 };
 use crate::lifecycle::{
     try_focus_or_acquire_instance, FocusDismissController, InstanceGuard, InstanceOutcome,
-    RequestedTab, UiCliArgs, LIFECYCLE_IPC_TIMEOUT,
+    RequestedTab, UiCliArgs, SHUTDOWN_LEASE_FLUSH_TIMEOUT,
 };
 use crate::preferences::{
     default_config_path, default_unsaved_backup_dir, execute_sign_out, load_preferences,
     save_auto_cache_cap, save_ca_cert_path, save_update_check_enabled, start_browser_sign_in,
-    ActionMessage, AutoCacheCapPref, OsCliRunner, OsProcessOpener, OsSystemdController,
-    PreferencesSnapshot, ProcessOpener, SignOutMode, SignOutOutcome, SystemdController,
+    ActionMessage, AutoCacheCapPref, LinuxClipboardHelper, OsCliRunner, OsProcessOpener,
+    OsSystemdController, PersistentClipboardWriter, PreferencesSnapshot, ProcessOpener,
+    SignOutMode, SignOutOutcome, SystemdController,
 };
 
 /// Shared runtime state owned by the single live Offline Manager UI process.
 struct UiRuntimeState {
-    initial_tab: RequestedTab,
+    current_tab: Mutex<RequestedTab>,
     socket_path: PathBuf,
     config_path: PathBuf,
     home_dir: Option<String>,
     focus_dismiss: Arc<FocusDismissController>,
-    tracked_offline_paths: Mutex<Vec<PathBuf>>,
     cancel: CancellationToken,
     subscription_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     shutting_down: AtomicBool,
@@ -51,6 +51,7 @@ struct UiRuntimeState {
     systemd: OsSystemdController,
     opener: OsProcessOpener,
     cli: OsCliRunner,
+    clipboard: LinuxClipboardHelper,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,40 +65,56 @@ struct PickedPathPayload {
     path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoginOutcomePayload {
+    ok: bool,
+    message: String,
+}
+
 fn initiate_clean_shutdown(app: &AppHandle, state: &Arc<UiRuntimeState>) {
     if state.shutting_down.swap(true, Ordering::SeqCst) {
         return;
     }
     state.cancel.cancel();
 
+    // Drop the instance lock immediately so a rapid reopen is never blocked waiting on teardown.
+    if let Ok(mut guard) = state.instance_guard.lock() {
+        *guard = None;
+    }
+
     let sub_handle = state
         .subscription_task
         .lock()
         .ok()
         .and_then(|mut g| g.take());
-    let guard_holder = Arc::clone(state);
     let app_handle = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        // Wait briefly for the subscription loop to send LeasePlugin(release=true) on the
-        // exact subscribed connection and close it before tearing down the process.
+        // Flush LeasePlugin(release=true) on the subscribed connection within a tight 150ms
+        // budget before destroying the WebView and exiting -> 0 MB idle UI RAM.
         if let Some(handle) = sub_handle {
-            let _ = tokio::time::timeout(LIFECYCLE_IPC_TIMEOUT, handle).await;
+            let _ = tokio::time::timeout(SHUTDOWN_LEASE_FLUSH_TIMEOUT, handle).await;
         }
-        if let Ok(mut guard) = guard_holder.instance_guard.lock() {
-            *guard = None;
-        }
-        // Destroy the WebView and exit the process completely -> 0 MB idle UI RAM.
         app_handle.exit(0);
     });
 }
 
 #[tauri::command]
 fn get_initial_state(state: State<'_, Arc<UiRuntimeState>>) -> InitialStatePayload {
+    let tab = state
+        .current_tab
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(RequestedTab::Status);
     InitialStatePayload {
-        initial_tab: state.initial_tab.as_str().to_string(),
+        initial_tab: tab.as_str().to_string(),
         home_dir: state.home_dir.clone(),
     }
+}
+
+#[tauri::command]
+fn set_ui_dialog_open(state: State<'_, Arc<UiRuntimeState>>, open: bool) {
+    state.focus_dismiss.set_ui_dialog_open(open);
 }
 
 #[tauri::command]
@@ -128,12 +145,7 @@ async fn sync_control(
 async fn list_offline_items(
     state: State<'_, Arc<UiRuntimeState>>,
 ) -> Result<OfflineItemsResponse, String> {
-    let tracked = state
-        .tracked_offline_paths
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    fetch_offline_items(&state.socket_path, &tracked)
+    fetch_offline_items(&state.socket_path)
         .await
         .map_err(|e| e.into_command_error())
 }
@@ -142,17 +154,10 @@ async fn list_offline_items(
 async fn add_offline_folder(
     state: State<'_, Arc<UiRuntimeState>>,
     path: String,
-) -> Result<PerformActionResult, String> {
-    let path_buf = PathBuf::from(&path);
-    let res = mark_folder_offline(&state.socket_path, &path_buf)
+) -> Result<SetAvailableOfflineResult, String> {
+    mark_folder_offline(&state.socket_path, Path::new(&path))
         .await
-        .map_err(|e| e.into_command_error())?;
-    if let Ok(mut tracked) = state.tracked_offline_paths.lock() {
-        if !tracked.contains(&path_buf) {
-            tracked.push(path_buf);
-        }
-    }
-    Ok(res)
+        .map_err(|e| e.into_command_error())
 }
 
 #[tauri::command]
@@ -161,13 +166,9 @@ async fn free_up_space(
     path: Option<String>,
 ) -> Result<FreeUpSpaceResult, String> {
     let path_buf = path.as_deref().map(PathBuf::from);
-    let res = ipc_bridge::free_up_space(&state.socket_path, path_buf.as_deref())
+    ipc_bridge::free_up_space(&state.socket_path, path_buf.as_deref())
         .await
-        .map_err(|e| e.into_command_error())?;
-    if let (Some(p), Ok(mut tracked)) = (path_buf, state.tracked_offline_paths.lock()) {
-        tracked.retain(|item| item != &p);
-    }
-    Ok(res)
+        .map_err(|e| e.into_command_error())
 }
 
 #[tauri::command]
@@ -241,8 +242,13 @@ async fn revoke_share(
         .map_err(|e| e.into_command_error())
 }
 
-fn file_path_to_string(fp: FilePath) -> Option<String> {
-    fp.into_path().ok().map(|p| p.display().to_string())
+fn file_path_to_utf8_string(fp: FilePath) -> Result<String, String> {
+    let path = fp
+        .into_path()
+        .map_err(|_| "selected item is not a local filesystem path".to_string())?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| "selected path contains non-UTF-8 characters".to_string())
 }
 
 async fn resolve_initial_mount_dir(socket_path: &Path) -> Option<PathBuf> {
@@ -264,13 +270,18 @@ async fn pick_offline_folder(
         .dialog()
         .file()
         .set_title("Make folder Available Offline");
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
     if let Some(dir) = start_dir {
         builder = builder.set_directory(dir);
     }
     builder.pick_folder(move |picked| {
-        let _ = tx.send(picked.and_then(file_path_to_string));
+        let _ = tx.send(picked.map(file_path_to_utf8_string).transpose());
     });
-    let path = rx.await.ok().flatten();
+    let path = rx
+        .await
+        .map_err(|_| "folder picker canceled".to_string())??;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_focus();
     }
@@ -290,13 +301,16 @@ async fn pick_share_target(
         .dialog()
         .file()
         .set_title("Choose file in Outpost Drive to share");
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
     if let Some(dir) = start_dir {
         builder = builder.set_directory(dir);
     }
     builder.pick_file(move |picked| {
-        let _ = tx.send(picked.and_then(file_path_to_string));
+        let _ = tx.send(picked.map(file_path_to_utf8_string).transpose());
     });
-    let path = rx.await.ok().flatten();
+    let path = rx.await.map_err(|_| "file picker canceled".to_string())??;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_focus();
     }
@@ -316,13 +330,18 @@ async fn pick_share_folder(
         .dialog()
         .file()
         .set_title("Choose folder in Outpost Drive to share");
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
     if let Some(dir) = start_dir {
         builder = builder.set_directory(dir);
     }
     builder.pick_folder(move |picked| {
-        let _ = tx.send(picked.and_then(file_path_to_string));
+        let _ = tx.send(picked.map(file_path_to_utf8_string).transpose());
     });
-    let path = rx.await.ok().flatten();
+    let path = rx
+        .await
+        .map_err(|_| "folder picker canceled".to_string())??;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_focus();
     }
@@ -337,14 +356,18 @@ async fn pick_ca_cert(
     let _modal_guard = state.focus_dismiss.suppress_for_modal();
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
+    let mut builder = app
+        .dialog()
         .file()
         .set_title("Choose custom CA certificate (PEM)")
-        .add_filter("PEM Certificates", &["pem", "crt", "cer"])
-        .pick_file(move |picked| {
-            let _ = tx.send(picked.and_then(file_path_to_string));
-        });
-    let path = rx.await.ok().flatten();
+        .add_filter("PEM Certificates", &["pem", "crt", "cer"]);
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
+    builder.pick_file(move |picked| {
+        let _ = tx.send(picked.map(file_path_to_utf8_string).transpose());
+    });
+    let path = rx.await.map_err(|_| "file picker canceled".to_string())??;
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_focus();
     }
@@ -352,28 +375,58 @@ async fn pick_ca_cert(
 }
 
 #[tauri::command]
-fn get_preferences(state: State<'_, Arc<UiRuntimeState>>) -> Result<PreferencesSnapshot, String> {
-    load_preferences(&state.config_path, &state.systemd).map_err(|e| e.into_command_error())
-}
-
-#[tauri::command]
-fn set_launch_at_login(state: State<'_, Arc<UiRuntimeState>>, enabled: bool) -> Result<(), String> {
-    state
-        .systemd
-        .set_enabled(enabled)
+async fn get_preferences(
+    state: State<'_, Arc<UiRuntimeState>>,
+) -> Result<PreferencesSnapshot, String> {
+    let live_cap = fetch_status(&state.socket_path)
+        .await
+        .ok()
+        .and_then(|s| s.cache)
+        .and_then(|c| c.configured_cap);
+    let config_path = state.config_path.clone();
+    let systemd = state.systemd.clone();
+    tokio::task::spawn_blocking(move || load_preferences(&config_path, &systemd, live_cap))
+        .await
+        .map_err(|e| format!("preferences task failed: {e}"))?
         .map_err(|e| e.into_command_error())
 }
 
 #[tauri::command]
-fn set_auto_cache_cap(
+async fn set_launch_at_login(
     state: State<'_, Arc<UiRuntimeState>>,
-    cap: AutoCacheCapPref,
+    enabled: bool,
 ) -> Result<(), String> {
-    save_auto_cache_cap(&state.config_path, &cap).map_err(|e| e.into_command_error())
+    let systemd = state.systemd.clone();
+    tokio::task::spawn_blocking(move || systemd.set_enabled(enabled))
+        .await
+        .map_err(|e| format!("systemd task failed: {e}"))?
+        .map_err(|e| e.into_command_error())
 }
 
 #[tauri::command]
-fn set_ca_cert_path(
+async fn set_auto_cache_cap(
+    state: State<'_, Arc<UiRuntimeState>>,
+    cap: AutoCacheCapPref,
+) -> Result<(), String> {
+    cap.validate().map_err(|e| e.into_command_error())?;
+
+    // Prefer live daemon `set_cache_limit` IPC (persists config AND evicts excess blocks live).
+    // Fall back to writing `[cache] cap` to config.toml only when signed out / daemon unreachable.
+    if set_cache_limit(&state.socket_path, cap.to_ipc_spec())
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let config_path = state.config_path.clone();
+    tokio::task::spawn_blocking(move || save_auto_cache_cap(&config_path, &cap))
+        .await
+        .map_err(|e| format!("config save task failed: {e}"))?
+        .map_err(|e| e.into_command_error())
+}
+
+#[tauri::command]
+async fn set_ca_cert_path(
     state: State<'_, Arc<UiRuntimeState>>,
     path: Option<String>,
 ) -> Result<(), String> {
@@ -382,15 +435,30 @@ fn set_ca_cert_path(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    save_ca_cert_path(&state.config_path, p.as_deref()).map_err(|e| e.into_command_error())
+    let config_path = state.config_path.clone();
+    tokio::task::spawn_blocking(move || save_ca_cert_path(&config_path, p.as_deref()))
+        .await
+        .map_err(|e| format!("config save task failed: {e}"))?
+        .map_err(|e| e.into_command_error())?;
+
+    // Propagate updated CA pin live to a running daemon (ignore if daemon isn't running).
+    let _ = reload_account(&state.socket_path).await;
+    Ok(())
 }
 
 #[tauri::command]
-fn set_update_check_enabled(
+async fn set_update_check_enabled(
     state: State<'_, Arc<UiRuntimeState>>,
     enabled: bool,
 ) -> Result<(), String> {
-    save_update_check_enabled(&state.config_path, enabled).map_err(|e| e.into_command_error())
+    let config_path = state.config_path.clone();
+    tokio::task::spawn_blocking(move || save_update_check_enabled(&config_path, enabled))
+        .await
+        .map_err(|e| format!("config save task failed: {e}"))?
+        .map_err(|e| e.into_command_error())?;
+
+    let _ = reload_account(&state.socket_path).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -413,7 +481,13 @@ async fn open_mount_folder(state: State<'_, Arc<UiRuntimeState>>) -> Result<(), 
 
 #[tauri::command]
 async fn open_drive_in_browser(state: State<'_, Arc<UiRuntimeState>>) -> Result<(), String> {
-    let prefs = load_preferences(&state.config_path, &state.systemd).ok();
+    let config_path = state.config_path.clone();
+    let systemd = state.systemd.clone();
+    let prefs =
+        tokio::task::spawn_blocking(move || load_preferences(&config_path, &systemd, None).ok())
+            .await
+            .ok()
+            .flatten();
     let instance_url = match fetch_status(&state.socket_path).await {
         Ok(s) => s
             .account
@@ -433,12 +507,69 @@ fn open_release_url(state: State<'_, Arc<UiRuntimeState>>, url: String) -> Resul
 }
 
 #[tauri::command]
-fn sign_in_with_browser(
+async fn sign_in_with_browser(
+    app: AppHandle,
     state: State<'_, Arc<UiRuntimeState>>,
     instance_url: Option<String>,
 ) -> Result<ActionMessage, String> {
-    start_browser_sign_in(&state.config_path, instance_url.as_deref(), &state.cli)
-        .map_err(|e| e.into_command_error())
+    // When unlocking a locked account, pass its `user_id` so `outpost-drive login` unlocks
+    // the preserved local Pending Changes and Available Offline marks cleanly.
+    let locked_user_id = fetch_status(&state.socket_path)
+        .await
+        .ok()
+        .filter(|s| s.account.locked)
+        .and_then(|s| s.account.user_id);
+
+    let config_path = state.config_path.clone();
+    let cli = state.cli.clone();
+    let (msg, maybe_child) = tokio::task::spawn_blocking(move || {
+        start_browser_sign_in(
+            &config_path,
+            instance_url.as_deref(),
+            locked_user_id.as_deref(),
+            &cli,
+        )
+    })
+    .await
+    .map_err(|e| format!("sign-in task failed: {e}"))?
+    .map_err(|e| e.into_command_error())?;
+
+    if let Some(child) = maybe_child {
+        let socket_path = state.socket_path.clone();
+        tauri::async_runtime::spawn(async move {
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await;
+            match output {
+                Ok(Ok(out)) if out.status.success() => {
+                    let _ = reload_account(&socket_path).await;
+                    let _ = app.emit(
+                        "drive://login-result",
+                        LoginOutcomePayload {
+                            ok: true,
+                            message: "Signed in to Outpost Drive.".to_string(),
+                        },
+                    );
+                }
+                Ok(Ok(out)) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("Browser sign-in failed (exit status {}).", out.status)
+                    } else {
+                        stderr
+                    };
+                    let _ = app.emit(
+                        "drive://login-result",
+                        LoginOutcomePayload {
+                            ok: false,
+                            message: detail,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        });
+    }
+
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -453,7 +584,16 @@ async fn sign_out(
 }
 
 #[tauri::command]
-fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+fn copy_text(
+    app: AppHandle,
+    state: State<'_, Arc<UiRuntimeState>>,
+    text: String,
+) -> Result<(), String> {
+    // On Linux, prefer a persistent clipboard daemon helper (wl-copy / xclip / xsel via stdin)
+    // so copied Share Links survive when this floating window closes on blur.
+    if state.clipboard.try_copy_persistent(&text).unwrap_or(false) {
+        return Ok(());
+    }
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("failed to copy to clipboard: {e}"))
@@ -490,12 +630,11 @@ pub fn run(args: UiCliArgs) -> error::Result<()> {
 
     let home_dir = std::env::var("HOME").ok().filter(|s| !s.is_empty());
     let state = Arc::new(UiRuntimeState {
-        initial_tab: args.tab,
+        current_tab: Mutex::new(args.tab),
         socket_path: socket_path.clone(),
         config_path,
         home_dir,
         focus_dismiss: FocusDismissController::new(!args.no_focus_dismiss),
-        tracked_offline_paths: Mutex::new(Vec::new()),
         cancel: CancellationToken::new(),
         subscription_task: Mutex::new(None),
         shutting_down: AtomicBool::new(false),
@@ -503,6 +642,7 @@ pub fn run(args: UiCliArgs) -> error::Result<()> {
         systemd: OsSystemdController::default(),
         opener: OsProcessOpener::default(),
         cli: OsCliRunner::default(),
+        clipboard: LinuxClipboardHelper,
     });
 
     let setup_state = Arc::clone(&state);
@@ -516,15 +656,18 @@ pub fn run(args: UiCliArgs) -> error::Result<()> {
             let handle = app.handle().clone();
             let cancel = setup_state.cancel.clone();
             let sock = setup_state.socket_path.clone();
+            let tab_state = Arc::clone(&setup_state);
 
             let sub_task =
                 tauri::async_runtime::spawn(run_subscription_loop(sock, cancel, move |env| {
-                    let _ = handle.emit("drive://event", &env);
                     if let IpcEvent::OpenUiRequested {
                         tab,
                         target: OpenUiTarget::ExistingOfflineManager,
                     } = env.event
                     {
+                        if let Ok(mut cur) = tab_state.current_tab.lock() {
+                            *cur = RequestedTab::from(tab);
+                        }
                         if let Some(win) = handle.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -532,10 +675,26 @@ pub fn run(args: UiCliArgs) -> error::Result<()> {
                         }
                         let _ = handle.emit("drive://focus-tab", tab.as_str());
                     }
+                    let _ = handle.emit("drive://event", &env);
                 }));
             if let Ok(mut slot) = setup_state.subscription_task.lock() {
                 *slot = Some(sub_task);
             }
+
+            #[cfg(unix)]
+            {
+                let sig_app = app.handle().clone();
+                let sig_state = Arc::clone(&setup_state);
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(mut sigterm) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        sigterm.recv().await;
+                        initiate_clean_shutdown(&sig_app, &sig_state);
+                    }
+                });
+            }
+
             Ok(())
         })
         .on_window_event(move |window, event| match event {
@@ -550,6 +709,7 @@ pub fn run(args: UiCliArgs) -> error::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            set_ui_dialog_open,
             get_status,
             sync_control,
             list_offline_items,

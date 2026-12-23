@@ -50,6 +50,27 @@ function el(doc, tag, opts = {}, children = []) {
   return node;
 }
 
+function renderSectionError(doc, title, message, onRetry) {
+  if (!message) return null;
+  return el(doc, "section", { className: "banner banner-err", attrs: { role: "alert" } }, [
+    el(doc, "div", { className: "banner-body" }, [
+      el(doc, "strong", { className: "banner-title", text: title }),
+      el(doc, "p", { className: "banner-detail", text: message }),
+    ]),
+    onRetry
+      ? el(doc, "div", { className: "banner-actions" }, [
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Retry",
+            attrs: { "data-action": "retry-section" },
+            onClick: () => onRetry(),
+          }),
+        ])
+      : null,
+  ]);
+}
+
 function renderUpdateBanner(doc, updates, handlers = {}) {
   if (!updates || updates.severity === "none" || !updates.banner_headline) {
     return null;
@@ -141,7 +162,7 @@ export function renderStatusTab(doc, container, state, handlers = {}) {
             className: "banner-detail",
             text:
               status.account.lock_reason ||
-              "Sign in again to resume syncing. Any unsent Pending Changes remain preserved on this device.",
+              "Sign in again to unlock and resume syncing, or sign out to export or discard unsent Pending Changes.",
           }),
         ]),
         el(doc, "div", { className: "banner-actions" }, [
@@ -151,6 +172,13 @@ export function renderStatusTab(doc, container, state, handlers = {}) {
             text: "Sign in with browser",
             attrs: { "data-action": "sign-in" },
             onClick: () => handlers.onSignIn?.(),
+          }),
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Sign out…",
+            attrs: { "data-action": "sign-out" },
+            onClick: () => handlers.onSignOut?.(),
           }),
         ]),
       ])
@@ -198,7 +226,7 @@ export function renderStatusTab(doc, container, state, handlers = {}) {
           attrs: { "data-action": "toggle-pause" },
           onClick: () => handlers.onTogglePause?.(!paused),
         })
-      : !signedIn
+      : !signedIn && !locked
         ? el(doc, "button", {
             type: "button",
             className: "btn btn-sm btn-primary",
@@ -220,9 +248,12 @@ export function renderStatusTab(doc, container, state, handlers = {}) {
               ? "1 active transfer in progress"
               : `${activeTransfers} active transfers in progress`,
         }),
-        el(doc, "div", { className: "progress-track progress-indeterminate", attrs: { role: "progressbar" } }, [
-          el(doc, "div", { className: "progress-fill progress-fill-accent" }),
-        ]),
+        el(
+          doc,
+          "div",
+          { className: "progress-track progress-indeterminate", attrs: { role: "progressbar" } },
+          [el(doc, "div", { className: "progress-fill progress-fill-accent" })]
+        ),
       ])
     );
   }
@@ -326,6 +357,16 @@ export function renderOfflineTab(doc, container, state, handlers = {}) {
   const busy = Boolean(state.busyAction);
   const signedIn = Boolean(state.status?.account?.signed_in);
 
+  const errBanner = renderSectionError(
+    doc,
+    "Could not load Available Offline items",
+    state.offlineError,
+    handlers.onRetryOffline
+  );
+  if (errBanner) {
+    nodes.push(errBanner);
+  }
+
   const autoBytes = cache?.auto_cache_bytes ?? 0;
   const offlineBytes = cache?.available_offline_bytes ?? 0;
   const effectiveCap = cache?.effective_cap_bytes ?? 0;
@@ -358,16 +399,21 @@ export function renderOfflineTab(doc, container, state, handlers = {}) {
         }),
       ]),
     ]),
-    el(doc, "div", {
-      className: "progress-track",
-      attrs: {
-        role: "progressbar",
-        "aria-label": "Auto-cache usage",
-        "aria-valuemin": "0",
-        "aria-valuemax": "100",
-        "aria-valuenow": String(pctUsed),
+    el(
+      doc,
+      "div",
+      {
+        className: "progress-track",
+        attrs: {
+          role: "progressbar",
+          "aria-label": "Auto-cache usage",
+          "aria-valuemin": "0",
+          "aria-valuemax": "100",
+          "aria-valuenow": String(pctUsed),
+        },
       },
-    }, [progressFill]),
+      [progressFill]
+    ),
     autoPaused
       ? el(doc, "p", {
           className: "muted-sm text-warn",
@@ -416,10 +462,9 @@ export function renderOfflineTab(doc, container, state, handlers = {}) {
         listHeader,
         el(doc, "p", {
           className: "muted empty-copy",
-          text:
-            cache && cache.offline_items_count > 0
-              ? `${cache.offline_items_count} item(s) are marked Available Offline. Click "Add folder" to add another folder from Outpost Drive.`
-              : 'No folders or files are marked Available Offline yet. Click "Add folder" to choose one from Outpost Drive.',
+          text: state.offlineError
+            ? "Unable to refresh Available Offline items right now."
+            : 'No folders or files are marked Available Offline yet. Click "Add folder" to choose one from Outpost Drive.',
         }),
       ])
     );
@@ -429,7 +474,7 @@ export function renderOfflineTab(doc, container, state, handlers = {}) {
       "ul",
       { className: "item-list" },
       offlineItems.map((item) => {
-        const blocked = Boolean(item.has_pending_changes);
+        const blocked = Boolean(item.has_pending_changes) || item.sync_state === "pending_changes";
         return el(doc, "li", { className: "item-row" }, [
           el(doc, "div", { className: "item-meta" }, [
             el(doc, "span", {
@@ -477,16 +522,28 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
   const busy = Boolean(state.busyAction);
   const nodes = [];
 
+  const errBanner = renderSectionError(
+    doc,
+    "Could not load sync conflicts",
+    state.conflictsError,
+    handlers.onRetryConflicts
+  );
+  if (errBanner) {
+    nodes.push(errBanner);
+  }
+
   if (conflicts.length === 0) {
-    nodes.push(
-      el(doc, "section", { className: "card empty-card" }, [
-        el(doc, "h2", { className: "section-heading", text: "No sync conflicts" }),
-        el(doc, "p", {
-          className: "muted",
-          text: "Everything in Outpost Drive is reconciled cleanly.",
-        }),
-      ])
-    );
+    if (!state.conflictsError) {
+      nodes.push(
+        el(doc, "section", { className: "card empty-card" }, [
+          el(doc, "h2", { className: "section-heading", text: "No sync conflicts" }),
+          el(doc, "p", {
+            className: "muted",
+            text: "Everything in Outpost Drive is reconciled cleanly.",
+          }),
+        ])
+      );
+    }
     container.replaceChildren(...nodes);
     return;
   }
@@ -532,7 +589,8 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
   );
 
   for (const conflict of conflicts) {
-    const hasServerCopy = Boolean(conflict.server_copy_path);
+    const hasLocalAbs = Boolean(conflict.local_abs_path);
+    const hasServerCopy = Boolean(conflict.server_copy_abs_path);
     const serverAttr = formatDeviceAttribution(conflict.server_device_name, conflict.server_source);
 
     nodes.push(
@@ -553,8 +611,14 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
               type: "button",
               className: "btn btn-sm btn-ghost",
               text: "Open mine",
-              disabled: busy,
-              attrs: { "data-action": "open-mine", "data-conflict-id": conflict.id },
+              disabled: busy || !hasLocalAbs,
+              attrs: {
+                "data-action": "open-mine",
+                "data-conflict-id": conflict.id,
+                title: hasLocalAbs
+                  ? "Open your local file to compare"
+                  : "Local file path unavailable",
+              },
               onClick: () => handlers.onOpenVersion?.(conflict.id, "mine"),
             }),
           ]),
@@ -588,7 +652,7 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
             text: "Keep mine",
             disabled: busy,
             attrs: { "data-action": "resolve-keep_mine", "data-conflict-id": conflict.id },
-            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_mine"),
+            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_mine", conflict.local_path),
           }),
           el(doc, "button", {
             type: "button",
@@ -596,7 +660,7 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
             text: "Keep the server's",
             disabled: busy,
             attrs: { "data-action": "resolve-keep_server", "data-conflict-id": conflict.id },
-            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_server"),
+            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_server", conflict.local_path),
           }),
           el(doc, "button", {
             type: "button",
@@ -604,7 +668,7 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
             text: "Keep both",
             disabled: busy,
             attrs: { "data-action": "resolve-keep_both", "data-conflict-id": conflict.id },
-            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_both"),
+            onClick: () => handlers.onResolveOne?.(conflict.id, "keep_both", conflict.local_path),
           }),
         ]),
       ])
@@ -656,18 +720,30 @@ export function renderSharesTab(doc, container, state, handlers = {}) {
     ])
   );
 
+  const errBanner = renderSectionError(
+    doc,
+    "Could not load Share Links",
+    state.sharesError,
+    handlers.onRetryShares
+  );
+  if (errBanner) {
+    nodes.push(errBanner);
+  }
+
   if (shares.length === 0) {
-    nodes.push(
-      el(doc, "section", { className: "card empty-card" }, [
-        el(doc, "p", {
-          className: "muted",
-          text:
-            lifecycle === "current"
-              ? 'No active Share Links. Click "New Share Link" to share a file or folder from Outpost Drive.'
-              : "No archived Share Links.",
-        }),
-      ])
-    );
+    if (!state.sharesError) {
+      nodes.push(
+        el(doc, "section", { className: "card empty-card" }, [
+          el(doc, "p", {
+            className: "muted",
+            text:
+              lifecycle === "current"
+                ? 'No active Share Links. Click "New Share Link" to share a file or folder from Outpost Drive.'
+                : "No archived Share Links.",
+          }),
+        ])
+      );
+    }
     container.replaceChildren(...nodes);
     return;
   }
@@ -678,7 +754,10 @@ export function renderSharesTab(doc, container, state, handlers = {}) {
     { className: "item-list" },
     shares.map((share) => {
       const copyUrl = resolveShareCopyUrl(share, instanceUrl);
-      const isActive = share.status === "active" || share.status === "paused" || share.status === "target_missing";
+      const isActive =
+        share.status === "active" ||
+        share.status === "paused" ||
+        share.status === "target_missing";
       const metaBits = [
         share.label || null,
         share.password_protected ? "Password protected" : null,
@@ -743,12 +822,14 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
 
   const nodes = [];
 
-  // 1. General & Launch at login + Theme + Passive Updates
   const launchToggle = el(doc, "input", {
     type: "checkbox",
     checked: Boolean(prefs.launch_at_login),
     disabled: busy || prefs.launch_at_login_available === false,
-    attrs: { "data-action": "toggle-launch-at-login", "aria-label": "Launch Outpost Drive at login" },
+    attrs: {
+      "data-action": "toggle-launch-at-login",
+      "aria-label": "Launch Outpost Drive at login",
+    },
     onChange: (ev) => handlers.onToggleLaunchAtLogin?.(Boolean(ev.target.checked)),
   });
 
@@ -756,7 +837,10 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
     type: "checkbox",
     checked: prefs.update_check_enabled !== false,
     disabled: busy,
-    attrs: { "data-action": "toggle-update-check", "aria-label": "Check for Outpost Drive updates" },
+    attrs: {
+      "data-action": "toggle-update-check",
+      "aria-label": "Check for Outpost Drive updates",
+    },
     onChange: (ev) => handlers.onToggleUpdateCheck?.(Boolean(ev.target.checked)),
   });
 
@@ -806,14 +890,16 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
       el(doc, "div", { className: "pref-row" }, [
         el(doc, "div", { className: "pref-copy" }, [
           el(doc, "span", { className: "pref-label", text: "Theme" }),
-          el(doc, "span", { className: "muted-sm", text: "Follows desktop Light/Dark mode by default" }),
+          el(doc, "span", {
+            className: "muted-sm",
+            text: "Follows desktop Light/Dark mode by default",
+          }),
         ]),
         themeSelect,
       ]),
     ])
   );
 
-  // 2. Auto-cache cap
   const capModeSelect = el(
     doc,
     "select",
@@ -879,7 +965,6 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
     ])
   );
 
-  // 3. Custom CA certificate pin (HTTPS-only; zero ignore-TLS toggle)
   nodes.push(
     el(doc, "section", { className: "card" }, [
       el(doc, "h2", { className: "section-heading", text: "Custom CA Certificate Pin" }),
@@ -914,7 +999,32 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
     ])
   );
 
-  // 4. Shortcuts & Account (Browser OAuth/PKCE only — no custom login form)
+  const accountButtons = [];
+  if (!signedIn) {
+    accountButtons.push(
+      el(doc, "button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Sign in with browser",
+        disabled: busy,
+        attrs: { "data-action": "sign-in" },
+        onClick: () => handlers.onSignIn?.(),
+      })
+    );
+  }
+  if (signedIn || locked) {
+    accountButtons.push(
+      el(doc, "button", {
+        type: "button",
+        className: "btn btn-sm btn-danger-ghost",
+        text: "Sign out…",
+        disabled: busy,
+        attrs: { "data-action": "sign-out" },
+        onClick: () => handlers.onSignOut?.(),
+      })
+    );
+  }
+
   nodes.push(
     el(doc, "section", { className: "card" }, [
       el(doc, "h2", { className: "section-heading", text: "Drive & Account" }),
@@ -942,26 +1052,10 @@ export function renderPreferencesTab(doc, container, state, handlers = {}) {
           text: signedIn
             ? `Signed in to ${status.account.instance_url}`
             : locked
-              ? "Session locked — sign in again via your browser"
+              ? "Session locked — sign in via browser or sign out"
               : "Not signed in",
         }),
-        signedIn
-          ? el(doc, "button", {
-              type: "button",
-              className: "btn btn-sm btn-danger-ghost",
-              text: "Sign out…",
-              disabled: busy,
-              attrs: { "data-action": "sign-out" },
-              onClick: () => handlers.onSignOut?.(),
-            })
-          : el(doc, "button", {
-              type: "button",
-              className: "btn btn-sm btn-primary",
-              text: "Sign in with browser",
-              disabled: busy,
-              attrs: { "data-action": "sign-in" },
-              onClick: () => handlers.onSignIn?.(),
-            }),
+        el(doc, "div", { className: "action-row" }, accountButtons),
       ]),
     ])
   );

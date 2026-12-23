@@ -29,8 +29,12 @@ pub const UI_LEASE_TTL_SECS: u64 = 60;
 /// Lease renewal cadence while the window remains open.
 pub const UI_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(25);
 
-/// Bounded IPC timeout for single-instance handoff and shutdown lease release.
+/// Bounded IPC timeout for single-instance handoff.
 pub const LIFECYCLE_IPC_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Tight flush timeout when releasing the UI lease on close/blur so teardown finishes
+/// in milliseconds and minimizes the reopen-during-shutdown window.
+pub const SHUTDOWN_LEASE_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Tab selector accepted by `outpost-drive-ui --tab <tab>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -165,8 +169,6 @@ pub async fn try_focus_or_acquire_instance(
 
     match try_acquire_nonblocking_lock(lock_path)? {
         Some(guard) => {
-            // Re-check daemon under the lock in case an existing window's lease was
-            // registered right before we acquired the file lock.
             if let Some(reply) = try_send_open_ui(socket_path, tab.to_ipc_tab()).await {
                 if reply.handled_by == OpenUiTarget::ExistingOfflineManager {
                     drop(guard);
@@ -176,8 +178,6 @@ pub async fn try_focus_or_acquire_instance(
             Ok(InstanceOutcome::StartPrimary(guard))
         }
         None => {
-            // Another `outpost-drive-ui` is alive (likely mid-startup). Notify the daemon
-            // again so `pending_open_ui_tab` is updated to the latest requested tab.
             let _ = try_send_open_ui(socket_path, tab.to_ipc_tab()).await;
             Ok(InstanceOutcome::FocusedExisting)
         }
@@ -246,12 +246,14 @@ pub async fn release_ui_lease_on_client(client: &mut AsyncIpcClient) {
 }
 
 /// Coordinates focus-dismissal on Linux Wayland/X11 so native portal dialogs
-/// (`tauri-plugin-dialog` / `xdg-desktop-portal`) never accidentally close the
-/// utility window when they temporarily steal window focus.
+/// (`tauri-plugin-dialog` / `xdg-desktop-portal`) AND in-window HTML `<dialog>`
+/// modals (e.g. Create Share Link while switching to a password manager) never
+/// accidentally close the utility window when focus leaves.
 #[derive(Debug)]
 pub struct FocusDismissController {
     enabled: AtomicBool,
     active_modals: AtomicUsize,
+    ui_dialog_open: AtomicBool,
 }
 
 impl FocusDismissController {
@@ -260,12 +262,20 @@ impl FocusDismissController {
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
             active_modals: AtomicUsize::new(0),
+            ui_dialog_open: AtomicBool::new(false),
         })
     }
 
     /// Returns `true` when losing window focus should destroy the utility window.
     pub fn should_dismiss_on_blur(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst) && self.active_modals.load(Ordering::SeqCst) == 0
+        self.enabled.load(Ordering::SeqCst)
+            && self.active_modals.load(Ordering::SeqCst) == 0
+            && !self.ui_dialog_open.load(Ordering::SeqCst)
+    }
+
+    /// Updates whether an in-window HTML `<dialog>` modal is currently open.
+    pub fn set_ui_dialog_open(&self, open: bool) {
+        self.ui_dialog_open.store(open, Ordering::SeqCst);
     }
 
     /// Acquires an RAII guard suppressing focus-dismissal while a native system picker is open.
@@ -394,8 +404,13 @@ mod tests {
     }
 
     #[test]
-    fn focus_dismiss_controller_suppresses_blur_during_native_modal_dialogs() {
+    fn focus_dismiss_controller_suppresses_blur_during_native_and_ui_dialogs() {
         let ctrl = FocusDismissController::new(true);
+        assert!(ctrl.should_dismiss_on_blur());
+
+        ctrl.set_ui_dialog_open(true);
+        assert!(!ctrl.should_dismiss_on_blur());
+        ctrl.set_ui_dialog_open(false);
         assert!(ctrl.should_dismiss_on_blur());
 
         {
@@ -428,7 +443,6 @@ mod tests {
         let srv =
             IpcServer::start(&sock, Arc::clone(&handler) as _, IpcServerConfig::default()).unwrap();
 
-        // 1. First launch acquires single-instance guard cleanly.
         let first = try_focus_or_acquire_instance(&sock, &lock, RequestedTab::Status)
             .await
             .unwrap();
@@ -437,8 +451,6 @@ mod tests {
             InstanceOutcome::FocusedExisting => panic!("first instance must start primary"),
         };
 
-        // 2. Second launch while first holds lock (even BEFORE IPC lease acquired!) must
-        //    NOT start a second window, and forwards requested tab to daemon.
         let second_mid_startup = try_focus_or_acquire_instance(&sock, &lock, RequestedTab::Offline)
             .await
             .unwrap();
@@ -447,7 +459,6 @@ mod tests {
             InstanceOutcome::FocusedExisting
         ));
 
-        // 3. Simulate first instance acquiring daemon IPC lease, then a third launch arrives.
         let mut lease_client = AsyncIpcClient::connect(&sock).await.unwrap();
         lease_client
             .request_raw(IpcRequest::LeasePlugin(LeasePluginParams {
@@ -469,8 +480,6 @@ mod tests {
         ));
         assert!(handler.recorded_tabs().contains(&UiTab::Conflicts));
 
-        // 4. Clean close destroys process: releases IPC lease on the owning connection
-        //    and drops lock guard. Verify next open-ui launch starts a fresh window cleanly!
         release_ui_lease_on_client(&mut lease_client).await;
         drop(lease_client);
         drop(guard);

@@ -239,10 +239,12 @@ test("Conflicts tab renders timestamps, device attribution, open mine/server but
     {
       id: "conf_1",
       item_id: "itm_1",
-      local_path: "/home/alice/Outpost Drive/Specs/<script>alert(1)</script>.md",
-      server_copy_path: "/home/alice/.local/share/outpost-drive/acct/conflicts/conf_1.md",
-      local_modified_at: "2026-12-23T08:00:00Z",
-      server_modified_at: "2026-12-23T08:05:00Z",
+      local_path: "Specs/<script>alert(1)</script>.md",
+      local_abs_path: "/home/alice/Outpost Drive/Specs/<script>alert(1)</script>.md",
+      server_copy_path: "conflicts/conf_1.md",
+      server_copy_abs_path: "/home/alice/.local/share/outpost-drive/acct/conflicts/conf_1.md",
+      local_modified_at: "1798012800",
+      server_modified_at: "1798013100",
       server_device_name: "ThinkPad X1",
       server_source: "drive",
       reason: "Modified on another device while offline",
@@ -251,8 +253,10 @@ test("Conflicts tab renders timestamps, device attribution, open mine/server but
     {
       id: "conf_2",
       item_id: "itm_2",
-      local_path: "/home/alice/Outpost Drive/Budget.xlsx",
+      local_path: "Budget.xlsx",
+      local_abs_path: "/home/alice/Outpost Drive/Budget.xlsx",
       server_copy_path: null,
+      server_copy_abs_path: null,
       local_modified_at: "2026-12-23T09:00:00Z",
       server_modified_at: "2026-12-23T09:10:00Z",
       server_device_name: "Firefox",
@@ -278,8 +282,10 @@ test("Conflicts tab renders timestamps, device attribution, open mine/server but
   assert.ok(root.textContent.includes("<script>alert(1)</script>.md"));
   assert.ok(root.textContent.includes("ThinkPad X1 (Outpost Drive)"));
   assert.ok(root.textContent.includes("Firefox (Web)"));
-  assert.ok(root.textContent.includes("2026-12-23 08:00:00 UTC"));
-  assert.ok(root.textContent.includes("2026-12-23 08:05:00 UTC"));
+  // Unix-seconds strings from daemon must NEVER render as raw digits!
+  assert.ok(!root.textContent.includes("1798012800"));
+  assert.ok(!root.textContent.includes("1798013100"));
+  assert.ok(root.textContent.includes("2026"));
 
   // Open mine / server
   root.querySelector('[data-action="open-mine"][data-conflict-id="conf_1"]').click();
@@ -428,4 +434,27 @@ test("Preferences tab exposes launch-at-login, auto-cache cap, custom CA cert pi
   assert.equal(root.querySelectorAll('input[type="password"]').length, 0);
   root.querySelector('[data-action="sign-in"]').click();
   assert.deepEqual(actions[actions.length - 1], { type: "sign_in_oauth" });
+
+  // Locked account state exposes BOTH Sign in with browser AND Sign out (for Export/Discard recovery!)
+  const lockedStatus = sampleStatus({
+    account: {
+      signed_in: false,
+      instance_url: "https://cloud.example.com",
+      user_id: "usr_alice",
+      locked: true,
+      lock_reason: "password_changed",
+    },
+    sync: { ...sampleStatus().sync, state: "locked" },
+  });
+  renderPreferencesTab(
+    doc,
+    root,
+    { preferences, status: lockedStatus, themeMode: "dark", homeDir: "/home/alice", busyAction: null },
+    {
+      onSignIn: () => actions.push({ type: "locked_sign_in" }),
+      onSignOut: () => actions.push({ type: "locked_sign_out" }),
+    }
+  );
+  assert.ok(root.querySelector('[data-action="sign-in"]'), "locked account must offer Sign in");
+  assert.ok(root.querySelector('[data-action="sign-out"]'), "locked account must offer Sign out");
 });

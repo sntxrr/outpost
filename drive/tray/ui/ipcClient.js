@@ -30,6 +30,9 @@ export function createIpcClient(bridge = defaultTauriBridge()) {
     getInitialState() {
       return invoke("get_initial_state");
     },
+    setUiDialogOpen(open) {
+      return invoke("set_ui_dialog_open", { open: Boolean(open) });
+    },
     getStatus() {
       return invoke("get_status");
     },
@@ -121,6 +124,13 @@ export function createIpcClient(bridge = defaultTauriBridge()) {
     onFocusTab(handler) {
       return bridge.listen("drive://focus-tab", (ev) => {
         if (ev && typeof ev.payload === "string") {
+          handler(ev.payload);
+        }
+      });
+    },
+    onLoginResult(handler) {
+      return bridge.listen("drive://login-result", (ev) => {
+        if (ev && ev.payload) {
           handler(ev.payload);
         }
       });

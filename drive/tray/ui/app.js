@@ -13,6 +13,7 @@ import { applyThemeToDocument, createAppStore, normalizeTab, VALID_TABS } from "
 
 function makeEl(doc, tag, opts = {}, children = []) {
   const node = doc.createElement(tag);
+  if (opts.id) node.id = opts.id;
   if (opts.className) node.className = opts.className;
   if (opts.type) node.setAttribute("type", opts.type);
   if (opts.text !== undefined && opts.text !== null) node.textContent = String(opts.text);
@@ -52,6 +53,9 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
   const store = createAppStore({ initialTab: "status", themeMode: initialTheme });
   const unsubscribers = [];
   const pendingPromises = new Set();
+  const lastRenderedSig = new Map();
+  let pendingRefreshKinds = new Set();
+  let refreshScheduled = false;
 
   function track(promise) {
     const wrapped = Promise.resolve(promise).finally(() => {
@@ -62,8 +66,11 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
   }
 
   async function flushPending() {
-    while (pendingPromises.size > 0) {
+    while (pendingPromises.size > 0 || refreshScheduled) {
       await Promise.all([...pendingPromises]);
+      if (refreshScheduled) {
+        await Promise.resolve();
+      }
     }
   }
 
@@ -74,28 +81,38 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     return String(err);
   }
 
-  function clearDialogs() {
+  function syncDialogOpenState() {
     const host = doc.querySelector("#dialog-host");
-    if (!host) return;
-    for (const dlg of host.querySelectorAll("dialog[open]")) {
-      dlg.close?.("");
-    }
-    host.replaceChildren();
+    const hasOpen = Boolean(host && host.querySelector("dialog[open]"));
+    track(Promise.resolve(client.setUiDialogOpen(hasOpen)).catch(() => {}));
   }
 
   function openModalDialog(dialogEl) {
     const host = doc.querySelector("#dialog-host");
     if (!host) return;
-    clearDialogs();
+    // Close any prior dialog individually without wiping the host in a delayed close handler.
+    for (const prev of host.querySelectorAll("dialog[open]")) {
+      prev.close?.("");
+    }
     host.appendChild(dialogEl);
     dialogEl.addEventListener("close", () => {
       dialogEl.returnValue = "";
-      host.replaceChildren();
+      if (dialogEl.parentNode) {
+        if (typeof dialogEl.remove === "function") {
+          dialogEl.remove();
+        } else {
+          const idx = dialogEl.parentNode.children.indexOf(dialogEl);
+          if (idx >= 0) dialogEl.parentNode.children.splice(idx, 1);
+          dialogEl.parentNode = null;
+        }
+      }
+      syncDialogOpenState();
     });
     dialogEl.showModal();
+    syncDialogOpenState();
   }
 
-  async function refreshAll() {
+  async function refreshStatus() {
     try {
       const status = await client.getStatus();
       store.patch({
@@ -110,8 +127,6 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
         daemonError: errorMessage(err),
       });
     }
-
-    await Promise.all([refreshOffline(), refreshConflicts(), refreshShares(), refreshPreferences()]);
   }
 
   async function refreshOffline() {
@@ -120,9 +135,12 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       store.patch({
         cache: res.cache ?? store.getState().cache,
         offlineItems: Array.isArray(res.items) ? res.items : [],
+        offlineError: null,
       });
-    } catch {
-      // Daemon may be signed out or unreachable; Status banner surfaces the reason.
+    } catch (err) {
+      store.patch({
+        offlineError: errorMessage(err),
+      });
     }
   }
 
@@ -131,9 +149,13 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       const res = await client.listConflicts();
       store.patch({
         conflicts: Array.isArray(res.conflicts) ? res.conflicts : [],
+        conflictsError: null,
       });
-    } catch {
-      store.patch({ conflicts: [] });
+    } catch (err) {
+      // Preserve last known conflicts list and surface a real error instead of "all clear".
+      store.patch({
+        conflictsError: errorMessage(err),
+      });
     }
   }
 
@@ -143,27 +165,80 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       store.patch({
         sharesLifecycle: lifecycle,
         shares: Array.isArray(res.shares) ? res.shares : [],
+        sharesError: null,
+        sharesLoaded: true,
       });
-    } catch {
-      store.patch({ sharesLifecycle: lifecycle, shares: [] });
+    } catch (err) {
+      store.patch({
+        sharesLifecycle: lifecycle,
+        sharesError: errorMessage(err),
+        sharesLoaded: true,
+      });
     }
   }
 
   async function refreshPreferences() {
     try {
       const preferences = await client.getPreferences();
-      store.patch({ preferences });
-    } catch {
-      // Ignore if preferences cannot be read yet.
+      store.patch({ preferences, preferencesError: null });
+    } catch (err) {
+      store.patch({ preferencesError: errorMessage(err) });
     }
   }
 
-  async function runBusyAction(name, fn) {
+  async function refreshActiveTabData(tab = store.getState().activeTab) {
+    if (tab === "offline") {
+      await refreshOffline();
+    } else if (tab === "conflicts") {
+      await refreshConflicts();
+    } else if (tab === "shares") {
+      await refreshShares();
+    } else if (tab === "preferences") {
+      await refreshPreferences();
+    }
+  }
+
+  async function refreshAll() {
+    await refreshStatus();
+    await Promise.all([refreshOffline(), refreshConflicts(), refreshPreferences()]);
+    if (store.getState().activeTab === "shares") {
+      await refreshShares();
+    }
+  }
+
+  function scheduleCoalescedRefresh(kinds) {
+    for (const k of kinds) {
+      pendingRefreshKinds.add(k);
+    }
+    if (refreshScheduled) return;
+    refreshScheduled = true;
+    track(
+      Promise.resolve().then(async () => {
+        refreshScheduled = false;
+        const batch = pendingRefreshKinds;
+        pendingRefreshKinds = new Set();
+        const tasks = [];
+        if (batch.has("status")) tasks.push(refreshStatus());
+        if (batch.has("offline")) tasks.push(refreshOffline());
+        if (batch.has("conflicts")) tasks.push(refreshConflicts());
+        if (batch.has("shares")) tasks.push(refreshShares());
+        if (batch.has("preferences")) tasks.push(refreshPreferences());
+        await Promise.all(tasks);
+      })
+    );
+  }
+
+  async function runBusyAction(name, fn, opts = {}) {
     store.patch({ busyAction: name });
     try {
       return await fn();
     } catch (err) {
-      store.setNotice("err", errorMessage(err));
+      const msg = errorMessage(err);
+      if (opts.onError) {
+        opts.onError(msg);
+      } else {
+        store.setNotice("err", msg);
+      }
       return null;
     } finally {
       store.patch({ busyAction: null });
@@ -172,6 +247,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
 
   function openCreateShareDialog() {
     let selectedPath = "";
+    let submitting = false;
     const pathDisplay = makeEl(doc, "p", {
       className: "mono-path truncate",
       text: "No file or folder chosen yet",
@@ -213,17 +289,35 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       },
     });
 
-    const validationEl = makeEl(doc, "p", { className: "inline-error", text: "" });
+    const validationEl = makeEl(doc, "p", {
+      className: "inline-error",
+      text: "",
+      attrs: { role: "alert" },
+    });
+
+    const submitBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-primary",
+      text: "Create & copy link",
+      attrs: { "data-action": "submit-create-share" },
+    });
 
     const dialog = makeEl(
       doc,
       "dialog",
       { className: "modal-dialog", attrs: { "aria-labelledby": "create-share-title" } },
       [
-        makeEl(doc, "h1", { id: "create-share-title", className: "dialog-title", text: "New Share Link" }),
+        makeEl(doc, "h1", {
+          id: "create-share-title",
+          className: "dialog-title",
+          text: "New Share Link",
+        }),
         makeEl(doc, "div", { className: "dialog-body" }, [
           makeEl(doc, "div", { className: "field-group" }, [
-            makeEl(doc, "span", { className: "field-label", text: "File or folder in Outpost Drive" }),
+            makeEl(doc, "span", {
+              className: "field-label",
+              text: "File or folder in Outpost Drive",
+            }),
             pathDisplay,
             makeEl(doc, "div", { className: "action-row" }, [
               makeEl(doc, "button", {
@@ -234,11 +328,15 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
                 onClick: () =>
                   track(
                     (async () => {
-                      const picked = await client.pickShareTarget();
-                      if (picked && picked.path) {
-                        selectedPath = picked.path;
-                        pathDisplay.textContent = picked.path;
-                        validationEl.textContent = "";
+                      try {
+                        const picked = await client.pickShareTarget();
+                        if (picked && picked.path) {
+                          selectedPath = picked.path;
+                          pathDisplay.textContent = picked.path;
+                          validationEl.textContent = "";
+                        }
+                      } catch (err) {
+                        validationEl.textContent = errorMessage(err);
                       }
                     })()
                   ),
@@ -251,11 +349,15 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
                 onClick: () =>
                   track(
                     (async () => {
-                      const picked = await client.pickShareFolder();
-                      if (picked && picked.path) {
-                        selectedPath = picked.path;
-                        pathDisplay.textContent = picked.path;
-                        validationEl.textContent = "";
+                      try {
+                        const picked = await client.pickShareFolder();
+                        if (picked && picked.path) {
+                          selectedPath = picked.path;
+                          pathDisplay.textContent = picked.path;
+                          validationEl.textContent = "";
+                        }
+                      } catch (err) {
+                        validationEl.textContent = errorMessage(err);
                       }
                     })()
                   ),
@@ -283,66 +385,97 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
             text: "Cancel",
             onClick: () => dialog.close("cancel"),
           }),
-          makeEl(doc, "button", {
-            type: "button",
-            className: "btn btn-sm btn-primary",
-            text: "Create & copy link",
-            attrs: { "data-action": "submit-create-share" },
-            onClick: () =>
-              track(
-                (async () => {
-                  if (!selectedPath) {
-                    validationEl.textContent = "Choose a file or folder inside Outpost Drive first.";
-                    return;
-                  }
-                  const pw = passwordInput.value;
-                  if (pw && pw.length < 8) {
-                    validationEl.textContent = "Share Link password must be at least 8 characters.";
-                    return;
-                  }
-                  const res = await runBusyAction("create_share", () =>
-                    client.createShare({
-                      path: selectedPath,
-                      label: labelInput.value.trim() || null,
-                      expiresAt: computeExpiryIso(expirySelect.value),
-                      password: pw || null,
-                    })
-                  );
-                  if (res) {
-                    dialog.close("created");
-                    if (res.copyable_url) {
-                      try {
-                        await client.copyText(res.copyable_url);
-                        store.setNotice("ok", "Share Link created and copied to clipboard.");
-                      } catch {
-                        store.setNotice("ok", "Share Link created.");
-                      }
-                    } else {
-                      store.setNotice("ok", "Share Link created.");
-                    }
-                    await refreshShares();
-                  }
-                })()
-              ),
-          }),
+          submitBtn,
         ]),
       ]
     );
+
+    submitBtn.addEventListener("click", () => {
+      if (submitting) return;
+      if (!selectedPath) {
+        validationEl.textContent = "Choose a file or folder inside Outpost Drive first.";
+        return;
+      }
+      const pw = passwordInput.value;
+      if (pw && pw.length < 8) {
+        validationEl.textContent = "Share Link password must be at least 8 characters.";
+        return;
+      }
+      submitting = true;
+      submitBtn.disabled = true;
+      validationEl.textContent = "";
+      track(
+        (async () => {
+          try {
+            const res = await runBusyAction(
+              "create_share",
+              () =>
+                client.createShare({
+                  path: selectedPath,
+                  label: labelInput.value.trim() || null,
+                  expiresAt: computeExpiryIso(expirySelect.value),
+                  password: pw || null,
+                }),
+              {
+                onError: (msg) => {
+                  validationEl.textContent = msg;
+                },
+              }
+            );
+            if (res) {
+              dialog.close("created");
+              if (res.copyable_url) {
+                try {
+                  await client.copyText(res.copyable_url);
+                  store.setNotice("ok", "Share Link created and copied to clipboard.");
+                } catch {
+                  store.setNotice("ok", "Share Link created.");
+                }
+              } else {
+                store.setNotice("ok", "Share Link created.");
+              }
+              await refreshShares();
+            }
+          } finally {
+            submitting = false;
+            submitBtn.disabled = false;
+          }
+        })()
+      );
+    });
 
     openModalDialog(dialog);
   }
 
   function openRevokeShareDialog(share) {
+    let submitting = false;
+    const errEl = makeEl(doc, "p", {
+      className: "inline-error",
+      text: "",
+      attrs: { role: "alert" },
+    });
+    const confirmBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-danger",
+      text: "Revoke link",
+      attrs: { "data-action": "confirm-revoke-share" },
+    });
+
     const dialog = makeEl(
       doc,
       "dialog",
       { className: "modal-dialog", attrs: { "aria-labelledby": "revoke-share-title" } },
       [
-        makeEl(doc, "h1", { id: "revoke-share-title", className: "dialog-title", text: "Revoke Share Link?" }),
+        makeEl(doc, "h1", {
+          id: "revoke-share-title",
+          className: "dialog-title",
+          text: "Revoke Share Link?",
+        }),
         makeEl(doc, "p", {
           className: "muted",
           text: `Anyone with this link to "${share.item_name || share.item_path || share.id}" will immediately lose access.`,
         }),
+        errEl,
         makeEl(doc, "div", { className: "dialog-actions" }, [
           makeEl(doc, "button", {
             type: "button",
@@ -351,32 +484,105 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
             attrs: { autofocus: "" },
             onClick: () => dialog.close("cancel"),
           }),
-          makeEl(doc, "button", {
-            type: "button",
-            className: "btn btn-sm btn-danger",
-            text: "Revoke link",
-            attrs: { "data-action": "confirm-revoke-share" },
-            onClick: () =>
-              track(
-                (async () => {
-                  const res = await runBusyAction("revoke_share", () =>
-                    client.revokeShare(share.id)
-                  );
-                  if (res) {
-                    dialog.close("revoked");
-                    store.setNotice("ok", "Share Link revoked.");
-                    await refreshShares();
-                  }
-                })()
-              ),
-          }),
+          confirmBtn,
         ]),
       ]
     );
+
+    confirmBtn.addEventListener("click", () => {
+      if (submitting) return;
+      submitting = true;
+      confirmBtn.disabled = true;
+      errEl.textContent = "";
+      track(
+        (async () => {
+          try {
+            const res = await runBusyAction("revoke_share", () => client.revokeShare(share.id), {
+              onError: (msg) => {
+                errEl.textContent = msg;
+              },
+            });
+            if (res) {
+              dialog.close("revoked");
+              store.setNotice("ok", "Share Link revoked.");
+              await refreshShares();
+            }
+          } finally {
+            submitting = false;
+            confirmBtn.disabled = false;
+          }
+        })()
+      );
+    });
+    openModalDialog(dialog);
+  }
+
+  function openResolveConflictConfirmDialog({ title, body, confirmLabel, action }) {
+    let submitting = false;
+    const errEl = makeEl(doc, "p", {
+      className: "inline-error",
+      text: "",
+      attrs: { role: "alert" },
+    });
+    const confirmBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-danger",
+      text: confirmLabel,
+      attrs: { "data-action": "confirm-resolve-conflict" },
+    });
+
+    const dialog = makeEl(
+      doc,
+      "dialog",
+      { className: "modal-dialog", attrs: { "aria-labelledby": "confirm-conflict-title" } },
+      [
+        makeEl(doc, "h1", {
+          id: "confirm-conflict-title",
+          className: "dialog-title",
+          text: title,
+        }),
+        makeEl(doc, "p", { className: "muted", text: body }),
+        errEl,
+        makeEl(doc, "div", { className: "dialog-actions" }, [
+          makeEl(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Cancel",
+            attrs: { autofocus: "" },
+            onClick: () => dialog.close("cancel"),
+          }),
+          confirmBtn,
+        ]),
+      ]
+    );
+
+    confirmBtn.addEventListener("click", () => {
+      if (submitting) return;
+      submitting = true;
+      confirmBtn.disabled = true;
+      errEl.textContent = "";
+      track(
+        (async () => {
+          try {
+            const ok = await action((msg) => {
+              errEl.textContent = msg;
+            });
+            if (ok) {
+              dialog.close("confirmed");
+            }
+          } finally {
+            submitting = false;
+            confirmBtn.disabled = false;
+          }
+        })()
+      );
+    });
+
     openModalDialog(dialog);
   }
 
   function openSignOutSafetyDialog(details) {
+    let submitting = false;
     const parts = [];
     if (details.pending_changes_count > 0) {
       parts.push(
@@ -393,6 +599,24 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       );
     }
     const exportDir = details.default_export_dir || "~/Outpost Drive (Unsaved Backup)";
+    const errEl = makeEl(doc, "p", {
+      className: "inline-error",
+      text: "",
+      attrs: { role: "alert" },
+    });
+
+    const exportBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-secondary",
+      text: "Export unsaved copies & sign out",
+      attrs: { "data-action": "sign-out-export" },
+    });
+    const discardBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-danger",
+      text: "Discard & sign out",
+      attrs: { "data-action": "sign-out-discard" },
+    });
 
     const dialog = makeEl(
       doc,
@@ -412,6 +636,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
           className: "muted-sm",
           text: `Export saves copies to ${exportDir} before signing out and wiping local Drive caches.`,
         }),
+        errEl,
         makeEl(doc, "div", { className: "dialog-actions dialog-actions-stack" }, [
           makeEl(doc, "button", {
             type: "button",
@@ -427,49 +652,50 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
               );
             },
           }),
-          makeEl(doc, "button", {
-            type: "button",
-            className: "btn btn-sm btn-secondary",
-            text: "Export unsaved copies & sign out",
-            attrs: { "data-action": "sign-out-export" },
-            onClick: () =>
-              track(
-                (async () => {
-                  const res = await runBusyAction("sign_out", () =>
-                    client.signOut("export_unsaved")
-                  );
-                  if (res) {
-                    dialog.close("exported");
-                    store.setNotice("ok", res.message || "Exported unsaved copies and signed out.");
-                    await refreshAll();
-                  }
-                })()
-              ),
-          }),
-          makeEl(doc, "button", {
-            type: "button",
-            className: "btn btn-sm btn-danger",
-            text: "Discard & sign out",
-            attrs: { "data-action": "sign-out-discard" },
-            onClick: () =>
-              track(
-                (async () => {
-                  const res = await runBusyAction("sign_out", () => client.signOut("discard"));
-                  if (res) {
-                    dialog.close("discarded");
-                    store.setNotice("ok", res.message || "Signed out.");
-                    await refreshAll();
-                  }
-                })()
-              ),
-          }),
+          exportBtn,
+          discardBtn,
         ]),
       ]
     );
+
+    const runChoice = (mode, defaultMsg) => {
+      if (submitting) return;
+      submitting = true;
+      exportBtn.disabled = true;
+      discardBtn.disabled = true;
+      errEl.textContent = "";
+      track(
+        (async () => {
+          try {
+            const res = await runBusyAction("sign_out", () => client.signOut(mode), {
+              onError: (msg) => {
+                errEl.textContent = msg;
+              },
+            });
+            if (res) {
+              dialog.close(mode);
+              store.setNotice("ok", res.message || defaultMsg);
+              await refreshAll();
+            }
+          } finally {
+            submitting = false;
+            exportBtn.disabled = false;
+            discardBtn.disabled = false;
+          }
+        })()
+      );
+    };
+
+    exportBtn.addEventListener("click", () =>
+      runChoice("export_unsaved", "Exported unsaved copies and signed out.")
+    );
+    discardBtn.addEventListener("click", () => runChoice("discard", "Signed out."));
+
     openModalDialog(dialog);
   }
 
   function openBrowserSignInDialog() {
+    let submitting = false;
     const existingUrl =
       store.getState().preferences?.instance_url ||
       store.getState().status?.account?.instance_url ||
@@ -484,14 +710,28 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
         autofocus: "",
       },
     });
-    const errEl = makeEl(doc, "p", { className: "inline-error", text: "" });
+    const errEl = makeEl(doc, "p", {
+      className: "inline-error",
+      text: "",
+      attrs: { role: "alert" },
+    });
+    const submitBtn = makeEl(doc, "button", {
+      type: "button",
+      className: "btn btn-sm btn-primary",
+      text: "Continue in browser",
+      attrs: { "data-action": "confirm-browser-signin" },
+    });
 
     const dialog = makeEl(
       doc,
       "dialog",
       { className: "modal-dialog", attrs: { "aria-labelledby": "signin-title" } },
       [
-        makeEl(doc, "h1", { id: "signin-title", className: "dialog-title", text: "Sign in with browser" }),
+        makeEl(doc, "h1", {
+          id: "signin-title",
+          className: "dialog-title",
+          text: "Sign in with browser",
+        }),
         makeEl(doc, "p", {
           className: "muted",
           text: "Outpost Drive opens your browser using OAuth/PKCE. Your password is never entered in this app.",
@@ -508,33 +748,78 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
             text: "Cancel",
             onClick: () => dialog.close("cancel"),
           }),
-          makeEl(doc, "button", {
-            type: "button",
-            className: "btn btn-sm btn-primary",
-            text: "Continue in browser",
-            attrs: { "data-action": "confirm-browser-signin" },
-            onClick: () =>
-              track(
-                (async () => {
-                  const trimmed = urlInput.value.trim();
-                  if (!trimmed) {
-                    errEl.textContent = "Enter your Outpost Instance URL (https://…).";
-                    return;
-                  }
-                  const res = await runBusyAction("sign_in", () =>
-                    client.signInWithBrowser(trimmed)
-                  );
-                  if (res) {
-                    dialog.close("started");
-                    store.setNotice("info", res.message || "Browser sign-in started.");
-                  }
-                })()
-              ),
-          }),
+          submitBtn,
         ]),
       ]
     );
+
+    submitBtn.addEventListener("click", () => {
+      if (submitting) return;
+      const trimmed = urlInput.value.trim();
+      if (!trimmed) {
+        errEl.textContent = "Enter your Outpost Instance URL (https://…).";
+        return;
+      }
+      submitting = true;
+      submitBtn.disabled = true;
+      errEl.textContent = "";
+      track(
+        (async () => {
+          try {
+            const res = await runBusyAction("sign_in", () => client.signInWithBrowser(trimmed), {
+              onError: (msg) => {
+                errEl.textContent = msg;
+              },
+            });
+            if (res) {
+              dialog.close("started");
+              store.setNotice("info", res.message || "Browser sign-in started.");
+            }
+          } finally {
+            submitting = false;
+            submitBtn.disabled = false;
+          }
+        })()
+      );
+    });
+
     openModalDialog(dialog);
+  }
+
+  async function executeResolveOne(conflictId, resolution, onError) {
+    const res = await runBusyAction(
+      "resolve_conflict",
+      () => client.resolveConflict({ conflictId, all: false, resolution }),
+      onError ? { onError } : {}
+    );
+    if (res) {
+      store.setNotice("ok", "Conflict resolved.");
+      await Promise.all([refreshStatus(), refreshConflicts()]);
+      return true;
+    }
+    return false;
+  }
+
+  async function executeResolveAll(resolution, onError) {
+    const res = await runBusyAction(
+      "resolve_conflict",
+      () => client.resolveConflict({ conflictId: null, all: true, resolution }),
+      onError ? { onError } : {}
+    );
+    if (res) {
+      const failedCount = Array.isArray(res.failed) ? res.failed.length : 0;
+      if (failedCount > 0) {
+        store.setNotice(
+          "warn",
+          `Resolved ${res.resolved_count}; ${failedCount} could not be resolved.`
+        );
+      } else {
+        store.setNotice("ok", `Resolved ${res.resolved_count} conflict(s).`);
+      }
+      await Promise.all([refreshStatus(), refreshConflicts()]);
+      return true;
+    }
+    return false;
   }
 
   const handlers = {
@@ -544,7 +829,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
           async (res) => {
             if (res) {
               store.setNotice("info", res.message || (pause ? "Sync paused" : "Sync resumed"));
-              await refreshAll();
+              await refreshStatus();
             }
           }
         )
@@ -555,7 +840,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
         runBusyAction("sync_control", () => client.syncControl("sync_now")).then(async (res) => {
           if (res) {
             store.setNotice("info", res.message || "Sync triggered");
-            await refreshAll();
+            await refreshStatus();
           }
         })
       );
@@ -573,6 +858,15 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     onOpenReleaseUrl(url) {
       track(runBusyAction("open_release", () => client.openReleaseUrl(url)));
     },
+    onRetryOffline() {
+      track(refreshOffline());
+    },
+    onRetryConflicts() {
+      track(refreshConflicts());
+    },
+    onRetryShares() {
+      track(refreshShares());
+    },
     onAddFolder() {
       track(
         (async () => {
@@ -583,7 +877,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
           );
           if (res) {
             store.setNotice("ok", "Folder marked Available Offline.");
-            await refreshAll();
+            await Promise.all([refreshStatus(), refreshOffline()]);
           }
         })()
       );
@@ -592,8 +886,11 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       track(
         runBusyAction("free_up_space", () => client.freeUpSpace(itemPath)).then(async (res) => {
           if (res) {
-            store.setNotice("ok", `Freed ${formatBytes(res.freed_bytes)} and removed Available Offline.`);
-            await refreshAll();
+            store.setNotice(
+              "ok",
+              `Freed ${formatBytes(res.freed_bytes)} and removed Available Offline.`
+            );
+            await Promise.all([refreshStatus(), refreshOffline()]);
           }
         })
       );
@@ -606,7 +903,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
               "ok",
               `Freed ${formatBytes(res.freed_bytes)} of auto-cache (Available Offline kept).`
             );
-            await refreshAll();
+            await Promise.all([refreshStatus(), refreshOffline()]);
           }
         })
       );
@@ -614,37 +911,38 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     onOpenVersion(conflictId, side) {
       track(runBusyAction("open_conflict", () => client.openConflictVersion(conflictId, side)));
     },
-    onResolveOne(conflictId, resolution) {
-      track(
-        runBusyAction("resolve_conflict", () =>
-          client.resolveConflict({ conflictId, all: false, resolution })
-        ).then(async (res) => {
-          if (res) {
-            store.setNotice("ok", "Conflict resolved.");
-            await refreshAll();
-          }
-        })
-      );
+    onResolveOne(conflictId, resolution, localPath) {
+      if (resolution === "keep_server") {
+        openResolveConflictConfirmDialog({
+          title: "Replace your local copy?",
+          body: `Keep the server's version of "${localPath || conflictId}"? Your local edits to this file will be discarded.`,
+          confirmLabel: "Keep the server's",
+          action: (onError) => executeResolveOne(conflictId, resolution, onError),
+        });
+        return;
+      }
+      track(executeResolveOne(conflictId, resolution));
     },
     onResolveAll(resolution) {
-      track(
-        runBusyAction("resolve_conflict", () =>
-          client.resolveConflict({ conflictId: null, all: true, resolution })
-        ).then(async (res) => {
-          if (res) {
-            const failedCount = Array.isArray(res.failed) ? res.failed.length : 0;
-            if (failedCount > 0) {
-              store.setNotice(
-                "warn",
-                `Resolved ${res.resolved_count}; ${failedCount} could not be resolved.`
-              );
-            } else {
-              store.setNotice("ok", `Resolved ${res.resolved_count} conflict(s).`);
-            }
-            await refreshAll();
-          }
-        })
-      );
+      const count = store.getState().conflicts.length;
+      const label =
+        resolution === "keep_server"
+          ? "Keep the server's (all)"
+          : resolution === "keep_mine"
+            ? "Keep mine (all)"
+            : "Keep both (all)";
+      const warning =
+        resolution === "keep_server"
+          ? `Replace all ${count} local conflicted file(s) with the server's version? Your local edits will be discarded.`
+          : resolution === "keep_mine"
+            ? `Overwrite the server's version for all ${count} conflicted file(s) with your local copies?`
+            : `Keep both versions for all ${count} conflicted file(s)?`;
+      openResolveConflictConfirmDialog({
+        title: `Resolve ${count} conflict(s)?`,
+        body: warning,
+        confirmLabel: label,
+        action: (onError) => executeResolveAll(resolution, onError),
+      });
     },
     onCreateShareDialog() {
       openCreateShareDialog();
@@ -683,8 +981,8 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       track(
         runBusyAction("save_cap", () => client.setAutoCacheCap(cap)).then(async (res) => {
           if (res) {
-            store.setNotice("ok", "Auto-cache cap saved.");
-            await refreshPreferences();
+            store.setNotice("ok", "Auto-cache cap saved and applied.");
+            await Promise.all([refreshPreferences(), refreshOffline(), refreshStatus()]);
           }
         })
       );
@@ -749,6 +1047,50 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     },
   };
 
+  function tabSignature(tab, state) {
+    switch (tab) {
+      case "status":
+        return JSON.stringify([
+          state.daemonConnected,
+          state.daemonError,
+          state.busyAction,
+          state.homeDir,
+          state.status,
+        ]);
+      case "offline":
+        return JSON.stringify([
+          state.busyAction,
+          state.status?.account?.signed_in,
+          state.cache ?? state.status?.cache ?? null,
+          state.offlineItems,
+          state.offlineError,
+        ]);
+      case "conflicts":
+        return JSON.stringify([state.busyAction, state.conflicts, state.conflictsError]);
+      case "shares":
+        return JSON.stringify([
+          state.busyAction,
+          state.status?.account?.signed_in,
+          state.status?.account?.instance_url,
+          state.sharesLifecycle,
+          state.shares,
+          state.sharesError,
+        ]);
+      case "preferences":
+        return JSON.stringify([
+          state.busyAction,
+          state.themeMode,
+          state.homeDir,
+          state.status?.mounted,
+          state.status?.mountpoint,
+          state.status?.account,
+          state.preferences,
+        ]);
+      default:
+        return "";
+    }
+  }
+
   function syncTabsAndRender(state) {
     const tablist = doc.querySelector("#tablist");
     if (tablist) {
@@ -758,7 +1100,6 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
         tabBtn.setAttribute("aria-selected", selected ? "true" : "false");
         tabBtn.tabIndex = selected ? 0 : -1;
 
-        // Update conflicts count badge if present
         const badge = tabBtn.querySelector(".tab-badge");
         if (badge && id === "conflicts") {
           const count = state.status?.sync?.conflicts_count ?? state.conflicts.length ?? 0;
@@ -778,24 +1119,29 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       }
     }
 
-    const activePanel = doc.querySelector(`#panel-${state.activeTab}`);
+    const activeTab = state.activeTab;
+    const activePanel = doc.querySelector(`#panel-${activeTab}`);
     if (activePanel) {
-      switch (state.activeTab) {
-        case "status":
-          renderStatusTab(doc, activePanel, state, handlers);
-          break;
-        case "offline":
-          renderOfflineTab(doc, activePanel, state, handlers);
-          break;
-        case "conflicts":
-          renderConflictsTab(doc, activePanel, state, handlers);
-          break;
-        case "shares":
-          renderSharesTab(doc, activePanel, state, handlers);
-          break;
-        case "preferences":
-          renderPreferencesTab(doc, activePanel, state, handlers);
-          break;
+      const sig = tabSignature(activeTab, state);
+      if (lastRenderedSig.get(activeTab) !== sig) {
+        lastRenderedSig.set(activeTab, sig);
+        switch (activeTab) {
+          case "status":
+            renderStatusTab(doc, activePanel, state, handlers);
+            break;
+          case "offline":
+            renderOfflineTab(doc, activePanel, state, handlers);
+            break;
+          case "conflicts":
+            renderConflictsTab(doc, activePanel, state, handlers);
+            break;
+          case "shares":
+            renderSharesTab(doc, activePanel, state, handlers);
+            break;
+          case "preferences":
+            renderPreferencesTab(doc, activePanel, state, handlers);
+            break;
+        }
       }
     }
 
@@ -834,6 +1180,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     ev.preventDefault?.();
     const nextTab = VALID_TABS[nextIdx];
     store.setActiveTab(nextTab);
+    track(refreshActiveTabData(nextTab));
     doc.querySelector(`#tab-${nextTab}`)?.focus();
   }
 
@@ -841,7 +1188,6 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
     if (ev.key !== "Escape") return;
     const openDialog = doc.querySelector("dialog[open]");
     if (openDialog) {
-      // Let native <dialog> handle Escape dismissal first.
       return;
     }
     ev.preventDefault?.();
@@ -858,6 +1204,7 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
         tabBtn.addEventListener("click", () => {
           const target = normalizeTab(tabBtn.getAttribute("data-tab"));
           store.setActiveTab(target);
+          track(refreshActiveTabData(target));
         });
       }
     }
@@ -869,7 +1216,53 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       });
     }
 
+    const noticeEl = doc.querySelector("#toast-notice");
+    if (noticeEl) {
+      noticeEl.addEventListener("click", () => store.clearNotice());
+    }
+
     unsubscribers.push(store.subscribe((s) => syncTabsAndRender(s)));
+
+    // Attach event listeners FIRST before reading getInitialState so startup tab
+    // handoffs can never be dropped in the window between subscribe and listener attach!
+    try {
+      const unsubEvents = await client.onDriveEvent((envelope) => {
+        store.applyDaemonEvent(envelope);
+        const active = store.getState().activeTab;
+        if (envelope.event === "status_changed") {
+          const kinds = ["status"];
+          if (active === "offline") kinds.push("offline");
+          if (active === "conflicts") kinds.push("conflicts");
+          scheduleCoalescedRefresh(kinds);
+        } else if (envelope.event === "item_status_changed") {
+          scheduleCoalescedRefresh(active === "offline" ? ["status", "offline"] : ["status"]);
+        } else if (envelope.event === "conflicts_changed") {
+          scheduleCoalescedRefresh(["status", "conflicts"]);
+        } else if (envelope.event === "revocation" || envelope.event === "resync_required") {
+          scheduleCoalescedRefresh(["status", "offline", "conflicts", "preferences"]);
+        }
+      });
+      unsubscribers.push(unsubEvents);
+
+      const unsubFocus = await client.onFocusTab((tab) => {
+        const next = normalizeTab(tab);
+        store.setActiveTab(next);
+        scheduleCoalescedRefresh(["status", next]);
+      });
+      unsubscribers.push(unsubFocus);
+
+      const unsubLogin = await client.onLoginResult((res) => {
+        if (res && res.ok) {
+          store.setNotice("ok", res.message || "Signed in to Outpost Drive.");
+          scheduleCoalescedRefresh(["status", "offline", "conflicts", "preferences"]);
+        } else if (res) {
+          store.setNotice("err", res.message || "Browser sign-in failed.");
+        }
+      });
+      unsubscribers.push(unsubLogin);
+    } catch {
+      // Ignore listener setup errors outside Tauri runtime.
+    }
 
     try {
       const initial = await client.getInitialState();
@@ -881,30 +1274,6 @@ export function createOfflineManagerApp({ doc, bridge, storage = null }) {
       }
     } catch {
       // Fallback to default status tab if getInitialState fails.
-    }
-
-    try {
-      const unsubEvents = await client.onDriveEvent((envelope) => {
-        store.applyDaemonEvent(envelope);
-        if (
-          envelope.event === "status_changed" ||
-          envelope.event === "item_status_changed" ||
-          envelope.event === "conflicts_changed" ||
-          envelope.event === "revocation" ||
-          envelope.event === "resync_required"
-        ) {
-          track(refreshAll());
-        }
-      });
-      unsubscribers.push(unsubEvents);
-
-      const unsubFocus = await client.onFocusTab((tab) => {
-        store.setActiveTab(normalizeTab(tab));
-        track(refreshAll());
-      });
-      unsubscribers.push(unsubFocus);
-    } catch {
-      // Ignore listener setup errors outside Tauri runtime.
     }
 
     syncTabsAndRender(store.getState());

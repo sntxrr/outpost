@@ -86,7 +86,8 @@ export function formatSyncStateLabel(state, online) {
 }
 
 /**
- * Formats an RFC 3339 or Unix-seconds timestamp for compact display.
+ * Parses and formats an RFC 3339 string, numeric Unix-seconds string (e.g. `"1798013100"`
+ * as emitted by the daemon for conflict timestamps), or Unix-seconds number in local time.
  * @param {string | number | null | undefined} raw
  * @returns {string}
  */
@@ -94,11 +95,37 @@ export function formatTimestamp(raw) {
   if (raw == null || raw === "") {
     return "Unknown time";
   }
-  const date = typeof raw === "number" ? new Date(raw * 1000) : new Date(raw);
+
+  let date;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return "Unknown time";
+    date = new Date(raw * 1000);
+  } else {
+    const trimmed = String(raw).trim();
+    if (!trimmed) return "Unknown time";
+    if (/^-?\d+$/.test(trimmed)) {
+      const secs = Number(trimmed);
+      date = new Date(secs * 1000);
+    } else {
+      date = new Date(trimmed);
+    }
+  }
+
   if (Number.isNaN(date.getTime())) {
     return String(raw);
   }
-  return date.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+  }
 }
 
 const CURRENT_SHARE_STATUSES = new Set(["active", "paused", "target_missing"]);

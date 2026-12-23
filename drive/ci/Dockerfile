@@ -49,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     qt6-declarative-dev \
     qt6-declarative-dev-tools \
     shellcheck \
+    xvfb \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 

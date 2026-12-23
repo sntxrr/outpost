@@ -133,9 +133,17 @@ test("computeExpiryIso converts presets to UTC RFC 3339", () => {
   assert.equal(computeExpiryIso("30d", base), "2027-01-22T12:00:00.000Z");
 });
 
-test("formatTimestamp and shortMountPath handle empty and valid values", () => {
+test("formatTimestamp handles RFC 3339, numeric Unix-seconds strings from daemon, and empty values", () => {
   assert.equal(formatTimestamp(null), "Unknown time");
-  assert.ok(formatTimestamp("2026-12-23T12:00:00Z").includes("2026"));
+  assert.equal(formatTimestamp(""), "Unknown time");
+  const fromRfc = formatTimestamp("2026-12-23T12:00:00Z");
+  assert.ok(fromRfc.includes("2026"), `expected formatted year in ${fromRfc}`);
+  // Real daemon emits ConflictSummary timestamps as Unix-seconds strings!
+  const fromUnixStr = formatTimestamp("1798013100");
+  assert.ok(
+    fromUnixStr !== "1798013100" && fromUnixStr.includes("2026"),
+    `expected formatted date instead of raw digits, got: ${fromUnixStr}`
+  );
   assert.equal(shortMountPath("/home/alice/Outpost Drive", "/home/alice"), "~/Outpost Drive");
   assert.equal(shortMountPath("/mnt/drive", "/home/alice"), "/mnt/drive");
 });

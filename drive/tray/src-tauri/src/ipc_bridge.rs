@@ -1,18 +1,17 @@
 //! Strict daemon NDJSON Unix-domain socket IPC bridge & push-event subscription
 //! loop for the Outpost Drive Offline Manager (Ticket #1300 / ADR-0039).
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use outpost_drive_ipc::{
-    AsyncIpcClient, CacheStatusResult, ConflictResolutionChoice, ContextActionId,
-    CreateShareParams, CreateShareResult, DaemonStatus, FreeUpSpaceParams, FreeUpSpaceResult,
-    IpcEventKind, IpcRequest, LeasePluginParams, ListConflictsResult, ListSharesParams,
-    ListSharesResult, PathStatusEntry, PerformActionParams, PerformActionResult, PushEventEnvelope,
+    AsyncIpcClient, CacheCapSpec, CacheStatusResult, ConflictResolutionChoice, CreateShareParams,
+    CreateShareResult, DaemonStatus, FreeUpSpaceParams, FreeUpSpaceResult, IpcEventKind,
+    IpcRequest, LeasePluginParams, ListConflictsResult, ListOfflineResult, ListSharesParams,
+    ListSharesResult, LogoutParams, LogoutResult, OfflineItemEntry, PushEventEnvelope,
     ResolveConflictParams, ResolveConflictResult, RevokeShareParams, RevokeShareResult,
-    StatusBatchParams, StatusBatchResult, SubscribeParams, SyncControlCommand, SyncControlParams,
-    SyncControlResult, MAX_BATCH_PATHS,
+    SetAvailableOfflineParams, SetAvailableOfflineResult, SetCacheLimitParams, SubscribeParams,
+    SyncControlCommand, SyncControlParams, SyncControlResult,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -21,15 +20,11 @@ use crate::error::{Result, UiError};
 use crate::lifecycle::{OFFLINE_MANAGER_UI_PLUGIN_ID, UI_LEASE_RENEW_INTERVAL, UI_LEASE_TTL_SECS};
 use crate::preferences::ProcessOpener;
 
-/// Maximum directory depth scanned under the mountpoint when discovering `Available Offline`
-/// items strictly via daemon `get_status_batch` IPC.
-const MAX_DISCOVERY_DEPTH: usize = 2;
-
-/// Combined Offline Manager payload returned to the UI.
+/// Combined Offline Manager payload returned to the UI strictly from daemon IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineItemsResponse {
     pub cache: Option<CacheStatusResult>,
-    pub items: Vec<PathStatusEntry>,
+    pub items: Vec<OfflineItemEntry>,
 }
 
 /// Side of a conflict to open for comparison (`--mine` vs `--server`).
@@ -95,101 +90,44 @@ pub async fn fetch_cache_status(socket_path: &Path) -> Result<CacheStatusResult>
     Ok(client.request_typed(IpcRequest::CacheStatus).await?)
 }
 
-/// Discovers candidate paths under `mountpoint` (bounded depth <= 2, capped to `MAX_BATCH_PATHS`)
-/// merged with any session-tracked paths, then asks the daemon over IPC (`get_status_batch`)
-/// which ones are marked `Available Offline`.
-pub async fn fetch_offline_items(
-    socket_path: &Path,
-    extra_tracked_paths: &[PathBuf],
-) -> Result<OfflineItemsResponse> {
-    let status = fetch_status(socket_path).await?;
-    let cache = match fetch_cache_status(socket_path).await {
-        Ok(c) => Some(c),
-        Err(_) => status.cache.clone(),
-    };
-
-    let mountpoint = PathBuf::from(&status.mountpoint);
-    let extra = extra_tracked_paths.to_vec();
-    let candidates = tokio::task::spawn_blocking(move || {
-        collect_discovery_paths(&mountpoint, &extra, MAX_DISCOVERY_DEPTH, MAX_BATCH_PATHS)
-    })
-    .await
-    .unwrap_or_default();
-
-    if candidates.is_empty() {
-        return Ok(OfflineItemsResponse {
-            cache,
-            items: Vec::new(),
-        });
-    }
-
+/// Applies and persists a new auto-cache cap live via daemon `set_cache_limit` IPC.
+pub async fn set_cache_limit(socket_path: &Path, cap: CacheCapSpec) -> Result<CacheStatusResult> {
     let mut client = connect_daemon(socket_path).await?;
-    let batch: StatusBatchResult = client
-        .request_typed(IpcRequest::GetStatusBatch(StatusBatchParams {
-            paths: candidates,
-        }))
-        .await?;
-
-    let items = batch
-        .items
-        .into_iter()
-        .filter(|entry| entry.available_offline)
-        .collect();
-
-    Ok(OfflineItemsResponse { cache, items })
+    Ok(client
+        .request_typed(IpcRequest::SetCacheLimit(SetCacheLimitParams { cap }))
+        .await?)
 }
 
-fn collect_discovery_paths(
-    mountpoint: &Path,
-    extra_paths: &[PathBuf],
-    max_depth: usize,
-    limit: usize,
-) -> Vec<String> {
-    let mut unique = BTreeSet::new();
-    for p in extra_paths {
-        if unique.len() >= limit {
-            break;
-        }
-        unique.insert(p.display().to_string());
-    }
-
-    if mountpoint.is_dir() {
-        let mut stack = vec![(mountpoint.to_path_buf(), 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            if unique.len() >= limit || depth >= max_depth {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if unique.len() >= limit {
-                    break;
-                }
-                let path = entry.path();
-                unique.insert(path.display().to_string());
-                if depth + 1 < max_depth && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    stack.push((path, depth + 1));
-                }
-            }
-        }
-    }
-
-    unique.into_iter().take(limit).collect()
+/// Fetches the authoritative `Available Offline` list and cache breakdown strictly
+/// from the daemon via `list_offline` and `cache_status` IPC (zero filesystem scanning).
+pub async fn fetch_offline_items(socket_path: &Path) -> Result<OfflineItemsResponse> {
+    let mut client = connect_daemon(socket_path).await?;
+    let list: ListOfflineResult = client.request_typed(IpcRequest::ListOffline).await?;
+    let cache = client
+        .request_typed::<CacheStatusResult>(IpcRequest::CacheStatus)
+        .await
+        .ok();
+    Ok(OfflineItemsResponse {
+        cache,
+        items: list.items,
+    })
 }
 
-/// Marks a validated folder/file inside the active Outpost Drive mount as `Available Offline`.
+/// Marks a validated folder/file inside the active Outpost Drive mount as `Available Offline`
+/// using `set_available_offline` so daemon errors surface cleanly instead of returning 0 affected.
 pub async fn mark_folder_offline(
     socket_path: &Path,
     raw_path: &Path,
-) -> Result<PerformActionResult> {
+) -> Result<SetAvailableOfflineResult> {
     let status = fetch_status(socket_path).await?;
     let validated = validate_path_within_mount(raw_path, Path::new(&status.mountpoint), false)?;
+    let validated_str = validated.into_os_string().into_string().map_err(|_| {
+        UiError::InvalidPath("selected path contains non-UTF-8 characters".to_string())
+    })?;
     let mut client = connect_daemon(socket_path).await?;
     Ok(client
-        .request_typed(IpcRequest::PerformAction(PerformActionParams {
-            action: ContextActionId::MakeAvailableOffline,
-            paths: vec![validated.display().to_string()],
+        .request_typed(IpcRequest::SetAvailableOffline(SetAvailableOfflineParams {
+            paths: vec![validated_str],
         }))
         .await?)
 }
@@ -202,13 +140,15 @@ pub async fn free_up_space(
     let validated = if let Some(path) = raw_path {
         let status = fetch_status(socket_path).await?;
         let mount = Path::new(&status.mountpoint);
-        // Allow paths that may be virtual/evicted; fall back to mount prefix check if canonicalize fails.
         let resolved = match validate_path_within_mount(path, mount, false) {
             Ok(p) => p,
             Err(_) if path.starts_with(mount) && path != mount => path.to_path_buf(),
             Err(err) => return Err(err),
         };
-        Some(resolved.display().to_string())
+        let as_str = resolved.into_os_string().into_string().map_err(|_| {
+            UiError::InvalidPath("selected path contains non-UTF-8 characters".to_string())
+        })?;
+        Some(as_str)
     } else {
         None
     };
@@ -256,8 +196,8 @@ pub async fn resolve_conflicts(
 }
 
 /// Opens either the user's live version (`Mine`) or staged read-only server copy (`Server`)
-/// for a conflict by looking up the daemon-authoritative path from `list_conflicts` first.
-/// Never trusts arbitrary paths from the WebView.
+/// for a conflict by looking up the daemon-authoritative absolute path (`local_abs_path` /
+/// `server_copy_abs_path`) from `list_conflicts` first. Never opens relative or WebView-supplied paths.
 pub async fn open_conflict_version(
     socket_path: &Path,
     conflict_id: &str,
@@ -272,17 +212,22 @@ pub async fn open_conflict_version(
         .ok_or_else(|| UiError::ConflictNotFound(conflict_id.to_string()))?;
 
     let target = match side {
-        ConflictVersionSide::Mine => conflict.local_path,
-        ConflictVersionSide::Server => conflict.server_copy_path.ok_or_else(|| {
+        ConflictVersionSide::Mine => conflict.local_abs_path.ok_or_else(|| {
+            UiError::InvalidPath(
+                "daemon did not provide an absolute local path for this conflict".to_string(),
+            )
+        })?,
+        ConflictVersionSide::Server => conflict.server_copy_abs_path.ok_or_else(|| {
             UiError::InvalidPath("server copy is not staged locally for this conflict".to_string())
         })?,
     };
-    if target.trim().is_empty() {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
         return Err(UiError::InvalidPath(
-            "conflict file path is empty".to_string(),
+            "conflict version path must be an absolute path".to_string(),
         ));
     }
-    opener.open_target(&target)
+    opener.open_target(trimmed)
 }
 
 /// Lists Drive `Share Link`s (`"current"` or `"archived"`) via daemon IPC.
@@ -306,6 +251,9 @@ pub async fn create_share(
 ) -> Result<CreateShareResult> {
     let status = fetch_status(socket_path).await?;
     let validated = validate_path_within_mount(raw_path, Path::new(&status.mountpoint), false)?;
+    let validated_str = validated.into_os_string().into_string().map_err(|_| {
+        UiError::InvalidPath("selected path contains non-UTF-8 characters".to_string())
+    })?;
     if let Some(ref pw) = password {
         if pw.chars().count() < 8 {
             return Err(UiError::InvalidConfig(
@@ -316,7 +264,7 @@ pub async fn create_share(
     let mut client = connect_daemon(socket_path).await?;
     Ok(client
         .request_typed(IpcRequest::CreateShare(CreateShareParams {
-            path: Some(validated.display().to_string()),
+            path: Some(validated_str),
             item_id: None,
             label,
             expires_at,
@@ -331,6 +279,28 @@ pub async fn revoke_share(socket_path: &Path, share_id: String) -> Result<Revoke
     Ok(client
         .request_typed(IpcRequest::RevokeShare(RevokeShareParams { share_id }))
         .await?)
+}
+
+/// Coordinates sign-out (including locked accounts) atomically via daemon `logout` IPC.
+pub async fn logout_via_daemon(
+    socket_path: &Path,
+    export_unsaved_dir: Option<String>,
+    discard: bool,
+) -> Result<LogoutResult> {
+    let mut client = connect_daemon(socket_path).await?;
+    Ok(client
+        .request_typed(IpcRequest::Logout(LogoutParams {
+            export_unsaved_dir,
+            discard,
+        }))
+        .await?)
+}
+
+/// Instructs the running daemon to reload account config (custom CA cert, update-check setting,
+/// or freshly completed login credentials) via `reload_account` IPC.
+pub async fn reload_account(socket_path: &Path) -> Result<DaemonStatus> {
+    let mut client = connect_daemon(socket_path).await?;
+    Ok(client.request_typed(IpcRequest::ReloadAccount).await?)
 }
 
 /// Runs the live daemon IPC push-event subscription and `com.tumbleweedlabs.outpost-drive.ui`
@@ -372,8 +342,6 @@ pub async fn run_subscription_loop<F>(
 
         reconnect_backoff = std::time::Duration::from_millis(250);
 
-        // Acquire the canonical UI plugin lease on the subscribed connection so
-        // `outpost-drive open-ui` focuses this window AND abrupt disconnect drops the lease.
         let _ = sub
             .send_fire_and_forget(IpcRequest::LeasePlugin(LeasePluginParams {
                 plugin_id: OFFLINE_MANAGER_UI_PLUGIN_ID.to_string(),
@@ -384,7 +352,7 @@ pub async fn run_subscription_loop<F>(
             .await;
 
         let mut renew_tick = tokio::time::interval(UI_LEASE_RENEW_INTERVAL);
-        renew_tick.tick().await; // consume immediate first tick
+        renew_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -429,6 +397,7 @@ pub async fn run_subscription_loop<F>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -445,32 +414,70 @@ mod tests {
         mountpoint: PathBuf,
         leases: PluginLeaseRegistry,
         paused: Mutex<bool>,
+        configured_cap: Mutex<CacheCapSpec>,
         offline_paths: Mutex<BTreeSet<String>>,
         conflicts: Mutex<Vec<ConflictSummary>>,
         shares: Mutex<Vec<ShareLink>>,
+        reload_count: Mutex<usize>,
         publisher: Mutex<Option<outpost_drive_ipc::IpcEventPublisher>>,
     }
 
     impl MockDaemonHandler {
         fn new(mountpoint: PathBuf) -> Self {
-            let server_copy = mountpoint.join(".conflict-server-copy.md");
+            let server_copy_abs = mountpoint.join(".conflict-server-copy.md");
+            let local_abs = mountpoint.join("Notes/spec.md");
             Self {
-                mountpoint: mountpoint.clone(),
+                mountpoint,
                 leases: PluginLeaseRegistry::new(Arc::new(SystemLeaseClock::default())),
                 paused: Mutex::new(false),
+                configured_cap: Mutex::new(CacheCapSpec::Percent { percent: 20 }),
                 offline_paths: Mutex::new(BTreeSet::new()),
-                conflicts: Mutex::new(vec![ConflictSummary {
-                    id: "conf_42".to_string(),
-                    item_id: "itm_42".to_string(),
-                    local_path: mountpoint.join("Notes/spec.md").display().to_string(),
-                    server_copy_path: Some(server_copy.display().to_string()),
-                    local_modified_at: Some("2026-12-23T08:00:00Z".to_string()),
-                    server_modified_at: Some("2026-12-23T08:05:00Z".to_string()),
-                    server_device_name: Some("Laptop".to_string()),
-                    server_source: Some("drive".to_string()),
-                    reason: "412 version_conflict".to_string(),
-                    created_at: 1_798_013_100,
-                }]),
+                conflicts: Mutex::new(vec![
+                    ConflictSummary {
+                        id: "conf_42".to_string(),
+                        item_id: "itm_42".to_string(),
+                        // Mirrors real daemon: relative local_path & server_copy_path,
+                        // absolute local_abs_path & server_copy_abs_path!
+                        local_path: "Notes/spec.md".to_string(),
+                        server_copy_path: Some("conflicts/conf_42.md".to_string()),
+                        local_abs_path: Some(local_abs.display().to_string()),
+                        server_copy_abs_path: Some(server_copy_abs.display().to_string()),
+                        local_copy_path: None,
+                        local_modified_at: Some("1798012800".to_string()),
+                        server_modified_at: Some("1798013100".to_string()),
+                        server_write_etag: Some("etag-2".to_string()),
+                        server_content_sha256: None,
+                        local_sha256: None,
+                        server_device_name: Some("Laptop".to_string()),
+                        server_source: Some("drive".to_string()),
+                        pending_change_id: None,
+                        active_share_count: None,
+                        affected_item_count: None,
+                        reason: "412 version_conflict".to_string(),
+                        created_at: 1_798_013_100,
+                    },
+                    ConflictSummary {
+                        id: "conf_rel_only".to_string(),
+                        item_id: "itm_43".to_string(),
+                        local_path: "Notes/relative.md".to_string(),
+                        server_copy_path: Some("conflicts/rel.md".to_string()),
+                        local_abs_path: Some("relative/not/absolute.md".to_string()),
+                        server_copy_abs_path: None,
+                        local_copy_path: None,
+                        local_modified_at: None,
+                        server_modified_at: None,
+                        server_write_etag: None,
+                        server_content_sha256: None,
+                        local_sha256: None,
+                        server_device_name: None,
+                        server_source: None,
+                        pending_change_id: None,
+                        active_share_count: None,
+                        affected_item_count: None,
+                        reason: "test".to_string(),
+                        created_at: 1_798_013_100,
+                    },
+                ]),
                 shares: Mutex::new(vec![ShareLink {
                     id: "shr_1".to_string(),
                     item_id: "itm_1".to_string(),
@@ -493,7 +500,74 @@ mod tests {
                     created_at: "2026-12-23T00:00:00Z".to_string(),
                     updated_at: "2026-12-23T00:00:00Z".to_string(),
                 }]),
+                reload_count: Mutex::new(0),
                 publisher: Mutex::new(None),
+            }
+        }
+
+        fn cache_status_result(&self) -> CacheStatusResult {
+            CacheStatusResult {
+                auto_cache_bytes: 1024,
+                available_offline_bytes: 4096,
+                effective_cap_bytes: 1024 * 1024,
+                raw_cap_bytes: 1024 * 1024,
+                filesystem_free_bytes: 10 * 1024 * 1024,
+                auto_cache_paused: false,
+                offline_items_count: self.offline_paths.lock().unwrap().len(),
+                configured_cap: Some(*self.configured_cap.lock().unwrap()),
+            }
+        }
+
+        fn build_status(&self) -> DaemonStatus {
+            DaemonStatus {
+                daemon_pid: 99,
+                version: "0.1.0".to_string(),
+                mountpoint: self.mountpoint.display().to_string(),
+                mounted: true,
+                account: AccountStatusSummary {
+                    signed_in: true,
+                    instance_url: Some("https://cloud.example.com".to_string()),
+                    user_id: Some("usr_alice".to_string()),
+                    locked: false,
+                    lock_reason: None,
+                },
+                sync: SyncStatusSummary {
+                    state: if *self.paused.lock().unwrap() {
+                        "paused"
+                    } else {
+                        "idle"
+                    }
+                    .to_string(),
+                    online: true,
+                    paused: *self.paused.lock().unwrap(),
+                    cursor_seq: 5,
+                    pending_changes_count: 0,
+                    active_transfers: 0,
+                    conflicts_count: self.conflicts.lock().unwrap().len(),
+                    state_token: 3,
+                    last_error: None,
+                },
+                tray_mode: TrayModeSnapshot::default(),
+                cache: Some(self.cache_status_result()),
+                updates: None,
+            }
+        }
+
+        fn to_offline_entry(&self, path: &str) -> OfflineItemEntry {
+            let rel = Path::new(path)
+                .strip_prefix(&self.mountpoint)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| path.to_string());
+            OfflineItemEntry {
+                item_id: format!("itm_{rel}"),
+                path: path.to_string(),
+                rel_path: rel,
+                kind: "folder".to_string(),
+                recursive: true,
+                sync_state: PathSyncState::AvailableOffline,
+                display_label: "Available Offline".to_string(),
+                size_bytes: 2048,
+                marked_at: 1_798_013_100,
             }
         }
     }
@@ -508,109 +582,35 @@ mod tests {
         > {
             Box::pin(async move {
                 match request {
-                    IpcRequest::GetStatus => Ok(serde_json::to_value(DaemonStatus {
-                        daemon_pid: 99,
-                        version: "0.1.0".to_string(),
-                        mountpoint: self.mountpoint.display().to_string(),
-                        mounted: true,
-                        account: AccountStatusSummary {
-                            signed_in: true,
-                            instance_url: Some("https://cloud.example.com".to_string()),
-                            user_id: Some("usr_alice".to_string()),
-                            locked: false,
-                            lock_reason: None,
-                        },
-                        sync: SyncStatusSummary {
-                            state: if *self.paused.lock().unwrap() {
-                                "paused"
-                            } else {
-                                "idle"
-                            }
-                            .to_string(),
-                            online: true,
-                            paused: *self.paused.lock().unwrap(),
-                            cursor_seq: 5,
-                            pending_changes_count: 0,
-                            active_transfers: 0,
-                            conflicts_count: self.conflicts.lock().unwrap().len(),
-                            state_token: 3,
-                            last_error: None,
-                        },
-                        tray_mode: TrayModeSnapshot::default(),
-                        cache: Some(CacheStatusResult {
-                            auto_cache_bytes: 1024,
-                            available_offline_bytes: 4096,
-                            effective_cap_bytes: 1024 * 1024,
-                            raw_cap_bytes: 1024 * 1024,
-                            filesystem_free_bytes: 10 * 1024 * 1024,
-                            auto_cache_paused: false,
-                            offline_items_count: self.offline_paths.lock().unwrap().len(),
-                        }),
-                        updates: None,
-                    })?),
-                    IpcRequest::CacheStatus => Ok(serde_json::to_value(CacheStatusResult {
-                        auto_cache_bytes: 1024,
-                        available_offline_bytes: 4096,
-                        effective_cap_bytes: 1024 * 1024,
-                        raw_cap_bytes: 1024 * 1024,
-                        filesystem_free_bytes: 10 * 1024 * 1024,
-                        auto_cache_paused: false,
-                        offline_items_count: self.offline_paths.lock().unwrap().len(),
-                    })?),
-                    IpcRequest::GetStatusBatch(p) => {
-                        let marked = self.offline_paths.lock().unwrap().clone();
-                        let items = p
-                            .paths
-                            .into_iter()
-                            .map(|path| {
-                                let is_off = marked.contains(&path);
-                                PathStatusEntry {
-                                    rel_path: Path::new(&path)
-                                        .strip_prefix(&self.mountpoint)
-                                        .ok()
-                                        .map(|r| r.display().to_string()),
-                                    path,
-                                    item_id: Some("itm_x".to_string()),
-                                    kind: Some("folder".to_string()),
-                                    sync_state: if is_off {
-                                        PathSyncState::AvailableOffline
-                                    } else {
-                                        PathSyncState::OnlineOnly
-                                    },
-                                    display_label: if is_off {
-                                        "Available Offline"
-                                    } else {
-                                        "Online only"
-                                    }
-                                    .to_string(),
-                                    emblem: None,
-                                    available_offline: is_off,
-                                    has_pending_changes: false,
-                                    has_conflict: false,
-                                    size_bytes: Some(2048),
-                                    modified_at: None,
-                                }
-                            })
+                    IpcRequest::GetStatus => Ok(serde_json::to_value(self.build_status())?),
+                    IpcRequest::CacheStatus => {
+                        Ok(serde_json::to_value(self.cache_status_result())?)
+                    }
+                    IpcRequest::SetCacheLimit(p) => {
+                        *self.configured_cap.lock().unwrap() = p.cap;
+                        Ok(serde_json::to_value(self.cache_status_result())?)
+                    }
+                    IpcRequest::ListOffline => {
+                        let items = self
+                            .offline_paths
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|p| self.to_offline_entry(p))
                             .collect();
-                        Ok(serde_json::to_value(StatusBatchResult {
+                        Ok(serde_json::to_value(ListOfflineResult {
                             mountpoint: self.mountpoint.display().to_string(),
-                            state_token: 3,
                             items,
                         })?)
                     }
-                    IpcRequest::PerformAction(p) => {
-                        if p.action == ContextActionId::MakeAvailableOffline {
-                            let mut set = self.offline_paths.lock().unwrap();
-                            for path in &p.paths {
-                                set.insert(path.clone());
-                            }
+                    IpcRequest::SetAvailableOffline(p) => {
+                        let mut set = self.offline_paths.lock().unwrap();
+                        let mut items = Vec::new();
+                        for path in &p.paths {
+                            set.insert(path.clone());
+                            items.push(self.to_offline_entry(path));
                         }
-                        Ok(serde_json::to_value(PerformActionResult {
-                            action: p.action,
-                            affected: p.paths.len(),
-                            share_url: None,
-                            message: None,
-                        })?)
+                        Ok(serde_json::to_value(SetAvailableOfflineResult { items })?)
                     }
                     IpcRequest::FreeUpSpace(p) => {
                         let mut unmarked = 0;
@@ -640,6 +640,9 @@ mod tests {
                         Ok(serde_json::to_value(SyncControlResult {
                             paused,
                             message: "ok".to_string(),
+                            downloaded_count: None,
+                            already_fresh_count: None,
+                            bytes_downloaded: None,
                         })?)
                     }
                     IpcRequest::ListConflicts => Ok(serde_json::to_value(ListConflictsResult {
@@ -697,6 +700,19 @@ mod tests {
                             revoked: true,
                         })?)
                     }
+                    IpcRequest::ReloadAccount => {
+                        *self.reload_count.lock().unwrap() += 1;
+                        Ok(serde_json::to_value(self.build_status())?)
+                    }
+                    IpcRequest::Logout(p) => Ok(serde_json::to_value(LogoutResult {
+                        signed_out: true,
+                        unmounted: true,
+                        token_revoked: true,
+                        exported_dir: p.export_unsaved_dir,
+                        exported_files: 2,
+                        discarded_pending_changes: usize::from(p.discard),
+                        discarded_conflicts: 0,
+                    })?),
                     IpcRequest::LeasePlugin(p) => {
                         let (active, exp) = if p.release {
                             self.leases.release(&p.plugin_id, ctx.conn_id);
@@ -755,9 +771,9 @@ mod tests {
     async fn ipc_bridge_exercises_all_commands_path_guards_and_push_tab_handoff() {
         let tmp = tempfile::tempdir().unwrap();
         let mount = tmp.path().join("Outpost Drive");
-        let notes_dir = mount.join("Notes");
+        let deep_dir = mount.join("A/B/C/DeepFolder");
         let outside_dir = tmp.path().join("Outside");
-        fs::create_dir_all(&notes_dir).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
         let sock = tmp.path().join("outpost-drive").join("ipc.sock");
 
@@ -766,25 +782,33 @@ mod tests {
             IpcServer::start(&sock, Arc::clone(&handler) as _, IpcServerConfig::default()).unwrap();
         *handler.publisher.lock().unwrap() = Some(srv.publisher());
 
-        // 1. Offline folder validation rejects outside-mount and mount root, accepts inside-mount
+        // 1. Offline folder validation rejects outside-mount and mount root;
+        //    ListOffline returns even deeply nested folders strictly via daemon IPC!
         assert!(mark_folder_offline(&sock, &outside_dir).await.is_err());
         assert!(mark_folder_offline(&sock, &mount).await.is_err());
-        let added = mark_folder_offline(&sock, &notes_dir).await.unwrap();
-        assert_eq!(added.affected, 1);
+        let added = mark_folder_offline(&sock, &deep_dir).await.unwrap();
+        assert_eq!(added.items.len(), 1);
 
-        let offline = fetch_offline_items(&sock, std::slice::from_ref(&notes_dir))
+        let offline = fetch_offline_items(&sock).await.unwrap();
+        assert_eq!(offline.items.len(), 1);
+        assert_eq!(offline.items[0].rel_path, "A/B/C/DeepFolder");
+
+        // 2. SetCacheLimit applies live over IPC
+        let updated_cache = set_cache_limit(&sock, CacheCapSpec::Percent { percent: 35 })
             .await
             .unwrap();
-        assert_eq!(offline.items.len(), 1);
-        assert!(offline.items[0].available_offline);
+        assert_eq!(
+            updated_cache.configured_cap,
+            Some(CacheCapSpec::Percent { percent: 35 })
+        );
 
-        // 2. Per-item Free Up Space unmarks item; global Free Up Space succeeds
-        let freed_item = free_up_space(&sock, Some(&notes_dir)).await.unwrap();
+        // 3. Per-item Free Up Space unmarks item; global Free Up Space succeeds
+        let freed_item = free_up_space(&sock, Some(&deep_dir)).await.unwrap();
         assert_eq!(freed_item.unmarked_offline, 1);
         let freed_global = free_up_space(&sock, None).await.unwrap();
         assert_eq!(freed_global.freed_bytes, 1024);
 
-        // 3. Pause / Resume sync
+        // 4. Pause / Resume sync & ReloadAccount
         let paused = control_sync(&sock, SyncControlCommand::Pause)
             .await
             .unwrap();
@@ -793,8 +817,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!resumed.paused);
+        reload_account(&sock).await.unwrap();
+        assert_eq!(*handler.reload_count.lock().unwrap(), 1);
 
-        // 4. Conflicts: open authoritative mine & server paths, reject unknown id, then resolve
+        // 5. Conflicts: opens authoritative absolute mine & server paths, rejects relative/missing/unknown
         let opener = CaptureOpener::default();
         open_conflict_version(&sock, "conf_42", ConflictVersionSide::Mine, &opener)
             .await
@@ -803,11 +829,26 @@ mod tests {
             .await
             .unwrap();
         assert!(
+            open_conflict_version(&sock, "conf_rel_only", ConflictVersionSide::Mine, &opener)
+                .await
+                .is_err(),
+            "non-absolute local_abs_path must be rejected"
+        );
+        assert!(
+            open_conflict_version(&sock, "conf_rel_only", ConflictVersionSide::Server, &opener)
+                .await
+                .is_err(),
+            "missing server_copy_abs_path must be rejected"
+        );
+        assert!(
             open_conflict_version(&sock, "nonexistent", ConflictVersionSide::Mine, &opener)
                 .await
                 .is_err()
         );
-        assert_eq!(opener.0.lock().unwrap().len(), 2);
+        let opened = opener.0.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert!(Path::new(&opened[0]).is_absolute());
+        assert!(Path::new(&opened[1]).is_absolute());
 
         let resolved = resolve_conflicts(
             &sock,
@@ -818,9 +859,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resolved.resolved_count, 1);
-        assert!(fetch_conflicts(&sock).await.unwrap().conflicts.is_empty());
 
-        // 5. Share Links: list, reject short password, create, revoke
+        // 6. Share Links: list, reject short password, create, revoke
         assert_eq!(
             fetch_shares(&sock, Some("current".to_string()))
                 .await
@@ -830,13 +870,13 @@ mod tests {
             1
         );
         assert!(
-            create_share(&sock, &notes_dir, None, None, Some("short".to_string()))
+            create_share(&sock, &deep_dir, None, None, Some("short".to_string()))
                 .await
                 .is_err()
         );
         let created = create_share(
             &sock,
-            &notes_dir,
+            &deep_dir,
             Some("Team".to_string()),
             Some("2027-01-01T00:00:00Z".to_string()),
             Some("strongpass123".to_string()),
@@ -850,7 +890,7 @@ mod tests {
         let revoked = revoke_share(&sock, "shr_new".to_string()).await.unwrap();
         assert!(revoked.revoked);
 
-        // 6. Push subscription + lease + OpenUiRequested tab handoff + clean teardown
+        // 7. Push subscription + lease + OpenUiRequested tab handoff + clean teardown
         let cancel = CancellationToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PushEventEnvelope>();
         let sub_task = tokio::spawn(run_subscription_loop(
@@ -861,7 +901,6 @@ mod tests {
             },
         ));
 
-        // Wait on observable daemon lease state (never fixed sleep!)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while !handler.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
             assert!(
@@ -871,7 +910,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // Send OpenUi(Shares) as `outpost-drive open-ui --tab shares` would
         let mut trigger = AsyncIpcClient::connect(&sock).await.unwrap();
         let open_res: OpenUiResult = trigger
             .request_typed(IpcRequest::OpenUi(outpost_drive_ipc::OpenUiParams {
@@ -893,7 +931,6 @@ mod tests {
             }
         );
 
-        // Cancel subscription (window close) -> lease is released cleanly!
         cancel.cancel();
         sub_task.await.unwrap();
         let release_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
