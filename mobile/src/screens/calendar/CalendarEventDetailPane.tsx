@@ -509,10 +509,18 @@ export function CalendarEventDetailPane({
   const [deletedDocScopeKey, setDeletedDocScopeKey] = useState<string | null>(null);
   const isDeletedScope = deletedDocScopeKey === docScopeKey;
 
+  const detailCacheStore = mobileRuntime?.storage?.cache ?? null;
+
   const detailQuery = useCalendarEventDetailQuery(apiClient, resolvedEventId, {
     recurrenceId: resolvedRecurrenceId,
+    cacheStore: detailCacheStore,
+    isOffline,
     enabled: Boolean(
-      apiClient && resolvedEventId && !providedDocument && !isOffline && !isDeletedScope,
+      (apiClient || detailCacheStore) &&
+        resolvedEventId &&
+        !providedDocument &&
+        (!isOffline || Boolean(detailCacheStore)) &&
+        !isDeletedScope,
     ),
   });
 

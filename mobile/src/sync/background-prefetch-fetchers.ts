@@ -14,11 +14,24 @@ import {
   DEFAULT_INBOX_SELECTION_KEY,
   type BackgroundPrefetchFetcher,
   type PrefetchMailContext,
+  type PrefetchPillarContext,
 } from './background-prefetch';
+import {
+  runCalendarBackgroundPrefetch,
+  type CalendarBackgroundPrefetchResult,
+} from './calendar-background-prefetch';
+import {
+  runContactsBackgroundPrefetch,
+  type ContactsBackgroundPrefetchResult,
+} from './contacts-background-prefetch';
 import {
   runMailBackgroundPrefetch,
   type MailBackgroundPrefetchResult,
 } from './mail-background-prefetch';
+import {
+  runTasksBackgroundPrefetch,
+  type TasksBackgroundPrefetchResult,
+} from './tasks-background-prefetch';
 
 /**
  * Fetch code for each background prefetch target, matched by query key, calling
@@ -84,6 +97,93 @@ export function createBackgroundPrefetchFetchers(
 
     return null;
   };
+}
+
+export interface CreateCalendarBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly timezone?: string | null;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchCalendar` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/calendar imports isolated from `background-prefetch.ts`.
+ */
+export function createCalendarBackgroundPrefetchRunner(
+  deps: CreateCalendarBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchPillarContext) => Promise<CalendarBackgroundPrefetchResult> {
+  return (ctx) =>
+    runCalendarBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      timezone: deps.timezone,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+    });
+}
+
+export interface CreateContactsBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly hasUnifiedContacts?: boolean;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchContacts` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/contacts imports isolated from `background-prefetch.ts`.
+ */
+export function createContactsBackgroundPrefetchRunner(
+  deps: CreateContactsBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchPillarContext) => Promise<ContactsBackgroundPrefetchResult> {
+  return (ctx) =>
+    runContactsBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      hasUnifiedContacts: deps.hasUnifiedContacts,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+    });
+}
+
+export interface CreateTasksBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly timezone?: string | null;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchTasks` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/tasks imports isolated from `background-prefetch.ts`.
+ */
+export function createTasksBackgroundPrefetchRunner(
+  deps: CreateTasksBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchPillarContext) => Promise<TasksBackgroundPrefetchResult> {
+  return (ctx) =>
+    runTasksBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      timezone: deps.timezone,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+    });
 }
 
 export interface CreateMailBackgroundPrefetchRunnerDeps {

@@ -22,11 +22,16 @@ import { PersonAvatar } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import {
+  composeInvalidationRegistries,
+  createInactiveTabInvalidationRegistry,
   createMailCacheInvalidationRegistry,
   defaultQueryKeysForChange,
   invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
+  isTabFocused,
+  resetTabFocusState,
+  setTabFocused,
   type SyncPillarInvalidationRegistry,
 } from './invalidation';
 
@@ -401,6 +406,151 @@ describe('Contacts SSE invalidation & AuthorizedImage cache busting (#1205)', ()
       queryClient.clear();
       await cacheStore.close();
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('provides a pluggable inactive-tab invalidation fetcher registry for Calendar, Contacts, Tasks, Drive, and Notes (#1326)', async () => {
+    resetTabFocusState();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const refreshedByPillar: Record<string, string[][]> = {};
+    const reconciledIds: string[] = [];
+    let foreground = true;
+
+    const inactiveRegistry = createInactiveTabInvalidationRegistry({
+      shouldRunQuietRefresh: () => foreground,
+      pillars: {
+        calendar: {
+          reconcile: (change) => {
+            reconciledIds.push(`cal:${change.resource_id}`);
+          },
+          refresh: async ({ changes }) => {
+            refreshedByPillar.calendar = [
+              ...(refreshedByPillar.calendar ?? []),
+              changes.map((c) => c.resource_id),
+            ];
+          },
+        },
+      },
+    });
+
+    // Downstream pillars (e.g. Drive #1327, Notes #1331) plug in via `.register()`
+    // without editing `invalidation.ts`.
+    const unregisterDrive = inactiveRegistry.register('drive', {
+      refresh: async ({ changes }) => {
+        refreshedByPillar.drive = [
+          ...(refreshedByPillar.drive ?? []),
+          changes.map((c) => c.resource_id),
+        ];
+      },
+    });
+    inactiveRegistry.register('notes', {
+      refresh: async ({ changes }) => {
+        refreshedByPillar.notes = [
+          ...(refreshedByPillar.notes ?? []),
+          changes.map((c) => c.resource_id),
+        ];
+      },
+    });
+
+    const composed = composeInvalidationRegistries(inactiveRegistry.registry);
+
+    try {
+      // Calendar is focused; Drive and Notes are inactive.
+      setTabFocused('calendar', true);
+      expect(isTabFocused('calendar')).toBe(true);
+      expect(isTabFocused('drive')).toBe(false);
+
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 1, pillar: 'calendar', resource_type: 'event', resource_id: 'evt_1', op: 'upsert' },
+          { seq: 2, pillar: 'drive', resource_type: 'drive_item', resource_id: 'fil_1', op: 'upsert' },
+          { seq: 3, pillar: 'drive', resource_type: 'drive_item', resource_id: 'fil_2', op: 'upsert' },
+          { seq: 4, pillar: 'notes', resource_type: 'note', resource_id: 'not_1', op: 'upsert' },
+        ],
+        composed,
+      );
+      await inactiveRegistry.waitForIdle();
+
+      // Reconcile ALWAYS runs even when the tab is active, while quiet refresh skips active Calendar.
+      expect(reconciledIds).toEqual(['cal:evt_1']);
+      expect(refreshedByPillar.calendar).toBeUndefined();
+      // Coalesced Drive batch + Notes batch ran quietly because those tabs were inactive.
+      expect(refreshedByPillar.drive).toEqual([['fil_1', 'fil_2']]);
+      expect(refreshedByPillar.notes).toEqual([['not_1']]);
+
+      // Switching away from Calendar allows quiet Calendar refresh; backgrounding skips all.
+      setTabFocused('calendar', false);
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 5, pillar: 'calendar', resource_type: 'event', resource_id: 'evt_2', op: 'upsert' },
+          { seq: 6, pillar: 'calendar', resource_type: 'event', resource_id: 'evt_3', op: 'delete' },
+        ],
+        composed,
+      );
+      await inactiveRegistry.waitForIdle('calendar');
+      expect(refreshedByPillar.calendar).toEqual([['evt_2', 'evt_3']]);
+
+      foreground = false;
+      await invalidateQueriesForChanges(
+        queryClient,
+        [{ seq: 7, pillar: 'notes', resource_type: 'note', resource_id: 'not_bg', op: 'upsert' }],
+        composed,
+      );
+      await inactiveRegistry.waitForIdle();
+      expect(refreshedByPillar.notes).toEqual([['not_1']]);
+
+      // Unregistering Drive removes it cleanly from the live registry.
+      unregisterDrive();
+      expect(Object.hasOwn(inactiveRegistry.registry, 'drive')).toBe(false);
+
+      // Registering a pillar AFTER composeInvalidationRegistries still fires dynamically (#1326).
+      foreground = true;
+      let resolveReconcile: (() => void) | null = null;
+      const reconcileGate = new Promise<void>((resolve) => {
+        resolveReconcile = resolve;
+      });
+      const lateCalls: string[] = [];
+      inactiveRegistry.register('drive', {
+        reconcile: async (change) => {
+          lateCalls.push(`reconcile-start:${change.resource_id}`);
+          await reconcileGate;
+          lateCalls.push(`reconcile-end:${change.resource_id}`);
+        },
+        refresh: async ({ changes }) => {
+          lateCalls.push(`refresh:${changes.map((c) => c.resource_id).join(',')}`);
+        },
+      });
+
+      const pendingInvalidation = invalidateQueriesForChanges(
+        queryClient,
+        [{ seq: 8, pillar: 'drive', resource_type: 'drive_item', resource_id: 'fil_late', op: 'upsert' }],
+        composed,
+      );
+      let idleDone = false;
+      const idlePromise = inactiveRegistry.waitForIdle('drive').then(() => {
+        idleDone = true;
+      });
+      await Promise.resolve();
+      // waitForIdle must wait for in-flight reconcile as well as scheduled refresh.
+      expect(idleDone).toBe(false);
+      resolveReconcile!();
+      await pendingInvalidation;
+      await idlePromise;
+      expect(idleDone).toBe(true);
+      expect(lateCalls).toEqual([
+        'reconcile-start:fil_late',
+        'reconcile-end:fil_late',
+        'refresh:fil_late',
+      ]);
+    } finally {
+      inactiveRegistry.dispose();
+      resetTabFocusState();
+      queryClient.clear();
     }
   });
 });

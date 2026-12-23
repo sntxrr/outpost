@@ -19,6 +19,7 @@ export {
 } from './engine';
 export {
   composeInvalidationRegistries,
+  createInactiveTabInvalidationRegistry,
   createMailCacheInvalidationRegistry,
   createNotesHydratorInvalidationRegistry,
   createPreferencesInvalidationRegistry,
@@ -30,9 +31,16 @@ export {
   invalidateQueriesForOperationalEvent,
   isMailTabFocused,
   isPreferencesSyncChange,
+  isTabFocused,
   reconcileMailBulkCacheForSyncChanges,
+  resetTabFocusState,
   setMailTabFocused,
+  setTabFocused,
+  type CreateInactiveTabInvalidationRegistryOptions,
   type CreateMailCacheInvalidationRegistryOptions,
+  type InactiveTabInvalidationRegistryHandle,
+  type InactiveTabPillarRegistration,
+  type InactiveTabRefreshContext,
   type InvalidateQueriesForChangesOptions,
   type MailCacheInvalidationHandle,
   type QuietInactiveMailRefreshInput,
@@ -92,5 +100,7 @@ export {
   type BackgroundReadPrefetchResult,
   type PrefetchMailContext,
   type PrefetchMailOutcome,
+  type PrefetchPillarContext,
+  type PrefetchPillarOutcome,
   type RunBackgroundReadPrefetchOptions,
 } from './background-prefetch';

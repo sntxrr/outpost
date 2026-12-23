@@ -96,6 +96,7 @@ import {
 } from '@/queue';
 import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import { setTabFocused } from '@/sync';
 import {
   removeScopedCacheFile,
   writeScopedCacheFile,
@@ -720,6 +721,12 @@ function CalendarScreenInner({
   const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
   const surfaceMetrics = theme.surfaceMetrics;
   const isRouteActive = useIsShellRouteActive('calendar');
+  useEffect(() => {
+    setTabFocused('calendar', isRouteActive);
+    return () => {
+      setTabFocused('calendar', false);
+    };
+  }, [isRouteActive]);
   const canOpenSyncSettings = Boolean(buildCalendarSyncSettingsUrl(instanceUrl));
 
   const [inTrash, setInTrash] = useState(false);
@@ -789,9 +796,12 @@ function CalendarScreenInner({
     explicitCapabilities !== undefined ? explicitCapabilities : sessionCapabilities;
   const canUseCalendarTrash = supportsCalendarTrash(effectiveCapabilities);
 
-  const preferencesQuery = useCalendarPreferencesQuery(apiClient, { isOffline });
+  const preferencesQuery = useCalendarPreferencesQuery(apiClient, { isOffline, cacheStore });
   const calendarsQuery = useCalendarCalendarsQuery(apiClient, { isOffline, cacheStore });
-  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient, { isOffline });
+  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient, {
+    isOffline,
+    cacheStore,
+  });
   const trashQuery = useCalendarTrashQuery(apiClient, inTrash);
   const calendarTrashQuery = useCalendarCollectionTrashQuery(
     apiClient,
@@ -1191,6 +1201,7 @@ function CalendarScreenInner({
   const birthdaysQuery = useCalendarBirthdaysQuery(apiClient, {
     from: queryRange.from,
     to: queryRange.to,
+    cacheStore,
     isOffline,
     enabled: showBirthdays && !inTrash,
   });

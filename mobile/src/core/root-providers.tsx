@@ -219,6 +219,7 @@ import {
   DEFAULT_HEALTH_PROBE_INTERVAL_MS,
   classifyReachabilityFailure,
   composeInvalidationRegistries,
+  createInactiveTabInvalidationRegistry,
   createInstanceHealthProbe,
   createInstanceReachabilityTracker,
   createMailCacheInvalidationRegistry,
@@ -227,6 +228,7 @@ import {
   invalidateDefaultQueriesForChange,
   runBackgroundReadPrefetch,
   runDeltaCatchUp,
+  type InactiveTabInvalidationRegistryHandle,
   type InstanceHealthProbe,
   type InstanceReachabilityTracker,
   type MailCacheInvalidationHandle,
@@ -2685,6 +2687,7 @@ export function RootProviders({
     let pushManager: PushManager | null = null;
     let localReminders: LocalRemindersControllerHandle | null = null;
     let mailCacheInvalidation: MailCacheInvalidationHandle | null = null;
+    let inactiveTabInvalidation: InactiveTabInvalidationRegistryHandle | null = null;
     const syncChangeListeners = new Set<(changes: readonly SyncChangeItem[]) => void>();
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
@@ -2850,13 +2853,15 @@ export function RootProviders({
           emitSyncChange(change);
         },
       };
+      const shouldRunQuietForegroundRefresh = () =>
+        !cancelled &&
+        foregroundLifecycleSource.getState() === 'foreground' &&
+        liveStorageRef.current === storage &&
+        Boolean(wiredApiClientRef.current);
+
       mailCacheInvalidation = createMailCacheInvalidationRegistry({
         cacheStore: storage.cache,
-        shouldRunQuietRefresh: () =>
-          !cancelled &&
-          foregroundLifecycleSource.getState() === 'foreground' &&
-          liveStorageRef.current === storage &&
-          Boolean(wiredApiClientRef.current),
+        shouldRunQuietRefresh: shouldRunQuietForegroundRefresh,
         onInactiveMailRefresh: async ({ threadIds, messageIds, signal }) => {
           const apiClient = wiredApiClientRef.current;
           if (!apiClient || cancelled || liveStorageRef.current !== storage) {
@@ -2878,11 +2883,122 @@ export function RootProviders({
           });
         },
       });
+      inactiveTabInvalidation = createInactiveTabInvalidationRegistry({
+        shouldRunQuietRefresh: shouldRunQuietForegroundRefresh,
+        pillars: {
+          calendar: {
+            reconcile: async (change) => {
+              const op = change.op.trim().toLowerCase();
+              if (op !== 'delete' && op !== 'upsert') {
+                return;
+              }
+              const { reconcileCalendarBulkCacheForSyncChanges } = await import(
+                '../sync/calendar-background-prefetch'
+              );
+              await reconcileCalendarBulkCacheForSyncChanges(storage.cache, [change]);
+            },
+            refresh: async ({ changes, signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+                return;
+              }
+              const targetEventIds = changes
+                .filter(
+                  (c) =>
+                    c.op.trim().toLowerCase() !== 'delete' &&
+                    (c.resource_type.trim().toLowerCase() === 'event' ||
+                      c.resource_type.trim().toLowerCase() === 'calendar_event') &&
+                    c.resource_id.trim().length > 0,
+                )
+                .map((c) => c.resource_id.trim());
+              const { runCalendarBackgroundPrefetch } = await import(
+                '../sync/calendar-background-prefetch'
+              );
+              await runCalendarBackgroundPrefetch({
+                apiClient,
+                cacheStore: storage.cache,
+                queryClient,
+                budget: 'short',
+                signal,
+                targetEventIds,
+              });
+            },
+          },
+          contacts: {
+            reconcile: async (change) => {
+              if (change.op.trim().toLowerCase() !== 'delete') {
+                return;
+              }
+              const { reconcileContactsBulkCacheForSyncChanges } = await import(
+                '../sync/contacts-background-prefetch'
+              );
+              await reconcileContactsBulkCacheForSyncChanges(storage.cache, [change]);
+            },
+            refresh: async ({ changes, signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+                return;
+              }
+              const authState = liveAuthStore.getState();
+              const caps = authState.status === 'signed_in' ? authState.capabilities : [];
+              const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
+              const targetContactIds = changes
+                .filter(
+                  (c) =>
+                    c.op.trim().toLowerCase() !== 'delete' &&
+                    c.resource_type.trim().toLowerCase() === 'contact' &&
+                    c.resource_id.trim().length > 0,
+                )
+                .map((c) => c.resource_id.trim());
+              const { runContactsBackgroundPrefetch } = await import(
+                '../sync/contacts-background-prefetch'
+              );
+              await runContactsBackgroundPrefetch({
+                apiClient,
+                cacheStore: storage.cache,
+                queryClient,
+                hasUnifiedContacts,
+                budget: 'short',
+                signal,
+                targetContactIds,
+              });
+            },
+          },
+          tasks: {
+            reconcile: async (change) => {
+              if (change.op.trim().toLowerCase() !== 'delete') {
+                return;
+              }
+              const { reconcileTasksCacheForSyncChanges } = await import(
+                '../sync/tasks-background-prefetch'
+              );
+              await reconcileTasksCacheForSyncChanges(storage.cache, [change]);
+            },
+            refresh: async ({ signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+                return;
+              }
+              const { runTasksBackgroundPrefetch } = await import(
+                '../sync/tasks-background-prefetch'
+              );
+              await runTasksBackgroundPrefetch({
+                apiClient,
+                cacheStore: storage.cache,
+                queryClient,
+                budget: 'short',
+                signal,
+              });
+            },
+          },
+        },
+      });
       const syncInvalidationRegistry = composeInvalidationRegistries(
         prefsRegistry,
         notesDeltaRegistry,
         localRemindersSyncRegistry,
         mailCacheInvalidation.registry,
+        inactiveTabInvalidation.registry,
       );
 
       syncEngine = createMobileSyncEngine({
@@ -3285,7 +3401,13 @@ export function RootProviders({
               const apiClient = wiredApiClientRef.current;
               const stagingStore = notesStagingStore;
               const [
-                { createBackgroundPrefetchFetchers, createMailBackgroundPrefetchRunner },
+                {
+                  createBackgroundPrefetchFetchers,
+                  createCalendarBackgroundPrefetchRunner,
+                  createContactsBackgroundPrefetchRunner,
+                  createMailBackgroundPrefetchRunner,
+                  createTasksBackgroundPrefetchRunner,
+                },
                 scratchpad,
                 { createDiskFullGuard },
               ] = await Promise.all([
@@ -3294,11 +3416,36 @@ export function RootProviders({
                 import('../storage/bulk-cache'),
               ]);
               const diskFullGuard = createDiskFullGuard();
+              const authState = liveAuthStore.getState();
+              const caps = authState.status === 'signed_in' ? authState.capabilities : [];
+              const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
               const result = await runBackgroundReadPrefetch({
                 queryClient,
                 signal,
                 budget,
                 diskFullGuard,
+                prefetchCalendar: apiClient
+                  ? createCalendarBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                    })
+                  : undefined,
+                prefetchContacts: apiClient
+                  ? createContactsBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                      hasUnifiedContacts,
+                    })
+                  : undefined,
+                prefetchTasks: apiClient
+                  ? createTasksBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                    })
+                  : undefined,
                 prefetchMail: apiClient
                   ? createMailBackgroundPrefetchRunner({
                       apiClient,
@@ -3385,6 +3532,8 @@ export function RootProviders({
       setActiveBackgroundRefreshProvider(null);
       mailCacheInvalidation?.dispose();
       mailCacheInvalidation = null;
+      inactiveTabInvalidation?.dispose();
+      inactiveTabInvalidation = null;
       detachLocalRemindersFactory?.();
       detachLocalRemindersFactory = null;
       detachPushForeground?.();

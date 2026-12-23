@@ -8,22 +8,29 @@ import {
   type OutpostApiClient,
 } from '@outpost/api-client';
 import {
+  onlineManager,
   useInfiniteQuery,
   useQuery,
+  useQueryClient,
   type InfiniteData,
   type QueryClient,
 } from '@tanstack/react-query';
 
 import { type CapabilitySource } from '@/auth';
+import { isAbortError } from '@/core';
 import type { ComposerRecipient } from '@/navigation';
 import {
   evictContactSearchItems,
   evictContactSearchItemsByAddressBook,
   getCachedContact,
+  listCachedContacts,
+  runWithDiskFullGuard,
   upsertCachedContacts,
   upsertContactFromDetail,
   upsertContactsFromSummaries,
   type CacheStore,
+  type ContactCachedItemInput,
+  type DiskFullGuard,
 } from '@/storage';
 
 import {
@@ -512,12 +519,302 @@ export interface ContactPageResult {
   readonly has_more: boolean;
 }
 
-export async function fetchAddressBooks(apiClient: OutpostApiClient): Promise<AddressBook[]> {
+export const CONTACTS_CACHED_ADDRESS_BOOKS_KEY = 'contacts:cached:address_books';
+export const CONTACTS_CACHED_GROUPS_KEY = 'contacts:cached:groups';
+export const CACHE_CONTACTS_CURSOR_PREFIX = 'cache:';
+
+function contactsCachedIndexKey(
+  scopeKey: string,
+  sort: ContactSort,
+  groupId: string | null,
+): string {
+  return `contacts:cached:index:${scopeKey}:${sort}:${groupId ?? ''}`;
+}
+
+export function isCacheContactsCursor(cursor: string | null | undefined): boolean {
+  return typeof cursor === 'string' && cursor.startsWith(CACHE_CONTACTS_CURSOR_PREFIX);
+}
+
+function isContactsEffectivelyOffline(explicitOffline?: boolean): boolean {
+  return Boolean(explicitOffline) || !onlineManager.isOnline();
+}
+
+function isContactsNetworkFallbackError(error: unknown, explicitOffline?: boolean): boolean {
+  if (isContactsEffectivelyOffline(explicitOffline)) {
+    return true;
+  }
+  return !isAPIError(error) && !isAbortError(error);
+}
+
+export function toContactCachedItemInput(
+  summary: ContactSummary,
+  groupIds?: readonly string[],
+): ContactCachedItemInput {
+  return {
+    contactId: summary.id,
+    addressBookId: summary.address_book_id,
+    displayName: summary.display_name,
+    firstName: summary.first_name,
+    lastName: summary.last_name,
+    ...(groupIds !== undefined ? { groupIds } : {}),
+    summary,
+    etag: summary.etag || null,
+  };
+}
+
+export async function writeCachedAddressBooksToDb(
+  cacheStore: CacheStore,
+  books: readonly AddressBook[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const write = () =>
+    cacheStore.setValue(CONTACTS_CACHED_ADDRESS_BOOKS_KEY, { books, cachedAt: now }, now);
+  if (options?.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+export async function readCachedAddressBooksFromDb(
+  cacheStore: CacheStore,
+): Promise<AddressBook[]> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return [];
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly books?: readonly AddressBook[] } | readonly AddressBook[]>(
+      CONTACTS_CACHED_ADDRESS_BOOKS_KEY,
+    )
+    .catch(() => null);
+  if (Array.isArray(stored)) {
+    return [...stored];
+  }
+  if (stored && typeof stored === 'object' && 'books' in stored && Array.isArray(stored.books)) {
+    return [...stored.books];
+  }
+  return [];
+}
+
+export async function writeCachedContactGroupsToDb(
+  cacheStore: CacheStore,
+  groupsByBook: Readonly<Record<string, readonly GroupSummary[]>>,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const write = () =>
+    cacheStore.setValue(CONTACTS_CACHED_GROUPS_KEY, { groupsByBook, cachedAt: now }, now);
+  if (options?.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+export async function readCachedContactGroupsFromDb(
+  cacheStore: CacheStore,
+  books?: readonly AddressBook[],
+): Promise<Record<string, GroupSummary[]>> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return {};
+  }
+  const stored = await cacheStore
+    .getValue<
+      | { readonly groupsByBook?: Readonly<Record<string, readonly GroupSummary[]>> }
+      | Readonly<Record<string, readonly GroupSummary[]>>
+    >(CONTACTS_CACHED_GROUPS_KEY)
+    .catch(() => null);
+  const rawMap: Readonly<Record<string, readonly GroupSummary[]>> | null =
+    stored && typeof stored === 'object' && 'groupsByBook' in stored && stored.groupsByBook
+      ? (stored.groupsByBook as Readonly<Record<string, readonly GroupSummary[]>>)
+      : stored && typeof stored === 'object' && !Array.isArray(stored)
+        ? (stored as Readonly<Record<string, readonly GroupSummary[]>>)
+        : null;
+  const out: Record<string, GroupSummary[]> = {};
+  if (books && books.length > 0) {
+    for (const book of books) {
+      const list = rawMap?.[book.id];
+      out[book.id] = Array.isArray(list) ? [...list] : [];
+    }
+    return out;
+  }
+  if (rawMap) {
+    for (const [bookId, list] of Object.entries(rawMap)) {
+      if (Array.isArray(list)) {
+        out[bookId] = [...list];
+      }
+    }
+  }
+  return out;
+}
+
+export async function writeCachedContactsIndexToDb(
+  cacheStore: CacheStore,
+  options: {
+    readonly scope: Exclude<ContactsScope, { readonly kind: 'trash' }>;
+    readonly sort: ContactSort;
+    readonly index: ContactsIndex;
+    readonly diskFullGuard?: DiskFullGuard;
+    readonly now?: string;
+  },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const scopeKey = options.scope.kind === 'all' ? 'all' : options.scope.bookId;
+  const groupId = options.scope.kind === 'group' ? options.scope.groupId : null;
+  const key = contactsCachedIndexKey(scopeKey, options.sort, groupId);
+  const now = options.now ?? new Date().toISOString();
+  const write = () => cacheStore.setValue(key, options.index, now);
+  if (options.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+/**
+ * Reads a cached A-Z `ContactsIndex` from `cache_values`, or derives it directly
+ * from `contacts_cached_items` so switching sorts, books, or groups works offline.
+ */
+export async function readCachedContactsIndexFromDb(
+  cacheStore: CacheStore,
+  options: {
+    readonly scope: Exclude<ContactsScope, { readonly kind: 'trash' }>;
+    readonly sort: ContactSort;
+  },
+): Promise<ContactsIndex> {
+  const scopeKey = options.scope.kind === 'all' ? 'all' : options.scope.bookId;
+  const groupId = options.scope.kind === 'group' ? options.scope.groupId : null;
+  if (typeof cacheStore.getValue === 'function') {
+    const stored = await cacheStore
+      .getValue<ContactsIndex>(contactsCachedIndexKey(scopeKey, options.sort, groupId))
+      .catch(() => null);
+    if (stored && typeof stored.total_count === 'number' && Array.isArray(stored.sections)) {
+      return stored;
+    }
+  }
+
+  if (typeof cacheStore.withDatabase !== 'function') {
+    return { total_count: 0, sections: [] };
+  }
+
+  const records = await listCachedContacts<ContactSummary>(cacheStore, {
+    addressBookId: options.scope.kind === 'all' ? undefined : options.scope.bookId,
+    groupId: groupId ?? undefined,
+    sort: options.sort,
+  }).catch(() => []);
+
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    const letter = getContactBucketLetter(record.summary, options.sort);
+    counts.set(letter, (counts.get(letter) ?? 0) + 1);
+  }
+  const sections: ContactIndexSection[] = [];
+  let runningOffset = 0;
+  for (const letter of ALPHABET_LETTERS) {
+    const count = counts.get(letter);
+    if (count && count > 0) {
+      sections.push({
+        letter,
+        count,
+        offset: runningOffset,
+        start_cursor: `${CACHE_CONTACTS_CURSOR_PREFIX}${runningOffset}`,
+      });
+      runningOffset += count;
+    }
+  }
+  return { total_count: records.length, sections };
+}
+
+/**
+ * Reads one page of cached Contact summaries from `contacts_cached_items` for
+ * instant offline rendering of unvisited Contacts tabs (`#1326`).
+ * Translates `cache:<offset>` cursors, cached A-Z section `start_cursor`s, and
+ * online-to-offline scroll transitions (`loadedItemCount`).
+ */
+export async function readCachedContactsPageFromDb(
+  cacheStore: CacheStore,
+  options: {
+    readonly scope: Exclude<ContactsScope, { readonly kind: 'trash' }>;
+    readonly sort: ContactSort;
+    readonly cursor?: string | null;
+    readonly loadedItemCount?: number;
+    readonly limit?: number;
+  },
+): Promise<ContactPageResult> {
+  if (typeof cacheStore.withDatabase !== 'function') {
+    return { items: [], next_cursor: null, has_more: false };
+  }
+  const limit = options.limit ?? CONTACTS_PAGE_SIZE;
+  let offset = 0;
+  if (isCacheContactsCursor(options.cursor)) {
+    const parsed = Number.parseInt(
+      options.cursor!.slice(CACHE_CONTACTS_CURSOR_PREFIX.length),
+      10,
+    );
+    if (Number.isFinite(parsed) && parsed > 0) {
+      offset = parsed;
+    }
+  } else if (options.cursor && options.cursor.trim().length > 0) {
+    const index = await readCachedContactsIndexFromDb(cacheStore, {
+      scope: options.scope,
+      sort: options.sort,
+    }).catch(() => null);
+    const matchedSection = index?.sections.find(
+      (section) => section.start_cursor === options.cursor,
+    );
+    if (matchedSection && Number.isFinite(matchedSection.offset) && matchedSection.offset >= 0) {
+      offset = Math.floor(matchedSection.offset);
+    } else if (
+      options.loadedItemCount !== undefined &&
+      Number.isFinite(options.loadedItemCount) &&
+      options.loadedItemCount > 0
+    ) {
+      offset = Math.floor(options.loadedItemCount);
+    }
+  }
+  const records = await listCachedContacts<ContactSummary>(cacheStore, {
+    addressBookId: options.scope.kind === 'all' ? undefined : options.scope.bookId,
+    groupId: options.scope.kind === 'group' ? options.scope.groupId : undefined,
+    sort: options.sort,
+    limit: limit + 1,
+    offset,
+  }).catch(() => []);
+
+  const hasMore = records.length > limit;
+  const pageRecords = hasMore ? records.slice(0, limit) : records;
+  return {
+    items: pageRecords.map((rec) => rec.summary),
+    has_more: hasMore,
+    next_cursor: hasMore ? `${CACHE_CONTACTS_CURSOR_PREFIX}${offset + limit}` : null,
+  };
+}
+
+export async function fetchAddressBooks(
+  apiClient: OutpostApiClient,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<AddressBook[]> {
   const all: AddressBook[] = [];
   let cursor: string | undefined;
 
   for (let pageCount = 0; pageCount < 20; pageCount += 1) {
     const res = await apiClient.GET('/api/v1/address-books', {
+      signal: options?.signal,
       params: { query: { limit: 100, ...(cursor ? { cursor } : {}) } },
     });
     const data = requireData(res);
@@ -528,6 +825,12 @@ export async function fetchAddressBooks(apiClient: OutpostApiClient): Promise<Ad
       break;
     }
     cursor = data.next_cursor;
+  }
+
+  if (options?.cacheStore) {
+    await writeCachedAddressBooksToDb(options.cacheStore, all, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
   }
 
   return all;
@@ -541,19 +844,24 @@ export async function fetchContactsPage(
     readonly cursor?: string | null;
     readonly direction?: 'after' | 'before';
     readonly limit?: number;
+    readonly signal?: AbortSignal;
     readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
   },
 ): Promise<ContactPageResult> {
   const limit = options.limit ?? CONTACTS_PAGE_SIZE;
+  const serverCursor =
+    options.cursor && !isCacheContactsCursor(options.cursor) ? options.cursor : undefined;
   let data: components['schemas']['PageContactSummary'];
 
   if (options.scope.kind === 'all') {
     const res = await apiClient.GET('/api/v1/contacts', {
+      signal: options.signal,
       params: {
         query: {
           limit,
           sort: options.sort,
-          ...(options.cursor ? { cursor: options.cursor } : {}),
+          ...(serverCursor ? { cursor: serverCursor } : {}),
           ...(options.direction ? { direction: options.direction } : {}),
         },
       },
@@ -563,13 +871,14 @@ export async function fetchContactsPage(
     const bookId = options.scope.bookId;
     const groupId = options.scope.kind === 'group' ? options.scope.groupId : undefined;
     const res = await apiClient.GET('/api/v1/address-books/{id}/contacts', {
+      signal: options.signal,
       params: {
         path: { id: bookId },
         query: {
           limit,
           sort: options.sort,
           ...(groupId ? { group_id: groupId } : {}),
-          ...(options.cursor ? { cursor: options.cursor } : {}),
+          ...(serverCursor ? { cursor: serverCursor } : {}),
           ...(options.direction ? { direction: options.direction } : {}),
         },
       },
@@ -581,9 +890,30 @@ export async function fetchContactsPage(
 
   if (options.cacheStore && items.length > 0) {
     const groupId = options.scope.kind === 'group' ? options.scope.groupId : undefined;
-    await upsertContactsFromSummaries(options.cacheStore, items, { groupId }).catch(
-      () => undefined,
-    );
+    if (typeof options.cacheStore.withTransaction === 'function') {
+      const bulkInputs = items.map((item) =>
+        toContactCachedItemInput(item, groupId ? [groupId] : undefined),
+      );
+      if (options.diskFullGuard) {
+        await upsertCachedContacts(options.cacheStore, bulkInputs, {
+          priority: 'background',
+          diskFullGuard: options.diskFullGuard,
+        });
+      } else {
+        await runWithDiskFullGuard(() =>
+          upsertCachedContacts(options.cacheStore!, bulkInputs, { priority: 'background' }),
+        ).catch(() => undefined);
+      }
+    }
+    if (!options.diskFullGuard?.isDiskFull()) {
+      const writeFts = () =>
+        upsertContactsFromSummaries(options.cacheStore!, items, { groupId });
+      if (options.diskFullGuard) {
+        await options.diskFullGuard.run(writeFts);
+      } else {
+        await runWithDiskFullGuard(writeFts).catch(() => undefined);
+      }
+    }
   }
 
   return {
@@ -598,37 +928,57 @@ export async function fetchContactsIndex(
   options: {
     readonly scope: Exclude<ContactsScope, { readonly kind: 'trash' }>;
     readonly sort: ContactSort;
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
   },
 ): Promise<ContactsIndex> {
+  let index: ContactsIndex;
   if (options.scope.kind === 'all') {
     const res = await apiClient.GET('/api/v1/contacts/index', {
+      signal: options.signal,
       params: { query: { sort: options.sort } },
     });
-    return requireData(res);
-  }
-  const bookId = options.scope.bookId;
-  const groupId = options.scope.kind === 'group' ? options.scope.groupId : undefined;
-  const res = await apiClient.GET('/api/v1/address-books/{id}/contacts/index', {
-    params: {
-      path: { id: bookId },
-      query: {
-        sort: options.sort,
-        ...(groupId ? { group_id: groupId } : {}),
+    index = requireData(res);
+  } else {
+    const bookId = options.scope.bookId;
+    const groupId = options.scope.kind === 'group' ? options.scope.groupId : undefined;
+    const res = await apiClient.GET('/api/v1/address-books/{id}/contacts/index', {
+      signal: options.signal,
+      params: {
+        path: { id: bookId },
+        query: {
+          sort: options.sort,
+          ...(groupId ? { group_id: groupId } : {}),
+        },
       },
-    },
-  });
-  return requireData(res);
+    });
+    index = requireData(res);
+  }
+
+  if (options.cacheStore) {
+    await writeCachedContactsIndexToDb(options.cacheStore, {
+      scope: options.scope,
+      sort: options.sort,
+      index,
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+
+  return index;
 }
 
 export async function fetchAddressBookGroups(
   apiClient: OutpostApiClient,
   bookId: string,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<GroupSummary[]> {
   const all: GroupSummary[] = [];
   let cursor: string | undefined;
 
   for (let pageCount = 0; pageCount < 20; pageCount += 1) {
     const res = await apiClient.GET('/api/v1/address-books/{id}/groups', {
+      signal: options?.signal,
       params: {
         path: { id: bookId },
         query: { limit: 100, ...(cursor ? { cursor } : {}) },
@@ -647,25 +997,82 @@ export async function fetchAddressBookGroups(
   return all;
 }
 
-export async function fetchAllContactGroups(
+export interface FetchAllContactGroupsResult {
+  readonly groupsByBook: Record<string, GroupSummary[]>;
+  readonly failedBookIds: readonly string[];
+}
+
+/**
+ * Fetches `Contact Group`s for every Address Book while preserving previously
+ * cached groups for any book whose request fails, and rethrowing on abort so
+ * cancelled wakeups never erase cached groups.
+ */
+export async function fetchAllContactGroupsWithStatus(
   apiClient: OutpostApiClient,
   books: readonly AddressBook[],
-): Promise<Record<string, GroupSummary[]>> {
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<FetchAllContactGroupsResult> {
+  const existingCached: Record<string, GroupSummary[]> = options?.cacheStore
+    ? await readCachedContactGroupsFromDb(options.cacheStore, books).catch(
+        (): Record<string, GroupSummary[]> => ({}),
+      )
+    : {};
+
+  const failedBookIds: string[] = [];
+  let succeededCount = 0;
+  let abortedError: unknown = null;
+
   const entries = await Promise.all(
     books.map(async (book) => {
       try {
-        const groups = await fetchAddressBookGroups(apiClient, book.id);
+        const groups = await fetchAddressBookGroups(apiClient, book.id, {
+          signal: options?.signal,
+        });
+        succeededCount += 1;
         return [book.id, groups] as const;
-      } catch {
-        return [book.id, [] as GroupSummary[]] as const;
+      } catch (error) {
+        if (options?.signal?.aborted || isAbortError(error)) {
+          abortedError = error;
+          return [book.id, existingCached[book.id] ?? ([] as GroupSummary[])] as const;
+        }
+        failedBookIds.push(book.id);
+        return [book.id, existingCached[book.id] ?? ([] as GroupSummary[])] as const;
       }
     }),
   );
+
+  if (abortedError !== null || options?.signal?.aborted) {
+    throw abortedError ?? new Error('Aborted');
+  }
+
   const byBook: Record<string, GroupSummary[]> = {};
   for (const [bookId, groups] of entries) {
     byBook[bookId] = groups;
   }
-  return byBook;
+
+  if (options?.cacheStore && (succeededCount > 0 || books.length === 0)) {
+    await writeCachedContactGroupsToDb(options.cacheStore, byBook, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+  return { groupsByBook: byBook, failedBookIds };
+}
+
+export async function fetchAllContactGroups(
+  apiClient: OutpostApiClient,
+  books: readonly AddressBook[],
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<Record<string, GroupSummary[]>> {
+  const result = await fetchAllContactGroupsWithStatus(apiClient, books, options);
+  return result.groupsByBook;
 }
 
 export async function fetchGroupMemberRecipients(
@@ -946,11 +1353,58 @@ export async function invalidateContactsQueries(queryClient: QueryClient): Promi
   ]);
 }
 
-export function useAddressBooksQuery(apiClient: OutpostApiClient | null) {
+export interface ContactsOfflineQueryOptions {
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly enabled?: boolean;
+}
+
+export function useAddressBooksQuery(
+  apiClient: OutpostApiClient | null,
+  options?: ContactsOfflineQueryOptions,
+) {
+  const queryClient = useQueryClient();
+  const cacheStore = options?.cacheStore ?? null;
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled = options?.enabled ?? true;
+
   return useQuery({
     queryKey: contactsQueryKeys.addressBooks(),
-    queryFn: () => fetchAddressBooks(apiClient!),
-    enabled: apiClient !== null,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<AddressBook[]>(contactsQueryKeys.addressBooks());
+      const offline = isContactsEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedAddressBooksFromDb(cacheStore);
+        }
+        return cached ?? [];
+      }
+      if (!apiClient) {
+        return cacheStore ? readCachedAddressBooksFromDb(cacheStore) : (cached ?? []);
+      }
+      try {
+        return await fetchAddressBooks(apiClient, { signal, cacheStore });
+      } catch (err) {
+        if (isContactsNetworkFallbackError(err, explicitOffline)) {
+          if (cached && cached.length > 0) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedAddressBooksFromDb(cacheStore);
+            if (fromDb.length > 0) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
+    enabled: (apiClient !== null || Boolean(cacheStore)) && enabled,
     staleTime: 60_000,
   });
 }
@@ -958,12 +1412,50 @@ export function useAddressBooksQuery(apiClient: OutpostApiClient | null) {
 export function useAllContactGroupsQuery(
   apiClient: OutpostApiClient | null,
   books: readonly AddressBook[],
+  options?: ContactsOfflineQueryOptions,
 ) {
+  const queryClient = useQueryClient();
+  const cacheStore = options?.cacheStore ?? null;
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled = options?.enabled ?? true;
   const bookIdsKey = books.map((b) => b.id).join(',');
+
   return useQuery({
     queryKey: contactsQueryKeys.groups(bookIdsKey),
-    queryFn: () => fetchAllContactGroups(apiClient!, books),
-    enabled: apiClient !== null && books.length > 0,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<Record<string, GroupSummary[]>>(
+        contactsQueryKeys.groups(bookIdsKey),
+      );
+      const offline = isContactsEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedContactGroupsFromDb(cacheStore, books);
+        }
+        return {};
+      }
+      if (!apiClient) {
+        return cacheStore ? readCachedContactGroupsFromDb(cacheStore, books) : (cached ?? {});
+      }
+      try {
+        return await fetchAllContactGroups(apiClient, books, { signal, cacheStore });
+      } catch (err) {
+        if (isContactsNetworkFallbackError(err, explicitOffline)) {
+          if (cached) {
+            return cached;
+          }
+          if (cacheStore) {
+            return readCachedContactGroupsFromDb(cacheStore, books);
+          }
+        }
+        throw err;
+      }
+    },
+    enabled: (apiClient !== null || Boolean(cacheStore)) && books.length > 0 && enabled,
     staleTime: 60_000,
   });
 }
@@ -972,7 +1464,12 @@ export function useContactsIndexQuery(
   apiClient: OutpostApiClient | null,
   scope: ContactsScope | null,
   sort: ContactSort,
+  options?: ContactsOfflineQueryOptions,
 ) {
+  const queryClient = useQueryClient();
+  const cacheStore = options?.cacheStore ?? null;
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled = options?.enabled ?? true;
   const activeScope = scope && scope.kind !== 'trash' ? scope : null;
   const scopeKey =
     activeScope === null
@@ -984,12 +1481,53 @@ export function useContactsIndexQuery(
 
   return useQuery({
     queryKey: contactsQueryKeys.index(scopeKey, sort, groupId),
-    queryFn: () =>
-      fetchContactsIndex(apiClient!, {
-        scope: activeScope!,
-        sort,
-      }),
-    enabled: apiClient !== null && activeScope !== null,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const cached = queryClient.getQueryData<ContactsIndex>(
+        contactsQueryKeys.index(scopeKey, sort, groupId),
+      );
+      const offline = isContactsEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cached) {
+          return cached;
+        }
+        if (cacheStore) {
+          return readCachedContactsIndexFromDb(cacheStore, { scope: activeScope!, sort });
+        }
+        return { total_count: 0, sections: [] };
+      }
+      if (!apiClient) {
+        return cacheStore
+          ? readCachedContactsIndexFromDb(cacheStore, { scope: activeScope!, sort })
+          : (cached ?? { total_count: 0, sections: [] });
+      }
+      try {
+        return await fetchContactsIndex(apiClient, {
+          scope: activeScope!,
+          sort,
+          signal,
+          cacheStore,
+        });
+      } catch (err) {
+        if (isContactsNetworkFallbackError(err, explicitOffline)) {
+          if (cached) {
+            return cached;
+          }
+          if (cacheStore) {
+            const fromDb = await readCachedContactsIndexFromDb(cacheStore, {
+              scope: activeScope!,
+              sort,
+            });
+            if (fromDb.total_count > 0) {
+              return fromDb;
+            }
+          }
+        }
+        throw err;
+      }
+    },
+    enabled: (apiClient !== null || Boolean(cacheStore)) && activeScope !== null && enabled,
     staleTime: 60_000,
   });
 }
@@ -1000,7 +1538,11 @@ export function useContactsListQuery(
   sort: ContactSort,
   anchorCursor: string | null,
   cacheStore?: CacheStore | null,
+  options?: { readonly isOffline?: boolean; readonly enabled?: boolean },
 ) {
+  const queryClient = useQueryClient();
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled = options?.enabled ?? true;
   const activeScope = scope && scope.kind !== 'trash' ? scope : null;
   const scopeKey =
     activeScope === null
@@ -1009,6 +1551,7 @@ export function useContactsListQuery(
         ? 'all'
         : activeScope.bookId;
   const groupId = activeScope?.kind === 'group' ? activeScope.groupId : null;
+  const queryKey = contactsQueryKeys.list(scopeKey, sort, groupId, anchorCursor);
 
   return useInfiniteQuery<
     ContactPageResult,
@@ -1017,29 +1560,83 @@ export function useContactsListQuery(
     ReturnType<typeof contactsQueryKeys.list>,
     string | null
   >({
-    queryKey: contactsQueryKeys.list(scopeKey, sort, groupId, anchorCursor),
+    queryKey,
     initialPageParam: anchorCursor,
-    queryFn: ({ pageParam }) =>
-      fetchContactsPage(apiClient!, {
-        scope: activeScope!,
-        sort,
-        cursor: pageParam,
-        direction: 'after',
-        limit: CONTACTS_PAGE_SIZE,
-        cacheStore,
-      }),
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ pageParam, signal }) => {
+      const existingData = queryClient.getQueryData<InfiniteData<ContactPageResult>>(queryKey);
+      const loadedItemCount = existingData
+        ? existingData.pages.reduce((sum, p) => sum + p.items.length, 0)
+        : 0;
+      const offline = isContactsEffectivelyOffline(explicitOffline);
+      if (offline) {
+        if (cacheStore) {
+          return readCachedContactsPageFromDb(cacheStore, {
+            scope: activeScope!,
+            sort,
+            cursor: pageParam,
+            loadedItemCount,
+            limit: CONTACTS_PAGE_SIZE,
+          });
+        }
+        if (existingData && existingData.pages.length > 0 && pageParam === anchorCursor) {
+          return existingData.pages[0]!;
+        }
+        return { items: [], next_cursor: null, has_more: false };
+      }
+      if (!apiClient) {
+        return cacheStore
+          ? readCachedContactsPageFromDb(cacheStore, {
+              scope: activeScope!,
+              sort,
+              cursor: pageParam,
+              loadedItemCount,
+              limit: CONTACTS_PAGE_SIZE,
+            })
+          : { items: [], next_cursor: null, has_more: false };
+      }
+      try {
+        return await fetchContactsPage(apiClient, {
+          scope: activeScope!,
+          sort,
+          cursor: pageParam,
+          direction: 'after',
+          limit: CONTACTS_PAGE_SIZE,
+          signal,
+          cacheStore,
+        });
+      } catch (err) {
+        if (isContactsNetworkFallbackError(err, explicitOffline) && cacheStore) {
+          const fromDb = await readCachedContactsPageFromDb(cacheStore, {
+            scope: activeScope!,
+            sort,
+            cursor: pageParam,
+            loadedItemCount,
+            limit: CONTACTS_PAGE_SIZE,
+          });
+          if (fromDb.items.length > 0) {
+            return fromDb;
+          }
+        }
+        throw err;
+      }
+    },
     getNextPageParam: (lastPage) =>
       lastPage.has_more && lastPage.next_cursor ? lastPage.next_cursor : undefined,
-    enabled: apiClient !== null && activeScope !== null,
+    enabled: (apiClient !== null || Boolean(cacheStore)) && activeScope !== null && enabled,
     staleTime: 60_000,
   });
 }
 
-export function useSyncConnectionsQuery(apiClient: OutpostApiClient | null) {
+export function useSyncConnectionsQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+) {
   return useQuery({
     queryKey: contactsQueryKeys.syncConnections(),
     queryFn: () => fetchSyncConnections(apiClient!),
-    enabled: apiClient !== null,
+    enabled: apiClient !== null && enabled,
   });
 }
 
@@ -1582,8 +2179,10 @@ export async function fetchContactDetail(
   apiClient: OutpostApiClient,
   contactId: string,
   cacheStore?: CacheStore | null,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<ContactDetailResult> {
   const res = await apiClient.GET('/api/v1/contacts/{id}', {
+    signal: options?.signal,
     params: { path: { id: contactId } },
   });
   const card = requireData(res);
@@ -1880,36 +2479,40 @@ export function useContactDetailQuery(
   contactId: string | null,
   cacheStore?: CacheStore | null,
   enabled = true,
+  isOffline = false,
 ) {
   return useQuery({
     queryKey: contactsQueryKeys.detail(contactId ?? ''),
-    queryFn: async () => {
-      if (apiClient) {
-        try {
-          return await fetchContactDetail(apiClient, contactId!, cacheStore);
-        } catch (error) {
-          if (cacheStore) {
-            const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
-              cacheStore,
-              contactId!,
-            ).catch(() => null);
-            if (cached?.detail) {
-              return cached.detail;
-            }
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const offline = isContactsEffectivelyOffline(isOffline);
+      if (offline || !apiClient) {
+        if (cacheStore) {
+          const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
+            cacheStore,
+            contactId!,
+          ).catch(() => null);
+          if (cached?.detail) {
+            return cached.detail;
           }
-          throw error;
         }
+        throw new Error('Contact detail is not available offline.');
       }
-      if (cacheStore) {
-        const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
-          cacheStore,
-          contactId!,
-        ).catch(() => null);
-        if (cached?.detail) {
-          return cached.detail;
+      try {
+        return await fetchContactDetail(apiClient, contactId!, cacheStore, { signal });
+      } catch (error) {
+        if (isContactsNetworkFallbackError(error, isOffline) && cacheStore) {
+          const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
+            cacheStore,
+            contactId!,
+          ).catch(() => null);
+          if (cached?.detail) {
+            return cached.detail;
+          }
         }
+        throw error;
       }
-      throw new Error('Contact detail is not available offline.');
     },
     enabled: (apiClient !== null || cacheStore != null) && Boolean(contactId) && enabled,
     staleTime: 60_000,
@@ -1959,7 +2562,7 @@ export async function prefetchAllContactsToCache(
 
   let books: AddressBook[];
   try {
-    books = await fetchAddressBooks(apiClient);
+    books = await fetchAddressBooks(apiClient, { signal, cacheStore });
   } catch {
     return { booksCount: 0, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
   }
@@ -1974,7 +2577,10 @@ export async function prefetchAllContactsToCache(
   }
 
   const bookIdsKey = books.map((b) => b.id).join(',');
-  const groupsByBook = await fetchAllContactGroups(apiClient, books).catch(() => null);
+  const groupsByBook = await fetchAllContactGroups(apiClient, books, {
+    signal,
+    cacheStore,
+  }).catch(() => null);
   if (signal?.aborted) {
     return { booksCount: books.length, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
   }
@@ -2004,7 +2610,7 @@ export async function prefetchAllContactsToCache(
     const scopeKey = scope.kind === 'all' ? 'all' : scope.bookId;
 
     // Warm A-Z index in parallel with paginated directory listing.
-    void fetchContactsIndex(apiClient, { scope, sort: 'first' })
+    void fetchContactsIndex(apiClient, { scope, sort: 'first', signal, cacheStore })
       .then((index) => {
         if (!signal?.aborted) {
           queryClient.setQueryData(contactsQueryKeys.index(scopeKey, 'first', null), index);

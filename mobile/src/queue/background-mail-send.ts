@@ -1629,7 +1629,13 @@ async function prefetchSavedTextHeadless(options: {
     { createOutpostClient },
     { QueryClient },
     persistence,
-    { createBackgroundPrefetchFetchers, createMailBackgroundPrefetchRunner },
+    {
+      createBackgroundPrefetchFetchers,
+      createCalendarBackgroundPrefetchRunner,
+      createContactsBackgroundPrefetchRunner,
+      createMailBackgroundPrefetchRunner,
+      createTasksBackgroundPrefetchRunner,
+    },
     { runBackgroundReadPrefetch },
     { createCacheScratchpadOfflineCache },
     { createOfflineNotesHydrator },
@@ -1646,6 +1652,8 @@ async function prefetchSavedTextHeadless(options: {
   const cacheStore = await options.openCache();
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   const diskFullGuard = createDiskFullGuard();
+  const hasUnifiedContacts =
+    capabilities.length === 0 || capabilities.includes('unified_contacts');
   try {
     const apiClient = createOutpostClient({
       baseUrl,
@@ -1674,6 +1682,25 @@ async function prefetchSavedTextHeadless(options: {
       signal: options.signal,
       budget: options.budget,
       diskFullGuard,
+      prefetchCalendar: createCalendarBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchContacts: createContactsBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        hasUnifiedContacts,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchTasks: createTasksBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        onPersistQueryKey: persistKey,
+      }),
       prefetchMail: createMailBackgroundPrefetchRunner({
         apiClient,
         cacheStore,

@@ -1514,14 +1514,134 @@ async function upsertCalendarOccurrencesTx(
 export async function upsertCachedCalendarOccurrences(
   cache: CacheStore,
   items: readonly CalendarCachedOccurrenceInput[],
-  options?: BulkWriteOptions,
+  options?: BulkWriteOptions & { readonly syncGeneration?: string },
 ): Promise<BulkWriteResult> {
   const cachedAt = options?.now ?? new Date().toISOString();
-  const syncGeneration = nextSyncGeneration(cachedAt);
+  const syncGeneration = options?.syncGeneration?.trim() || nextSyncGeneration(cachedAt);
 
   return runChunkedBulkWrite(cache, items, options, (tx, chunk) =>
     upsertCalendarOccurrencesTx(tx, chunk, cachedAt, syncGeneration),
   );
+}
+
+/**
+ * Deletes stale cached Calendar occurrences overlapping `[rangeStartMs, rangeEndMs)`
+ * whose `sync_generation` does not match `keepSyncGeneration`.
+ */
+export async function sweepStaleCachedCalendarOccurrencesInRange(
+  cache: CacheStore,
+  options: {
+    readonly rangeStartMs: number;
+    readonly rangeEndMs: number;
+    readonly keepSyncGeneration: string;
+    readonly calendarId?: string;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly deletedCount: number; readonly stoppedOnDiskFull: boolean }> {
+  if (options.diskFullGuard?.isDiskFull()) {
+    return { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+  const rangeStart = Math.floor(options.rangeStartMs);
+  const rangeEnd = Math.floor(options.rangeEndMs);
+  const keepGen = options.keepSyncGeneration.trim();
+  if (!keepGen || rangeEnd <= rangeStart) {
+    return { deletedCount: 0, stoppedOnDiskFull: false };
+  }
+  const priority: CacheOperationPriority = options.priority ?? 'background';
+  const calendarIdFilter = options.calendarId?.trim() || null;
+
+  const runSweep = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const res = calendarIdFilter
+          ? await tx.run(
+              `DELETE FROM calendar_cached_occurrences
+               WHERE calendar_id = ? AND start_ms < ? AND end_ms > ? AND sync_generation <> ?`,
+              [calendarIdFilter, rangeEnd, rangeStart, keepGen],
+            )
+          : await tx.run(
+              `DELETE FROM calendar_cached_occurrences
+               WHERE start_ms < ? AND end_ms > ? AND sync_generation <> ?`,
+              [rangeEnd, rangeStart, keepGen],
+            );
+        return res.changes;
+      },
+      { priority },
+    );
+
+  if (options.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runSweep);
+    return guarded.ok
+      ? { deletedCount: guarded.value, stoppedOnDiskFull: false }
+      : { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+  return { deletedCount: await runSweep(), stoppedOnDiskFull: false };
+}
+
+/**
+ * Evicts stale cached Calendar occurrence and event-detail rows for `eventId`
+ * after an `upsert` delta: removes rows belonging to a previous calendar when
+ * `calendarId` changed, and removes rows whose cached `etag` differs from `etag`.
+ */
+export async function pruneStaleCachedCalendarEvent(
+  cache: CacheStore,
+  eventId: string,
+  options: {
+    readonly calendarId?: string | null;
+    readonly etag?: string | null;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly deletedCount: number; readonly stoppedOnDiskFull: boolean }> {
+  const trimmedId = eventId.trim();
+  const calendarId = (options.calendarId ?? '').trim();
+  const etag = (options.etag ?? '').trim();
+  if (!trimmedId || (!calendarId && !etag)) {
+    return { deletedCount: 0, stoppedOnDiskFull: false };
+  }
+  if (options.diskFullGuard?.isDiskFull()) {
+    return { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        let deleted = 0;
+        if (calendarId) {
+          const r1 = await tx.run(
+            'DELETE FROM calendar_cached_occurrences WHERE event_id = ? AND calendar_id <> ?',
+            [trimmedId, calendarId],
+          );
+          const r2 = await tx.run(
+            'DELETE FROM calendar_cached_events WHERE event_id = ? AND calendar_id <> ?',
+            [trimmedId, calendarId],
+          );
+          deleted += r1.changes + r2.changes;
+        }
+        if (etag) {
+          const r3 = await tx.run(
+            "DELETE FROM calendar_cached_occurrences WHERE event_id = ? AND COALESCE(etag, '') <> ?",
+            [trimmedId, etag],
+          );
+          const r4 = await tx.run(
+            "DELETE FROM calendar_cached_events WHERE event_id = ? AND COALESCE(etag, '') <> ?",
+            [trimmedId, etag],
+          );
+          deleted += r3.changes + r4.changes;
+        }
+        return deleted;
+      },
+      { priority: options.priority ?? 'background' },
+    );
+
+  if (options.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { deletedCount: guarded.value, stoppedOnDiskFull: false }
+      : { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+  return { deletedCount: await runTx(), stoppedOnDiskFull: false };
 }
 
 /**
@@ -2127,6 +2247,191 @@ export async function deleteCachedContactsByAddressBook(
     ]);
     return res.changes;
   });
+}
+
+/**
+ * Removes cached contacts not present in `observedContactIds` (optionally scoped
+ * to one `addressBookId`), stopping cleanly on disk-full errors.
+ */
+export async function reconcileCachedContacts(
+  cache: CacheStore,
+  observedContactIds: readonly string[],
+  options?: {
+    readonly addressBookId?: string;
+    /** When set, only removes stale rows whose `cached_at <= onlyAtOrBeforeCachedAt`, preserving contacts created mid-prefetch. */
+    readonly onlyAtOrBeforeCachedAt?: string;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly deletedCount: number; readonly stoppedOnDiskFull: boolean }> {
+  if (options?.diskFullGuard?.isDiskFull()) {
+    return { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+  const keepSet = new Set(dedupeStrings(observedContactIds));
+  const bookId = options?.addressBookId?.trim() || null;
+  const cutoffIso = options?.onlyAtOrBeforeCachedAt?.trim() || null;
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const whereClauses: string[] = [];
+        const params: SqliteBindValue[] = [];
+        if (bookId) {
+          whereClauses.push('address_book_id = ?');
+          params.push(bookId);
+        }
+        if (cutoffIso) {
+          whereClauses.push('cached_at <= ?');
+          params.push(cutoffIso);
+        }
+        const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+        const existingRows = await tx.getAll<{ readonly contact_id: string }>(
+          `SELECT contact_id FROM contacts_cached_items ${whereSql}`,
+          params,
+        );
+
+        let deleted = 0;
+        for (const row of existingRows) {
+          if (!keepSet.has(row.contact_id)) {
+            const res = await tx.run('DELETE FROM contacts_cached_items WHERE contact_id = ?', [
+              row.contact_id,
+            ]);
+            deleted += res.changes;
+          }
+        }
+        return deleted;
+      },
+      { priority: options?.priority ?? 'background' },
+    );
+
+  if (options?.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { deletedCount: guarded.value, stoppedOnDiskFull: false }
+      : { deletedCount: 0, stoppedOnDiskFull: true };
+  }
+  return { deletedCount: await runTx(), stoppedOnDiskFull: false };
+}
+
+/**
+ * Strips a deleted `groupId` from `group_ids_json` across `contacts_cached_items`.
+ */
+export async function removeGroupFromCachedContacts(
+  cache: CacheStore,
+  groupId: string,
+  options?: {
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly updatedCount: number; readonly stoppedOnDiskFull: boolean }> {
+  const trimmed = groupId.trim();
+  if (!trimmed) {
+    return { updatedCount: 0, stoppedOnDiskFull: false };
+  }
+  if (options?.diskFullGuard?.isDiskFull()) {
+    return { updatedCount: 0, stoppedOnDiskFull: true };
+  }
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const rows = await tx.getAll<{
+          readonly contact_id: string;
+          readonly group_ids_json: string;
+        }>("SELECT contact_id, group_ids_json FROM contacts_cached_items WHERE group_ids_json <> '[]'");
+        let updated = 0;
+        for (const row of rows) {
+          const existing = parseJsonStringArray(row.group_ids_json);
+          if (!existing.includes(trimmed)) {
+            continue;
+          }
+          const next = existing.filter((id) => id !== trimmed);
+          await tx.run(
+            'UPDATE contacts_cached_items SET group_ids_json = ? WHERE contact_id = ?',
+            [JSON.stringify(next), row.contact_id],
+          );
+          updated += 1;
+        }
+        return updated;
+      },
+      { priority: options?.priority ?? 'background' },
+    );
+
+  if (options?.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { updatedCount: guarded.value, stoppedOnDiskFull: false }
+      : { updatedCount: 0, stoppedOnDiskFull: true };
+  }
+  return { updatedCount: await runTx(), stoppedOnDiskFull: false };
+}
+
+/**
+ * Reconciles membership of `groupId` across cached contacts (optionally scoped
+ * to `addressBookId`) so filtering by Contact Group works offline.
+ */
+export async function setCachedContactGroupMembers(
+  cache: CacheStore,
+  groupId: string,
+  memberContactIds: readonly string[],
+  options?: {
+    readonly addressBookId?: string;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly updatedCount: number; readonly stoppedOnDiskFull: boolean }> {
+  const trimmedGroup = groupId.trim();
+  if (!trimmedGroup) {
+    return { updatedCount: 0, stoppedOnDiskFull: false };
+  }
+  if (options?.diskFullGuard?.isDiskFull()) {
+    return { updatedCount: 0, stoppedOnDiskFull: true };
+  }
+
+  const memberSet = new Set(dedupeStrings(memberContactIds));
+  const bookId = options?.addressBookId?.trim() || null;
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const rows = bookId
+          ? await tx.getAll<{ readonly contact_id: string; readonly group_ids_json: string }>(
+              'SELECT contact_id, group_ids_json FROM contacts_cached_items WHERE address_book_id = ?',
+              [bookId],
+            )
+          : await tx.getAll<{ readonly contact_id: string; readonly group_ids_json: string }>(
+              'SELECT contact_id, group_ids_json FROM contacts_cached_items',
+            );
+
+        let updated = 0;
+        for (const row of rows) {
+          const existing = parseJsonStringArray(row.group_ids_json);
+          const hasGroup = existing.includes(trimmedGroup);
+          const shouldHave = memberSet.has(row.contact_id);
+          if (hasGroup === shouldHave) {
+            continue;
+          }
+          const next = shouldHave
+            ? dedupeStrings([...existing, trimmedGroup])
+            : existing.filter((id) => id !== trimmedGroup);
+          await tx.run(
+            'UPDATE contacts_cached_items SET group_ids_json = ? WHERE contact_id = ?',
+            [JSON.stringify(next), row.contact_id],
+          );
+          updated += 1;
+        }
+        return updated;
+      },
+      { priority: options?.priority ?? 'background' },
+    );
+
+  if (options?.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { updatedCount: guarded.value, stoppedOnDiskFull: false }
+      : { updatedCount: 0, stoppedOnDiskFull: true };
+  }
+  return { updatedCount: await runTx(), stoppedOnDiskFull: false };
 }
 
 // -----------------------------------------------------------------------------

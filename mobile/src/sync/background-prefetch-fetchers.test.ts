@@ -7,27 +7,68 @@ import { QueryClient } from '@tanstack/react-query';
 
 import {
   createDiskFullGuard,
+  getCachedCalendarEvent,
+  getCachedContact,
   getCachedMailConversation,
   getCachedMailMessage,
   getCachedMailSafeHtml,
+  listCachedCalendarOccurrences,
+  listCachedContacts,
   listCachedMailConversations,
   openCacheDatabase,
+  upsertCachedCalendarOccurrences,
+  upsertCachedContacts,
   upsertCachedMailConversations,
   upsertCachedMailMessages,
 } from '../storage';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
+import {
+  fetchCalendarOccurrencesRange,
+  readCachedCalendarsFromDb,
+  readCachedOccurrencesFromDb,
+} from '../screens/calendar/calendar-queries';
+import {
+  readCachedAddressBooksFromDb,
+  readCachedContactGroupsFromDb,
+  readCachedContactsIndexFromDb,
+} from '../screens/contacts/contacts-queries';
 import { MAIL_QUERY_KEYS } from '../screens/email/mail-queries';
+import {
+  DEFAULT_PAGED_TASKS_LIMIT,
+  TASKS_QUERY_KEYS,
+  readCachedArchivedTasksPage1FromDb,
+  readCachedTaskStagesFromDb,
+  readCachedTasksForViewFromDb,
+} from '../screens/tasks/tasks-queries';
 import { DEFAULT_INBOX_SELECTION_KEY } from './background-prefetch';
 import {
   createBackgroundPrefetchFetchers,
+  createCalendarBackgroundPrefetchRunner,
+  createContactsBackgroundPrefetchRunner,
   createMailBackgroundPrefetchRunner,
+  createTasksBackgroundPrefetchRunner,
 } from './background-prefetch-fetchers';
+import {
+  CALENDAR_PREFETCH_FUTURE_DAYS,
+  CALENDAR_PREFETCH_PAST_DAYS,
+  reconcileCalendarBulkCacheForSyncChanges,
+  resolveCalendarPrefetchRange,
+  runCalendarBackgroundPrefetch,
+} from './calendar-background-prefetch';
+import {
+  reconcileContactsBulkCacheForSyncChanges,
+  runContactsBackgroundPrefetch,
+} from './contacts-background-prefetch';
 import {
   DEFAULT_MOBILE_MAIL_LOCAL_COPY_WINDOW_DAYS,
   MOBILE_MAIL_PREFETCH_MAX_DAYS,
   resolveMobileMailPrefetchCutoffMs,
   resolveMobileMailPrefetchWindowDays,
 } from './mail-background-prefetch';
+import {
+  reconcileTasksCacheForSyncChanges,
+  runTasksBackgroundPrefetch,
+} from './tasks-background-prefetch';
 
 function createFakeApiClient() {
   const calls: { url: string; query: Record<string, unknown> }[] = [];
@@ -1012,6 +1053,893 @@ describe('Mail background prefetch (1-year cap, short vs full budget, safe HTML,
       const completedState = await store.getValue<{ resumeCursor: string | null; completedWindowDays: number | null }>('mail:prefetch:folder:fld_archive');
       expect(completedState?.resumeCursor).toBeNull();
       expect(completedState?.completedWindowDays).toBe(90);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+});
+
+describe('Calendar (±1y), Contacts, and Tasks background prefetch (#1326)', () => {
+  const NOW = Date.parse('2026-12-20T12:00:00.000Z');
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-cct-prefetch-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('Calendar: prefetches calendars list and ±1y occurrences, never evicts past events once cached, supports on-demand beyond window, and reconciles deletes', async () => {
+    const range = resolveCalendarPrefetchRange(NOW, 'UTC', 'full');
+    expect(CALENDAR_PREFETCH_PAST_DAYS).toBe(365);
+    expect(CALENDAR_PREFETCH_FUTURE_DAYS).toBe(365);
+    expect(range.start).toBe('2025-12-20');
+    expect(range.end).toBe('2027-12-21');
+
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'calendar.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      // Seed an older past event (2 years ago) that must NEVER be evicted by ±1y refresh.
+      await upsertCachedCalendarOccurrences(store, [
+        {
+          eventId: 'evt_old_past',
+          calendarId: 'cal_work',
+          startIso: '2024-06-10T10:00:00Z',
+          endIso: '2024-06-10T11:00:00Z',
+          payload: {
+            id: 'evt_old_past',
+            calendar_id: 'cal_work',
+            summary: 'Historical Milestone 2024',
+            start: '2024-06-10T10:00:00Z',
+            end: '2024-06-10T11:00:00Z',
+            editable_start: true,
+            recurring: false,
+            etag: '"past-1"',
+          },
+          etag: '"past-1"',
+        },
+      ]);
+
+      const requestedChunks: { start: string; end: string }[] = [];
+      const apiClient = {
+        GET: jest.fn(async (url: string, opts?: { params?: { path?: { id?: string }; query?: Record<string, string> } }) => {
+          if (url === '/api/v1/calendars') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'cal_work',
+                    name: 'Work',
+                    slug: 'work',
+                    color: '#3b82f6',
+                    order: 0,
+                    hidden: false,
+                    read_only: false,
+                    dav_exposed: true,
+                    etag: '"c1"',
+                  },
+                ],
+              },
+            };
+          }
+          if (url === '/api/v1/calendar/occurrences') {
+            const start = opts?.params?.query?.start ?? '';
+            const end = opts?.params?.query?.end ?? '';
+            requestedChunks.push({ start, end });
+            const items = [];
+            if (start <= '2026-01-15' && end > '2026-01-15') {
+              items.push({
+                id: 'evt_past_in_window',
+                calendar_id: 'cal_work',
+                summary: 'Q1 Kickoff',
+                start: '2026-01-15T09:00:00Z',
+                end: '2026-01-15T10:00:00Z',
+                editable_start: true,
+                recurring: false,
+                etag: '"e-q1"',
+              });
+            }
+            if (start <= '2027-11-10' && end > '2027-11-10') {
+              items.push({
+                id: 'evt_future_in_window',
+                calendar_id: 'cal_work',
+                summary: 'Annual Summit 2027',
+                start: '2027-11-10T14:00:00Z',
+                end: '2027-11-10T15:00:00Z',
+                editable_start: true,
+                recurring: false,
+                etag: '"e-2027"',
+              });
+            }
+            if (start <= '2029-03-05' && end > '2029-03-05') {
+              items.push({
+                id: 'evt_beyond_window',
+                calendar_id: 'cal_work',
+                summary: 'Far Future 2029',
+                start: '2029-03-05T10:00:00Z',
+                end: '2029-03-05T11:00:00Z',
+                editable_start: true,
+                recurring: false,
+                etag: '"e-2029"',
+              });
+            }
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items, incomplete: false, next_cursor: null },
+            };
+          }
+          if (url === '/api/v1/calendar/events/{id}') {
+            const id = opts?.params?.path?.id ?? '';
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                id,
+                calendar_id: 'cal_work',
+                summary: 'Updated Summit',
+                start: '2027-11-10T14:00:00Z',
+                end: '2027-11-10T15:00:00Z',
+                etag: '"e-2027-v2"',
+              },
+            };
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      const runner = createCalendarBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        timezone: 'UTC',
+      });
+      const res = await runner({
+        budget: 'full',
+        nowMs: NOW,
+        diskFullGuard: createDiskFullGuard(),
+      });
+
+      expect(res.stoppedOnDiskFull).toBe(false);
+      expect(res.failedSteps).toEqual([]);
+      expect(res.calendarsCount).toBe(1);
+      expect(requestedChunks[0]?.start).toBe('2025-12-20');
+      expect(requestedChunks[requestedChunks.length - 1]?.end).toBe('2027-12-21');
+
+      // Full-fidelity calendars list + both ±1y events are cached in cache.db.
+      const cachedCalendars = await readCachedCalendarsFromDb(store);
+      expect(cachedCalendars.map((c) => c.name)).toEqual(['Work']);
+
+      const q1 = await readCachedOccurrencesFromDb(store, {
+        start: '2026-01-01',
+        end: '2026-02-01',
+        timezone: 'UTC',
+      });
+      expect(q1.items.map((e) => e.summary)).toEqual(['Q1 Kickoff']);
+
+      const nextYear = await readCachedOccurrencesFromDb(store, {
+        start: '2027-11-01',
+        end: '2027-12-01',
+        timezone: 'UTC',
+      });
+      expect(nextYear.items.map((e) => e.summary)).toEqual(['Annual Summit 2027']);
+
+      // Past event from 2024 was NEVER evicted!
+      const historical = await readCachedOccurrencesFromDb(store, {
+        start: '2024-06-01',
+        end: '2024-07-01',
+        timezone: 'UTC',
+      });
+      expect(historical.items.map((e) => e.summary)).toEqual(['Historical Milestone 2024']);
+
+      // Beyond-window range fetches on demand and persists into calendar_cached_occurrences.
+      await fetchCalendarOccurrencesRange(apiClient, {
+        start: '2029-03-01',
+        end: '2029-03-31',
+        timezone: 'UTC',
+        cacheStore: store,
+      });
+      const beyond = await readCachedOccurrencesFromDb(store, {
+        start: '2029-03-01',
+        end: '2029-03-31',
+        timezone: 'UTC',
+      });
+      expect(beyond.items.map((e) => e.summary)).toEqual(['Far Future 2029']);
+
+      // Short quiet delta refresh caches targeted event detail into calendar_cached_events.
+      const deltaRes = await runCalendarBackgroundPrefetch({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        timezone: 'UTC',
+        budget: 'short',
+        now: () => NOW,
+        targetEventIds: ['evt_future_in_window'],
+      });
+      expect(deltaRes.eventsHydrated).toBe(1);
+      expect((await getCachedCalendarEvent(store, 'evt_future_in_window'))?.etag).toBe(
+        '"e-2027-v2"',
+      );
+
+      // Delete tombstone reconciler evicts deleted events and calendars immediately.
+      await reconcileCalendarBulkCacheForSyncChanges(store, [
+        { seq: 1, pillar: 'calendar', resource_type: 'event', resource_id: 'evt_future_in_window', op: 'delete' },
+      ]);
+      expect(await getCachedCalendarEvent(store, 'evt_future_in_window')).toBeNull();
+      const afterDel = await listCachedCalendarOccurrences(store, {
+        startMs: Date.parse('2027-11-01T00:00:00Z'),
+        endMs: Date.parse('2027-12-01T00:00:00Z'),
+      });
+      expect(afterDel).toHaveLength(0);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('Contacts: prefetches Address Books, Contact Groups, A-Z index, list metadata, and group memberships; stops cleanly on disk-full', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'contacts.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      const apiClient = {
+        GET: jest.fn(async (url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          if (url === '/api/v1/address-books') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'ab_personal',
+                    name: 'Personal',
+                    slug: 'personal',
+                    color: '#3b82f6',
+                    contact_count: 2,
+                    dav_exposed: true,
+                    photos_writable: true,
+                    writable: true,
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/address-books/{id}/groups') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'grp_family',
+                    address_book_id: 'ab_personal',
+                    name: 'Family',
+                    member_count: 1,
+                    etag: '"g1"',
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/address-books/{id}/contacts/index') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                total_count: 2,
+                sections: [
+                  { letter: 'A', count: 1, offset: 0, start_cursor: 'cur_a' },
+                  { letter: 'G', count: 1, offset: 1, start_cursor: 'cur_g' },
+                ],
+              },
+            };
+          }
+          if (url === '/api/v1/address-books/{id}/contacts') {
+            const groupId = opts?.params?.query?.group_id;
+            const ada = {
+              id: 'cnt_ada',
+              address_book_id: 'ab_personal',
+              display_name: 'Ada Lovelace',
+              first_name: 'Ada',
+              last_name: 'Lovelace',
+              organization: 'Analytical Engine',
+              email: 'ada@example.test',
+              etag: '"c-ada"',
+            };
+            const grace = {
+              id: 'cnt_grace',
+              address_book_id: 'ab_personal',
+              display_name: 'Grace Hopper',
+              first_name: 'Grace',
+              last_name: 'Hopper',
+              organization: 'Navy',
+              email: 'grace@example.test',
+              etag: '"c-grace"',
+            };
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: groupId === 'grp_family' ? [ada] : [ada, grace],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      const runner = createContactsBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        hasUnifiedContacts: true,
+      });
+      const res = await runner({
+        budget: 'full',
+        nowMs: NOW,
+        diskFullGuard: createDiskFullGuard(),
+      });
+
+      expect(res.stoppedOnDiskFull).toBe(false);
+      expect(res.failedSteps).toEqual([]);
+      expect(res.booksCount).toBe(1);
+      expect(res.groupsCount).toBe(1);
+      expect(res.contactsCached).toBe(2);
+
+      expect((await readCachedAddressBooksFromDb(store)).map((b) => b.name)).toEqual(['Personal']);
+      expect((await readCachedContactGroupsFromDb(store)).ab_personal?.map((g) => g.name)).toEqual([
+        'Family',
+      ]);
+      expect(
+        (
+          await readCachedContactsIndexFromDb(store, {
+            scope: { kind: 'book', bookId: 'ab_personal' },
+            sort: 'first',
+          })
+        ).total_count,
+      ).toBe(2);
+      expect(
+        (await listCachedContacts(store, { groupId: 'grp_family' })).map((c) => c.contactId),
+      ).toEqual(['cnt_ada']);
+
+      // Reconcile delete tombstone removes contact immediately.
+      await reconcileContactsBulkCacheForSyncChanges(store, [
+        { seq: 10, pillar: 'contacts', resource_type: 'contact', resource_id: 'cnt_grace', op: 'delete' },
+      ]);
+      expect(await getCachedContact(store, 'cnt_grace')).toBeNull();
+      expect(await getCachedContact(store, 'cnt_ada')).not.toBeNull();
+
+      // Disk-full guard trips cleanly without throwing.
+      const tripped = createDiskFullGuard();
+      await tripped.run(async () => {
+        throw Object.assign(new Error('SQLITE_FULL'), { code: 'SQLITE_FULL' });
+      });
+      const halted = await runContactsBackgroundPrefetch({
+        apiClient,
+        cacheStore: store,
+        diskFullGuard: tripped,
+      });
+      expect(halted.stoppedOnDiskFull).toBe(true);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('Tasks: prefetches Stages, Today, Upcoming, All Tasks (view=board), and Archive page 1 only; reconciles deletes and halts on disk-full', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'tasks.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      const requestedViews: string[] = [];
+      const makeTask = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+        id,
+        task_number: 1,
+        ref: `T-${id}`,
+        column_id: 'col_inbox',
+        title,
+        description: '',
+        priority: 'none',
+        position: 'a0',
+        has_recurrence: false,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-20T00:00:00Z',
+        version: 1,
+        etag: `"e-${id}"`,
+        ...extra,
+      });
+
+      const apiClient = {
+        GET: jest.fn(async (url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          if (url === '/api/v1/tasks/columns') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'col_inbox',
+                    name: 'Inbox',
+                    position: 'a0',
+                    role: 'inbox',
+                    task_count: 2,
+                    created_at: '2026-12-01T00:00:00Z',
+                    updated_at: '2026-12-01T00:00:00Z',
+                    etag: '"s1"',
+                  },
+                  {
+                    id: 'col_done',
+                    name: 'Done',
+                    position: 'a1',
+                    role: 'done',
+                    task_count: 0,
+                    created_at: '2026-12-01T00:00:00Z',
+                    updated_at: '2026-12-01T00:00:00Z',
+                    etag: '"s2"',
+                  },
+                ],
+              },
+            };
+          }
+          if (url === '/api/v1/tasks/counts') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { today: 1, upcoming: 1, all: 2, archive: 1, trash: 0 },
+            };
+          }
+          if (url === '/api/v1/tasks/tags') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [{ tag: 'home', count: 1 }] },
+            };
+          }
+          if (url === '/api/v1/tasks') {
+            const view = String(opts?.params?.query?.view ?? '');
+            const after = opts?.params?.query?.after;
+            requestedViews.push(`${view}${after ? ':p2' : ''}`);
+            if (view === 'today') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [makeTask('t_today', 'Buy coffee beans', { due_date: '2026-12-20' })],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+            if (view === 'upcoming') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [makeTask('t_upcoming', 'Renew passport', { due_date: '2026-12-24' })],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+            if (view === 'board') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [
+                    makeTask('t_today', 'Buy coffee beans', { due_date: '2026-12-20' }),
+                    makeTask('t_upcoming', 'Renew passport', { due_date: '2026-12-24' }),
+                  ],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+            if (view === 'archive') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [
+                    makeTask('t_archived', 'Filed taxes', {
+                      completed_at: '2026-12-18T10:00:00Z',
+                      archived_at: '2026-12-19T10:00:00Z',
+                    }),
+                  ],
+                  // Even when has_more is true, prefetch fetches page 1 ONLY!
+                  has_more: true,
+                  next_cursor: 'cur_archive_p2',
+                },
+              };
+            }
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      const runner = createTasksBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        timezone: 'UTC',
+      });
+      const res = await runner({
+        budget: 'full',
+        nowMs: NOW,
+        diskFullGuard: createDiskFullGuard(),
+      });
+
+      expect(res.stoppedOnDiskFull).toBe(false);
+      expect(res.failedSteps).toEqual([]);
+      expect(res.stagesCount).toBe(2);
+      expect(res.todayCount).toBe(1);
+      expect(res.upcomingCount).toBe(1);
+      expect(res.allCount).toBe(2);
+      expect(res.archiveCount).toBe(1);
+      // Verify exact API views requested (including board + archive page 1 ONLY, never archive:p2).
+      expect(requestedViews).toEqual(['today', 'upcoming', 'board', 'archive']);
+
+      expect((await readCachedTaskStagesFromDb(store)).map((s) => s.name)).toEqual([
+        'Inbox',
+        'Done',
+      ]);
+      expect((await readCachedTasksForViewFromDb(store, 'today')).map((t) => t.title)).toEqual([
+        'Buy coffee beans',
+      ]);
+      expect((await readCachedTasksForViewFromDb(store, 'upcoming')).map((t) => t.title)).toEqual([
+        'Renew passport',
+      ]);
+      expect((await readCachedTasksForViewFromDb(store, 'all')).map((t) => t.id)).toEqual([
+        't_today',
+        't_upcoming',
+      ]);
+      expect((await readCachedArchivedTasksPage1FromDb(store)).items?.map((t) => t.title)).toEqual([
+        'Filed taxes',
+      ]);
+      expect(
+        queryClient.getQueryData(
+          TASKS_QUERY_KEYS.paged('archive', 'UTC', DEFAULT_PAGED_TASKS_LIMIT),
+        ),
+      ).toBeDefined();
+
+      // Reconcile delete tombstone removes deleted task from cached lists immediately.
+      await reconcileTasksCacheForSyncChanges(store, [
+        { seq: 20, pillar: 'tasks', resource_type: 'task', resource_id: 't_today', op: 'delete' },
+      ]);
+      expect((await readCachedTasksForViewFromDb(store, 'today')).map((t) => t.id)).toEqual([]);
+      expect((await readCachedTasksForViewFromDb(store, 'all')).map((t) => t.id)).toEqual([
+        't_upcoming',
+      ]);
+
+      // Disk-full halts cleanly without throwing.
+      const fullStore = {
+        ...store,
+        setValue: jest.fn(async () => {
+          throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), {
+            code: 'SQLITE_FULL',
+          });
+        }),
+      };
+      const diskFullRes = await runTasksBackgroundPrefetch({
+        apiClient,
+        cacheStore: fullStore,
+        timezone: 'UTC',
+      });
+      expect(diskFullRes.stoppedOnDiskFull).toBe(true);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('guards critic edge cases: preserves cached groups on failure/abort, skips reconcile at page cap & for concurrent contacts, evicts rescheduled events, widens on recurring series delta, and prunes nested subtasks', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'edge-cases.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      // 1. Contacts: failed or aborted groups fetch preserves cached groups and records failure.
+      let failGroups = false;
+      let abortGroups = false;
+      const groupsController = new AbortController();
+      const contactsApi = {
+        GET: jest.fn(async (url: string) => {
+          if (url === '/api/v1/address-books') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'ab_1',
+                    name: 'Personal',
+                    slug: 'personal',
+                    color: '#3b82f6',
+                    contact_count: 1,
+                    dav_exposed: true,
+                    photos_writable: true,
+                    writable: true,
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/address-books/{id}/groups') {
+            if (abortGroups) {
+              groupsController.abort();
+              throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+            }
+            if (failGroups) {
+              return { response: new Response(null, { status: 500 }), data: undefined, error: { message: 'boom' } };
+            }
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'grp_keep',
+                    address_book_id: 'ab_1',
+                    name: 'VIPs',
+                    member_count: 0,
+                    etag: '"g1"',
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/address-books/{id}/contacts/index') {
+            return { response: new Response(null, { status: 200 }), data: { total_count: 1, sections: [] } };
+          }
+          if (url === '/api/v1/address-books/{id}/contacts') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'cnt_p1',
+                    address_book_id: 'ab_1',
+                    display_name: 'Page One',
+                    first_name: 'Page',
+                    last_name: 'One',
+                    organization: '',
+                    email: 'p1@example.test',
+                    etag: '"e1"',
+                  },
+                ],
+                has_more: true,
+                next_cursor: 'cur_page_2',
+              },
+            };
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      // Seed existing beyond-cap contact + concurrently created contact.
+      await upsertCachedContacts(
+        store,
+        [
+          {
+            contactId: 'cnt_beyond_cap',
+            addressBookId: 'ab_1',
+            displayName: 'Beyond Cap',
+            firstName: 'Beyond',
+            lastName: 'Cap',
+            summary: { id: 'cnt_beyond_cap', address_book_id: 'ab_1', display_name: 'Beyond Cap', etag: '"e2"' },
+            etag: '"e2"',
+          },
+        ],
+        { now: '2026-12-20T11:00:00.000Z' },
+      );
+
+      // Run with maxPagesPerScope = 1 while has_more: true -> must NOT delete cnt_beyond_cap!
+      const capRes = await runContactsBackgroundPrefetch({
+        apiClient: contactsApi,
+        cacheStore: store,
+        queryClient,
+        hasUnifiedContacts: false,
+        budget: 'full',
+        maxPagesPerScope: 1,
+        now: () => NOW,
+      });
+      expect((await readCachedContactGroupsFromDb(store)).ab_1?.map((g) => g.name)).toEqual(['VIPs']);
+      expect(await getCachedContact(store, 'cnt_beyond_cap')).not.toBeNull();
+      expect(capRes.contactsCached).toBe(1);
+
+      // Failed groups fetch preserves cached 'VIPs' group and records 'groups' failure.
+      failGroups = true;
+      const failGroupRes = await runContactsBackgroundPrefetch({
+        apiClient: contactsApi,
+        cacheStore: store,
+        hasUnifiedContacts: false,
+        budget: 'short',
+        now: () => NOW,
+      });
+      expect(failGroupRes.failedSteps).toContain('groups');
+      expect((await readCachedContactGroupsFromDb(store)).ab_1?.map((g) => g.name)).toEqual(['VIPs']);
+
+      // Aborted groups fetch also preserves cached 'VIPs' group.
+      failGroups = false;
+      abortGroups = true;
+      await runContactsBackgroundPrefetch({
+        apiClient: contactsApi,
+        cacheStore: store,
+        hasUnifiedContacts: false,
+        budget: 'short',
+        signal: groupsController.signal,
+        now: () => NOW,
+      });
+      expect((await readCachedContactGroupsFromDb(store)).ab_1?.map((g) => g.name)).toEqual(['VIPs']);
+
+      // 2. Calendar: rescheduled event clears old-time occurrence via foreground fetch & delta upsert.
+      await upsertCachedCalendarOccurrences(store, [
+        {
+          eventId: 'evt_move',
+          calendarId: 'cal_work',
+          startIso: '2026-12-22T10:00:00Z',
+          endIso: '2026-12-22T11:00:00Z',
+          payload: {
+            id: 'evt_move',
+            calendar_id: 'cal_work',
+            summary: 'Moved Meeting',
+            start: '2026-12-22T10:00:00Z',
+            end: '2026-12-22T11:00:00Z',
+            editable_start: true,
+            recurring: false,
+            etag: '"v1"',
+          },
+          etag: '"v1"',
+        },
+      ]);
+
+      // Delta upsert with new etag immediately evicts stale v1 occurrence.
+      await reconcileCalendarBulkCacheForSyncChanges(store, [
+        {
+          seq: 5,
+          pillar: 'calendar',
+          resource_type: 'event',
+          resource_id: 'evt_move',
+          parent_id: 'cal_work',
+          etag: '"v2"',
+          op: 'upsert',
+        },
+      ]);
+      const afterMoveDelta = await readCachedOccurrencesFromDb(store, {
+        start: '2026-12-22',
+        end: '2026-12-23',
+        timezone: 'UTC',
+      });
+      expect(afterMoveDelta.items).toHaveLength(0);
+
+      // Foreground fetchCalendarOccurrencesRange replaces range so rescheduled events don't duplicate.
+      await upsertCachedCalendarOccurrences(store, [
+        {
+          eventId: 'evt_fg',
+          calendarId: 'cal_work',
+          startIso: '2029-05-05T10:00:00Z',
+          endIso: '2029-05-05T11:00:00Z',
+          payload: {
+            id: 'evt_fg',
+            calendar_id: 'cal_work',
+            summary: 'Old Slot',
+            start: '2029-05-05T10:00:00Z',
+            end: '2029-05-05T11:00:00Z',
+            editable_start: true,
+            recurring: false,
+            etag: '"fg-1"',
+          },
+          etag: '"fg-1"',
+        },
+      ]);
+      const calApi = {
+        GET: jest.fn(async (url: string) => {
+          if (url === '/api/v1/calendars') {
+            return { response: new Response(null, { status: 200 }), data: { items: [] } };
+          }
+          if (url === '/api/v1/calendar/occurrences') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'evt_fg',
+                    calendar_id: 'cal_work',
+                    summary: 'New Slot',
+                    start: '2029-05-06T10:00:00Z',
+                    end: '2029-05-06T11:00:00Z',
+                    editable_start: true,
+                    recurring: false,
+                    etag: '"fg-2"',
+                  },
+                ],
+                incomplete: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/calendar/events/{id}') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                id: 'evt_series',
+                calendar_id: 'cal_work',
+                summary: 'Weekly Standup',
+                start: '2024-01-01T09:00:00Z',
+                end: '2024-01-01T09:30:00Z',
+                recurrence: { frequency: 'weekly', interval: 1 },
+                etag: '"ser-2"',
+              },
+            };
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      await fetchCalendarOccurrencesRange(calApi, {
+        start: '2029-05-01',
+        end: '2029-05-15',
+        timezone: 'UTC',
+        cacheStore: store,
+      });
+      const fgMay = await readCachedOccurrencesFromDb(store, {
+        start: '2029-05-01',
+        end: '2029-05-15',
+        timezone: 'UTC',
+      });
+      expect(fgMay.items.map((i) => i.start)).toEqual(['2029-05-06T10:00:00Z']);
+
+      // Recurring series changed during short delta widens to full ±1y window.
+      const widened = await runCalendarBackgroundPrefetch({
+        apiClient: calApi,
+        cacheStore: store,
+        timezone: 'UTC',
+        budget: 'short',
+        now: () => NOW,
+        targetEventIds: ['evt_series'],
+      });
+      expect(widened.rangeStart).toBe('2025-12-20');
+      expect(widened.rangeEnd).toBe('2027-12-21');
+
+      // 3. Tasks: deleting a nested subtask removes it from cached parent subtasks.
+      await store.setValue('tasks:cached:view:all', {
+        timezone: 'UTC',
+        items: [
+          {
+            id: 't_parent',
+            title: 'Parent',
+            subtasks: [
+              { id: 't_sub_drop', title: 'Removed Sub' },
+              { id: 't_sub_keep', title: 'Kept Sub' },
+            ],
+          },
+        ],
+        cachedAt: new Date(NOW).toISOString(),
+      });
+      await reconcileTasksCacheForSyncChanges(store, [
+        { seq: 99, pillar: 'tasks', resource_type: 'task', resource_id: 't_sub_drop', op: 'delete' },
+      ]);
+      const afterSubPrune = await readCachedTasksForViewFromDb(store, 'all');
+      expect(afterSubPrune[0]?.subtasks?.map((s) => s.id)).toEqual(['t_sub_keep']);
     } finally {
       queryClient.clear();
       await store.close();

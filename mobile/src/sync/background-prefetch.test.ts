@@ -251,4 +251,75 @@ describe('runBackgroundReadPrefetch', () => {
       queryClient.clear();
     }
   });
+
+  it('runs Calendar, Contacts, and Tasks prefetchers before Mail even on an empty unvisited QueryClient and halts on disk-full (#1326)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const order: string[] = [];
+    const legacyFetcher = jest.fn(() => async () => []);
+
+    try {
+      // Seed visited legacy calendar/tasks keys to confirm they are not double-fetched
+      // when dedicated pillar prefetchers are configured.
+      queryClient.setQueryData(['calendar', 'occurrences', '2026-12-14', '2026-12-21', 'UTC'], {
+        items: [],
+        incomplete: false,
+      });
+      queryClient.setQueryData(['tasks', 'list', 'today', 'UTC'], []);
+
+      const okRes = await runBackgroundReadPrefetch({
+        queryClient,
+        now: () => NOW,
+        budget: 'full',
+        fetcherFor: legacyFetcher,
+        prefetchCalendar: async () => {
+          order.push('calendar');
+          return { stoppedOnDiskFull: false };
+        },
+        prefetchContacts: async () => {
+          order.push('contacts');
+          return { stoppedOnDiskFull: false };
+        },
+        prefetchTasks: async () => {
+          order.push('tasks');
+          return { stoppedOnDiskFull: false };
+        },
+        refreshScratchpad: async () => {
+          order.push('scratchpad');
+        },
+        prefetchMail: async () => {
+          order.push('mail');
+          return { stoppedOnDiskFull: false };
+        },
+      });
+
+      expect(order).toEqual(['calendar', 'contacts', 'tasks', 'scratchpad', 'mail']);
+      expect(legacyFetcher).not.toHaveBeenCalled();
+      expect(okRes.stoppedOnDiskFull).toBe(false);
+      expect(okRes.failedKeys).toEqual([]);
+      expect(okRes.refreshedKeys).toEqual([['calendar'], ['contacts'], ['tasks'], ['mail']]);
+
+      // Disk-full triggered during Calendar immediately halts Contacts, Tasks, Scratchpad, and Mail.
+      const contactsSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
+      const tasksSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
+      const mailSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
+      const fullRes = await runBackgroundReadPrefetch({
+        queryClient,
+        now: () => NOW,
+        budget: 'full',
+        prefetchCalendar: async () => ({ stoppedOnDiskFull: true }),
+        prefetchContacts: contactsSpy,
+        prefetchTasks: tasksSpy,
+        prefetchMail: mailSpy,
+      });
+      expect(fullRes.stoppedOnDiskFull).toBe(true);
+      expect(fullRes.failedKeys).toEqual([]);
+      expect(contactsSpy).not.toHaveBeenCalled();
+      expect(tasksSpy).not.toHaveBeenCalled();
+      expect(mailSpy).not.toHaveBeenCalled();
+    } finally {
+      queryClient.clear();
+    }
+  });
 });

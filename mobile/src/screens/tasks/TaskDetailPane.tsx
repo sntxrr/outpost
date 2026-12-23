@@ -894,9 +894,10 @@ export function TaskDetailPane({
         : null,
     timezone,
     cacheStore,
+    isOffline,
     enabled:
-      Boolean(apiClient) &&
-      !isOffline &&
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!isOffline || Boolean(cacheStore)) &&
       Boolean(currentNavTargetId) &&
       currentNavTargetId !== '__draft__' &&
       (navStack.length > 0 || !externalTask),

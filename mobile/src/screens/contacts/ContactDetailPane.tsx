@@ -302,7 +302,13 @@ export function ContactDetailPane({
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
   const [calendarHandoffOpen, setCalendarHandoffOpen] = useState(false);
 
-  const detailQuery = useContactDetailQuery(apiClient, contactId, cacheStore, !isOffline);
+  const detailQuery = useContactDetailQuery(
+    apiClient,
+    contactId,
+    cacheStore,
+    !isOffline || Boolean(cacheStore),
+    isOffline,
+  );
 
   const resolvedDetail = useMemo<ContactDetail | null>(() => {
     if (detailQuery.data?.card) {

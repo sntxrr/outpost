@@ -40,6 +40,7 @@ import {
   removeScopedCacheFile,
   writeScopedCacheFile,
 } from '@/storage/scoped-cache-file';
+import { setTabFocused } from '@/sync';
 import {
   ActionSheet,
   ConfirmSheet,
@@ -62,6 +63,7 @@ import { ContactsDrawerContent } from './ContactsDrawerContent';
 import { ContactsListPane } from './ContactsListPane';
 import { ContactsTrashView } from './ContactsTrashView';
 import {
+  CACHE_CONTACTS_CURSOR_PREFIX,
   OFFLINE_CONTACTS_EDIT_MESSAGE,
   addContactMailVIP,
   buildPhoneSmsUrl,
@@ -84,6 +86,7 @@ import {
   formatContactDisplayName,
   getContactsSyncIssues,
   invalidateContactsQueries,
+  isCacheContactsCursor,
   isSyncedAddressBook,
   isValidEmailAddress,
   removeContactMailVIP,
@@ -485,13 +488,13 @@ export function ContactsScreen({
     }
   });
 
-  const booksQuery = useAddressBooksQuery(apiClient);
+  const booksQuery = useAddressBooksQuery(apiClient, { cacheStore, isOffline });
   const books = booksQuery.data ?? EMPTY_BOOKS;
 
-  const groupsQuery = useAllContactGroupsQuery(apiClient, books);
+  const groupsQuery = useAllContactGroupsQuery(apiClient, books, { cacheStore, isOffline });
   const groupsByBook = groupsQuery.data ?? EMPTY_GROUPS_BY_BOOK;
 
-  const syncConnectionsQuery = useSyncConnectionsQuery(apiClient);
+  const syncConnectionsQuery = useSyncConnectionsQuery(apiClient, !isOffline);
   const syncConnections = useMemo(
     () => syncConnectionsQuery.data ?? [],
     [syncConnectionsQuery.data],
@@ -533,19 +536,23 @@ export function ContactsScreen({
     return defaultScope;
   }, [booksById, defaultScope, groupsByBook, hasUnifiedContacts, userScope]);
 
-  const indexQuery = useContactsIndexQuery(apiClient, effectiveScope, sort);
+  const indexQuery = useContactsIndexQuery(apiClient, effectiveScope, sort, {
+    cacheStore,
+    isOffline,
+  });
   const listQuery = useContactsListQuery(
     apiClient,
     effectiveScope,
     sort,
     anchorCursor,
     cacheStore,
+    { isOffline },
   );
-  const trashQuery = useContactsTrashQuery(apiClient, apiClient !== null);
+  const trashQuery = useContactsTrashQuery(apiClient, apiClient !== null && !isOffline);
   const trashBooksQuery = useAddressBookTrashQuery(
     apiClient,
     capabilities,
-    apiClient !== null,
+    apiClient !== null && !isOffline,
   );
 
   const contacts = useMemo<readonly ContactSummary[]>(() => {
@@ -659,6 +666,12 @@ export function ContactsScreen({
   const inShellHeader = useShellHeaderSlot('contacts', headerSlot);
 
   const isRouteActive = useIsShellRouteActive('contacts');
+  useEffect(() => {
+    setTabFocused('contacts', isRouteActive);
+    return () => {
+      setTabFocused('contacts', false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -707,10 +720,35 @@ export function ContactsScreen({
         });
         return;
       }
-      setAnchorCursor(section.start_cursor);
+      setAnchorCursor(
+        isOffline ? `${CACHE_CONTACTS_CURSOR_PREFIX}${section.offset}` : section.start_cursor,
+      );
     },
-    [anchorCursor, contacts.length],
+    [anchorCursor, contacts.length, isOffline],
   );
+
+  // Translate local `cache:<offset>` anchor cursors back to server cursors on reconnect.
+  const [prevOfflineForCursor, setPrevOfflineForCursor] = useState(isOffline);
+  if (prevOfflineForCursor !== isOffline) {
+    setPrevOfflineForCursor(isOffline);
+    if (!isOffline && isCacheContactsCursor(anchorCursor)) {
+      const offset = Number.parseInt(
+        anchorCursor!.slice(CACHE_CONTACTS_CURSOR_PREFIX.length),
+        10,
+      );
+      const matched = Number.isFinite(offset)
+        ? indexQuery.data?.sections.find(
+            (s) => s.offset === offset && !isCacheContactsCursor(s.start_cursor),
+          )
+        : undefined;
+      setAnchorCursor(matched?.start_cursor ?? null);
+    } else if (isOffline && anchorCursor && !isCacheContactsCursor(anchorCursor)) {
+      const matched = indexQuery.data?.sections.find((s) => s.start_cursor === anchorCursor);
+      if (matched) {
+        setAnchorCursor(`${CACHE_CONTACTS_CURSOR_PREFIX}${matched.offset}`);
+      }
+    }
+  }
 
   const handleJumpToTop = useCallback(() => {
     setAnchorCursor(null);
