@@ -258,4 +258,130 @@ TestCase {
     panel.destroy()
     fakeSvc.destroy()
   }
+
+  function _findAllButtonsByText(obj, label, out) {
+    if (!obj) return out
+    if (obj.text === label && typeof obj.clicked === "function") {
+      out.push(obj)
+    }
+    var children = obj.data || obj.children || []
+    for (var i = 0; i < children.length; i++) {
+      _findAllButtonsByText(children[i], label, out)
+    }
+    return out
+  }
+
+  function test_conflicts_tab_renders_trash_impact_hold_actions_and_dispatches_strategies() {
+    Quickshell._resetForTest()
+    Quickshell._env = { XDG_RUNTIME_DIR: "/run/user/1000" }
+
+    var resolvedCalls = []
+    var fakeSvc = {
+      busy: false,
+      conflictsTotalCount: 1,
+      conflicts: [
+        {
+          id: "cnf_trash_1",
+          itemId: "i1",
+          kind: "trash_impact_hold",
+          isTrashImpactHold: true,
+          localPath: "Shared/Quarterly.pdf",
+          localAbsPath: "/home/alice/Outpost Drive/Shared/Quarterly.pdf",
+          serverCopyAbsPath: "",
+          parentDir: "/home/alice/Outpost Drive/Shared",
+          localModifiedAt: "1734980000",
+          serverModifiedAt: "",
+          attribution: "",
+          activeShareCount: 2,
+          affectedItemCount: 1,
+          reason: "trash_share_link_impact",
+          createdAt: 1734980000,
+          canOpenMine: true,
+          canOpenServer: false
+        }
+      ],
+      resolveConflict: function(id, choice) {
+        resolvedCalls.push({ id: id, choice: choice })
+      },
+      resolveAllConflicts: function(choice) {
+        resolvedCalls.push({ all: true, choice: choice })
+      },
+      openConflictSide: function() {},
+      openInFolio: function() {}
+    }
+
+    var fakeStrings = {
+      t: function(k) { return k },
+      tn: function(k) { return k + " %1" }
+    }
+
+    var tabComp = Qt.createComponent("../ConflictsTab.qml")
+    compare(tabComp.status, Component.Ready, tabComp.errorString())
+    var tab = tabComp.createObject(null, {
+      service: fakeSvc,
+      strings: fakeStrings,
+      width: 360
+    })
+    verify(tab !== null)
+
+    // Bulk standard actions must be hidden when only trash_impact_hold conflicts exist.
+    compare(tab.hasStandardConflicts, false)
+
+    // Trash-impact buttons are visible and dispatch confirm_trash_revoke_shares & cancel_trash_keep_file.
+    var confirmBtns = _findAllButtonsByText(tab, "conflicts.confirmTrashRevokeShares", [])
+    var keepBtns = _findAllButtonsByText(tab, "conflicts.cancelTrashKeepFile", [])
+    compare(confirmBtns.length, 1)
+    compare(keepBtns.length, 1)
+    compare(confirmBtns[0].visible, true)
+    compare(keepBtns[0].visible, true)
+
+    confirmBtns[0].clicked()
+    keepBtns[0].clicked()
+    compare(resolvedCalls.length, 2)
+    compare(resolvedCalls[0].id, "cnf_trash_1")
+    compare(resolvedCalls[0].choice, "confirm_trash_revoke_shares")
+    compare(resolvedCalls[1].id, "cnf_trash_1")
+    compare(resolvedCalls[1].choice, "cancel_trash_keep_file")
+
+    // Service.qml also accepts confirm_trash_revoke_shares and rejects bulk trash-impact calls.
+    var svcComp = Qt.createComponent("../Service.qml")
+    var svc = svcComp.createObject(null)
+    var sock = _findSocket(svc)
+    sock._writes = []
+    svc.resolveAllConflicts("confirm_trash_revoke_shares")
+    compare(sock._writes.length, 0)
+    svc.resolveConflict("cnf_trash_1", "confirm_trash_revoke_shares")
+    compare(sock._writes.length, 1)
+    var sent = JSON.parse(sock._writes[0].trim())
+    compare(sent.method, "resolve_conflict")
+    compare(sent.params.conflict_id, "cnf_trash_1")
+    compare(sent.params.resolution, "confirm_trash_revoke_shares")
+
+    // FallbackClient.qml maps confirm_trash_revoke_shares -> --confirm-trash and blocks bulk.
+    var fbComp = Qt.createComponent("../FallbackClient.qml")
+    var fb = fbComp.createObject(null)
+    fb.resolveAllConflicts("confirm_trash_revoke_shares")
+    compare(fb.busy, false)
+    fb.resolveConflict("cnf_trash_1", "confirm_trash_revoke_shares")
+    compare(fb.busy, true)
+    var fbActionProc = null
+    var fbChildren = fb.data || fb.children || []
+    for (var i = 0; i < fbChildren.length; i++) {
+      var ch = fbChildren[i]
+      if (ch && Array.isArray(ch.command) && ch.command.indexOf("--confirm-trash") !== -1) {
+        fbActionProc = ch
+        break
+      }
+    }
+    verify(fbActionProc !== null)
+    compare(fbActionProc.command, [
+      "outpost-drive", "--json", "conflicts", "resolve", "--confirm-trash", "--", "cnf_trash_1"
+    ])
+    fbActionProc.simulateFinish(0, JSON.stringify({ resolved_count: 1, failed: [] }), "")
+    compare(fb.busy, false)
+
+    fb.destroy()
+    svc.destroy()
+    tab.destroy()
+  }
 }

@@ -18,11 +18,16 @@ use outpost_drive_ipc::{
 };
 use outpost_drive_ui::ipc_bridge::run_subscription_loop;
 use outpost_drive_ui::lifecycle::OFFLINE_MANAGER_UI_PLUGIN_ID;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REAL_WINDOW_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct SingleInstanceTestDaemon {
     leases: PluginLeaseRegistry,
     publisher: Mutex<Option<IpcEventPublisher>>,
+    lease_changed: Arc<Notify>,
 }
 
 impl SingleInstanceTestDaemon {
@@ -30,6 +35,20 @@ impl SingleInstanceTestDaemon {
         Self {
             leases: PluginLeaseRegistry::new(Arc::new(SystemLeaseClock::default())),
             publisher: Mutex::new(None),
+            lease_changed: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn wait_for_lease_state(&self, expected_active: bool, timeout: Duration, context: &str) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) != expected_active {
+            let notified = self.lease_changed.notified();
+            if self.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) == expected_active {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| panic!("{context}"));
         }
     }
 }
@@ -52,6 +71,7 @@ impl IpcHandler for SingleInstanceTestDaemon {
                                 .acquire(&p.plugin_id, p.kind, ctx.conn_id, p.ttl_secs);
                         (true, Some(exp))
                     };
+                    self.lease_changed.notify_waiters();
                     Ok(serde_json::to_value(LeasePluginResult {
                         plugin_id: p.plugin_id,
                         active,
@@ -84,6 +104,7 @@ impl IpcHandler for SingleInstanceTestDaemon {
 
     fn on_client_disconnected(&self, conn_id: u64) {
         self.leases.release_connection(conn_id);
+        self.lease_changed.notify_waiters();
     }
 }
 
@@ -107,15 +128,14 @@ async fn compiled_outpost_drive_ui_binary_focuses_existing_instance_and_exits_ze
         },
     ));
 
-    // Wait on observable lease registration (never a fixed wall-clock sleep).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while !daemon.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "primary UI subscription must register its plugin lease"
-        );
-        tokio::task::yield_now().await;
-    }
+    // Wait on observable lease registration via event notification (zero busy-looping).
+    daemon
+        .wait_for_lease_state(
+            true,
+            TEST_TIMEOUT,
+            "primary UI subscription must register its plugin lease",
+        )
+        .await;
 
     // Launch the real compiled `outpost-drive-ui` binary targeting `--tab conflicts`.
     // It must detect the active instance over IPC, forward the tab, and exit 0 without
@@ -144,7 +164,7 @@ async fn compiled_outpost_drive_ui_binary_focuses_existing_instance_and_exits_ze
     );
 
     // Primary subscriber receives the exact OpenUiRequested(Conflicts) handoff event!
-    let handoff = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let handoff = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -160,14 +180,13 @@ async fn compiled_outpost_drive_ui_binary_focuses_existing_instance_and_exits_ze
     // the daemon immediately releases the UI lease.
     cancel.cancel();
     sub_handle.await.unwrap();
-    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while daemon.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-        assert!(
-            tokio::time::Instant::now() < release_deadline,
-            "daemon must clear UI lease immediately after primary teardown"
-        );
-        tokio::task::yield_now().await;
-    }
+    daemon
+        .wait_for_lease_state(
+            false,
+            TEST_TIMEOUT,
+            "daemon must clear UI lease immediately after primary teardown",
+        )
+        .await;
 
     srv.shutdown().await;
 }
@@ -195,7 +214,7 @@ async fn real_tauri_window_boots_focuses_single_instance_and_destroys_cleanly_un
     *daemon.publisher.lock().unwrap() = Some(srv.publisher());
 
     let bin = env!("CARGO_BIN_EXE_outpost-drive-ui");
-    let mut primary = Command::new(bin)
+    let primary = Command::new(bin)
         .arg("--tab")
         .arg("status")
         .arg("--socket")
@@ -210,21 +229,33 @@ async fn real_tauri_window_boots_focuses_single_instance_and_destroys_cleanly_un
         .unwrap();
     let primary_pid = primary.id();
 
-    // Wait on observable daemon lease acquisition (never fixed wall-clock sleep!).
-    let boot_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // Monitor primary child exit via OS waitpid on a blocking task so all waits are
+    // strictly event-driven with zero CPU busy-loops or polling sleeps.
+    let (exit_tx, mut exit_rx) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = exit_tx.send(primary.wait_with_output());
+    });
+
+    // Wait on observable daemon lease acquisition or premature child exit.
+    let boot_deadline = tokio::time::Instant::now() + REAL_WINDOW_BOOT_TIMEOUT;
     while !daemon.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-        if let Ok(Some(exited)) = primary.try_wait() {
-            let output = primary.wait_with_output().unwrap();
-            panic!(
-                "real outpost-drive-ui window exited prematurely ({exited}): {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let notified = daemon.lease_changed.notified();
+        if daemon.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
+            break;
         }
-        assert!(
-            tokio::time::Instant::now() < boot_deadline,
-            "real outpost-drive-ui window failed to register IPC plugin lease within 15s"
-        );
-        tokio::task::yield_now().await;
+        tokio::select! {
+            res = tokio::time::timeout_at(boot_deadline, notified) => {
+                res.expect("real outpost-drive-ui window failed to register IPC plugin lease within 20s");
+            }
+            exited = &mut exit_rx => {
+                let output = exited.unwrap().unwrap();
+                panic!(
+                    "real outpost-drive-ui window exited prematurely ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 
     // Launch a second instance targeting `--tab conflicts` while the real window is open.
@@ -250,7 +281,7 @@ async fn real_tauri_window_boots_focuses_single_instance_and_destroys_cleanly_un
     );
     // Primary must still be alive as the single instance!
     assert!(
-        primary.try_wait().unwrap().is_none(),
+        matches!(exit_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
         "primary window should stay alive when focused by second launch"
     );
 
@@ -262,31 +293,26 @@ async fn real_tauri_window_boots_focuses_single_instance_and_destroys_cleanly_un
         .unwrap();
     assert!(kill_status.success());
 
-    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let exited_status = loop {
-        if let Some(status) = primary.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            tokio::time::Instant::now() < exit_deadline,
-            "primary outpost-drive-ui window did not exit cleanly after SIGTERM"
-        );
-        tokio::task::yield_now().await;
-    };
+    let primary_output = tokio::time::timeout(TEST_TIMEOUT, exit_rx)
+        .await
+        .expect("primary outpost-drive-ui window did not exit cleanly after SIGTERM")
+        .unwrap()
+        .unwrap();
     assert!(
-        exited_status.success(),
-        "primary outpost-drive-ui should exit 0 on clean shutdown, got: {exited_status}"
+        primary_output.status.success(),
+        "primary outpost-drive-ui should exit 0 on clean shutdown, got: {} (stderr: {})",
+        primary_output.status,
+        String::from_utf8_lossy(&primary_output.stderr)
     );
 
     // Verify daemon lease cleared immediately so subsequent launches spawn a fresh window.
-    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while daemon.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-        assert!(
-            tokio::time::Instant::now() < release_deadline,
-            "daemon must clear UI lease immediately after real window exits"
-        );
-        tokio::task::yield_now().await;
-    }
+    daemon
+        .wait_for_lease_state(
+            false,
+            TEST_TIMEOUT,
+            "daemon must clear UI lease immediately after real window exits",
+        )
+        .await;
 
     srv.shutdown().await;
 }

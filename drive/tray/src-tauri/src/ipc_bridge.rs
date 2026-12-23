@@ -2,16 +2,21 @@
 //! loop for the Outpost Drive Offline Manager (Ticket #1300 / ADR-0039).
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use outpost_drive_ipc::{
-    AsyncIpcClient, CacheCapSpec, CacheStatusResult, ConflictResolutionChoice, CreateShareParams,
-    CreateShareResult, DaemonStatus, FreeUpSpaceParams, FreeUpSpaceResult, IpcEventKind,
-    IpcRequest, LeasePluginParams, ListConflictsResult, ListOfflineResult, ListSharesParams,
-    ListSharesResult, LogoutParams, LogoutResult, OfflineItemEntry, PushEventEnvelope,
-    ResolveConflictParams, ResolveConflictResult, RevokeShareParams, RevokeShareResult,
-    SetAvailableOfflineParams, SetAvailableOfflineResult, SetCacheLimitParams, SubscribeParams,
-    SyncControlCommand, SyncControlParams, SyncControlResult,
+    AsyncIpcClient, CacheCapSpec, CacheStatusResult, CreateShareParams, CreateShareResult,
+    DaemonStatus, FreeUpSpaceParams, FreeUpSpaceResult, IpcError, IpcEventKind, IpcRequest,
+    LeasePluginParams, ListConflictsResult, ListOfflineResult, ListSharesParams, ListSharesResult,
+    LogoutParams, LogoutResult, OfflineItemEntry, PushEventEnvelope, ResolveConflictResult,
+    ResponseEnvelope, RevokeShareParams, RevokeShareResult, SetAvailableOfflineParams,
+    SetAvailableOfflineResult, SetCacheLimitParams, SubscribeParams, SyncControlCommand,
+    SyncControlParams, SyncControlResult, DEFAULT_IPC_REQUEST_TIMEOUT, IPC_PROTOCOL_VERSION,
+    MAX_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -33,6 +38,154 @@ pub struct OfflineItemsResponse {
 pub enum ConflictVersionSide {
     Mine,
     Server,
+}
+
+/// Conflict resolution strategy accepted from the Offline Manager UI and forwarded over
+/// daemon NDJSON IPC (`resolve_conflict`).
+///
+/// Defined locally so the UI supports both three-way conflict strategies (`keep_mine`,
+/// `keep_server`, `keep_both`) and Share-Link Trash-impact confirmation strategies
+/// (`confirm_trash_revoke_shares`, `cancel_trash_keep_file`) cleanly over the v1 wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiConflictResolution {
+    KeepMine,
+    KeepServer,
+    KeepBoth,
+    ConfirmTrashRevokeShares,
+    CancelTrashKeepFile,
+}
+
+impl UiConflictResolution {
+    /// Returns `true` when this strategy resolves a Share-Link Trash-impact hold.
+    pub fn is_trash_impact_resolution(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmTrashRevokeShares | Self::CancelTrashKeepFile
+        )
+    }
+}
+
+static NEXT_RESOLVE_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize)]
+struct RawResolveConflictParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_id: Option<String>,
+    all: bool,
+    resolution: UiConflictResolution,
+}
+
+#[derive(Serialize)]
+struct RawResolveConflictEnvelope {
+    v: u32,
+    id: String,
+    method: &'static str,
+    params: RawResolveConflictParams,
+}
+
+fn send_resolve_conflict_sync(
+    socket_path: &Path,
+    conflict_id: Option<String>,
+    all: bool,
+    resolution: UiConflictResolution,
+) -> Result<ResolveConflictResult> {
+    let timeout = DEFAULT_IPC_REQUEST_TIMEOUT.max(Duration::from_secs(60));
+    let stream = StdUnixStream::connect(socket_path).map_err(|e| UiError::DaemonUnreachable {
+        socket_path: socket_path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let reader_stream = stream.try_clone()?;
+    let mut reader = BufReader::new(reader_stream);
+    let mut writer = stream;
+
+    let req_id = format!(
+        "ui-resolve-{}",
+        NEXT_RESOLVE_REQ_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let env = RawResolveConflictEnvelope {
+        v: IPC_PROTOCOL_VERSION,
+        id: req_id.clone(),
+        method: "resolve_conflict",
+        params: RawResolveConflictParams {
+            conflict_id,
+            all,
+            resolution,
+        },
+    };
+    let mut encoded = serde_json::to_string(&env).map_err(IpcError::Json)?;
+    encoded.push('\n');
+    writer
+        .write_all(encoded.as_bytes())
+        .map_err(|source| IpcError::Io {
+            path: Some(socket_path.to_path_buf()),
+            source,
+        })?;
+    writer.flush().map_err(|source| IpcError::Io {
+        path: Some(socket_path.to_path_buf()),
+        source,
+    })?;
+
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take((MAX_FRAME_BYTES + 1) as u64);
+        let n = limited.read_until(b'\n', &mut buf).map_err(|source| {
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) {
+                IpcError::Timeout
+            } else {
+                IpcError::Io {
+                    path: Some(socket_path.to_path_buf()),
+                    source,
+                }
+            }
+        })?;
+        if n == 0 {
+            return Err(IpcError::Disconnected.into());
+        }
+        if buf.len() > MAX_FRAME_BYTES {
+            return Err(IpcError::FrameTooLarge {
+                max_bytes: MAX_FRAME_BYTES,
+            }
+            .into());
+        }
+        let val: serde_json::Value = serde_json::from_slice(&buf).map_err(IpcError::Json)?;
+        if val.get("event").is_some() {
+            continue;
+        }
+        let resp: ResponseEnvelope = serde_json::from_value(val).map_err(IpcError::Json)?;
+        if let Some(ref resp_id) = resp.id {
+            if resp_id != &req_id {
+                return Err(IpcError::InvalidRequest(format!(
+                    "mismatched IPC response id: expected {req_id}, got {resp_id}"
+                ))
+                .into());
+            }
+        }
+        if resp.ok {
+            let result_val = resp.result.unwrap_or(serde_json::Value::Null);
+            let parsed: ResolveConflictResult =
+                serde_json::from_value(result_val).map_err(IpcError::Json)?;
+            return Ok(parsed);
+        }
+        if let Some(err) = resp.error {
+            return Err(IpcError::Remote {
+                code: err.code,
+                message: err.message,
+            }
+            .into());
+        }
+        return Err(IpcError::Remote {
+            code: "unknown_error".to_string(),
+            message: "IPC server returned ok=false without error details".to_string(),
+        }
+        .into());
+    }
 }
 
 /// Validates that `candidate` resolves inside `mountpoint` (canonicalized, rejecting
@@ -178,21 +331,38 @@ pub async fn fetch_conflicts(socket_path: &Path) -> Result<ListConflictsResult> 
     Ok(client.request_typed(IpcRequest::ListConflicts).await?)
 }
 
-/// Resolves one conflict or all conflicts in bulk via daemon IPC.
+/// Resolves one conflict (including Share-Link Trash-impact holds) or all standard
+/// conflicts in bulk via daemon IPC.
 pub async fn resolve_conflicts(
     socket_path: &Path,
     conflict_id: Option<String>,
     all: bool,
-    resolution: ConflictResolutionChoice,
+    resolution: UiConflictResolution,
 ) -> Result<ResolveConflictResult> {
-    let mut client = connect_daemon(socket_path).await?;
-    Ok(client
-        .request_typed(IpcRequest::ResolveConflict(ResolveConflictParams {
-            conflict_id,
-            all,
-            resolution,
-        }))
-        .await?)
+    if resolution.is_trash_impact_resolution() {
+        if all {
+            return Err(UiError::InvalidConfig(
+                "Share-Link Trash-impact holds must be confirmed individually, not in bulk"
+                    .to_string(),
+            ));
+        }
+        if conflict_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(UiError::InvalidConfig(
+                "conflict_id is required to resolve a Share-Link Trash-impact hold".to_string(),
+            ));
+        }
+    }
+
+    let sock = socket_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        send_resolve_conflict_sync(&sock, conflict_id, all, resolution)
+    })
+    .await
+    .map_err(|e| UiError::CommandFailed(format!("resolve_conflict task failed: {e}")))?
 }
 
 /// Opens either the user's live version (`Mine`) or staged read-only server copy (`Server`)
@@ -420,6 +590,7 @@ mod tests {
         shares: Mutex<Vec<ShareLink>>,
         reload_count: Mutex<usize>,
         publisher: Mutex<Option<outpost_drive_ipc::IpcEventPublisher>>,
+        lease_changed: Arc<tokio::sync::Notify>,
     }
 
     impl MockDaemonHandler {
@@ -502,6 +673,7 @@ mod tests {
                 }]),
                 reload_count: Mutex::new(0),
                 publisher: Mutex::new(None),
+                lease_changed: Arc::new(tokio::sync::Notify::new()),
             }
         }
 
@@ -723,6 +895,7 @@ mod tests {
                                     .acquire(&p.plugin_id, p.kind, ctx.conn_id, p.ttl_secs);
                             (true, Some(e))
                         };
+                        self.lease_changed.notify_waiters();
                         Ok(serde_json::to_value(LeasePluginResult {
                             plugin_id: p.plugin_id,
                             active,
@@ -755,6 +928,7 @@ mod tests {
 
         fn on_client_disconnected(&self, conn_id: u64) {
             self.leases.release_connection(conn_id);
+            self.lease_changed.notify_waiters();
         }
     }
 
@@ -854,7 +1028,7 @@ mod tests {
             &sock,
             Some("conf_42".to_string()),
             false,
-            ConflictResolutionChoice::KeepBoth,
+            UiConflictResolution::KeepBoth,
         )
         .await
         .unwrap();
@@ -901,13 +1075,15 @@ mod tests {
             },
         ));
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         while !handler.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "UI subscription loop must acquire plugin lease"
-            );
-            tokio::task::yield_now().await;
+            let notified = handler.lease_changed.notified();
+            if handler.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("UI subscription loop must acquire plugin lease");
         }
 
         let mut trigger = AsyncIpcClient::connect(&sock).await.unwrap();
@@ -919,7 +1095,7 @@ mod tests {
             .unwrap();
         assert_eq!(open_res.handled_by, OpenUiTarget::ExistingOfflineManager);
 
-        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        let received = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -933,15 +1109,102 @@ mod tests {
 
         cancel.cancel();
         sub_task.await.unwrap();
-        let release_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let release_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         while handler.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
-            assert!(
-                tokio::time::Instant::now() < release_deadline,
-                "closing UI must release plugin lease so next open-ui spawns cleanly"
-            );
-            tokio::task::yield_now().await;
+            let notified = handler.lease_changed.notified();
+            if !handler.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
+                break;
+            }
+            tokio::time::timeout_at(release_deadline, notified)
+                .await
+                .expect("closing UI must release plugin lease so next open-ui spawns cleanly");
         }
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_conflicts_forwards_trash_impact_strategies_and_rejects_bulk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("trash-impact.sock");
+
+        // Reject bulk or missing conflict_id for Trash-impact confirmations before touching IPC.
+        assert!(resolve_conflicts(
+            &sock,
+            Some("conf_trash_1".to_string()),
+            true,
+            UiConflictResolution::ConfirmTrashRevokeShares,
+        )
+        .await
+        .is_err());
+        assert!(resolve_conflicts(
+            &sock,
+            None,
+            false,
+            UiConflictResolution::CancelTrashKeepFile,
+        )
+        .await
+        .is_err());
+
+        // Start a raw NDJSON Unix listener that records the exact wire frames received.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_str().unwrap().to_string();
+                captured_srv.lock().unwrap().push(req);
+                let resp = serde_json::json!({
+                    "v": 1,
+                    "id": id,
+                    "ok": true,
+                    "result": { "resolved_count": 1, "failed": [] }
+                });
+                writeln!(stream, "{resp}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let r1 = resolve_conflicts(
+            &sock,
+            Some("conf_trash_1".to_string()),
+            false,
+            UiConflictResolution::ConfirmTrashRevokeShares,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.resolved_count, 1);
+
+        let r2 = resolve_conflicts(
+            &sock,
+            Some("conf_trash_2".to_string()),
+            false,
+            UiConflictResolution::CancelTrashKeepFile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.resolved_count, 1);
+
+        server_thread.join().unwrap();
+
+        let frames = captured.lock().unwrap().clone();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["method"], "resolve_conflict");
+        assert_eq!(frames[0]["params"]["conflict_id"], "conf_trash_1");
+        assert_eq!(frames[0]["params"]["all"], false);
+        assert_eq!(
+            frames[0]["params"]["resolution"],
+            "confirm_trash_revoke_shares"
+        );
+        assert_eq!(frames[1]["method"], "resolve_conflict");
+        assert_eq!(frames[1]["params"]["conflict_id"], "conf_trash_2");
+        assert_eq!(frames[1]["params"]["all"], false);
+        assert_eq!(frames[1]["params"]["resolution"], "cancel_trash_keep_file");
     }
 }

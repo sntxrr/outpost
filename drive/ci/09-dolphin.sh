@@ -7,21 +7,53 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd -- "$repo_root"
 
-# If running on a bare Linux host (such as an ubuntu-latest CI runner) without
-# KF6 development packages, re-exec inside the pinned KF6 test container when
-# Docker is available. Inside the container (OUTPOST_DRIVE_IN_CONTAINER=1),
-# KF6 packages are strictly required.
-has_kf6_kio() {
-    compgen -G "/usr/lib*/cmake/KF6KIO/KF6KIOConfig.cmake" >/dev/null 2>&1 \
-        || compgen -G "/usr/lib/*-linux-gnu/cmake/KF6KIO/KF6KIOConfig.cmake" >/dev/null 2>&1
+# Check for required Qt6/KF6 CMake packages. Inside the Linux test container
+# (`OUTPOST_DRIVE_IN_CONTAINER=1` or `OUTPOST_LINUX_TEST_ENV=1`), missing Qt6/KF6
+# packages fail immediately with exit 1. On a bare Linux host without KF6
+# development packages (such as ubuntu-latest CI), re-exec inside the pinned
+# KF6 test container when Docker is available, or fail loudly with exit 1
+# (never silently skip).
+has_cmake_pkg() {
+    local pkg=$1
+    compgen -G "/usr/lib*/cmake/${pkg}/${pkg}Config.cmake" >/dev/null 2>&1 \
+        || compgen -G "/usr/lib/*-linux-gnu/cmake/${pkg}/${pkg}Config.cmake" >/dev/null 2>&1 \
+        || compgen -G "/usr/share/${pkg}/cmake/${pkg}Config.cmake" >/dev/null 2>&1
 }
 
-if [[ ${OUTPOST_DRIVE_IN_CONTAINER:-0} != "1" ]] && ! has_kf6_kio; then
+missing_qt6_kf6_pkgs() {
+    local missing=()
+    local pkg
+    for pkg in ECM Qt6 KF6CoreAddons KF6KIO; do
+        if ! has_cmake_pkg "$pkg"; then
+            missing+=("$pkg")
+        fi
+    done
+    if ((${#missing[@]} > 0)); then
+        printf '%s\n' "${missing[*]}"
+        return 1
+    fi
+    return 0
+}
+
+in_container=0
+if [[ ${OUTPOST_DRIVE_IN_CONTAINER:-0} == "1" || ${OUTPOST_LINUX_TEST_ENV:-0} == "1" ]]; then
+    in_container=1
+fi
+
+if ! missing_pkgs=$(missing_qt6_kf6_pkgs); then
+    if ((in_container)); then
+        echo "09-dolphin: required Qt6/KF6 CMake packages missing inside Linux test container: ${missing_pkgs}" >&2
+        exit 1
+    fi
     if command -v docker >/dev/null 2>&1; then
-        echo "==> KF6 development packages not installed on host; delegating to drive/ci/linux-test-env.sh"
+        echo "==> Qt6/KF6 development packages missing on host (${missing_pkgs}); delegating to drive/ci/linux-test-env.sh"
         exec "$repo_root/drive/ci/linux-test-env.sh" --no-fuse -- drive/ci/09-dolphin.sh
     fi
-    echo "09-dolphin: KF6KIOConfig.cmake not found and docker is unavailable" >&2
+    if [[ ${CI:-} == "true" || ${CI:-} == "1" ]]; then
+        echo "09-dolphin: required Qt6/KF6 CMake packages missing in CI (${missing_pkgs}) and docker is unavailable" >&2
+        exit 1
+    fi
+    echo "09-dolphin: required Qt6/KF6 CMake packages not found (${missing_pkgs}) and docker is unavailable" >&2
     exit 1
 fi
 
@@ -83,6 +115,9 @@ if command -v readelf >/dev/null 2>&1; then
         readelf -d "$helper_so" >&2
         exit 1
     fi
+elif ((in_container)) || [[ ${CI:-} == "true" || ${CI:-} == "1" ]]; then
+    echo "09-dolphin: readelf is required in CI and the Linux test container to verify RUNPATH and NODELETE" >&2
+    exit 1
 fi
 
 for plugin_so in "$overlay_so" "$action_so"; do

@@ -315,6 +315,88 @@ test("Conflicts tab renders timestamps, device attribution, open mine/server but
   ]);
 });
 
+test("Conflicts tab renders Share-Link Trash-impact holds with danger confirm and keep-file buttons instead of Keep mine/server/both", () => {
+  const doc = createFakeDocument();
+  const root = doc.createElement("div");
+  const actions = [];
+
+  const trashHolds = [
+    {
+      id: "conf_trash_kind",
+      item_id: "itm_trash_1",
+      kind: "trash_impact_hold",
+      local_path: "Shared/Quarterly Plan.pdf",
+      active_share_count: 2,
+      affected_item_count: 1,
+      reason: "trash_share_link_impact",
+      created_at: 1798017100,
+    },
+    {
+      id: "conf_trash_reason",
+      item_id: "itm_trash_2",
+      local_path: "Shared/Team Folder",
+      active_share_count: 1,
+      affected_item_count: 4,
+      reason: "trash_share_link_impact",
+      created_at: 1798017200,
+    },
+  ];
+
+  renderConflictsTab(
+    doc,
+    root,
+    { conflicts: trashHolds, status: sampleStatus(), busyAction: null },
+    {
+      onResolveOne: (id, resolution, localPath) =>
+        actions.push({ type: "resolve_one", id, resolution, localPath }),
+      onResolveAll: (resolution) => actions.push({ type: "resolve_all", resolution }),
+    }
+  );
+
+  // Bulk Keep mine / Keep server's / Keep both must NOT render when only trash-impact holds exist.
+  assert.equal(root.querySelector('[data-action="bulk-keep_mine"]'), null);
+  assert.equal(root.querySelector('[data-action="bulk-keep_server"]'), null);
+  assert.equal(root.querySelector('[data-action="bulk-keep_both"]'), null);
+
+  // Standard 3-way buttons must NOT render on trash-impact hold cards.
+  assert.equal(root.querySelector('[data-action="resolve-keep_mine"]'), null);
+  assert.equal(root.querySelector('[data-action="resolve-keep_server"]'), null);
+  assert.equal(root.querySelector('[data-action="resolve-keep_both"]'), null);
+
+  assert.ok(root.textContent.includes("2 active Share Links"));
+  assert.ok(root.textContent.includes("1 active Share Link across 4 items"));
+
+  const confirmBtn = root.querySelector(
+    '[data-action="resolve-confirm_trash_revoke_shares"][data-conflict-id="conf_trash_kind"]'
+  );
+  const keepBtn = root.querySelector(
+    '[data-action="resolve-cancel_trash_keep_file"][data-conflict-id="conf_trash_reason"]'
+  );
+  assert.ok(confirmBtn, "expected Move to Trash & revoke Share Links button");
+  assert.equal(confirmBtn.textContent, "Move to Trash & revoke Share Links");
+  assert.ok(confirmBtn.className.includes("btn-danger"), "confirm trash button must be danger-toned");
+  assert.ok(keepBtn, "expected Keep file button");
+  assert.equal(keepBtn.textContent, "Keep file");
+
+  confirmBtn.click();
+  keepBtn.click();
+
+  assert.deepEqual(actions, [
+    {
+      type: "resolve_one",
+      id: "conf_trash_kind",
+      resolution: "confirm_trash_revoke_shares",
+      localPath: "Shared/Quarterly Plan.pdf",
+    },
+    {
+      type: "resolve_one",
+      id: "conf_trash_reason",
+      resolution: "cancel_trash_keep_file",
+      localPath: "Shared/Team Folder",
+    },
+  ]);
+});
+
 test("Share Links tab renders active shares with copy & revoke and new Share Link trigger", () => {
   const doc = createFakeDocument();
   const root = doc.createElement("div");

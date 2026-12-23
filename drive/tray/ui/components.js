@@ -515,10 +515,24 @@ export function renderOfflineTab(doc, container, state, handlers = {}) {
 }
 
 /**
+ * Returns `true` when a conflict record represents a Share-Link Trash-impact hold
+ * requiring explicit **Move to Trash & revoke Share Links** vs **Keep file** confirmation.
+ */
+export function isTrashImpactHoldConflict(conflict) {
+  if (!conflict || typeof conflict !== "object") return false;
+  return (
+    conflict.kind === "trash_impact_hold" ||
+    conflict.reason === "trash_share_link_impact" ||
+    conflict.reason === "trash_impact_hold"
+  );
+}
+
+/**
  * Renders Tab 3: Conflicts.
  */
 export function renderConflictsTab(doc, container, state, handlers = {}) {
   const conflicts = Array.isArray(state.conflicts) ? state.conflicts : [];
+  const standardConflicts = conflicts.filter((c) => !isTrashImpactHoldConflict(c));
   const busy = Boolean(state.busyAction);
   const nodes = [];
 
@@ -548,47 +562,105 @@ export function renderConflictsTab(doc, container, state, handlers = {}) {
     return;
   }
 
-  nodes.push(
-    el(doc, "section", { className: "card bulk-bar" }, [
-      el(doc, "div", { className: "row-between" }, [
-        el(doc, "strong", {
-          text:
-            conflicts.length === 1
-              ? "1 unresolved conflict"
-              : `${conflicts.length} unresolved conflicts`,
-        }),
-        el(doc, "span", { className: "muted-sm", text: "Bulk actions" }),
-      ]),
-      el(doc, "div", { className: "action-row" }, [
-        el(doc, "button", {
-          type: "button",
-          className: "btn btn-sm btn-secondary",
-          text: "Keep mine (all)",
-          disabled: busy,
-          attrs: { "data-action": "bulk-keep_mine" },
-          onClick: () => handlers.onResolveAll?.("keep_mine"),
-        }),
-        el(doc, "button", {
-          type: "button",
-          className: "btn btn-sm btn-secondary",
-          text: "Keep server's (all)",
-          disabled: busy,
-          attrs: { "data-action": "bulk-keep_server" },
-          onClick: () => handlers.onResolveAll?.("keep_server"),
-        }),
-        el(doc, "button", {
-          type: "button",
-          className: "btn btn-sm btn-secondary",
-          text: "Keep both (all)",
-          disabled: busy,
-          attrs: { "data-action": "bulk-keep_both" },
-          onClick: () => handlers.onResolveAll?.("keep_both"),
-        }),
-      ]),
-    ])
-  );
+  if (standardConflicts.length > 0) {
+    nodes.push(
+      el(doc, "section", { className: "card bulk-bar" }, [
+        el(doc, "div", { className: "row-between" }, [
+          el(doc, "strong", {
+            text:
+              standardConflicts.length === 1
+                ? "1 unresolved conflict"
+                : `${standardConflicts.length} unresolved conflicts`,
+          }),
+          el(doc, "span", { className: "muted-sm", text: "Bulk actions" }),
+        ]),
+        el(doc, "div", { className: "action-row" }, [
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Keep mine (all)",
+            disabled: busy,
+            attrs: { "data-action": "bulk-keep_mine" },
+            onClick: () => handlers.onResolveAll?.("keep_mine"),
+          }),
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Keep server's (all)",
+            disabled: busy,
+            attrs: { "data-action": "bulk-keep_server" },
+            onClick: () => handlers.onResolveAll?.("keep_server"),
+          }),
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "Keep both (all)",
+            disabled: busy,
+            attrs: { "data-action": "bulk-keep_both" },
+            onClick: () => handlers.onResolveAll?.("keep_both"),
+          }),
+        ]),
+      ])
+    );
+  }
 
   for (const conflict of conflicts) {
+    if (isTrashImpactHoldConflict(conflict)) {
+      const shareCount = Number(conflict.active_share_count || 0);
+      const itemCount = Number(conflict.affected_item_count || 0);
+      const sharePhrase =
+        shareCount === 1 ? "1 active Share Link" : `${shareCount} active Share Links`;
+      const impactDetail =
+        shareCount > 0
+          ? itemCount > 1
+            ? `Moving this item to Trash will revoke ${sharePhrase} across ${itemCount} items.`
+            : `Moving this item to Trash will revoke ${sharePhrase}.`
+          : "Moving this item to Trash will revoke its active Share Links.";
+
+      nodes.push(
+        el(doc, "article", { className: "card conflict-card card-attention" }, [
+          el(doc, "div", { className: "conflict-head" }, [
+            el(doc, "div", { className: "row-between" }, [
+              el(doc, "strong", { className: "item-title truncate", text: conflict.local_path }),
+              el(doc, "span", { className: "badge badge-warn", text: "Share Link impact" }),
+            ]),
+            el(doc, "p", { className: "muted-sm", text: impactDetail }),
+          ]),
+          el(doc, "div", { className: "action-row" }, [
+            el(doc, "button", {
+              type: "button",
+              className: "btn btn-sm btn-danger",
+              text: "Move to Trash & revoke Share Links",
+              disabled: busy,
+              attrs: {
+                "data-action": "resolve-confirm_trash_revoke_shares",
+                "data-conflict-id": conflict.id,
+              },
+              onClick: () =>
+                handlers.onResolveOne?.(
+                  conflict.id,
+                  "confirm_trash_revoke_shares",
+                  conflict.local_path
+                ),
+            }),
+            el(doc, "button", {
+              type: "button",
+              className: "btn btn-sm btn-secondary",
+              text: "Keep file",
+              disabled: busy,
+              attrs: {
+                "data-action": "resolve-cancel_trash_keep_file",
+                "data-conflict-id": conflict.id,
+              },
+              onClick: () =>
+                handlers.onResolveOne?.(conflict.id, "cancel_trash_keep_file", conflict.local_path),
+            }),
+          ]),
+        ])
+      );
+      continue;
+    }
+
     const hasLocalAbs = Boolean(conflict.local_abs_path);
     const hasServerCopy = Boolean(conflict.server_copy_abs_path);
     const serverAttr = formatDeviceAttribution(conflict.server_device_name, conflict.server_source);

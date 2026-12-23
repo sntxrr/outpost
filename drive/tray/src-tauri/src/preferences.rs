@@ -669,11 +669,11 @@ pub fn open_release_url(raw_url: &str, opener: &dyn ProcessOpener) -> Result<()>
 }
 
 /// Builds argv and starts browser OAuth/PKCE login via `outpost-drive login` (zero custom password form).
-/// Passes `--user-id` when unlocking a locked account so the CLI unlocks the preserved local state.
+/// Intentionally omits `--user-id` so `outpost-drive login` enforces same-user unlock strictly
+/// against the server-verified `capabilities.user_id` returned for the browser session.
 pub fn start_browser_sign_in(
     config_path: &Path,
     instance_url_override: Option<&str>,
-    locked_user_id: Option<&str>,
     cli: &dyn CliRunner,
 ) -> Result<(ActionMessage, Option<Child>)> {
     let table = load_config_table(config_path)?;
@@ -688,10 +688,6 @@ pub fn start_browser_sign_in(
             .map_err(|e| UiError::InvalidConfig(format!("invalid Instance URL: {e}")))?;
         args.push("--server".to_string());
         args.push(validated.as_str().to_string());
-    }
-    if let Some(uid) = locked_user_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--user-id".to_string());
-        args.push(uid.to_string());
     }
     if let Some(ca) = table
         .get("ca_cert_path")
@@ -958,23 +954,19 @@ mod tests {
     }
 
     #[test]
-    fn browser_sign_in_passes_validated_server_locked_user_id_and_ca_cert_via_argv() {
+    fn browser_sign_in_passes_validated_server_and_ca_cert_without_forcing_user_id() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        fs::write(&cfg_path, "ca_cert_path = \"/etc/ssl/private-ca.pem\"\n").unwrap();
-
-        let cli = RecordingCli::default();
-        assert!(
-            start_browser_sign_in(&cfg_path, Some("http://insecure.example"), None, &cli).is_err()
-        );
-
-        start_browser_sign_in(
+        fs::write(
             &cfg_path,
-            Some("https://cloud.example.com/"),
-            Some("usr_locked_1"),
-            &cli,
+            "user_id = \"usr_locked_1\"\nca_cert_path = \"/etc/ssl/private-ca.pem\"\n",
         )
         .unwrap();
+
+        let cli = RecordingCli::default();
+        assert!(start_browser_sign_in(&cfg_path, Some("http://insecure.example"), &cli).is_err());
+
+        start_browser_sign_in(&cfg_path, Some("https://cloud.example.com/"), &cli).unwrap();
         let calls = cli.login_calls.lock().unwrap().clone();
         assert_eq!(
             calls,
@@ -982,11 +974,13 @@ mod tests {
                 "login".to_string(),
                 "--server".to_string(),
                 "https://cloud.example.com".to_string(),
-                "--user-id".to_string(),
-                "usr_locked_1".to_string(),
                 "--ca-cert".to_string(),
                 "/etc/ssl/private-ca.pem".to_string(),
             ]]
+        );
+        assert!(
+            !calls[0].iter().any(|arg| arg == "--user-id"),
+            "sign-in must never force --user-id so server-verified capabilities.user_id enforces same-user unlock"
         );
     }
 

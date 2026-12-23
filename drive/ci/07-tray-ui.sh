@@ -54,10 +54,17 @@ PY
 echo "==> Running Offline Manager frontend component, theme, and IPC tests (Node $(node --version))"
 (cd "$tray_dir" && node --test tests/*.test.mjs)
 
-echo "==> Running Rust src-tauri fmt, clippy (-D warnings), check, and real-IPC / binary lifecycle tests"
+echo "==> Running Rust src-tauri fmt, clippy (-D warnings), cargo deny, check, and real-IPC / binary lifecycle tests"
 cd -- "$tauri_dir"
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+if command -v cargo-deny >/dev/null 2>&1; then
+    echo "==> Running cargo deny --locked check on drive/tray/src-tauri"
+    cargo deny --locked --config "$tauri_dir/deny.toml" check
+elif [[ ${CI:-} == "true" || ${CI:-} == "1" || ${OUTPOST_DRIVE_IN_CONTAINER:-0} == "1" ]]; then
+    echo "07-tray-ui: cargo-deny is required in CI and the Linux test container" >&2
+    exit 1
+fi
 cargo check --locked --bins
 cargo test --locked
 

@@ -360,12 +360,53 @@ function buildCliConflictsListArgv() {
   return ["outpost-drive", "--json", "conflicts", "list"]
 }
 
+var VALID_CONFLICT_RESOLUTIONS = {
+  keep_mine: true,
+  keep_server: true,
+  keep_both: true,
+  confirm_trash_revoke_shares: true,
+  cancel_trash_keep_file: true
+}
+
+var VALID_BULK_CONFLICT_RESOLUTIONS = {
+  keep_mine: true,
+  keep_server: true,
+  keep_both: true
+}
+
+function isValidConflictResolution(choice, bulk) {
+  var key = String(choice || "").trim()
+  return bulk === true
+    ? VALID_BULK_CONFLICT_RESOLUTIONS[key] === true
+    : VALID_CONFLICT_RESOLUTIONS[key] === true
+}
+
+function isTrashImpactHoldConflict(conflict) {
+  if (!conflict || typeof conflict !== "object") return false
+  return conflict.kind === "trash_impact_hold" ||
+    conflict.reason === "trash_share_link_impact" ||
+    conflict.reason === "trash_impact_hold"
+}
+
+function hasStandardConflicts(conflicts) {
+  if (!Array.isArray(conflicts)) return false
+  for (var i = 0; i < conflicts.length; i++) {
+    var c = conflicts[i]
+    if (c && !c.isTrashImpactHold && !isTrashImpactHoldConflict(c)) return true
+  }
+  return false
+}
+
 function buildCliResolveConflictArgv(conflictId, all, choice) {
-  var flag = choice === "keep_mine"
-    ? "--keep-mine"
-    : (choice === "keep_server" ? "--keep-server" : (choice === "keep_both" ? "--keep-both" : ""))
+  var flag = ""
+  if (choice === "keep_mine") flag = "--keep-mine"
+  else if (choice === "keep_server") flag = "--keep-server"
+  else if (choice === "keep_both") flag = "--keep-both"
+  else if (choice === "confirm_trash_revoke_shares") flag = "--confirm-trash"
+  else if (choice === "cancel_trash_keep_file") flag = "--keep-file"
   if (!flag) return []
   if (all === true) {
+    if (!isValidConflictResolution(choice, true)) return []
     return ["outpost-drive", "--json", "conflicts", "resolve", "--all", flag]
   }
   var id = String(conflictId || "").trim()
@@ -645,9 +686,12 @@ function reduceConflictList(raw, mountpoint) {
     var localAbs = boundedString(c.local_abs_path, MAX_URL_LEN)
     var serverAbs = boundedString(c.server_copy_abs_path, MAX_URL_LEN)
     var attr = formatConflictAttribution(c.server_device_name, c.server_source)
+    var isTrashHold = isTrashImpactHoldConflict(c)
     out.push({
       id: boundedString(c.id, 128),
       itemId: boundedString(c.item_id, 128),
+      kind: boundedString(c.kind || (isTrashHold ? "trash_impact_hold" : ""), 64),
+      isTrashImpactHold: isTrashHold,
       localPath: boundedString(c.local_path, MAX_TEXT_LEN),
       localAbsPath: localAbs,
       serverCopyAbsPath: serverAbs,
@@ -822,12 +866,25 @@ function formatBytes(bytes, fmt) {
   return formatNumberSafe(Number(value.toFixed(decimals)), undefined, fmt) + " " + units[idx]
 }
 
-function formatShortTimestamp(isoRaw, unknownLabel) {
-  var text = String(isoRaw || "").trim()
-  if (!text) return unknownLabel || "Unknown time"
-  var ms = Date.parse(text)
-  if (!isFinite(ms)) return boundedString(text, 32)
+function formatShortTimestamp(raw, unknownLabel) {
+  var fallback = unknownLabel || "Unknown time"
+  if (raw === undefined || raw === null) return fallback
+  var ms = NaN
+  if (typeof raw === "number") {
+    if (!isFinite(raw)) return fallback
+    ms = raw * 1000
+  } else {
+    var text = String(raw).trim()
+    if (!text) return fallback
+    if (/^-?\d+(?:\.\d+)?$/.test(text)) {
+      ms = Number(text) * 1000
+    } else {
+      ms = Date.parse(text)
+    }
+    if (!isFinite(ms)) return boundedString(text, 32)
+  }
   var d = new Date(ms)
+  if (!isFinite(d.getTime())) return fallback
   function pad(n) { return n < 10 ? "0" + n : String(n) }
   return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
     + " " + pad(d.getHours()) + ":" + pad(d.getMinutes())
@@ -869,6 +926,9 @@ if (typeof module !== "undefined") {
     buildCliFreeAutoCacheArgv: buildCliFreeAutoCacheArgv,
     buildCliFreeItemArgv: buildCliFreeItemArgv,
     buildCliConflictsListArgv: buildCliConflictsListArgv,
+    isValidConflictResolution: isValidConflictResolution,
+    isTrashImpactHoldConflict: isTrashImpactHoldConflict,
+    hasStandardConflicts: hasStandardConflicts,
     buildCliResolveConflictArgv: buildCliResolveConflictArgv,
     buildCliSharesListArgv: buildCliSharesListArgv,
     buildCliCreateShareArgv: buildCliCreateShareArgv,

@@ -455,7 +455,7 @@ Item {
   }
 
   function resolveConflict(conflictId, choice) {
-    if (busy || !ipcSocket.connected || !conflictId) return
+    if (busy || !ipcSocket.connected || !conflictId || !Model.isValidConflictResolution(choice, false)) return
     clearActionError()
     busy = true
     _sendRpc("resolve_conflict", {
@@ -476,7 +476,7 @@ Item {
   }
 
   function resolveAllConflicts(choice) {
-    if (busy || !ipcSocket.connected) return
+    if (busy || !ipcSocket.connected || !Model.isValidConflictResolution(choice, true)) return
     clearActionError()
     busy = true
     _sendRpc("resolve_conflict", {
