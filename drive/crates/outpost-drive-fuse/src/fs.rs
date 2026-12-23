@@ -653,6 +653,9 @@ impl FuseState {
     }
 }
 
+/// Callback invoked immediately after a FUSE operation durably queues a `Pending Change`.
+pub type LocalMutationHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Linux FUSE3 virtual filesystem backed by `outpost-drive-core`.
 #[derive(Clone)]
 pub struct OutpostFuseFs {
@@ -672,6 +675,7 @@ pub struct OutpostFuseFs {
     gid: u32,
     tree_invalidation_gen: Arc<AtomicU64>,
     mount_status_override: Arc<RwLock<Option<String>>>,
+    on_local_mutation: Arc<RwLock<Option<LocalMutationHook>>>,
     state: Arc<Mutex<FuseState>>,
 }
 
@@ -754,8 +758,30 @@ impl OutpostFuseFs {
             gid,
             tree_invalidation_gen: Arc::new(AtomicU64::new(0)),
             mount_status_override: Arc::new(RwLock::new(None)),
+            on_local_mutation: Arc::new(RwLock::new(None)),
             state: Arc::new(Mutex::new(FuseState::new())),
         })
+    }
+
+    /// Attaches a callback invoked immediately after any FUSE operation queues a
+    /// `Pending Change` (create, edit/commit, mkdir, rename, move, unlink/rmdir/Trash).
+    pub fn with_on_local_mutation(self, hook: LocalMutationHook) -> Self {
+        self.set_on_local_mutation(Some(hook));
+        self
+    }
+
+    /// Sets or clears the callback invoked after any FUSE operation queues a `Pending Change`.
+    pub fn set_on_local_mutation(&self, hook: Option<LocalMutationHook>) {
+        if let Ok(mut guard) = self.on_local_mutation.write() {
+            *guard = hook;
+        }
+    }
+
+    fn notify_local_mutation(&self) {
+        let hook = self.on_local_mutation.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = hook {
+            cb();
+        }
     }
 
     /// Returns the [`SleepGuard`] wired into this filesystem.
@@ -799,10 +825,14 @@ impl OutpostFuseFs {
             }
             ids
         };
+        let had_expired = !expired.is_empty();
         for id in expired {
             let _ = self.offline_engine.queue_trash(&id);
         }
         self.invalidate_tree_cache();
+        if had_expired {
+            self.notify_local_mutation();
+        }
     }
 
     /// Returns a shared handle for [`crate::mount::FuseOsSyncAdapter`].
@@ -810,6 +840,7 @@ impl OutpostFuseFs {
         Arc::new(FuseSyncBridge {
             state: Arc::clone(&self.state),
             tree_invalidation_gen: Arc::clone(&self.tree_invalidation_gen),
+            mount_status_override: Arc::clone(&self.mount_status_override),
             local_ignored_dir: self.local_ignored_dir.clone(),
         })
     }
@@ -1536,6 +1567,7 @@ impl OutpostFuseFs {
         if let Ok(mut guard) = wf.lock() {
             guard.committed_gen = guard.committed_gen.max(snapshot_gen);
         }
+        self.notify_local_mutation();
         Ok(())
     }
 
@@ -1948,6 +1980,7 @@ impl OutpostFuseFs {
             }
         }
         self.invalidate_tree_cache();
+        self.notify_local_mutation();
         Ok(())
     }
 
@@ -1971,10 +2004,17 @@ impl OutpostFuseFs {
 pub(crate) struct FuseSyncBridge {
     state: Arc<Mutex<FuseState>>,
     tree_invalidation_gen: Arc<AtomicU64>,
+    mount_status_override: Arc<RwLock<Option<String>>>,
     local_ignored_dir: PathBuf,
 }
 
 impl FuseSyncBridge {
+    pub(crate) fn set_mount_status_override(&self, status: Option<&str>) {
+        if let Ok(mut guard) = self.mount_status_override.write() {
+            *guard = status.map(ToOwned::to_owned);
+        }
+    }
+
     pub(crate) fn ino_for_item_id(&self, item_id: &str) -> Option<INodeNo> {
         self.state
             .lock()
@@ -2431,6 +2471,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 .queue_edit_file(&item.id, &bytes)
                                 .map_err(drive_err_to_errno)?;
                             self.invalidate_tree_cache();
+                            self.notify_local_mutation();
                         }
                     } else {
                         let tree = self.load_tree()?;
@@ -2446,6 +2487,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             .queue_edit_file(&item.id, &bytes)
                             .map_err(drive_err_to_errno)?;
                         self.invalidate_tree_cache();
+                        self.notify_local_mutation();
                     }
                 }
                 if let Some(mtime) = resolve_time_or_now(changes.mtime) {
@@ -2532,6 +2574,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .queue_create_folder(parent_id, name_str)
                     .map_err(drive_err_to_errno)?;
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
                 let ino = self
                     .lock_state()?
@@ -2768,6 +2811,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .queue_create_file(parent_id, name_str, &[])
                     .map_err(drive_err_to_errno)?;
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
                 let (work_path, work_file) = self.create_working_file(&[])?;
                 let shared = Arc::new(Mutex::new(SharedWorkingFile {
@@ -3619,6 +3663,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 let mut state = self.lock_state()?;
                 state.orphan_item_handles(&item.id);
                 if let Some(&ino) = state.item_id_to_ino.get(&item.id) {
@@ -3702,6 +3747,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {
                     let _ = fs::remove_dir(shadow_dir);
                 }
@@ -3852,6 +3898,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                 }
 
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 let mut state = self.lock_state()?;
                 state.orphan_item_handles(&src_item.id);
                 if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
@@ -3985,6 +4032,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     (rec.item_id.ok_or(Errno::EIO)?, None)
                 };
                 self.invalidate_tree_cache();
+                self.notify_local_mutation();
                 let _ = fs::remove_file(&src_disk);
 
                 let mut state = self.lock_state()?;
@@ -4037,6 +4085,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .queue_trash(&src_item.id)
                         .map_err(drive_err_to_errno)?;
                     self.invalidate_tree_cache();
+                    self.notify_local_mutation();
                     None
                 } else {
                     Some(tokio::spawn(async move {
@@ -4060,6 +4109,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         if should_trash {
                             let _ = fs_clone.offline_engine.queue_trash(&item_id_for_task);
                             fs_clone.invalidate_tree_cache();
+                            fs_clone.notify_local_mutation();
                         }
                     }))
                 };
@@ -4168,6 +4218,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .queue_atomic_save(Some(&src_item.id), &target_id, Some(&bytes))
                         .map_err(drive_err_to_errno)?;
                     self.invalidate_tree_cache();
+                    self.notify_local_mutation();
                     let mut state = self.lock_state()?;
                     state.orphan_item_handles(&src_item.id);
                     state.orphan_item_handles(&target_id);
@@ -4237,6 +4288,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             .queue_atomic_save(Some(&src_item.id), &existing_dst.id, Some(&bytes))
                             .map_err(drive_err_to_errno)?;
                         self.invalidate_tree_cache();
+                        self.notify_local_mutation();
 
                         let mut state = self.lock_state()?;
                         state.orphan_item_handles(&src_item.id);

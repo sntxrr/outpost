@@ -4,7 +4,7 @@
 //! D-Bus name `com.tumbleweedlabs.OutpostDrive`, post-mount `sd_notify(READY=1)`,
 //! and bounded clean `SIGTERM`/`SIGINT` unmount + shutdown (Ticket #1295 / ADR-0039).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -28,13 +28,18 @@ use outpost_drive_core::ignore::is_ignored_path;
 use outpost_drive_core::keystore::{
     open_keystore, passphrase_secret, CredentialStore, FileKeySource, KeystorePolicy,
 };
-use outpost_drive_core::offline::{ConflictResolution, OfflineWriteEngine, ReplayConfig};
+use outpost_drive_core::offline::{
+    is_local_temp_id, ConflictResolution, ConflictResolutionOutcome, OfflineWriteEngine,
+    ReplayConfig, ReplayStepOutcome, TrashImpactResolution,
+    CONFLICT_REASON_TRASH_SHARE_LINK_IMPACT, STATE_CONFLICT, STATE_FAILED, STATE_IN_PROGRESS,
+    STATE_WAITING_JOB,
+};
 use outpost_drive_core::protocol::{RevocationAction, DRIVE_PROTOCOL_REVISION};
 use outpost_drive_core::revocation::{
     RevocationCoordinator, RevocationOutcome, RevocationVerification,
 };
 use outpost_drive_core::shares::{CreateShareLinkRequest, ShareLinkLifecycle, ShareLinksClient};
-use outpost_drive_core::storage::{AccountStorage, ConflictRecord, StorageRoots};
+use outpost_drive_core::storage::{AccountStorage, ConflictRecord, RemoteDriveItem, StorageRoots};
 use outpost_drive_core::sync::{SseEventOutcome, SyncConfig, SyncEngine};
 use outpost_drive_core::updates::{
     CompatibilityStatus, FileUpdateStateStore, SystemUpdateClock, UpdateAndCompatibilityStatus,
@@ -242,47 +247,164 @@ struct DaemonState {
     tray_snapshot_lock: Mutex<()>,
     tray_state_tx: watch::Sender<TraySnapshot>,
     sync_wake: Arc<Notify>,
+    delta_pull_requested: AtomicBool,
 }
 
 /// Preloaded O(1) lookup context created ONCE per `get_status_batch` / `get_actions`
 /// request on a blocking worker thread (never querying SQLite per path on Tokio workers).
+///
+/// Mirrors `outpost-drive-fuse/src/status.rs` ancestor rollup so Dolphin, Nautilus,
+/// Folio, and Strata agree on `Conflict` > `Error` > `Uploading` > `PendingChanges` >
+/// `AvailableOffline` across files and parent folders.
 struct BatchLookupContext {
     conflict_paths: HashSet<String>,
     conflict_item_ids: HashSet<String>,
+    error_paths: HashSet<String>,
+    error_item_ids: HashSet<String>,
+    uploading_paths: HashSet<String>,
+    uploading_item_ids: HashSet<String>,
     pending_paths: HashSet<String>,
     pending_item_ids: HashSet<String>,
     has_any_conflict: bool,
+    has_any_error: bool,
+    has_any_uploading: bool,
     has_any_pending: bool,
+}
+
+fn resolve_temp_id_chain(storage: &AccountStorage, raw_id: &str) -> String {
+    let mut current = raw_id.to_string();
+    let mut hops = 0usize;
+    while is_local_temp_id(&current) && hops < 16 {
+        match storage.resolve_temp_id(&current) {
+            Ok(Some(mapped)) if mapped != current => {
+                current = mapped;
+                hops += 1;
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
+fn insert_path_and_ancestors(raw_path: &str, out: &mut HashSet<String>) {
+    let trimmed = raw_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut cur = trimmed;
+    loop {
+        out.insert(cur.to_string());
+        match cur.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+}
+
+fn insert_item_and_ancestors(
+    item_id: &str,
+    remote_by_id: &HashMap<String, RemoteDriveItem>,
+    out_ids: &mut HashSet<String>,
+    out_paths: &mut HashSet<String>,
+) {
+    let mut cur = item_id;
+    let mut visited = 0usize;
+    while !cur.is_empty() && visited < 128 {
+        if !out_ids.insert(cur.to_string()) {
+            break;
+        }
+        visited += 1;
+        let Some(node) = remote_by_id.get(cur) else {
+            break;
+        };
+        insert_path_and_ancestors(&node.path, out_paths);
+        cur = node.parent_id.as_str();
+    }
 }
 
 impl BatchLookupContext {
     fn load(acct: &ActiveAccountRuntime) -> Self {
-        let pending = acct.storage.list_pending_changes().unwrap_or_default();
-        let conflicts = acct.storage.list_conflicts().unwrap_or_default();
+        Self::load_from_storage(&acct.storage)
+    }
+
+    fn load_from_storage(storage: &AccountStorage) -> Self {
+        let pending = storage.list_pending_changes().unwrap_or_default();
+        let conflicts = storage.list_conflicts().unwrap_or_default();
+        let remote_items = storage.list_remote_items().unwrap_or_default();
+        let remote_by_id: HashMap<String, RemoteDriveItem> = remote_items
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect();
 
         let mut conflict_paths = HashSet::with_capacity(conflicts.len());
         let mut conflict_item_ids = HashSet::with_capacity(conflicts.len());
         for c in &conflicts {
-            conflict_paths.insert(c.local_path.clone());
-            conflict_item_ids.insert(c.item_id.clone());
+            let resolved_id = resolve_temp_id_chain(storage, &c.item_id);
+            insert_item_and_ancestors(
+                &resolved_id,
+                &remote_by_id,
+                &mut conflict_item_ids,
+                &mut conflict_paths,
+            );
+            if resolved_id != c.item_id {
+                insert_item_and_ancestors(
+                    &c.item_id,
+                    &remote_by_id,
+                    &mut conflict_item_ids,
+                    &mut conflict_paths,
+                );
+            }
+            insert_path_and_ancestors(&c.local_path, &mut conflict_paths);
         }
 
-        let mut pending_paths = HashSet::with_capacity(pending.len());
-        let mut pending_item_ids = HashSet::with_capacity(pending.len());
+        let mut error_paths = HashSet::new();
+        let mut error_item_ids = HashSet::new();
+        let mut uploading_paths = HashSet::new();
+        let mut uploading_item_ids = HashSet::new();
+        let mut pending_paths = HashSet::new();
+        let mut pending_item_ids = HashSet::new();
+        let mut has_any_error = false;
+        let mut has_any_uploading = false;
+        let mut has_any_pending = false;
+
         for p in &pending {
-            if let Some(ref lp) = p.local_path {
-                pending_paths.insert(lp.clone());
+            if p.state == STATE_CONFLICT {
+                continue;
             }
-            if let Some(ref id) = p.item_id {
-                pending_item_ids.insert(id.clone());
+            let (target_ids, target_paths) = if p.state == STATE_FAILED {
+                has_any_error = true;
+                (&mut error_item_ids, &mut error_paths)
+            } else if matches!(p.state.as_str(), STATE_IN_PROGRESS | STATE_WAITING_JOB) {
+                has_any_uploading = true;
+                (&mut uploading_item_ids, &mut uploading_paths)
+            } else {
+                has_any_pending = true;
+                (&mut pending_item_ids, &mut pending_paths)
+            };
+
+            if let Some(ref raw_id) = p.item_id {
+                let resolved_id = resolve_temp_id_chain(storage, raw_id);
+                insert_item_and_ancestors(&resolved_id, &remote_by_id, target_ids, target_paths);
+                if resolved_id != *raw_id {
+                    insert_item_and_ancestors(raw_id, &remote_by_id, target_ids, target_paths);
+                }
+            }
+            if let Some(ref lp) = p.local_path {
+                insert_path_and_ancestors(lp, target_paths);
             }
         }
 
         Self {
             has_any_conflict: !conflicts.is_empty(),
-            has_any_pending: !pending.is_empty(),
+            has_any_error,
+            has_any_uploading,
+            has_any_pending,
             conflict_paths,
             conflict_item_ids,
+            error_paths,
+            error_item_ids,
+            uploading_paths,
+            uploading_item_ids,
             pending_paths,
             pending_item_ids,
         }
@@ -379,24 +501,43 @@ impl DaemonState {
     }
 
     fn set_sync_paused(&self, pause: bool) -> SyncControlResult {
-        let (effective_paused, should_wake, message) = match self.counters.write() {
-            Ok(mut c) => {
-                if c.locked {
-                    (c.paused, false, "Account is locked")
-                } else if !c.signed_in {
-                    (c.paused, false, "Not signed in")
-                } else if pause {
-                    c.paused = true;
-                    c.state = "paused".to_string();
-                    (true, false, "Sync paused")
-                } else {
-                    c.paused = false;
-                    c.state = "syncing".to_string();
-                    (false, true, "Sync resumed")
+        let (effective_paused, state_updated, resumed_from_pause, should_wake, message) =
+            match self.counters.write() {
+                Ok(mut c) => {
+                    if c.locked {
+                        (c.paused, false, false, false, "Account is locked")
+                    } else if !c.signed_in {
+                        (c.paused, false, false, false, "Not signed in")
+                    } else if pause {
+                        c.paused = true;
+                        c.state = "paused".to_string();
+                        (true, true, false, false, "Sync paused")
+                    } else {
+                        let was_paused = c.paused;
+                        c.paused = false;
+                        c.state = "syncing".to_string();
+                        (false, true, was_paused, true, "Sync resumed")
+                    }
+                }
+                Err(_) => (pause, false, false, false, "Internal lock error"),
+            };
+        #[cfg(target_os = "linux")]
+        if state_updated {
+            if let Ok(guard) = self.mount_lifecycle.lock() {
+                if let Some(ref handle) = guard.handle {
+                    handle.set_mount_status_override(if effective_paused {
+                        Some("paused")
+                    } else {
+                        None
+                    });
                 }
             }
-            Err(_) => (pause, false, "Internal lock error"),
-        };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = state_updated;
+        if resumed_from_pause {
+            self.delta_pull_requested.store(true, Ordering::SeqCst);
+        }
         if should_wake {
             self.sync_wake.notify_one();
         }
@@ -508,7 +649,7 @@ impl DaemonState {
 
     #[cfg(target_os = "linux")]
     fn mount_account_blocking(
-        &self,
+        self: &Arc<Self>,
         acct: &Arc<ActiveAccountRuntime>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<()> {
@@ -595,6 +736,7 @@ impl DaemonState {
         let virtual_entries: Arc<dyn outpost_drive_fuse::VirtualEntryProvider> =
             Arc::new(TrackerIgnoreVirtualEntryProvider);
 
+        let weak_daemon = Arc::downgrade(self);
         let fs = OutpostFuseFs::with_hooks(
             Arc::clone(&acct.storage),
             content_cache,
@@ -608,7 +750,22 @@ impl DaemonState {
         .map_err(|source| CliError::Io {
             path: Some(self.mountpoint.clone()),
             source,
-        })?;
+        })?
+        .with_on_local_mutation(Arc::new(move || {
+            if let Some(daemon) = weak_daemon.upgrade() {
+                let state_token = daemon.bump_state_token();
+                daemon.publish_event(IpcEvent::ItemStatusChanged {
+                    state_token,
+                    paths: Vec::new(),
+                });
+                daemon.publish_status_changed();
+                daemon.sync_wake.notify_one();
+            }
+        }));
+
+        if self.counters.read().map(|c| c.paused).unwrap_or(false) {
+            fs.set_mount_status_override(Some("paused"));
+        }
 
         let mut mount_cfg = FuseMountConfig::new(&self.mountpoint);
         mount_cfg.listen_prepare_for_sleep = self.listen_prepare_for_sleep;
@@ -797,8 +954,14 @@ impl DaemonState {
         };
 
         if rel_path.is_empty() {
+            let has_pending_changes =
+                lookup.has_any_error || lookup.has_any_uploading || lookup.has_any_pending;
             let sync_state = if lookup.has_any_conflict {
                 PathSyncState::Conflict
+            } else if lookup.has_any_error {
+                PathSyncState::Error
+            } else if lookup.has_any_uploading {
+                PathSyncState::Uploading
             } else if lookup.has_any_pending {
                 PathSyncState::PendingChanges
             } else {
@@ -813,7 +976,7 @@ impl DaemonState {
                 display_label: sync_state.display_label().to_string(),
                 emblem: sync_state.emblem_name().map(str::to_string),
                 available_offline: false,
-                has_pending_changes: lookup.has_any_pending,
+                has_pending_changes,
                 has_conflict: lookup.has_any_conflict,
                 size_bytes: None,
                 modified_at: None,
@@ -831,10 +994,19 @@ impl DaemonState {
             || item_id
                 .as_deref()
                 .is_some_and(|id| lookup.conflict_item_ids.contains(id));
+        let has_error = lookup.error_paths.contains(&rel_path)
+            || item_id
+                .as_deref()
+                .is_some_and(|id| lookup.error_item_ids.contains(id));
+        let has_uploading = lookup.uploading_paths.contains(&rel_path)
+            || item_id
+                .as_deref()
+                .is_some_and(|id| lookup.uploading_item_ids.contains(id));
         let has_pending = lookup.pending_paths.contains(&rel_path)
             || item_id
                 .as_deref()
                 .is_some_and(|id| lookup.pending_item_ids.contains(id));
+        let has_pending_changes = has_error || has_uploading || has_pending;
 
         let (available_offline, hydration) = if let Some(ref id) = item_id {
             let cache = acct.content_cache();
@@ -849,6 +1021,10 @@ impl DaemonState {
 
         let sync_state = if has_conflict {
             PathSyncState::Conflict
+        } else if has_error {
+            PathSyncState::Error
+        } else if has_uploading {
+            PathSyncState::Uploading
         } else if has_pending {
             PathSyncState::PendingChanges
         } else {
@@ -869,7 +1045,7 @@ impl DaemonState {
             display_label: sync_state.display_label().to_string(),
             emblem: sync_state.emblem_name().map(str::to_string),
             available_offline,
-            has_pending_changes: has_pending,
+            has_pending_changes,
             has_conflict,
             size_bytes: remote_item.as_ref().map(|i| i.size_bytes.max(0) as u64),
             modified_at: remote_item.and_then(|i| i.modified_at),
@@ -1209,50 +1385,29 @@ impl IpcHandler for DaemonIpcHandler {
                 IpcRequest::ResolveConflict(params) => {
                     let acct = self.require_account()?;
                     let access_token = self.current_access_token(&acct)?;
-                    let strategy = match params.resolution {
-                        ConflictResolutionChoice::KeepMine => ConflictResolution::KeepMine,
-                        ConflictResolutionChoice::KeepServer => ConflictResolution::KeepServer,
-                        ConflictResolutionChoice::KeepBoth => ConflictResolution::KeepBoth,
-                    };
-                    let (resolved_count, failed) = if params.all {
-                        let conflict_ids: Vec<String> = acct
-                            .storage
-                            .list_conflicts()
-                            .map_err(map_drive_error_to_ipc)?
-                            .into_iter()
-                            .map(|c| c.id)
-                            .collect();
-                        let report = acct
-                            .offline_engine
-                            .resolve_conflicts_bulk(&access_token, &conflict_ids, strategy)
-                            .await
-                            .map_err(map_drive_error_to_ipc)?;
-                        (
-                            report.resolved.len(),
-                            report
-                                .failed
-                                .into_iter()
-                                .map(|(id, msg)| format!("{id}: {msg}"))
-                                .collect(),
-                        )
-                    } else {
-                        let id = params.conflict_id.ok_or_else(|| {
-                            IpcError::InvalidRequest(
-                                "resolve_conflict requires conflict_id or all=true".to_string(),
-                            )
-                        })?;
-                        acct.offline_engine
-                            .resolve_conflict(&access_token, &id, strategy)
-                            .await
-                            .map_err(map_drive_error_to_ipc)?;
-                        (1, Vec::new())
-                    };
+                    let _op_guard = acct.sync_op_lock.lock().await;
+
+                    let (resolved_count, failed) = resolve_conflicts_for_ipc(
+                        &acct.storage,
+                        &acct.offline_engine,
+                        &access_token,
+                        params.conflict_id.as_deref(),
+                        params.all,
+                        params.resolution,
+                    )
+                    .await?;
+
                     let token = self.daemon.bump_state_token();
                     let (_, conflicts_count) = self.daemon.storage_counts();
                     self.daemon.publish_event(IpcEvent::ConflictsChanged {
                         conflicts_count,
                         state_token: token,
                     });
+                    self.daemon.publish_event(IpcEvent::ItemStatusChanged {
+                        state_token: token,
+                        paths: Vec::new(),
+                    });
+                    self.daemon.sync_wake.notify_one();
                     self.daemon.publish_status_changed();
                     Ok(serde_json::to_value(ResolveConflictResult {
                         resolved_count,
@@ -1377,6 +1532,30 @@ impl IpcHandler for DaemonIpcHandler {
                             // upload the same Pending Change simultaneously.
                             let _op_guard = acct.sync_op_lock.lock().await;
                             let _transfer_guard = ActiveTransferGuard::enter(&self.daemon);
+
+                            // Pull remote delta changes and retry previously failed Pending
+                            // Changes before replaying uploads / downloading offline items
+                            // (Spec M1 & Spec H2).
+                            if !paused {
+                                let os_adapter: Arc<dyn OsSyncAdapter> =
+                                    Arc::new(DaemonOsSyncAdapter {
+                                        daemon: Arc::clone(&self.daemon),
+                                    });
+                                let sync_engine = SyncEngine::with_config(
+                                    acct.client.clone(),
+                                    Arc::clone(&acct.storage),
+                                    Arc::clone(&acct.content_store),
+                                    os_adapter,
+                                    SyncConfig::default(),
+                                );
+                                sync_engine
+                                    .sync_delta_or_recover(&token)
+                                    .await
+                                    .map_err(map_drive_error_to_ipc)?;
+                                acct.offline_engine
+                                    .retry_all_failed()
+                                    .map_err(map_drive_error_to_ipc)?;
+                            }
 
                             let cache = acct.content_cache();
                             // When a specific path is requested, put its Available Offline
@@ -1745,11 +1924,35 @@ impl DaemonIpcHandler {
                 });
             }
 
-            // Quiesce background sync and unmount FUSE3 FIRST so no new desktop writes
-            // can slip in after counting or exporting (Finding #3).
-            acct.logout_cancel.cancel();
+            // Hold sync_op_lock to pause background replay/downloads WITHOUT cancelling
+            // `logout_cancel` yet, so if export fails or unmount is aborted the daemon's
+            // sync loop and mount stay completely healthy (Spec M4).
             let _op_guard = acct.sync_op_lock.lock().await;
 
+            // Perform `--export-unsaved` BEFORE unmounting or cancelling sync so a failed
+            // export (disk full, permissions, missing staged file) never leaves the daemon
+            // dead or unmounted.
+            let pre_export_fp = unsaved_work_fingerprint(&acct.storage)
+                .map_err(|e| internal_ipc_error(e.to_string()))?;
+            let mut exported_dir: Option<String> = None;
+            let mut exported_files = 0usize;
+            if let Some(ref dir_path) = export_dir_validated {
+                let acct_export = Arc::clone(&acct);
+                let mp_export = self.daemon.mountpoint.clone();
+                let dir_clone = dir_path.clone();
+                exported_files = tokio::task::spawn_blocking(move || {
+                    export_unsaved_copies(&acct_export.storage, Some(&mp_export), &dir_clone)
+                })
+                .await
+                .map_err(|e| internal_ipc_error(e.to_string()))?
+                .map_err(|e| IpcError::Remote {
+                    code: "export_failed".to_string(),
+                    message: format!("failed to export unsaved copies: {e}"),
+                })?;
+                exported_dir = Some(dir_path.display().to_string());
+            }
+
+            // Unmount FUSE3 now so no new desktop writes can slip in before final check/wipe.
             #[cfg(target_os = "linux")]
             {
                 let daemon_for_unmount = Arc::clone(&self.daemon);
@@ -1761,12 +1964,14 @@ impl DaemonIpcHandler {
                 .map_err(|e| internal_ipc_error(e.to_string()))?;
             }
 
-            // Re-count AFTER FUSE3 unmount so any write that landed between the fast
-            // pre-check and unmount is guaranteed to be caught!
+            // Re-count AFTER FUSE3 unmount so any write that landed between the pre-check
+            // and unmount is guaranteed to be caught (and remount cleanly with sync still
+            // alive if we must abort).
             let final_counts =
                 count_unsaved_work(&acct.storage).map_err(|e| internal_ipc_error(e.to_string()))?;
+            let post_unmount_fp = unsaved_work_fingerprint(&acct.storage)
+                .map_err(|e| internal_ipc_error(e.to_string()))?;
             if final_counts.has_unsaved() && export_dir_validated.is_none() && !params.discard {
-                // Remount cleanly so the user doesn't lose access to their drive.
                 #[cfg(target_os = "linux")]
                 {
                     let d = Arc::clone(&self.daemon);
@@ -1784,26 +1989,56 @@ impl DaemonIpcHandler {
                 });
             }
 
-            let mut exported_dir: Option<String> = None;
-            let mut exported_files = 0usize;
-            if let Some(dir_path) = export_dir_validated {
-                let acct_export = Arc::clone(&acct);
-                let mp_export = self.daemon.mountpoint.clone();
-                let dir_clone = dir_path.clone();
-                exported_files = tokio::task::spawn_blocking(move || {
-                    export_unsaved_copies(&acct_export.storage, Some(&mp_export), &dir_clone)
-                })
-                .await
-                .map_err(|e| internal_ipc_error(e.to_string()))?
-                .map_err(|e| IpcError::Remote {
-                    code: "export_failed".to_string(),
-                    message: format!("failed to export unsaved copies: {e}"),
-                })?;
-                exported_dir = Some(dir_path.display().to_string());
+            // If new unsaved work appeared between the pre-unmount export and unmount,
+            // export the final post-unmount snapshot; remount cleanly if that fails.
+            if let Some(ref dir_path) = export_dir_validated {
+                if post_unmount_fp != pre_export_fp {
+                    let acct_export = Arc::clone(&acct);
+                    let dir_clone = dir_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        export_unsaved_copies(&acct_export.storage, None, &dir_clone)
+                    })
+                    .await
+                    {
+                        Ok(Ok(count)) => {
+                            exported_files = exported_files.saturating_add(count);
+                        }
+                        Ok(Err(e)) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let d = Arc::clone(&self.daemon);
+                                let a = Arc::clone(&acct);
+                                let rt = self.runtime_handle.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    d.mount_account_blocking(&a, rt)
+                                })
+                                .await;
+                            }
+                            return Err(IpcError::Remote {
+                                code: "export_failed".to_string(),
+                                message: format!("failed to export unsaved copies: {e}"),
+                            });
+                        }
+                        Err(e) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let d = Arc::clone(&self.daemon);
+                                let a = Arc::clone(&acct);
+                                let rt = self.runtime_handle.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    d.mount_account_blocking(&a, rt)
+                                })
+                                .await;
+                            }
+                            return Err(internal_ipc_error(e.to_string()));
+                        }
+                    }
+                }
             }
 
-            // Only after unmount and export succeed: revoke token, wipe local storage,
-            // and detach daemon account (so any earlier failure remains cleanly retryable!).
+            // Only after export and unmount succeed: cancel background sync, revoke token,
+            // wipe local storage, and detach daemon account!
+            acct.logout_cancel.cancel();
             #[cfg(target_os = "linux")]
             acct.access_provider.set_offline();
 
@@ -2200,6 +2435,12 @@ impl DaemonIpcHandler {
                 })
             }
             ContextActionId::SyncNow => {
+                if let Ok(acct) = self.require_account() {
+                    let _ = acct.offline_engine.retry_all_failed();
+                }
+                self.daemon
+                    .delta_pull_requested
+                    .store(true, Ordering::SeqCst);
                 self.daemon.sync_wake.notify_one();
                 Ok(PerformActionResult {
                     action,
@@ -2646,6 +2887,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         tray_snapshot_lock: Mutex::new(()),
         tray_state_tx,
         sync_wake: Arc::new(Notify::new()),
+        delta_pull_requested: AtomicBool::new(false),
     });
 
     if shutdown.is_cancelled() {
@@ -3518,6 +3760,24 @@ fn spawn_replay_task(
         let _op_guard = acct.sync_op_lock.lock().await;
         let _transfer_guard = ActiveTransferGuard::enter(&daemon);
 
+        // Spec M1: pull remote delta changes when resuming from pause or on SyncNow wake.
+        let mut delta_err: Option<String> = None;
+        if daemon.delta_pull_requested.swap(false, Ordering::SeqCst) {
+            let os_adapter: Arc<dyn OsSyncAdapter> = Arc::new(DaemonOsSyncAdapter {
+                daemon: Arc::clone(&daemon),
+            });
+            let sync_engine = SyncEngine::with_config(
+                acct.client.clone(),
+                Arc::clone(&acct.storage),
+                Arc::clone(&acct.content_store),
+                os_adapter,
+                SyncConfig::default(),
+            );
+            if let Err(err) = sync_engine.sync_delta_or_recover(&access_token).await {
+                delta_err = Some(err.to_string());
+            }
+        }
+
         let replay_res = acct.offline_engine.replay_all(&access_token).await;
         let cache = acct.content_cache();
         let offline_res = cache.reconcile_available_offline(&access_token).await;
@@ -3530,6 +3790,13 @@ fn spawn_replay_task(
             }
             (Ok(r), Ok(o)) => {
                 record_replay_last_error(&daemon, Some(r), Some(o));
+                if let Some(d_err) = delta_err {
+                    if let Ok(mut c) = daemon.counters.write() {
+                        if c.last_error.is_none() {
+                            c.last_error = Some(d_err);
+                        }
+                    }
+                }
             }
         }
 
@@ -3865,7 +4132,690 @@ fn spawn_tray_command_dispatcher(
     })
 }
 
+/// Resolves one conflict or all conflicts over IPC, dispatching Share-Link Trash-impact
+/// holds (`trash_share_link_impact`) to `resolve_trash_impact` and content/name conflicts
+/// to `resolve_conflict`, rejecting mismatched strategies cleanly, and inspecting actual
+/// outcomes (`Resolved*` vs `Reconflicted` / `HeldTrashImpact`) so `resolved_count` is
+/// always accurate (Spec C1 + Spec M5).
+async fn resolve_conflicts_for_ipc(
+    storage: &AccountStorage,
+    offline_engine: &OfflineWriteEngine,
+    access_token: &str,
+    conflict_id: Option<&str>,
+    all: bool,
+    resolution: ConflictResolutionChoice,
+) -> std::result::Result<(usize, Vec<String>), IpcError> {
+    if !all {
+        let id = conflict_id.ok_or_else(|| {
+            IpcError::InvalidRequest(
+                "resolve_conflict requires conflict_id or all=true".to_string(),
+            )
+        })?;
+        let conflict = storage
+            .get_conflict(id)
+            .map_err(map_drive_error_to_ipc)?
+            .ok_or_else(|| IpcError::Remote {
+                code: "not_found".to_string(),
+                message: format!("Drive conflict not found: {id}"),
+            })?;
+
+        let is_trash_hold = conflict.reason == CONFLICT_REASON_TRASH_SHARE_LINK_IMPACT;
+        if is_trash_hold && !resolution.is_trash_impact_strategy() {
+            return Err(IpcError::InvalidRequest(format!(
+                "conflict {id} is a Trash Share-Link impact hold (trash_impact_hold); use confirm_trash_revoke_shares (--confirm-trash) or cancel_trash_keep_file (--keep-file)"
+            )));
+        }
+        if !is_trash_hold && resolution.is_trash_impact_strategy() {
+            return Err(IpcError::InvalidRequest(format!(
+                "conflict {id} is not a Trash Share-Link impact hold (reason={}); use keep_mine, keep_server, or keep_both",
+                conflict.reason
+            )));
+        }
+
+        return match resolve_one_conflict_record(
+            offline_engine,
+            access_token,
+            &conflict,
+            resolution,
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok((1, Vec::new())),
+            Ok(Err(reason)) => Ok((0, vec![reason])),
+            Err(err) => Err(map_drive_error_to_ipc(err)),
+        };
+    }
+
+    let conflicts = storage.list_conflicts().map_err(map_drive_error_to_ipc)?;
+    let mut resolved_count = 0usize;
+    let mut failed = Vec::new();
+    for conflict in &conflicts {
+        let is_trash_hold = conflict.reason == CONFLICT_REASON_TRASH_SHARE_LINK_IMPACT;
+        if is_trash_hold && !resolution.is_trash_impact_strategy() {
+            failed.push(format!(
+                "{}: Trash Share-Link impact hold requires confirm_trash_revoke_shares (--confirm-trash) or cancel_trash_keep_file (--keep-file)",
+                conflict.id
+            ));
+            continue;
+        }
+        if !is_trash_hold && resolution.is_trash_impact_strategy() {
+            failed.push(format!(
+                "{}: strategy {} only applies to Trash Share-Link impact holds (reason={})",
+                conflict.id,
+                resolution.as_str(),
+                conflict.reason
+            ));
+            continue;
+        }
+
+        match resolve_one_conflict_record(offline_engine, access_token, conflict, resolution).await
+        {
+            Ok(Ok(())) => resolved_count += 1,
+            Ok(Err(reason)) => failed.push(reason),
+            Err(err) => {
+                if err.is_protocol_too_old() || matches!(err, DriveError::AccountLocked { .. }) {
+                    return Err(map_drive_error_to_ipc(err));
+                }
+                failed.push(format!("{}: {err}", conflict.id));
+            }
+        }
+    }
+    Ok((resolved_count, failed))
+}
+
+async fn resolve_one_conflict_record(
+    offline_engine: &OfflineWriteEngine,
+    access_token: &str,
+    conflict: &ConflictRecord,
+    resolution: ConflictResolutionChoice,
+) -> outpost_drive_core::Result<std::result::Result<(), String>> {
+    match resolution {
+        ConflictResolutionChoice::ConfirmTrashRevokeShares => {
+            let outcome = offline_engine
+                .resolve_trash_impact(
+                    access_token,
+                    &conflict.id,
+                    TrashImpactResolution::TrashAndRevokeShareLinks,
+                )
+                .await?;
+            Ok(classify_trash_impact_outcome(&conflict.id, outcome))
+        }
+        ConflictResolutionChoice::CancelTrashKeepFile => {
+            let outcome = offline_engine
+                .resolve_trash_impact(access_token, &conflict.id, TrashImpactResolution::KeepFile)
+                .await?;
+            Ok(classify_trash_impact_outcome(&conflict.id, outcome))
+        }
+        ConflictResolutionChoice::KeepMine
+        | ConflictResolutionChoice::KeepServer
+        | ConflictResolutionChoice::KeepBoth => {
+            let strategy = match resolution {
+                ConflictResolutionChoice::KeepMine => ConflictResolution::KeepMine,
+                ConflictResolutionChoice::KeepServer => ConflictResolution::KeepServer,
+                ConflictResolutionChoice::KeepBoth => ConflictResolution::KeepBoth,
+                ConflictResolutionChoice::ConfirmTrashRevokeShares
+                | ConflictResolutionChoice::CancelTrashKeepFile => unreachable!(),
+            };
+            let outcome = offline_engine
+                .resolve_conflict(access_token, &conflict.id, strategy)
+                .await?;
+            Ok(classify_conflict_resolution_outcome(&conflict.id, outcome))
+        }
+    }
+}
+
+fn classify_conflict_resolution_outcome(
+    conflict_id: &str,
+    outcome: ConflictResolutionOutcome,
+) -> std::result::Result<(), String> {
+    match outcome {
+        ConflictResolutionOutcome::ResolvedKeepMine { .. }
+        | ConflictResolutionOutcome::ResolvedKeepServer { .. }
+        | ConflictResolutionOutcome::ResolvedKeepBoth { .. } => Ok(()),
+        ConflictResolutionOutcome::Reconflicted(refreshed) => Err(format!(
+            "{conflict_id}: reconflicted — file changed again on the server during resolution; refreshed conflict {} ({})",
+            refreshed.id, refreshed.local_path
+        )),
+        ConflictResolutionOutcome::HeldTrashImpact(hold) => Err(format!(
+            "{conflict_id}: held_trash_impact — {} active Share Link(s) would be revoked (conflict {}); resolve with confirm_trash_revoke_shares (--confirm-trash) or cancel_trash_keep_file (--keep-file)",
+            hold.active_share_count, hold.id
+        )),
+    }
+}
+
+fn classify_trash_impact_outcome(
+    conflict_id: &str,
+    outcome: ReplayStepOutcome,
+) -> std::result::Result<(), String> {
+    match outcome {
+        ReplayStepOutcome::Completed { .. } | ReplayStepOutcome::SelfHealed { .. } => Ok(()),
+        ReplayStepOutcome::HeldTrashImpact { conflict, .. } => Err(format!(
+            "{conflict_id}: held_trash_impact — {} active Share Link(s) still require confirmation (conflict {})",
+            conflict.active_share_count, conflict.id
+        )),
+        ReplayStepOutcome::HeldConflict { conflict, .. } => Err(format!(
+            "{conflict_id}: reconflicted — Trash operation hit a conflict {} ({})",
+            conflict.id, conflict.reason
+        )),
+        ReplayStepOutcome::PartialUpload { .. } | ReplayStepOutcome::NoRunnableOps => Err(format!(
+            "{conflict_id}: Trash impact resolution did not complete"
+        )),
+    }
+}
+
+fn unsaved_work_fingerprint(storage: &AccountStorage) -> Result<Vec<String>> {
+    let mut fp = Vec::new();
+    for op in storage.list_pending_changes()? {
+        fp.push(format!(
+            "p:{}:{}:{}:{}",
+            op.id,
+            op.seq,
+            op.state,
+            op.local_sha256.as_deref().unwrap_or("")
+        ));
+    }
+    for c in storage.list_conflicts()? {
+        fp.push(format!("c:{}:{}:{}", c.id, c.created_at, c.reason));
+    }
+    fp.sort();
+    Ok(fp)
+}
+
 /// Validates an Instance URL override (exposed for tests and CLI validation).
 pub fn parse_instance_url_override(raw: &str) -> Result<InstanceUrl> {
     Ok(InstanceUrl::parse(raw)?)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use outpost_drive_core::keystore::StoredCredentials;
+    use outpost_drive_core::offline::{OP_EDIT, OP_TRASH, STATE_QUEUED, STATE_TRASH_IMPACT_HOLD};
+    use outpost_drive_core::storage::{
+        AvailableOfflineMark, OfflineFileRecord, PendingChangeRecord,
+    };
+
+    use super::*;
+
+    struct TestNoopKeystore;
+
+    impl CredentialStore for TestNoopKeystore {
+        fn save(
+            &self,
+            _key: &AccountKey,
+            _creds: &StoredCredentials,
+        ) -> outpost_drive_core::Result<()> {
+            Ok(())
+        }
+        fn load(&self, _key: &AccountKey) -> outpost_drive_core::Result<Option<StoredCredentials>> {
+            Ok(None)
+        }
+        fn delete(&self, _key: &AccountKey) -> outpost_drive_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_daemon_and_runtime(
+        base_url: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<DaemonState>,
+        Arc<ActiveAccountRuntime>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let instance_url = InstanceUrl::parse(base_url).unwrap();
+        let key = AccountKey::new(instance_url.clone(), "usr_test").unwrap();
+        let storage = Arc::new(AccountStorage::open(&roots, &key).unwrap());
+        let client = DriveHttpClient::new(DriveClientConfig::new(instance_url.clone())).unwrap();
+        let content_store: Arc<dyn ContentStore> =
+            Arc::new(LocalContentStore::new(storage.paths().clone()));
+        let content_cache = Arc::new(
+            ContentCache::new(client.clone(), Arc::clone(&storage), CacheConfig::default())
+                .unwrap(),
+        );
+        let offline_engine = Arc::new(OfflineWriteEngine::new(
+            client.clone(),
+            Arc::clone(&storage),
+            Arc::clone(&content_store),
+            ReplayConfig::default(),
+        ));
+        let shares_client = ShareLinksClient::new(client.clone());
+        let keystore: Arc<Box<dyn CredentialStore>> = Arc::new(Box::new(TestNoopKeystore));
+
+        let shutdown = CancellationToken::new();
+        let mountpoint = tmp.path().join("Outpost Drive");
+        let (tray_state_tx, _rx) = watch::channel(TraySnapshot::default());
+        let leases = PluginLeaseRegistry::default();
+        let probe: Arc<dyn OmarchyProbe> = Arc::new(CommandOmarchyProbe::new("/nonexistent"));
+        let tray_mode = TrayModeController::new(TrayModeName::Auto, None, probe, leases.clone());
+
+        let runtime = Arc::new(ActiveAccountRuntime {
+            account_key: key.clone(),
+            client,
+            keystore,
+            storage,
+            storage_roots: roots.clone(),
+            content_store,
+            content_cache,
+            configured_cap: RwLock::new(AutoCacheCap::default()),
+            offline_engine,
+            shares_client,
+            updates_config: UpdatesConfig::default(),
+            ca_cert_path: None,
+            logout_cancel: shutdown.child_token(),
+            sync_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(target_os = "linux")]
+            access_provider: Arc::new(StaticAccessProvider::online("tok")),
+        });
+
+        let daemon = Arc::new(DaemonState {
+            config_path: tmp.path().join("config.toml"),
+            storage_roots: roots,
+            passphrase_env: None,
+            shutdown,
+            sync_task: Mutex::new(None),
+            mountpoint,
+            socket_path: tmp.path().join("ipc.sock"),
+            omarchy_shell_bin: PathBuf::from("/nonexistent"),
+            listen_prepare_for_sleep: false,
+            mounted: AtomicBool::new(false),
+            state_token: AtomicU64::new(1),
+            counters: RwLock::new(DaemonSyncCounters {
+                state: "idle".to_string(),
+                online: true,
+                signed_in: true,
+                instance_url: Some(instance_url.to_string()),
+                user_id: Some("usr_test".to_string()),
+                ..DaemonSyncCounters::default()
+            }),
+            account: RwLock::new(Some(Arc::clone(&runtime))),
+            mount_lifecycle: Mutex::new(MountLifecycle::default()),
+            leases,
+            tray_mode,
+            registered_roots: Mutex::new(BTreeMap::new()),
+            pending_open_ui_tab: Mutex::new(None),
+            publisher: RwLock::new(None),
+            tray_snapshot_lock: Mutex::new(()),
+            tray_state_tx,
+            sync_wake: Arc::new(Notify::new()),
+            delta_pull_requested: AtomicBool::new(false),
+        });
+
+        (tmp, daemon, runtime)
+    }
+
+    fn remote_item(
+        id: &str,
+        parent_id: &str,
+        name: &str,
+        kind: &str,
+        path: &str,
+    ) -> RemoteDriveItem {
+        RemoteDriveItem {
+            id: id.to_string(),
+            parent_id: parent_id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            size_bytes: if kind == "folder" { 0 } else { 64 },
+            modified_at: Some("2026-12-23T00:00:00Z".to_string()),
+            path: path.to_string(),
+            mime_type: None,
+            write_etag: Some(format!("etag_{id}")),
+            content_sha256: None,
+            last_modified_device_name: None,
+            last_modified_source: None,
+            starred: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn evaluate_one_path_surfaces_uploading_error_and_subfolder_rollup_precedence() {
+        let (_tmp, daemon, runtime) = test_daemon_and_runtime("http://127.0.0.1:9");
+        runtime
+            .storage
+            .replace_remote_tree(
+                &[
+                    remote_item("fld_root_a", "", "Projects", "folder", "Projects"),
+                    remote_item(
+                        "fld_sub_err",
+                        "fld_root_a",
+                        "ErrSub",
+                        "folder",
+                        "Projects/ErrSub",
+                    ),
+                    remote_item(
+                        "fld_sub_up",
+                        "fld_root_a",
+                        "UpSub",
+                        "folder",
+                        "Projects/UpSub",
+                    ),
+                    remote_item(
+                        "fld_sub_cnf",
+                        "fld_root_a",
+                        "CnfSub",
+                        "folder",
+                        "Projects/CnfSub",
+                    ),
+                    remote_item("fld_offline", "", "Offline", "folder", "Offline"),
+                    remote_item(
+                        "f_err",
+                        "fld_sub_err",
+                        "broken.md",
+                        "file",
+                        "Projects/ErrSub/broken.md",
+                    ),
+                    remote_item(
+                        "f_up",
+                        "fld_sub_up",
+                        "sending.md",
+                        "file",
+                        "Projects/UpSub/sending.md",
+                    ),
+                    remote_item(
+                        "f_cnf",
+                        "fld_sub_cnf",
+                        "diverged.md",
+                        "file",
+                        "Projects/CnfSub/diverged.md",
+                    ),
+                    remote_item("f_off", "fld_offline", "ok.md", "file", "Offline/ok.md"),
+                ],
+                1,
+            )
+            .unwrap();
+
+        // Mark `Offline` Available Offline and materialize `Offline/ok.md`.
+        runtime
+            .storage
+            .set_available_offline_mark(&AvailableOfflineMark {
+                item_id: "fld_offline".to_string(),
+                marked_at: 1,
+                recursive: true,
+                synced_write_etag: None,
+                synced_content_sha256: None,
+            })
+            .unwrap();
+        LocalContentStore::new(runtime.storage.paths().clone())
+            .write_offline_bytes("f_off", &[b'a'; 64])
+            .unwrap();
+        runtime
+            .storage
+            .upsert_offline_file(&OfflineFileRecord {
+                item_id: "f_off".to_string(),
+                size_bytes: 64,
+                write_etag: Some("etag_f_off".to_string()),
+                content_sha256: None,
+                modified_at: Some("2026-12-23T00:00:00Z".to_string()),
+                synced_at: 1,
+            })
+            .unwrap();
+
+        // Add STATE_FAILED op on `Projects/ErrSub/broken.md`.
+        runtime
+            .storage
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "pch_err".to_string(),
+                item_id: Some("f_err".to_string()),
+                op: OP_EDIT.to_string(),
+                local_path: Some("Projects/ErrSub/broken.md".to_string()),
+                state: STATE_FAILED.to_string(),
+                last_error: Some("422 invalid".to_string()),
+                created_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Add STATE_IN_PROGRESS op on `Projects/UpSub/sending.md`.
+        runtime
+            .storage
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "pch_up".to_string(),
+                item_id: Some("f_up".to_string()),
+                op: OP_EDIT.to_string(),
+                local_path: Some("Projects/UpSub/sending.md".to_string()),
+                state: STATE_IN_PROGRESS.to_string(),
+                created_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Add Conflict on `Projects/CnfSub/diverged.md`.
+        runtime
+            .storage
+            .upsert_conflict(&ConflictRecord {
+                id: "cnf_1".to_string(),
+                item_id: "f_cnf".to_string(),
+                local_path: "Projects/CnfSub/diverged.md".to_string(),
+                reason: "version_conflict".to_string(),
+                created_at: 1,
+                ..ConflictRecord::default()
+            })
+            .unwrap();
+
+        let entries = daemon.evaluate_paths_batch(&[
+            "Projects/ErrSub/broken.md".to_string(),
+            "Projects/ErrSub".to_string(),
+            "Projects/UpSub/sending.md".to_string(),
+            "Projects/UpSub".to_string(),
+            "Projects/CnfSub".to_string(),
+            "Projects".to_string(),
+            "Offline".to_string(),
+            "".to_string(),
+        ]);
+
+        assert_eq!(entries[0].sync_state, PathSyncState::Error);
+        assert!(entries[0].has_pending_changes);
+        assert_eq!(entries[1].sync_state, PathSyncState::Error);
+        assert_eq!(entries[2].sync_state, PathSyncState::Uploading);
+        assert!(entries[2].has_pending_changes);
+        assert_eq!(entries[3].sync_state, PathSyncState::Uploading);
+        assert_eq!(entries[4].sync_state, PathSyncState::Conflict);
+        // Parent `Projects` has Conflict + Error + Uploading descendants -> Conflict wins!
+        assert_eq!(entries[5].sync_state, PathSyncState::Conflict);
+        assert_eq!(entries[6].sync_state, PathSyncState::AvailableOffline);
+        // Root has Conflict + Error + Uploading -> Conflict wins!
+        assert_eq!(entries[7].sync_state, PathSyncState::Conflict);
+
+        // Remove the conflict -> `Projects` rolls up Error > Uploading!
+        runtime.storage.delete_conflict("cnf_1").unwrap();
+        let after_no_cnf = daemon.evaluate_paths_batch(&["Projects".to_string(), "".to_string()]);
+        assert_eq!(after_no_cnf[0].sync_state, PathSyncState::Error);
+        assert_eq!(after_no_cnf[1].sync_state, PathSyncState::Error);
+
+        // Remove the failed op -> `Projects` rolls up Uploading!
+        runtime.storage.delete_pending_change("pch_err").unwrap();
+        let after_no_err = daemon.evaluate_paths_batch(&["Projects".to_string(), "".to_string()]);
+        assert_eq!(after_no_err[0].sync_state, PathSyncState::Uploading);
+        assert_eq!(after_no_err[1].sync_state, PathSyncState::Uploading);
+    }
+
+    #[tokio::test]
+    async fn resolve_conflicts_for_ipc_handles_trash_impact_and_mismatched_strategies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Minimal mock HTTP server returning 200 OK for POST /api/v1/drive/trash.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = br#"{"trashed_ids":["itm_shared_2"]}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let (_tmp, _daemon, runtime) = test_daemon_and_runtime(&format!("http://{addr}"));
+        runtime
+            .storage
+            .replace_remote_tree(
+                &[
+                    remote_item("itm_shared_1", "", "keep.pdf", "file", "keep.pdf"),
+                    remote_item("itm_shared_2", "", "trash.pdf", "file", "trash.pdf"),
+                ],
+                1,
+            )
+            .unwrap();
+
+        // Seed two trash_impact_hold conflicts.
+        for (cid, pid, iid, path) in [
+            ("cnf_keep", "pch_keep", "itm_shared_1", "keep.pdf"),
+            ("cnf_trash", "pch_trash", "itm_shared_2", "trash.pdf"),
+        ] {
+            runtime
+                .storage
+                .upsert_pending_change(&PendingChangeRecord {
+                    id: pid.to_string(),
+                    item_id: Some(iid.to_string()),
+                    op: OP_TRASH.to_string(),
+                    local_path: Some(path.to_string()),
+                    state: STATE_TRASH_IMPACT_HOLD.to_string(),
+                    conflict_id: Some(cid.to_string()),
+                    created_at: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            runtime
+                .storage
+                .upsert_conflict(&ConflictRecord {
+                    id: cid.to_string(),
+                    item_id: iid.to_string(),
+                    local_path: path.to_string(),
+                    pending_change_id: Some(pid.to_string()),
+                    active_share_count: 2,
+                    affected_item_count: 1,
+                    reason: CONFLICT_REASON_TRASH_SHARE_LINK_IMPACT.to_string(),
+                    created_at: 1,
+                    ..ConflictRecord::default()
+                })
+                .unwrap();
+        }
+
+        // Mismatched strategy (`KeepMine` on a `trash_impact_hold`) MUST be rejected cleanly.
+        let mismatch = resolve_conflicts_for_ipc(
+            &runtime.storage,
+            &runtime.offline_engine,
+            "tok",
+            Some("cnf_keep"),
+            false,
+            ConflictResolutionChoice::KeepMine,
+        )
+        .await
+        .expect_err("KeepMine must be rejected for trash_impact_hold");
+        assert!(matches!(mismatch, IpcError::InvalidRequest(_)));
+
+        // CancelTrashKeepFile keeps the file and removes both conflict + queued trash op.
+        let (resolved_keep, failed_keep) = resolve_conflicts_for_ipc(
+            &runtime.storage,
+            &runtime.offline_engine,
+            "tok",
+            Some("cnf_keep"),
+            false,
+            ConflictResolutionChoice::CancelTrashKeepFile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_keep, 1);
+        assert!(failed_keep.is_empty());
+        assert!(runtime.storage.get_conflict("cnf_keep").unwrap().is_none());
+        assert!(runtime
+            .storage
+            .get_pending_change("pch_keep")
+            .unwrap()
+            .is_none());
+
+        // ConfirmTrashRevokeShares executes POST /api/v1/drive/trash and resolves cleanly.
+        let (resolved_trash, failed_trash) = resolve_conflicts_for_ipc(
+            &runtime.storage,
+            &runtime.offline_engine,
+            "tok",
+            Some("cnf_trash"),
+            false,
+            ConflictResolutionChoice::ConfirmTrashRevokeShares,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_trash, 1);
+        assert!(failed_trash.is_empty());
+        assert!(runtime.storage.get_conflict("cnf_trash").unwrap().is_none());
+    }
+
+    #[test]
+    fn classify_outcomes_never_overcounts_reconflicted_or_held_trash_impact() {
+        let reconf = classify_conflict_resolution_outcome(
+            "cnf_1",
+            ConflictResolutionOutcome::Reconflicted(ConflictRecord {
+                id: "cnf_2".to_string(),
+                local_path: "Notes/a.md".to_string(),
+                ..ConflictRecord::default()
+            }),
+        );
+        let msg = reconf.expect_err("Reconflicted must not count as resolved");
+        assert!(msg.contains("reconflicted"));
+        assert!(msg.contains("cnf_2"));
+
+        let held = classify_conflict_resolution_outcome(
+            "cnf_3",
+            ConflictResolutionOutcome::HeldTrashImpact(ConflictRecord {
+                id: "cnf_hold".to_string(),
+                active_share_count: 3,
+                ..ConflictRecord::default()
+            }),
+        );
+        let hold_msg = held.expect_err("HeldTrashImpact must not count as resolved");
+        assert!(hold_msg.contains("held_trash_impact"));
+        assert!(hold_msg.contains("3 active Share Link"));
+    }
+
+    #[tokio::test]
+    async fn handle_logout_failed_export_preserves_sync_loop_and_account() {
+        let (tmp, daemon, runtime) = test_daemon_and_runtime("http://127.0.0.1:9");
+        // Seed a Pending Change whose staged payload file is missing so export fails closed!
+        runtime
+            .storage
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "pch_missing".to_string(),
+                item_id: Some("local_1".to_string()),
+                op: "create_file".to_string(),
+                local_path: Some("broken.txt".to_string()),
+                payload_path: Some("staged/does-not-exist.bin".to_string()),
+                state: STATE_QUEUED.to_string(),
+                created_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let export_dir = tmp.path().join("backup-out");
+        let handler = DaemonIpcHandler {
+            daemon: Arc::clone(&daemon),
+            runtime_handle: tokio::runtime::Handle::current(),
+        };
+        let err = handler
+            .handle_logout(outpost_drive_ipc::LogoutParams {
+                export_unsaved_dir: Some(export_dir.display().to_string()),
+                discard: false,
+            })
+            .await
+            .expect_err("missing staged payload must fail export");
+        assert!(matches!(
+            err,
+            IpcError::Remote { ref code, .. } if code == "export_failed"
+        ));
+        assert!(
+            !runtime.logout_cancel.is_cancelled(),
+            "failed export must NOT cancel background sync!"
+        );
+        assert!(
+            daemon.account.read().unwrap().is_some(),
+            "failed export must NOT detach active account!"
+        );
+    }
 }

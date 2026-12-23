@@ -1609,6 +1609,7 @@ mod tests {
     #[test]
     fn capabilities_outside_calls_gating_respects_external_lookups_and_successor_switches() {
         let allowed = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec!["external_lookups_preference".to_string()],
             features: serde_json::json!({ "external_lookups": true, "share_links": true }),
             drive: serde_json::json!({}),
@@ -1619,6 +1620,7 @@ mod tests {
         assert_eq!(allowed.share_max_lifetime_hours(), Some(168));
 
         let disabled_lookups = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({ "external_lookups": false }),
             drive: serde_json::json!({}),
@@ -1627,6 +1629,7 @@ mod tests {
         assert!(!disabled_lookups.allows_external_lookups());
 
         let disabled_successor = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({ "external_lookups": true, "external_calls": false }),
             drive: serde_json::json!({}),
@@ -1635,6 +1638,7 @@ mod tests {
         assert!(!disabled_successor.allows_external_lookups());
 
         let disabled_inverted = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({
                 "external_lookups": true,
@@ -1646,6 +1650,7 @@ mod tests {
         assert!(!disabled_inverted.allows_external_lookups());
 
         let successor_only_enabled = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({ "external_calls": true }),
             drive: serde_json::json!({}),
@@ -1654,6 +1659,7 @@ mod tests {
         assert!(successor_only_enabled.allows_external_lookups());
 
         let empty_fail_closed = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({}),
             drive: serde_json::json!({}),
@@ -1758,6 +1764,7 @@ mod tests {
 
     fn caps_with_external_lookups(enabled: bool) -> CapabilitiesResponse {
         CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![
                 "drive_oauth".to_string(),
                 "external_lookups_preference".to_string(),
@@ -1797,6 +1804,7 @@ mod tests {
         let allowed_caps = caps_with_external_lookups(true);
         let denied_caps = caps_with_external_lookups(false);
         let denied_successor_caps = CapabilitiesResponse {
+            user_id: None,
             capabilities: vec![],
             features: serde_json::json!({
                 "external_lookups": true,

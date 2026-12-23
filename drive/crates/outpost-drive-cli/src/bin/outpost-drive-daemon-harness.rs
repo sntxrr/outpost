@@ -40,13 +40,17 @@ mod linux_harness {
     use outpost_drive_core::protocol::RevocationAction;
     use outpost_drive_core::storage::{AccountStorage, AvailableOfflineMark, StorageRoots};
     use outpost_drive_core::tls::build_tls_client_config;
-    use outpost_drive_fuse::{find_mountinfo_entry, parse_mountinfo, read_proc_mountinfo};
+    use outpost_drive_fuse::{
+        find_mountinfo_entry, parse_mountinfo, read_proc_mountinfo, STATUS_METADATA_FILENAME,
+    };
     use outpost_drive_ipc::{
-        ActionsParams, ActionsResult, AsyncIpcClient, CacheStatusResult, DaemonStatus, IpcEvent,
-        IpcEventKind, IpcRequest, LeasePluginParams, LeasePluginResult, MountControlCommand,
+        ActionsParams, ActionsResult, AsyncIpcClient, CacheStatusResult, ConflictResolutionChoice,
+        CreateShareParams, CreateShareResult, DaemonStatus, IpcEvent, IpcEventKind, IpcRequest,
+        LeasePluginParams, LeasePluginResult, ListConflictsResult, MountControlCommand,
         MountControlParams, MountControlResult, OpenUiParams, OpenUiResult, OpenUiTarget,
-        RegisterRootsParams, RegisterRootsResult, StatusBatchParams, StatusBatchResult,
-        SubscribeParams, UiTab,
+        RegisterRootsParams, RegisterRootsResult, ResolveConflictParams, ResolveConflictResult,
+        StatusBatchParams, StatusBatchResult, SubscribeParams, SyncControlCommand,
+        SyncControlParams, SyncControlResult, UiTab, CONFLICT_KIND_TRASH_IMPACT_HOLD,
     };
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     use reqwest::Method;
@@ -521,6 +525,10 @@ mod linux_harness {
 
         println!("==> Scenario 5: startup with revocation_verification_pending stays unmounted until verified");
         scenario_revocation_verification_pending_blocks_mount(&server, &outpost_drive_bin).await;
+
+        println!("==> Scenario 6: FUSE write wakes sync immediately, paused .outpost-drive-status.json + delta pull on resume, and Share-Link Trash-impact resolution");
+        scenario_fuse_wake_paused_status_resume_delta_and_trash_impact(&server, &outpost_drive_bin)
+            .await;
 
         println!("==> All outpost-drive daemon live Linux harness scenarios PASSED!");
     }
@@ -1037,6 +1045,309 @@ mod linux_harness {
         assert!(!is_mounted_in_mountinfo(&sb.mountpoint));
         let paths = sb.roots.account_paths(&sb.account_key);
         assert!(!paths.data_dir.exists());
+
+        let pid = daemon_child.id().unwrap() as i32;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(10), daemon_child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success());
+    }
+
+    async fn scenario_fuse_wake_paused_status_resume_delta_and_trash_impact(
+        server: &LiveOutpostServer,
+        outpost_drive_bin: &Path,
+    ) {
+        let (_client, creds) = server.login_drive_device("Live Sync Wake Box").await;
+        let (peer_client, peer_creds) = server.login_drive_device("Verify Peer").await;
+        let peer_access_token = peer_creds.access_token.expose_secret();
+        let sb = DaemonSandbox::new(server, &creds, "live-wake");
+
+        let mut daemon_child = sb.spawn_daemon(outpost_drive_bin, &[]);
+        sb.wait_notify_message("READY=1", Duration::from_secs(15))
+            .await;
+        assert!(is_mounted_in_mountinfo(&sb.mountpoint));
+
+        let mut sub = AsyncIpcClient::connect(&sb.socket_path)
+            .await
+            .unwrap()
+            .into_subscription(SubscribeParams::default())
+            .await
+            .unwrap();
+        let mut rpc = AsyncIpcClient::connect(&sb.socket_path).await.unwrap();
+
+        let st: DaemonStatus = rpc.request_typed(IpcRequest::GetStatus).await.unwrap();
+        if !(st.sync.online && st.sync.state == "idle") {
+            wait_for_event(
+                &mut sub,
+                Duration::from_secs(15),
+                |ev| matches!(ev, IpcEvent::StatusChanged { state, .. } if state == "idle"),
+            )
+            .await;
+        }
+
+        // --- 1. Spec H1: FUSE write immediately wakes daemon sync & uploads without manual `sync now` ---
+        let local_new_path = sb.mountpoint.join("instant-wake.txt");
+        let payload = b"saved directly in mounted FUSE folder";
+        tokio::task::spawn_blocking(move || fs::write(&local_new_path, payload))
+            .await
+            .unwrap()
+            .expect("write instant-wake.txt into live FUSE mount");
+
+        // Wait for daemon status to settle back to idle with 0 pending changes (proving automatic upload!).
+        let wake_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let current: DaemonStatus = rpc.request_typed(IpcRequest::GetStatus).await.unwrap();
+            if current.sync.pending_changes_count == 0 && current.sync.state == "idle" {
+                break;
+            }
+            let remaining = wake_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for FUSE write to upload automatically: {current:?}"
+            );
+            wait_for_event(&mut sub, remaining, |ev| {
+                matches!(
+                    ev,
+                    IpcEvent::StatusChanged { .. } | IpcEvent::ItemStatusChanged { .. }
+                )
+            })
+            .await;
+        }
+
+        // Verify the file actually reached the real Outpost server!
+        let page = peer_client
+            .list_drive_items_recursive(peer_access_token, None, Some(200), true)
+            .await
+            .expect("list_drive_items_recursive");
+        let uploaded_item = page
+            .items
+            .iter()
+            .find(|i| i.name == "instant-wake.txt")
+            .expect("instant-wake.txt must be uploaded to server promptly after FUSE write");
+        let dl = peer_client
+            .download_item_full(peer_access_token, &uploaded_item.id, None, true)
+            .await
+            .expect("download instant-wake.txt from server");
+        assert_eq!(dl.bytes, payload);
+
+        // --- 2. Standards H3 + Spec M1: pause sets `.outpost-drive-status.json` to "paused",
+        //        resume clears it AND pulls remote changes that arrived while paused! ---
+        let pause_res: SyncControlResult = rpc
+            .request_typed(IpcRequest::SyncControl(SyncControlParams {
+                command: SyncControlCommand::Pause,
+            }))
+            .await
+            .unwrap();
+        assert!(pause_res.paused);
+
+        let status_json_path = sb.mountpoint.join(STATUS_METADATA_FILENAME);
+        let paused_bytes = tokio::task::spawn_blocking({
+            let p = status_json_path.clone();
+            move || fs::read(&p)
+        })
+        .await
+        .unwrap()
+        .expect("read .outpost-drive-status.json while paused");
+        let paused_doc: serde_json::Value = serde_json::from_slice(&paused_bytes).unwrap();
+        assert_eq!(
+            paused_doc["mount_status"], "paused",
+            "expected mount_status=paused in .outpost-drive-status.json, got {paused_doc}"
+        );
+
+        // Upload a remote file while sync is paused.
+        let _paused_remote_id = server
+            .upload_file(
+                peer_access_token,
+                "arrived-while-paused.txt",
+                b"remote file uploaded during pause",
+            )
+            .await;
+
+        // Resume sync -> mount_status clears from "paused" AND delta pull brings in the new file!
+        let resume_res: SyncControlResult = rpc
+            .request_typed(IpcRequest::SyncControl(SyncControlParams {
+                command: SyncControlCommand::Resume,
+            }))
+            .await
+            .unwrap();
+        assert!(!resume_res.paused);
+
+        let resumed_bytes = tokio::task::spawn_blocking(move || fs::read(&status_json_path))
+            .await
+            .unwrap()
+            .expect("read .outpost-drive-status.json after resume");
+        let resumed_doc: serde_json::Value = serde_json::from_slice(&resumed_bytes).unwrap();
+        assert_ne!(
+            resumed_doc["mount_status"], "paused",
+            "expected mount_status to clear from paused after resume, got {resumed_doc}"
+        );
+
+        // Wait on observable IPC events until `arrived-while-paused.txt` is visible via FUSE3.
+        let paused_file_mount_path = sb.mountpoint.join("arrived-while-paused.txt");
+        let pull_deadline = Instant::now() + Duration::from_secs(15);
+        while !paused_file_mount_path.exists() {
+            let remaining = pull_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for arrived-while-paused.txt after sync resume"
+            );
+            wait_for_event(&mut sub, remaining, |ev| {
+                matches!(
+                    ev,
+                    IpcEvent::ItemStatusChanged { .. } | IpcEvent::StatusChanged { .. }
+                )
+            })
+            .await;
+        }
+        let pulled_bytes = tokio::task::spawn_blocking({
+            let p = paused_file_mount_path.clone();
+            move || fs::read(&p)
+        })
+        .await
+        .unwrap()
+        .expect("arrived-while-paused.txt must appear in FUSE3 immediately after sync resume");
+        assert_eq!(pulled_bytes, b"remote file uploaded during pause");
+
+        // --- 3. Spec C1: Share-Link Trash-impact hold resolution over IPC ---
+        let share_res: CreateShareResult = rpc
+            .request_typed(IpcRequest::CreateShare(CreateShareParams {
+                path: Some(sb.mountpoint.join("instant-wake.txt").display().to_string()),
+                item_id: None,
+                label: Some("Keep me safe".to_string()),
+                expires_at: None,
+                password: None,
+            }))
+            .await
+            .expect("create share link for instant-wake.txt");
+        assert!(!share_res.share.id.is_empty());
+
+        // Delete the shared file inside FUSE3 -> daemon wakes, sees active Share Link, holds conflict!
+        let shared_mount_path = sb.mountpoint.join("instant-wake.txt");
+        tokio::task::spawn_blocking({
+            let p = shared_mount_path.clone();
+            move || fs::remove_file(&p)
+        })
+        .await
+        .unwrap()
+        .expect("unlink shared file in FUSE");
+
+        let hold_deadline = Instant::now() + Duration::from_secs(15);
+        let conflicts_res = loop {
+            let res: ListConflictsResult =
+                rpc.request_typed(IpcRequest::ListConflicts).await.unwrap();
+            if !res.conflicts.is_empty() {
+                break res;
+            }
+            let remaining = hold_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for trash_impact_hold conflict after unlinking shared file"
+            );
+            wait_for_event(&mut sub, remaining, |ev| {
+                matches!(
+                    ev,
+                    IpcEvent::ConflictsChanged { .. } | IpcEvent::StatusChanged { .. }
+                )
+            })
+            .await;
+        };
+        assert_eq!(conflicts_res.conflicts.len(), 1);
+        let hold = &conflicts_res.conflicts[0];
+        assert!(hold.is_trash_impact_hold());
+        assert_eq!(hold.kind(), CONFLICT_KIND_TRASH_IMPACT_HOLD);
+        assert_eq!(hold.active_share_count, Some(1));
+
+        // Mismatched strategy (`KeepMine`) MUST fail cleanly.
+        let bad_resolve = rpc
+            .request_raw(IpcRequest::ResolveConflict(ResolveConflictParams {
+                conflict_id: Some(hold.id.clone()),
+                all: false,
+                resolution: ConflictResolutionChoice::KeepMine,
+            }))
+            .await;
+        assert!(
+            bad_resolve.is_err(),
+            "KeepMine must be rejected for trash_impact_hold conflict"
+        );
+
+        // Cancel Trash & keep file -> conflict resolves, file stays live on server!
+        let keep_res: ResolveConflictResult = rpc
+            .request_typed(IpcRequest::ResolveConflict(ResolveConflictParams {
+                conflict_id: Some(hold.id.clone()),
+                all: false,
+                resolution: ConflictResolutionChoice::CancelTrashKeepFile,
+            }))
+            .await
+            .expect("resolve trash impact with CancelTrashKeepFile");
+        assert_eq!(keep_res.resolved_count, 1);
+        assert!(keep_res.failed.is_empty());
+        let after_keep: ListConflictsResult =
+            rpc.request_typed(IpcRequest::ListConflicts).await.unwrap();
+        assert!(after_keep.conflicts.is_empty());
+        assert!(
+            peer_client
+                .get_drive_item(peer_access_token, &uploaded_item.id, true)
+                .await
+                .unwrap()
+                .is_some(),
+            "CancelTrashKeepFile must keep the item intact on the server"
+        );
+
+        // Delete again -> hold again -> ConfirmTrashRevokeShares moves to Trash on the server!
+        tokio::task::spawn_blocking(move || fs::remove_file(&shared_mount_path))
+            .await
+            .unwrap()
+            .expect("unlink shared file second time");
+        let hold2_deadline = Instant::now() + Duration::from_secs(15);
+        let conflicts_res2 = loop {
+            let res: ListConflictsResult =
+                rpc.request_typed(IpcRequest::ListConflicts).await.unwrap();
+            if !res.conflicts.is_empty() {
+                break res;
+            }
+            let remaining = hold2_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for second trash_impact_hold conflict"
+            );
+            wait_for_event(&mut sub, remaining, |ev| {
+                matches!(
+                    ev,
+                    IpcEvent::ConflictsChanged { .. } | IpcEvent::StatusChanged { .. }
+                )
+            })
+            .await;
+        };
+        let hold2 = &conflicts_res2.conflicts[0];
+        assert!(hold2.is_trash_impact_hold());
+
+        let confirm_res: ResolveConflictResult = rpc
+            .request_typed(IpcRequest::ResolveConflict(ResolveConflictParams {
+                conflict_id: Some(hold2.id.clone()),
+                all: false,
+                resolution: ConflictResolutionChoice::ConfirmTrashRevokeShares,
+            }))
+            .await
+            .expect("resolve trash impact with ConfirmTrashRevokeShares");
+        assert_eq!(confirm_res.resolved_count, 1);
+        assert!(confirm_res.failed.is_empty());
+        let after_confirm: ListConflictsResult =
+            rpc.request_typed(IpcRequest::ListConflicts).await.unwrap();
+        assert!(after_confirm.conflicts.is_empty());
+        assert!(
+            peer_client
+                .get_drive_item(peer_access_token, &uploaded_item.id, true)
+                .await
+                .unwrap()
+                .is_none(),
+            "ConfirmTrashRevokeShares must move the item to server Trash"
+        );
 
         let pid = daemon_child.id().unwrap() as i32;
         rustix::process::kill_process(

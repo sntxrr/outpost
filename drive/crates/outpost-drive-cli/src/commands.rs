@@ -16,6 +16,7 @@ use outpost_drive_core::content::{
 use outpost_drive_core::http::DriveHttpClient;
 use outpost_drive_core::protocol::DRIVE_PROTOCOL_REVISION;
 use outpost_drive_core::revocation::reconcile_accounts_on_sign_in;
+use outpost_drive_core::shares::format_unix_secs_rfc3339;
 use outpost_drive_core::storage::{AccountStorage, StorageRoots};
 use outpost_drive_core::updates::{
     CompatibilityState, CompatibilityStatus, FileUpdateStateStore, SystemUpdateClock,
@@ -48,7 +49,8 @@ use crate::logout::{
     wipe_account_dirs_and_config,
 };
 use crate::parse::{
-    absolutize_path, format_bytes, parse_cache_limit, parse_share_expires, resolve_cli_drive_path,
+    absolutize_path, format_bytes, format_conflict_timestamp, parse_cache_limit,
+    parse_share_expires, resolve_cli_drive_path,
 };
 use crate::prompt::{
     copy_to_clipboard, open_local_path, prompt_logout_choice, read_secret,
@@ -189,8 +191,10 @@ pub async fn run_login(
 
     // Enforce existing-account safety BEFORE starting browser OAuth (Findings #1 & #2):
     // - Never silently wipe an active signed-in account (require `logout` first).
-    // - Never silently unlock or wipe a locked account with unsaved work unless the caller
-    //   explicitly identifies the same locked `--user-id` to unlock.
+    // - Never silently unlock or wipe a locked account on another Instance with unsaved work.
+    // - For a locked account on the SAME Instance without `--user-id`, allow OAuth to proceed
+    //   so we can verify `GET /api/v1/me/capabilities` `user_id` and seamlessly unlock if the
+    //   same User signed in (or fail closed if a different User signed in).
     let explicit_user_id = match args.user_id.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -203,7 +207,7 @@ pub async fn run_login(
         }
         None => None,
     };
-    check_existing_accounts_before_login(&roots, &instance_url, explicit_user_id.as_deref())?;
+    check_existing_accounts_before_oauth(&roots, &instance_url, explicit_user_id.as_deref())?;
 
     // Only inherit a saved CA cert pin when signing into the SAME Instance (Finding #26),
     // and absolutize path overrides so the daemon always resolves the same path (Finding #25).
@@ -358,25 +362,24 @@ pub async fn run_login(
     };
 
     // Confirm Drive access works via /api/v1/me/capabilities BEFORE touching any
-    // local storage or reconciling accounts (Finding #2).
-    let _caps = client
+    // local storage or reconciling accounts (Finding #2 / Spec H3).
+    let caps = client
         .get_capabilities(token_resp.access_token.expose_secret())
         .await?;
 
-    // Derive account user_id fail-closed (Finding #1):
-    // NEVER blindly reuse a previous stored account's user_id or a shared "default"
-    // literal (which could let User B unlock User A's locked Pending Changes!).
-    // Use explicit `--user-id` when provided, otherwise a unique identifier derived
-    // from this token's `family_id`.
+    // Derive account user_id fail-closed (Finding #1 / Spec H3):
+    // Prefer server-verified `capabilities.user_id` (falling back to explicit `--user-id`,
+    // and only falling back to token `family_id` on older pre-`user_id` servers).
+    // Fail closed if both `--user-id` and `capabilities.user_id` are present and disagree.
     let scope = token_resp.scope.clone();
     let family_id = token_resp.family_id.clone();
-    let user_id = match explicit_user_id {
-        Some(uid) => uid,
-        None => family_id
-            .clone()
-            .filter(|f| !f.trim().is_empty())
-            .unwrap_or_else(|| format!("acct_{}_{}", now_unix_secs(), std::process::id())),
-    };
+    let fallback_uid = format!("acct_{}_{}", now_unix_secs(), std::process::id());
+    let user_id = resolve_login_user_id(
+        caps.user_id.as_deref(),
+        explicit_user_id.as_deref(),
+        family_id.as_deref(),
+        &fallback_uid,
+    )?;
     let account_key = AccountKey::new(instance_url.clone(), &user_id)?;
 
     // Acquire storage lock when no signed-out/locked daemon is managing this root so
@@ -388,8 +391,10 @@ pub async fn run_login(
         None
     };
 
-    // Re-check stored accounts under lock before reconciling.
-    check_existing_accounts_before_login(&roots, &instance_url, Some(&user_id))?;
+    // Verify stored accounts under lock with the server-verified `user_id` BEFORE reconciling:
+    // - Same user on locked account -> seamless unlock preserving marks & Pending Changes.
+    // - Different user while locked account has unsaved work -> fail closed!
+    check_existing_accounts_after_oauth(&roots, &instance_url, &user_id)?;
 
     // Reconcile local accounts (unlock same locked User; wipe different locked User
     // only when no unsaved work was guarded above).
@@ -453,40 +458,117 @@ pub async fn run_login(
     Ok(())
 }
 
-/// Refuses to overwrite or unlock an existing local account without explicit action:
+/// Resolves the canonical Outpost `user_id` for `outpost-drive login`:
+/// - Fails closed when both server-returned `capabilities.user_id` and explicit `--user-id`
+///   are present and disagree.
+/// - Prefers server-verified `capabilities.user_id`.
+/// - Falls back to explicit `--user-id`, and only falls back to token `family_id` (or
+///   `fallback_uid`) on older servers that do not yet return `capabilities.user_id`.
+fn resolve_login_user_id(
+    caps_user_id: Option<&str>,
+    explicit_user_id: Option<&str>,
+    family_id: Option<&str>,
+    fallback_uid: &str,
+) -> Result<String> {
+    let server_uid = caps_user_id.map(str::trim).filter(|s| !s.is_empty());
+    let flag_uid = explicit_user_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if let (Some(srv), Some(flag)) = (server_uid, flag_uid) {
+        if srv != flag {
+            return Err(CliError::BlockedByGuard(format!(
+                "signed-in server user_id ({srv}) does not match --user-id ({flag}); refusing to unlock or overwrite local account state"
+            )));
+        }
+    }
+
+    if let Some(srv) = server_uid {
+        return Ok(srv.to_string());
+    }
+    if let Some(flag) = flag_uid {
+        return Ok(flag.to_string());
+    }
+    if let Some(fid) = family_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(fid.to_string());
+    }
+    Ok(fallback_uid.to_string())
+}
+
+fn account_has_unsaved_work(roots: &StorageRoots, key: &AccountKey) -> bool {
+    AccountStorage::open(roots, key)
+        .and_then(|s| {
+            let p = s.list_pending_changes()?.len();
+            let c = s.list_conflicts()?.len();
+            Ok(p > 0 || c > 0)
+        })
+        .unwrap_or(true)
+}
+
+/// Pre-OAuth guard:
 /// - Any active (non-locked) account on disk requires `outpost-drive logout` first.
-/// - Any locked account on disk with unsaved Pending Changes or conflicts requires
-///   either matching `--user-id <id>` (to unlock that exact user) or `outpost-drive logout`
-///   (`--export-unsaved` / `--discard`) first.
-fn check_existing_accounts_before_login(
+/// - Any locked account on a different Instance with unsaved work blocks immediately.
+/// - Any locked account on the SAME Instance with unsaved work blocks before OAuth ONLY if
+///   an explicit `--user-id` was passed and disagrees with that locked account; when
+///   `--user-id` is omitted, OAuth proceeds so `GET /api/v1/me/capabilities` can verify
+///   `user_id` and seamlessly unlock the same user (or fail closed for a different user).
+fn check_existing_accounts_before_oauth(
     roots: &StorageRoots,
     target_instance: &InstanceUrl,
     explicit_user_id: Option<&str>,
 ) -> Result<()> {
     let stored = roots.list_stored_accounts()?;
     for acct in stored {
-        let is_same_account = acct.account_key.instance_url == *target_instance
-            && explicit_user_id.is_some_and(|u| u == acct.account_key.user_id);
-        if is_same_account {
-            continue;
-        }
         if !acct.lock_status.locked {
             return Err(CliError::BlockedByGuard(format!(
                 "already signed in to {} (account {}); run `outpost-drive logout` before signing in to another account",
                 acct.account_key.instance_url, acct.account_key.user_id
             )));
         }
-        // Account is locked: check whether it holds unsaved Pending Changes or conflicts.
-        let has_unsaved = AccountStorage::open(roots, &acct.account_key)
-            .and_then(|s| {
-                let p = s.list_pending_changes()?.len();
-                let c = s.list_conflicts()?.len();
-                Ok(p > 0 || c > 0)
-            })
-            .unwrap_or(true);
-        if has_unsaved {
+        let same_instance = acct.account_key.instance_url == *target_instance;
+        if same_instance {
+            match explicit_user_id {
+                None => continue,
+                Some(u) if u == acct.account_key.user_id => continue,
+                Some(_) => {}
+            }
+        }
+        if account_has_unsaved_work(roots, &acct.account_key) {
             return Err(CliError::BlockedByGuard(format!(
-                "locked account {} on {} has unsaved Pending Changes or conflicts; pass `--user-id {}` to unlock it, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
+                "locked account {} on {} has unsaved Pending Changes or conflicts; sign in as {} to unlock it, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
+                acct.account_key.user_id,
+                acct.account_key.instance_url,
+                acct.account_key.user_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Post-OAuth guard executed under storage lock after resolving the signed-in `user_id`:
+/// - Any active (non-locked) account requires `outpost-drive logout` first.
+/// - A locked account on the same Instance with matching `user_id` is allowed to unlock.
+/// - Any other locked account with unsaved Pending Changes or conflicts fails closed so
+///   User B can never unlock or upload User A's locked Pending Changes.
+fn check_existing_accounts_after_oauth(
+    roots: &StorageRoots,
+    target_instance: &InstanceUrl,
+    resolved_user_id: &str,
+) -> Result<()> {
+    let stored = roots.list_stored_accounts()?;
+    for acct in stored {
+        if !acct.lock_status.locked {
+            return Err(CliError::BlockedByGuard(format!(
+                "already signed in to {} (account {}); run `outpost-drive logout` before signing in to another account",
+                acct.account_key.instance_url, acct.account_key.user_id
+            )));
+        }
+        let is_same_account = acct.account_key.instance_url == *target_instance
+            && acct.account_key.user_id == resolved_user_id;
+        if is_same_account {
+            continue;
+        }
+        if account_has_unsaved_work(roots, &acct.account_key) {
+            return Err(CliError::BlockedByGuard(format!(
+                "signed-in user ({resolved_user_id}) does not match locked account ({}) on {} which has unsaved Pending Changes or conflicts; refusing to unlock another user's local changes — sign in as {} to unlock, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
                 acct.account_key.user_id,
                 acct.account_key.instance_url,
                 acct.account_key.user_id
@@ -1434,17 +1516,19 @@ pub async fn run_conflicts(cmd: ConflictsCommand, socket_path: &Path, json: bool
             } else {
                 for c in &res.conflicts {
                     let attribution = format_conflict_attribution(c);
-                    println!(
-                        "{}  {}  [{}]{}",
-                        c.id,
-                        c.local_path,
-                        c.reason,
-                        if attribution.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  ({attribution})")
+                    let extra = if c.is_trash_impact_hold() {
+                        match c.active_share_count {
+                            Some(n) => format!(
+                                "  ({n} active Share Link(s) — use --confirm-trash or --keep-file)"
+                            ),
+                            None => "  (use --confirm-trash or --keep-file)".to_string(),
                         }
-                    );
+                    } else if attribution.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ({attribution})")
+                    };
+                    println!("{}  {}  [{}]{}", c.id, c.local_path, c.kind(), extra);
                 }
             }
             Ok(())
@@ -1463,18 +1547,25 @@ pub async fn run_conflicts(cmd: ConflictsCommand, socket_path: &Path, json: bool
                 println!("Conflict:           {}", conflict.id);
                 println!("  Path:             {}", conflict.local_path);
                 println!("  Item ID:          {}", conflict.item_id);
+                println!("  Kind:             {}", conflict.kind());
                 println!("  Reason:           {}", conflict.reason);
+                if conflict.created_at > 0 {
+                    println!(
+                        "  Created:          {}",
+                        format_unix_secs_rfc3339(conflict.created_at)
+                    );
+                }
                 if let Some(ref p) = conflict.local_abs_path {
                     println!("  Local file:       {p}");
                 }
                 if let Some(ref m) = conflict.local_modified_at {
-                    println!("  Local modified:   {m}");
+                    println!("  Local modified:   {}", format_conflict_timestamp(m));
                 }
                 if let Some(ref p) = conflict.server_copy_abs_path {
                     println!("  Server copy:      {p}");
                 }
                 if let Some(ref m) = conflict.server_modified_at {
-                    println!("  Server modified:  {m}");
+                    println!("  Server modified:  {}", format_conflict_timestamp(m));
                 }
                 let attribution = format_conflict_attribution(&conflict);
                 if !attribution.is_empty() {
@@ -1482,6 +1573,20 @@ pub async fn run_conflicts(cmd: ConflictsCommand, socket_path: &Path, json: bool
                 }
                 if let Some(count) = conflict.active_share_count {
                     println!("  Active shares:    {count}");
+                }
+                if let Some(count) = conflict.affected_item_count {
+                    println!("  Affected items:   {count}");
+                }
+                if conflict.is_trash_impact_hold() {
+                    println!(
+                        "  Resolve with:     outpost-drive conflicts resolve {} --confirm-trash | --keep-file",
+                        conflict.id
+                    );
+                } else {
+                    println!(
+                        "  Resolve with:     outpost-drive conflicts resolve {} --keep-mine | --keep-server | --keep-both",
+                        conflict.id
+                    );
                 }
             }
             Ok(())
@@ -1541,9 +1646,14 @@ pub async fn run_conflicts(cmd: ConflictsCommand, socket_path: &Path, json: bool
                 ConflictResolutionChoice::KeepServer
             } else if args.keep_both {
                 ConflictResolutionChoice::KeepBoth
+            } else if args.confirm_trash {
+                ConflictResolutionChoice::ConfirmTrashRevokeShares
+            } else if args.keep_file {
+                ConflictResolutionChoice::CancelTrashKeepFile
             } else {
                 return Err(CliError::InvalidArgument(
-                    "specify one of --keep-mine, --keep-server, or --keep-both".to_string(),
+                    "specify one of --keep-mine, --keep-server, --keep-both, --confirm-trash, or --keep-file"
+                        .to_string(),
                 ));
             };
 
@@ -1745,4 +1855,151 @@ pub async fn run_sync(cmd: SyncCommand, socket_path: &Path, json: bool) -> Resul
         println!("{}", res.message);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use outpost_drive_core::keystore::{CredentialStore, StoredCredentials};
+    use outpost_drive_core::storage::{AvailableOfflineMark, PendingChangeRecord};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TestNoopKeystore;
+
+    impl CredentialStore for TestNoopKeystore {
+        fn save(
+            &self,
+            _key: &AccountKey,
+            _creds: &StoredCredentials,
+        ) -> outpost_drive_core::Result<()> {
+            Ok(())
+        }
+        fn load(&self, _key: &AccountKey) -> outpost_drive_core::Result<Option<StoredCredentials>> {
+            Ok(None)
+        }
+        fn delete(&self, _key: &AccountKey) -> outpost_drive_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolve_login_user_id_prefers_capabilities_and_fails_closed_on_mismatch() {
+        // Prefers capabilities.user_id over family_id and fallback.
+        assert_eq!(
+            resolve_login_user_id(Some("usr_server"), None, Some("fam_1"), "acct_fallback")
+                .unwrap(),
+            "usr_server"
+        );
+        // Matching --user-id and capabilities.user_id succeeds.
+        assert_eq!(
+            resolve_login_user_id(
+                Some("usr_server"),
+                Some("usr_server"),
+                Some("fam_1"),
+                "acct_fallback"
+            )
+            .unwrap(),
+            "usr_server"
+        );
+        // Disagreeing --user-id and capabilities.user_id MUST fail closed!
+        let err = resolve_login_user_id(
+            Some("usr_bob"),
+            Some("usr_alice"),
+            Some("fam_1"),
+            "acct_fallback",
+        )
+        .expect_err("disagreeing --user-id and capabilities.user_id must fail closed");
+        assert!(matches!(err, CliError::BlockedByGuard(_)));
+
+        // Legacy pre-user_id server falls back to --user-id, then family_id, then fallback.
+        assert_eq!(
+            resolve_login_user_id(None, Some("usr_flag"), Some("fam_1"), "acct_fallback").unwrap(),
+            "usr_flag"
+        );
+        assert_eq!(
+            resolve_login_user_id(None, None, Some("fam_1"), "acct_fallback").unwrap(),
+            "fam_1"
+        );
+        assert_eq!(
+            resolve_login_user_id(None, None, None, "acct_fallback").unwrap(),
+            "acct_fallback"
+        );
+    }
+
+    #[test]
+    fn locked_account_same_user_unlocks_seamlessly_and_different_user_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let instance = InstanceUrl::parse("https://cloud.example.test").unwrap();
+        let alice_key = AccountKey::new(instance.clone(), "usr_alice").unwrap();
+
+        // Seed a locked Alice account with durable Pending Changes and Available Offline marks.
+        {
+            let storage = AccountStorage::open(&roots, &alice_key).unwrap();
+            storage
+                .set_available_offline_mark(&AvailableOfflineMark {
+                    item_id: "itm_notes".to_string(),
+                    marked_at: 100,
+                    recursive: true,
+                    synced_write_etag: None,
+                    synced_content_sha256: None,
+                })
+                .unwrap();
+            storage
+                .upsert_pending_change(&PendingChangeRecord {
+                    id: "pch_alice_1".to_string(),
+                    item_id: Some("itm_notes".to_string()),
+                    op: "edit".to_string(),
+                    local_path: Some("Notes/plan.md".to_string()),
+                    created_at: 100,
+                    state: "queued".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            storage.mark_locked(Some("sign_out_others")).unwrap();
+        }
+
+        // Pre-OAuth check WITHOUT --user-id allows OAuth to proceed for the same Instance
+        // so capabilities.user_id can verify identity.
+        check_existing_accounts_before_oauth(&roots, &instance, None).unwrap();
+
+        // Pre-OAuth check WITH wrong explicit --user-id refuses immediately.
+        let wrong_flag = check_existing_accounts_before_oauth(&roots, &instance, Some("usr_bob"));
+        assert!(matches!(wrong_flag, Err(CliError::BlockedByGuard(_))));
+
+        // Cross-user sign-in (Bob signs in via OAuth, capabilities.user_id == "usr_bob")
+        // MUST refuse to unlock or wipe Alice's locked Pending Changes!
+        let bob_uid =
+            resolve_login_user_id(Some("usr_bob"), None, Some("fam_bob"), "acct_fb").unwrap();
+        let cross_user = check_existing_accounts_after_oauth(&roots, &instance, &bob_uid);
+        assert!(
+            matches!(cross_user, Err(CliError::BlockedByGuard(_))),
+            "cross-user login must refuse to unlock Alice's locked Pending Changes"
+        );
+        // Verify Alice's locked storage is completely untouched.
+        {
+            let storage = AccountStorage::open(&roots, &alice_key).unwrap();
+            assert!(storage.lock_status().unwrap().locked);
+            assert_eq!(storage.list_pending_changes().unwrap().len(), 1);
+            assert_eq!(storage.list_available_offline_marks().unwrap().len(), 1);
+        }
+
+        // Same-user sign-in (Alice signs in WITHOUT --user-id, capabilities.user_id == "usr_alice")
+        // seamlessly unlocks her locked account and preserves Pending Changes & Available Offline marks!
+        let alice_uid =
+            resolve_login_user_id(Some("usr_alice"), None, Some("fam_alice_new"), "acct_fb")
+                .unwrap();
+        assert_eq!(alice_uid, "usr_alice");
+        check_existing_accounts_after_oauth(&roots, &instance, &alice_uid).unwrap();
+
+        let keystore = TestNoopKeystore;
+        let recon = reconcile_accounts_on_sign_in(&roots, &keystore, &alice_key).unwrap();
+        assert!(recon.unlocked_same_user);
+        let unlocked = AccountStorage::open(&roots, &alice_key).unwrap();
+        assert!(!unlocked.lock_status().unwrap().locked);
+        assert_eq!(unlocked.list_pending_changes().unwrap().len(), 1);
+        assert_eq!(unlocked.list_available_offline_marks().unwrap().len(), 1);
+    }
 }

@@ -204,6 +204,10 @@ pub struct ContextAction {
     pub reason: Option<String>,
 }
 
+/// Canonical conflict `kind` emitted in IPC JSON when an offline Trash or replacement
+/// operation is held because it would revoke one or more active `Share Link`s.
+pub const CONFLICT_KIND_TRASH_IMPACT_HOLD: &str = "trash_impact_hold";
+
 /// Conflict resolution strategy choice over IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,10 +215,38 @@ pub enum ConflictResolutionChoice {
     KeepMine,
     KeepServer,
     KeepBoth,
+    #[serde(rename = "confirm_trash_revoke_shares")]
+    ConfirmTrashRevokeShares,
+    #[serde(rename = "cancel_trash_keep_file")]
+    CancelTrashKeepFile,
+}
+
+impl ConflictResolutionChoice {
+    /// Returns `true` for strategies that resolve a `trash_impact_hold` conflict.
+    pub fn is_trash_impact_strategy(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmTrashRevokeShares | Self::CancelTrashKeepFile
+        )
+    }
+
+    /// Canonical snake_case wire name matching serde encoding.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepMine => "keep_mine",
+            Self::KeepServer => "keep_server",
+            Self::KeepBoth => "keep_both",
+            Self::ConfirmTrashRevokeShares => "confirm_trash_revoke_shares",
+            Self::CancelTrashKeepFile => "cancel_trash_keep_file",
+        }
+    }
 }
 
 /// Summary of a durable first-class conflict returned by `list_conflicts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Serializes an explicit `"kind"` field (`"trash_impact_hold"` vs content/name conflict kinds)
+/// alongside `"reason"` while keeping all struct fields backwards-compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConflictSummary {
     pub id: String,
     pub item_id: String,
@@ -249,6 +281,99 @@ pub struct ConflictSummary {
     pub affected_item_count: Option<u64>,
     pub reason: String,
     pub created_at: i64,
+}
+
+impl ConflictSummary {
+    /// Returns `true` when this conflict is a Share-Link Trash-impact hold requiring
+    /// `confirm_trash_revoke_shares` or `cancel_trash_keep_file`.
+    pub fn is_trash_impact_hold(&self) -> bool {
+        self.reason == "trash_share_link_impact" || self.reason == CONFLICT_KIND_TRASH_IMPACT_HOLD
+    }
+
+    /// Canonical conflict `kind` serialized over IPC so clients can reliably distinguish
+    /// `"trash_impact_hold"` from content/name conflicts.
+    pub fn kind(&self) -> &'static str {
+        if self.is_trash_impact_hold() {
+            CONFLICT_KIND_TRASH_IMPACT_HOLD
+        } else if self.reason == "version_conflict" {
+            "version_conflict"
+        } else if self.reason == "edit_vs_remote_delete" {
+            "edit_vs_remote_delete"
+        } else if self.reason == "name_collision" {
+            "name_collision"
+        } else {
+            "conflict"
+        }
+    }
+}
+
+impl Serialize for ConflictSummary {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct ConflictSummaryWire<'a> {
+            id: &'a str,
+            item_id: &'a str,
+            kind: &'static str,
+            local_path: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_copy_path: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_abs_path: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_copy_abs_path: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_copy_path: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_modified_at: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_modified_at: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_write_etag: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_content_sha256: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_sha256: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_device_name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_source: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pending_change_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            active_share_count: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            affected_item_count: Option<u64>,
+            reason: &'a str,
+            created_at: i64,
+        }
+
+        let wire = ConflictSummaryWire {
+            id: &self.id,
+            item_id: &self.item_id,
+            kind: self.kind(),
+            local_path: &self.local_path,
+            server_copy_path: self.server_copy_path.as_deref(),
+            local_abs_path: self.local_abs_path.as_deref(),
+            server_copy_abs_path: self.server_copy_abs_path.as_deref(),
+            local_copy_path: self.local_copy_path.as_deref(),
+            local_modified_at: self.local_modified_at.as_deref(),
+            server_modified_at: self.server_modified_at.as_deref(),
+            server_write_etag: self.server_write_etag.as_deref(),
+            server_content_sha256: self.server_content_sha256.as_deref(),
+            local_sha256: self.local_sha256.as_deref(),
+            server_device_name: self.server_device_name.as_deref(),
+            server_source: self.server_source.as_deref(),
+            pending_change_id: self.pending_change_id.as_deref(),
+            active_share_count: self.active_share_count,
+            affected_item_count: self.affected_item_count,
+            reason: &self.reason,
+            created_at: self.created_at,
+        };
+        wire.serialize(serializer)
+    }
 }
 
 /// Overall daemon account status block inside [`DaemonStatus`].
@@ -1006,5 +1131,76 @@ mod tests {
         };
         assert_eq!(err.wire_code(), "unsaved_changes");
         assert_eq!(err.wire_message(), "pending edits exist");
+    }
+
+    #[test]
+    fn trash_impact_conflict_strategies_and_kind_serialize_cleanly() {
+        let confirm = RequestEnvelope::new(
+            Some("req-trash-1".to_string()),
+            IpcRequest::ResolveConflict(ResolveConflictParams {
+                conflict_id: Some("cnf_trash_1".to_string()),
+                all: false,
+                resolution: ConflictResolutionChoice::ConfirmTrashRevokeShares,
+            }),
+        );
+        let confirm_json = serde_json::to_string(&confirm).unwrap();
+        assert!(confirm_json.contains("\"resolution\":\"confirm_trash_revoke_shares\""));
+        assert_eq!(
+            serde_json::from_str::<RequestEnvelope>(&confirm_json).unwrap(),
+            confirm
+        );
+
+        let cancel = RequestEnvelope::new(
+            Some("req-trash-2".to_string()),
+            IpcRequest::ResolveConflict(ResolveConflictParams {
+                conflict_id: Some("cnf_trash_1".to_string()),
+                all: false,
+                resolution: ConflictResolutionChoice::CancelTrashKeepFile,
+            }),
+        );
+        let cancel_json = serde_json::to_string(&cancel).unwrap();
+        assert!(cancel_json.contains("\"resolution\":\"cancel_trash_keep_file\""));
+        assert_eq!(
+            serde_json::from_str::<RequestEnvelope>(&cancel_json).unwrap(),
+            cancel
+        );
+
+        let hold = ConflictSummary {
+            id: "cnf_hold".to_string(),
+            item_id: "itm_1".to_string(),
+            local_path: "Shared/report.pdf".to_string(),
+            server_copy_path: None,
+            local_abs_path: None,
+            server_copy_abs_path: None,
+            local_copy_path: None,
+            local_modified_at: None,
+            server_modified_at: None,
+            server_write_etag: None,
+            server_content_sha256: None,
+            local_sha256: None,
+            server_device_name: None,
+            server_source: None,
+            pending_change_id: Some("pch_1".to_string()),
+            active_share_count: Some(2),
+            affected_item_count: Some(1),
+            reason: "trash_share_link_impact".to_string(),
+            created_at: 1_767_225_600,
+        };
+        assert!(hold.is_trash_impact_hold());
+        assert_eq!(hold.kind(), CONFLICT_KIND_TRASH_IMPACT_HOLD);
+        let hold_val = serde_json::to_value(&hold).unwrap();
+        assert_eq!(hold_val["kind"], "trash_impact_hold");
+        assert_eq!(hold_val["reason"], "trash_share_link_impact");
+        let roundtrip: ConflictSummary = serde_json::from_value(hold_val).unwrap();
+        assert_eq!(roundtrip, hold);
+
+        let version_conflict = ConflictSummary {
+            reason: "version_conflict".to_string(),
+            ..hold
+        };
+        assert!(!version_conflict.is_trash_impact_hold());
+        assert_eq!(version_conflict.kind(), "version_conflict");
+        let ver_val = serde_json::to_value(&version_conflict).unwrap();
+        assert_eq!(ver_val["kind"], "version_conflict");
     }
 }
