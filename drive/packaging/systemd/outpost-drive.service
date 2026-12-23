@@ -6,8 +6,9 @@
 # and Available Offline files before network connectivity comes up.
 #
 # Headless / minimal Linux hosts without Secret Service / KWallet may opt in to
-# the encrypted 0600 file keystore sealed with systemd-creds by adding a drop-in
-# (`systemctl --user edit outpost-drive.service`):
+# the encrypted 0600 file keystore sealed with systemd-creds (requires
+# systemd >= 250 for user-service LoadCredentialEncrypted=/ImportCredential=)
+# by adding a drop-in (`systemctl --user edit outpost-drive.service`):
 #   [Service]
 #   LoadCredentialEncrypted=outpost-drive-keystore-key:%E/outpost-drive/keystore.cred
 #   ExecStart=

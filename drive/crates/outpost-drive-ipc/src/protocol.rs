@@ -364,6 +364,8 @@ pub struct OpenUiResult {
     pub handled_by: OpenUiTarget,
     pub tab: UiTab,
     pub omarchy_active: bool,
+    #[serde(default)]
+    pub omarchy_leased: bool,
 }
 
 /// Parameters for `lease_plugin`.
@@ -578,6 +580,8 @@ pub enum MountControlCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountControlParams {
     pub command: MountControlCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint: Option<String>,
 }
 
 /// Result of `mount_control`.

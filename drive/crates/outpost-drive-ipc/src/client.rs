@@ -1,4 +1,7 @@
 //! Async and synchronous NDJSON clients for `outpost-drive-ipc` (Ticket #1295 / ADR-0039).
+//!
+//! Enforces bounded line reads ([`MAX_FRAME_BYTES`]), request/response ID matching,
+//! and bounded I/O timeouts so a stalled daemon can never hang CLI or UI callers.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,14 +16,20 @@ use crate::protocol::{
 };
 
 #[cfg(unix)]
-use std::io::{BufRead, BufReader as StdBufReader, Write as StdWrite};
+use std::io::{BufRead, BufReader as StdBufReader, Read as StdRead, Write as StdWrite};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
 
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
+
+#[cfg(unix)]
+use crate::server::{read_bounded_line, LineRead};
+
+/// Default request timeout for [`AsyncIpcClient`].
+pub const DEFAULT_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -33,15 +42,26 @@ fn next_req_id() -> String {
 pub struct AsyncIpcClient {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
+    timeout: Duration,
+    line_buf: Vec<u8>,
 }
 
 #[cfg(unix)]
 impl AsyncIpcClient {
-    /// Connects to the daemon IPC Unix-domain socket at `socket_path`.
+    /// Connects to the daemon IPC Unix-domain socket at `socket_path` with default timeout.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self> {
+        Self::connect_with_timeout(socket_path, DEFAULT_IPC_REQUEST_TIMEOUT).await
+    }
+
+    /// Connects to `socket_path` with an explicit connect/request timeout.
+    pub async fn connect_with_timeout(
+        socket_path: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let path = socket_path.as_ref();
-        let stream = UnixStream::connect(path)
+        let stream = tokio::time::timeout(timeout, UnixStream::connect(path))
             .await
+            .map_err(|_| IpcError::Timeout)?
             .map_err(|source| IpcError::Io {
                 path: Some(path.to_path_buf()),
                 source,
@@ -50,40 +70,63 @@ impl AsyncIpcClient {
         Ok(Self {
             reader: BufReader::new(read_half),
             writer: write_half,
+            timeout,
+            line_buf: Vec::with_capacity(4096),
         })
     }
 
-    /// Sends one NDJSON request and waits for its matching response payload.
+    /// Sends one NDJSON request and waits (bounded by timeout and [`MAX_FRAME_BYTES`])
+    /// for the matching response ID.
     pub async fn request_raw(&mut self, request: IpcRequest) -> Result<serde_json::Value> {
         let id = next_req_id();
         let env = RequestEnvelope::new(Some(id.clone()), request);
         let mut encoded = serde_json::to_string(&env)?;
         encoded.push('\n');
-        self.writer
-            .write_all(encoded.as_bytes())
+
+        let write_fut = async {
+            self.writer.write_all(encoded.as_bytes()).await?;
+            self.writer.flush().await
+        };
+        tokio::time::timeout(self.timeout, write_fut)
             .await
-            .map_err(|source| IpcError::Io { path: None, source })?;
-        self.writer
-            .flush()
-            .await
+            .map_err(|_| IpcError::Timeout)?
             .map_err(|source| IpcError::Io { path: None, source })?;
 
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        loop {
+            self.line_buf.clear();
+            let read_res = tokio::time::timeout_at(
+                deadline,
+                read_bounded_line(&mut self.reader, &mut self.line_buf, MAX_FRAME_BYTES),
+            )
             .await
+            .map_err(|_| IpcError::Timeout)?
             .map_err(|source| IpcError::Io { path: None, source })?;
-        if n == 0 {
-            return Err(IpcError::Disconnected);
+
+            match read_res {
+                LineRead::Eof => return Err(IpcError::Disconnected),
+                LineRead::TooLarge => {
+                    return Err(IpcError::FrameTooLarge {
+                        max_bytes: MAX_FRAME_BYTES,
+                    });
+                }
+                LineRead::Line => {
+                    let val: serde_json::Value = serde_json::from_slice(&self.line_buf)?;
+                    if val.get("event").is_some() {
+                        continue;
+                    }
+                    let resp: ResponseEnvelope = serde_json::from_value(val)?;
+                    if let Some(ref resp_id) = resp.id {
+                        if resp_id != &id {
+                            return Err(IpcError::InvalidRequest(format!(
+                                "mismatched IPC response id: expected {id}, got {resp_id}"
+                            )));
+                        }
+                    }
+                    return decode_response(resp);
+                }
+            }
         }
-        if line.len() > MAX_FRAME_BYTES {
-            return Err(IpcError::FrameTooLarge {
-                max_bytes: MAX_FRAME_BYTES,
-            });
-        }
-        let resp: ResponseEnvelope = serde_json::from_str(&line)?;
-        decode_response(resp)
     }
 
     /// Sends one NDJSON request and deserializes the `result` into `T`.
@@ -99,6 +142,7 @@ impl AsyncIpcClient {
             info,
             reader: self.reader,
             writer: self.writer,
+            line_buf: Vec::with_capacity(4096),
         })
     }
 }
@@ -109,6 +153,7 @@ pub struct EventSubscription {
     info: SubscribeResult,
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
+    line_buf: Vec<u8>,
 }
 
 #[cfg(unix)]
@@ -118,26 +163,27 @@ impl EventSubscription {
         &self.info
     }
 
-    /// Awaits the next push event from the daemon (skipping any interleaved responses).
+    /// Awaits the next push event from the daemon (bounded to [`MAX_FRAME_BYTES`],
+    /// skipping any interleaved RPC responses).
     pub async fn next_event(&mut self) -> Result<PushEventEnvelope> {
         loop {
-            let mut line = String::new();
-            let n = self
-                .reader
-                .read_line(&mut line)
+            self.line_buf.clear();
+            let read_res = read_bounded_line(&mut self.reader, &mut self.line_buf, MAX_FRAME_BYTES)
                 .await
                 .map_err(|source| IpcError::Io { path: None, source })?;
-            if n == 0 {
-                return Err(IpcError::Disconnected);
-            }
-            if line.len() > MAX_FRAME_BYTES {
-                return Err(IpcError::FrameTooLarge {
-                    max_bytes: MAX_FRAME_BYTES,
-                });
-            }
-            let val: serde_json::Value = serde_json::from_str(&line)?;
-            if val.get("event").is_some() {
-                return Ok(serde_json::from_value(val)?);
+            match read_res {
+                LineRead::Eof => return Err(IpcError::Disconnected),
+                LineRead::TooLarge => {
+                    return Err(IpcError::FrameTooLarge {
+                        max_bytes: MAX_FRAME_BYTES,
+                    });
+                }
+                LineRead::Line => {
+                    let val: serde_json::Value = serde_json::from_slice(&self.line_buf)?;
+                    if val.get("event").is_some() {
+                        return Ok(serde_json::from_value(val)?);
+                    }
+                }
             }
         }
     }
@@ -201,7 +247,8 @@ impl SyncIpcClient {
 
     /// Sends one NDJSON request and blocks for the matching response payload.
     pub fn request_raw(&mut self, request: IpcRequest) -> Result<serde_json::Value> {
-        let env = RequestEnvelope::new(Some(next_req_id()), request);
+        let id = next_req_id();
+        let env = RequestEnvelope::new(Some(id.clone()), request);
         let mut encoded = serde_json::to_string(&env)?;
         encoded.push('\n');
         self.writer
@@ -211,8 +258,9 @@ impl SyncIpcClient {
             .flush()
             .map_err(|source| IpcError::Io { path: None, source })?;
 
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).map_err(|source| {
+        let mut buf = Vec::new();
+        let mut limited = (&mut self.reader).take((MAX_FRAME_BYTES + 1) as u64);
+        let n = limited.read_until(b'\n', &mut buf).map_err(|source| {
             if matches!(
                 source.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -225,12 +273,19 @@ impl SyncIpcClient {
         if n == 0 {
             return Err(IpcError::Disconnected);
         }
-        if line.len() > MAX_FRAME_BYTES {
+        if buf.len() > MAX_FRAME_BYTES {
             return Err(IpcError::FrameTooLarge {
                 max_bytes: MAX_FRAME_BYTES,
             });
         }
-        let resp: ResponseEnvelope = serde_json::from_str(&line)?;
+        let resp: ResponseEnvelope = serde_json::from_slice(&buf)?;
+        if let Some(ref resp_id) = resp.id {
+            if resp_id != &id {
+                return Err(IpcError::InvalidRequest(format!(
+                    "mismatched IPC response id: expected {id}, got {resp_id}"
+                )));
+            }
+        }
         decode_response(resp)
     }
 

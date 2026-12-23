@@ -2,19 +2,20 @@
 //!
 //! Honors `tray.mode = auto | always | never` and `OUTPOST_DRIVE_TRAY` env override.
 //! In `auto` mode, evaluates four live signals:
-//! 1. `omarchy-shell` liveness
+//! 1. `omarchy-shell` liveness (bounded subprocess timeout; never blocks mount/READY or IPC)
 //! 2. `omarchy-shell listPlugins` showing `com.tumbleweedlabs.outpost-drive` `enabled: true`
-//! 3. Live kernel `inotify` watch of `~/.config/omarchy/shell.json` (injectable path)
-//! 4. Active IPC plugin liveness lease (`lease_plugin` with TTL + disconnect revocation)
+//! 3. Live kernel `inotify` watch of `~/.config/omarchy/shell.json` (inode-aware, EINTR-safe)
+//! 4. Active IPC plugin liveness lease (`lease_plugin` with monotonic TTL + disconnect revocation)
 //!
 //! Automatically keeps the generic SNI tray off whenever the Omarchy plugin is active
 //! and re-enables it immediately if the plugin is disabled, unloaded, or its lease expires.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use outpost_drive_ipc::{PluginLeaseRegistry, TrayModeName, TrayModeSnapshot};
 use tokio::sync::{watch, Notify};
@@ -28,6 +29,13 @@ pub const ENV_TRAY_MODE: &str = "OUTPOST_DRIVE_TRAY";
 
 /// Default binary name for Omarchy's Quickshell controller.
 pub const DEFAULT_OMARCHY_SHELL_BIN: &str = "omarchy-shell";
+
+/// Maximum time allowed for `omarchy-shell listPlugins` before killing the child.
+pub const DEFAULT_OMARCHY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Follow-up re-probe delay when `shell.json` flips to disabled while `listPlugins`
+/// has not yet finished unloading the plugin.
+const DISABLING_REPROBE_DELAY: Duration = Duration::from_millis(500);
 
 /// Parses a `tray.mode` string (`auto` | `always` | `never`, case-insensitive).
 pub fn parse_tray_mode(raw: &str) -> Option<TrayModeName> {
@@ -72,11 +80,13 @@ pub trait OmarchyProbe: Send + Sync {
     fn probe(&self) -> OmarchyProbeResult;
 }
 
-/// Default probe executing the `omarchy-shell` binary with argv arrays (never a shell).
+/// Default probe executing `omarchy-shell listPlugins` with argv arrays (never a shell)
+/// and a strict timeout that kills a hung child process.
 #[derive(Debug, Clone)]
 pub struct CommandOmarchyProbe {
     bin: PathBuf,
     plugin_id: String,
+    timeout: Duration,
 }
 
 impl CommandOmarchyProbe {
@@ -85,7 +95,14 @@ impl CommandOmarchyProbe {
         Self {
             bin: bin.into(),
             plugin_id: OMARCHY_PLUGIN_ID.to_string(),
+            timeout: DEFAULT_OMARCHY_PROBE_TIMEOUT,
         }
+    }
+
+    /// Overrides the subprocess timeout (useful for tests).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -97,14 +114,66 @@ impl Default for CommandOmarchyProbe {
 
 impl OmarchyProbe for CommandOmarchyProbe {
     fn probe(&self) -> OmarchyProbeResult {
-        let output = match Command::new(&self.bin).arg("listPlugins").output() {
-            Ok(out) => out,
+        let mut child = match Command::new(&self.bin)
+            .arg("listPlugins")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
             Err(_) => return OmarchyProbeResult::default(),
         };
-        if !output.status.success() {
+
+        // Drain stdout in a tiny bounded helper thread so the child cannot deadlock on a
+        // full pipe buffer while we enforce the timeout.
+        let stdout_pipe = child.stdout.take();
+        let reader_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let mut limited = pipe.by_ref().take(512 * 1024);
+                let _ = limited.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    let step = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20));
+                    std::thread::sleep(step);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let Some(status) = status else {
+            // Do NOT join `reader_handle` on timeout: a grandchild process spawned by
+            // `omarchy-shell` may still hold the stdout pipe open after `child.kill()`.
+            drop(reader_handle);
+            return OmarchyProbeResult::default();
+        };
+        if !status.success() {
+            drop(reader_handle);
             return OmarchyProbeResult::default();
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw_bytes = reader_handle.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&raw_bytes);
         let enabled = parse_list_plugins_output(&stdout, &self.plugin_id);
         OmarchyProbeResult {
             shell_alive: true,
@@ -123,8 +192,6 @@ pub fn parse_list_plugins_output(raw: &str, plugin_id: &str) -> Option<bool> {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return extract_plugin_enabled_from_json(&val, plugin_id).or(Some(false));
     }
-    // Fallback for human-readable line output such as:
-    // "com.tumbleweedlabs.outpost-drive  enabled" or "com.tumbleweedlabs.outpost-drive: disabled"
     for line in trimmed.lines() {
         if line.contains(plugin_id) {
             let lower = line.to_ascii_lowercase();
@@ -152,7 +219,6 @@ pub fn read_shell_json_plugin_enabled(path: &Path, plugin_id: &str) -> Option<bo
 }
 
 fn extract_plugin_enabled_from_json(val: &serde_json::Value, plugin_id: &str) -> Option<bool> {
-    // 1. Direct array of plugin descriptors: [{ "id": "...", "enabled": true }]
     if let Some(arr) = val.as_array() {
         for item in arr {
             if let Some(enabled) = match_plugin_entry(item, plugin_id) {
@@ -164,7 +230,6 @@ fn extract_plugin_enabled_from_json(val: &serde_json::Value, plugin_id: &str) ->
 
     let obj = val.as_object()?;
 
-    // 2. `plugins` field (either map { "<id>": { "enabled": bool } | bool } or array)
     if let Some(plugins) = obj.get("plugins") {
         if let Some(arr) = plugins.as_array() {
             for item in arr {
@@ -194,7 +259,6 @@ fn extract_plugin_enabled_from_json(val: &serde_json::Value, plugin_id: &str) ->
         }
     }
 
-    // 3. Explicit `disabledPlugins` / `enabledPlugins` string arrays.
     if let Some(disabled) = obj.get("disabledPlugins").and_then(|v| v.as_array()) {
         if disabled.iter().any(|v| v.as_str() == Some(plugin_id)) {
             return Some(false);
@@ -233,12 +297,15 @@ pub fn evaluate_tray_mode(
 ) -> TrayModeSnapshot {
     let has_active_omarchy_lease = leased_plugins.iter().any(|id| id == OMARCHY_PLUGIN_ID);
 
-    // If shell.json explicitly disabled the plugin and listPlugins does not report
-    // it enabled, immediately treat Omarchy as inactive even before a lease TTL expires.
-    let explicitly_disabled_in_config =
-        shell_json_enabled == Some(false) && probe.plugin_enabled != Some(true);
+    // When ~/.config/omarchy/shell.json explicitly disables our plugin:
+    // - If no active IPC lease exists, treat Omarchy as inactive immediately even if
+    //   `listPlugins` has not yet reflected the unload.
+    // - If a lease still exists but `listPlugins` confirms disabled/unloaded, also
+    //   re-enable the generic tray immediately without waiting for TTL expiry.
+    let explicitly_disabled = shell_json_enabled == Some(false)
+        && (!has_active_omarchy_lease || probe.plugin_enabled != Some(true));
 
-    let omarchy_active = if explicitly_disabled_in_config {
+    let omarchy_active = if explicitly_disabled {
         false
     } else {
         has_active_omarchy_lease || (probe.shell_alive && probe.plugin_enabled == Some(true))
@@ -261,10 +328,16 @@ pub fn evaluate_tray_mode(
     }
 }
 
+struct TrayModeMutableState {
+    configured_mode: TrayModeName,
+    last_probe: OmarchyProbeResult,
+    probe_generation: u64,
+}
+
 /// Live reactive controller tracking `tray.mode`, `omarchy-shell` probes,
 /// `inotify` updates on `~/.config/omarchy/shell.json`, and IPC plugin leases.
 pub struct TrayModeController {
-    configured_mode: Mutex<TrayModeName>,
+    state: Mutex<TrayModeMutableState>,
     shell_json_path: Option<PathBuf>,
     probe: Arc<dyn OmarchyProbe>,
     leases: PluginLeaseRegistry,
@@ -273,22 +346,32 @@ pub struct TrayModeController {
 }
 
 impl TrayModeController {
-    /// Creates a controller and computes the initial [`TrayModeSnapshot`].
+    /// Creates a controller WITHOUT executing any blocking subprocess probe on the
+    /// calling thread (so daemon startup/mount/`READY=1` can never be stalled by a
+    /// hung `omarchy-shell`). Call [`Self::spawn_watcher`] to perform the initial
+    /// async probe and react to live changes, or [`Self::refresh_with_probe`] in tests.
     pub fn new(
         configured_mode: TrayModeName,
         shell_json_path: Option<PathBuf>,
         probe: Arc<dyn OmarchyProbe>,
         leases: PluginLeaseRegistry,
     ) -> Arc<Self> {
-        let initial = compute_snapshot(
+        let shell_json_enabled = shell_json_path
+            .as_deref()
+            .and_then(|p| read_shell_json_plugin_enabled(p, OMARCHY_PLUGIN_ID));
+        let initial = evaluate_tray_mode(
             configured_mode,
-            shell_json_path.as_deref(),
-            probe.as_ref(),
-            &leases,
+            OmarchyProbeResult::default(),
+            shell_json_enabled,
+            leases.active_plugin_ids(),
         );
         let (snapshot_tx, _) = watch::channel(initial);
         Arc::new(Self {
-            configured_mode: Mutex::new(configured_mode),
+            state: Mutex::new(TrayModeMutableState {
+                configured_mode,
+                last_probe: OmarchyProbeResult::default(),
+                probe_generation: 0,
+            }),
             shell_json_path,
             probe,
             leases,
@@ -307,50 +390,92 @@ impl TrayModeController {
         self.snapshot_tx.subscribe()
     }
 
-    /// Re-evaluates all signals immediately, updating the watch channel if changed.
-    /// Returns `(new_snapshot, changed)`.
-    pub fn refresh_now(&self) -> (TrayModeSnapshot, bool) {
-        let configured = *self
-            .configured_mode
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let next = compute_snapshot(
+    /// Fast, non-blocking refresh using fresh IPC leases + `shell.json` + the last
+    /// cached `omarchy-shell` probe (NEVER spawns a subprocess). Safe to invoke on
+    /// async IPC handlers and `Drop`.
+    pub fn refresh_fast(&self) -> (TrayModeSnapshot, bool) {
+        let (configured, last_probe) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.configured_mode, guard.last_probe)
+        };
+        let next = evaluate_with_cached_probe(
             configured,
+            last_probe,
             self.shell_json_path.as_deref(),
-            self.probe.as_ref(),
             &self.leases,
         );
-        let changed = self.snapshot_tx.send_if_modified(|cur| {
+        let changed = self.publish_snapshot(next.clone());
+        (next, changed)
+    }
+
+    /// Blocking refresh that runs `OmarchyProbe::probe()` (MUST only be called from
+    /// a blocking worker thread, never on an async executor thread). Serialized via
+    /// monotonic generation so a slower earlier probe never overwrites a newer result.
+    pub fn refresh_with_probe(&self) -> (TrayModeSnapshot, bool) {
+        let (configured, gen) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.probe_generation = guard.probe_generation.saturating_add(1);
+            (guard.configured_mode, guard.probe_generation)
+        };
+
+        let probe_res = if configured == TrayModeName::Auto {
+            self.probe.probe()
+        } else {
+            OmarchyProbeResult::default()
+        };
+
+        let (effective_configured, effective_probe) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if gen >= guard.probe_generation {
+                guard.last_probe = probe_res;
+            }
+            (guard.configured_mode, guard.last_probe)
+        };
+
+        let next = evaluate_with_cached_probe(
+            effective_configured,
+            effective_probe,
+            self.shell_json_path.as_deref(),
+            &self.leases,
+        );
+        let changed = self.publish_snapshot(next.clone());
+        (next, changed)
+    }
+
+    fn publish_snapshot(&self, next: TrayModeSnapshot) -> bool {
+        self.snapshot_tx.send_if_modified(|cur| {
             if *cur != next {
                 *cur = next.clone();
                 true
             } else {
                 false
             }
-        });
-        (next, changed)
+        })
     }
 
-    /// Wakes the background watcher loop to re-evaluate (e.g. after lease change).
+    /// Wakes the background watcher loop to re-evaluate asynchronously.
     pub fn notify_change(&self) {
         self.refresh_notify.notify_one();
     }
 
-    /// Updates the configured mode dynamically (e.g. preferences update).
+    /// Updates the configured mode dynamically (non-blocking) and wakes the watcher.
     pub fn set_configured_mode(&self, mode: TrayModeName) -> (TrayModeSnapshot, bool) {
         {
-            let mut guard = self
-                .configured_mode
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            *guard = mode;
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.configured_mode = mode;
         }
-        self.refresh_now()
+        let res = self.refresh_fast();
+        self.notify_change();
+        res
     }
 
     /// Spawns the live background watcher monitoring:
-    /// - Kernel `inotify` events on `shell_json_path` and its parent directory (Linux)
-    /// - Lease expiration deadlines (waking strictly at the soonest lease expiry)
+    /// - Initial asynchronous `omarchy-shell` probe right after startup
+    /// - Kernel `inotify` events on `shell_json_path` and its parent directory (Linux,
+    ///   armed synchronously BEFORE `spawn_watcher` returns)
+    /// - Monotonic lease expiration deadlines
+    /// - Bounded follow-up re-probes when `shell.json` disables our plugin while
+    ///   `listPlugins` has not yet finished unloading
     /// - Explicit `notify_change()` signals from IPC lease/disconnect events
     pub fn spawn_watcher(
         self: &Arc<Self>,
@@ -358,8 +483,6 @@ impl TrayModeController {
         on_change: Arc<dyn Fn(TrayModeSnapshot) + Send + Sync>,
     ) -> tokio::task::JoinHandle<()> {
         let ctrl = Arc::clone(self);
-        // Arm inotify watches synchronously BEFORE returning so no filesystem edits
-        // happening right after spawn_watcher() returns can ever be missed.
         #[cfg(target_os = "linux")]
         let mut inotify_watcher = ctrl
             .shell_json_path
@@ -367,54 +490,76 @@ impl TrayModeController {
             .and_then(LinuxShellJsonWatcher::start);
 
         tokio::spawn(async move {
+            // Perform initial async probe immediately without blocking startup/mount/READY.
+            let mut reprobe_retries_left: u8 = 0;
+            let mut first_pass = true;
+
             loop {
-                // Compute next lease expiry sleep duration (only if a lease exists).
-                let next_expiry_wait = ctrl.leases.next_expiry_unix().map(|exp| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let delta = (exp - now).max(0) as u64;
-                    Duration::from_secs(delta.saturating_add(1))
-                });
+                if !first_pass {
+                    let lease_wait = ctrl.leases.next_expiry_wait();
+                    let reprobe_wait =
+                        (reprobe_retries_left > 0).then_some(DISABLING_REPROBE_DELAY);
+                    let next_wait = match (lease_wait, reprobe_wait) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
 
-                #[cfg(target_os = "linux")]
-                let triggered = wait_for_next_trigger_linux(
-                    &shutdown,
-                    &ctrl.refresh_notify,
-                    inotify_watcher.as_mut(),
-                    next_expiry_wait,
-                )
-                .await;
+                    #[cfg(target_os = "linux")]
+                    let triggered = wait_for_next_trigger_linux(
+                        &shutdown,
+                        &ctrl.refresh_notify,
+                        &mut inotify_watcher,
+                        next_wait,
+                    )
+                    .await;
 
-                #[cfg(not(target_os = "linux"))]
-                let triggered = wait_for_next_trigger_generic(
-                    &shutdown,
-                    &ctrl.refresh_notify,
-                    next_expiry_wait,
-                )
-                .await;
+                    #[cfg(not(target_os = "linux"))]
+                    let triggered =
+                        wait_for_next_trigger_generic(&shutdown, &ctrl.refresh_notify, next_wait)
+                            .await;
 
-                if !triggered {
+                    if !triggered {
+                        break;
+                    }
+                }
+                first_pass = false;
+
+                if shutdown.is_cancelled() {
                     break;
                 }
 
-                // Re-arm inotify watches if the parent directory was created/recreated.
-                #[cfg(target_os = "linux")]
-                if let Some(ref path) = ctrl.shell_json_path {
-                    if let Some(ref mut w) = inotify_watcher {
-                        w.refresh_watches(path);
-                    } else {
-                        inotify_watcher = LinuxShellJsonWatcher::start(path);
-                    }
-                }
-
+                // Prune expired leases before computing snapshot; run probe on blocking pool
+                // raced against shutdown so SIGTERM never waits on a hung omarchy-shell.
                 let ctrl_for_blocking = Arc::clone(&ctrl);
-                if let Ok((snap, changed)) =
-                    tokio::task::spawn_blocking(move || ctrl_for_blocking.refresh_now()).await
-                {
+                let mut probe_handle =
+                    tokio::task::spawn_blocking(move || ctrl_for_blocking.refresh_with_probe());
+
+                let refresh_res = tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        probe_handle.abort();
+                        break;
+                    }
+                    res = &mut probe_handle => res,
+                };
+
+                if let Ok((snap, changed)) = refresh_res {
                     if changed {
-                        on_change(snap);
+                        on_change(snap.clone());
+                    }
+                    // If shell.json explicitly disabled our plugin while listPlugins still
+                    // transiently reports enabled, schedule up to 4 follow-up re-probes.
+                    if snap.omarchy_shell_json_enabled == Some(false)
+                        && snap.omarchy_list_plugins_enabled == Some(true)
+                    {
+                        if reprobe_retries_left == 0 {
+                            reprobe_retries_left = 4;
+                        } else {
+                            reprobe_retries_left = reprobe_retries_left.saturating_sub(1);
+                        }
+                    } else {
+                        reprobe_retries_left = 0;
                     }
                 }
             }
@@ -422,23 +567,18 @@ impl TrayModeController {
     }
 }
 
-fn compute_snapshot(
+fn evaluate_with_cached_probe(
     configured_mode: TrayModeName,
+    last_probe: OmarchyProbeResult,
     shell_json_path: Option<&Path>,
-    probe: &dyn OmarchyProbe,
     leases: &PluginLeaseRegistry,
 ) -> TrayModeSnapshot {
     let leased_plugins = leases.active_plugin_ids();
     let shell_json_enabled =
         shell_json_path.and_then(|p| read_shell_json_plugin_enabled(p, OMARCHY_PLUGIN_ID));
-    let probe_res = if configured_mode == TrayModeName::Auto {
-        probe.probe()
-    } else {
-        OmarchyProbeResult::default()
-    };
     evaluate_tray_mode(
         configured_mode,
-        probe_res,
+        last_probe,
         shell_json_enabled,
         leased_plugins,
     )
@@ -448,9 +588,9 @@ fn compute_snapshot(
 async fn wait_for_next_trigger_generic(
     shutdown: &CancellationToken,
     refresh_notify: &Notify,
-    next_expiry_wait: Option<Duration>,
+    next_wait: Option<Duration>,
 ) -> bool {
-    match next_expiry_wait {
+    match next_wait {
         Some(wait) => {
             tokio::select! {
                 _ = shutdown.cancelled() => false,
@@ -471,24 +611,32 @@ async fn wait_for_next_trigger_generic(
 async fn wait_for_next_trigger_linux(
     shutdown: &CancellationToken,
     refresh_notify: &Notify,
-    watcher: Option<&mut LinuxShellJsonWatcher>,
-    next_expiry_wait: Option<Duration>,
+    watcher: &mut Option<LinuxShellJsonWatcher>,
+    next_wait: Option<Duration>,
 ) -> bool {
-    match (watcher, next_expiry_wait) {
+    match (watcher.as_mut(), next_wait) {
         (Some(w), Some(wait)) => {
-            tokio::select! {
-                _ = shutdown.cancelled() => false,
-                _ = refresh_notify.notified() => true,
-                _ = w.wait_event() => true,
-                _ = tokio::time::sleep(wait) => true,
+            let alive = tokio::select! {
+                _ = shutdown.cancelled() => return false,
+                _ = refresh_notify.notified() => return true,
+                ok = w.wait_event() => ok,
+                _ = tokio::time::sleep(wait) => return true,
+            };
+            if !alive {
+                *watcher = None;
             }
+            true
         }
         (Some(w), None) => {
-            tokio::select! {
-                _ = shutdown.cancelled() => false,
-                _ = refresh_notify.notified() => true,
-                _ = w.wait_event() => true,
+            let alive = tokio::select! {
+                _ = shutdown.cancelled() => return false,
+                _ = refresh_notify.notified() => return true,
+                ok = w.wait_event() => ok,
+            };
+            if !alive {
+                *watcher = None;
             }
+            true
         }
         (None, Some(wait)) => {
             tokio::select! {
@@ -509,9 +657,9 @@ async fn wait_for_next_trigger_linux(
 /// Safe Linux `inotify` watcher using `rustix::fs::inotify`, `rustix::pipe::pipe_with`,
 /// and `rustix::event::poll` (zero `unsafe`, zero deprecated APIs, zero polling).
 ///
-/// Watches `shell.json`, its immediate parent (`~/.config/omarchy`), and grandparent
-/// (`~/.config`) so atomic writes (`rename` over `shell.json`) or delayed directory
-/// creation trigger immediate wakeups, and dropping cleanly wakes `poll(2)` via pipe.
+/// Tracks watched targets by `(dev, ino)` so atomically replaced or symlinked
+/// `shell.json` files are always re-watched, retries on `EINTR`, and signals
+/// channel closure cleanly so the async loop never busy-spins.
 #[cfg(target_os = "linux")]
 struct LinuxShellJsonWatcher {
     event_rx: tokio::sync::mpsc::Receiver<()>,
@@ -543,8 +691,8 @@ impl LinuxShellJsonWatcher {
 
         // Arm initial watches synchronously BEFORE spawning the thread so the kernel
         // is guaranteed to observe any filesystem write occurring after start() returns.
-        let mut watched_paths: Vec<PathBuf> = Vec::new();
-        arm_shell_json_watches(&inotify_fd, &target_path, mask, &mut watched_paths);
+        let mut watched_inodes: HashSet<(u64, u64)> = HashSet::new();
+        arm_shell_json_watches(&inotify_fd, &target_path, mask, &mut watched_inodes);
 
         let thread = std::thread::Builder::new()
             .name("outpost-tray-inotify".to_string())
@@ -555,16 +703,22 @@ impl LinuxShellJsonWatcher {
                         PollFd::new(&inotify_fd, PollFlags::IN),
                         PollFd::new(&wake_rx, PollFlags::IN),
                     ];
-                    if poll(&mut fds, None).is_err() {
-                        break;
+                    match poll(&mut fds, None) {
+                        Ok(_) => {}
+                        Err(err) if err == rustix::io::Errno::INTR => continue,
+                        Err(_) => break,
                     }
                     if !fds[1].revents().is_empty() {
                         break;
                     }
                     if !fds[0].revents().is_empty() {
                         while read(&inotify_fd, &mut buf).is_ok_and(|n| n > 0) {}
-                        watched_paths.retain(|p| p.exists());
-                        arm_shell_json_watches(&inotify_fd, &target_path, mask, &mut watched_paths);
+                        arm_shell_json_watches(
+                            &inotify_fd,
+                            &target_path,
+                            mask,
+                            &mut watched_inodes,
+                        );
                         if event_tx.try_send(()).is_err() && event_tx.is_closed() {
                             break;
                         }
@@ -580,10 +734,8 @@ impl LinuxShellJsonWatcher {
         })
     }
 
-    fn refresh_watches(&mut self, _shell_json_path: &Path) {}
-
-    async fn wait_event(&mut self) {
-        let _ = self.event_rx.recv().await;
+    async fn wait_event(&mut self) -> bool {
+        self.event_rx.recv().await.is_some()
     }
 }
 
@@ -592,9 +744,10 @@ fn arm_shell_json_watches(
     inotify_fd: &rustix::fd::OwnedFd,
     target_path: &Path,
     mask: rustix::fs::inotify::WatchFlags,
-    watched: &mut Vec<PathBuf>,
+    watched_inodes: &mut HashSet<(u64, u64)>,
 ) {
     use rustix::fs::inotify::add_watch;
+    use std::os::unix::fs::MetadataExt;
 
     let mut targets = Vec::new();
     if target_path.exists() {
@@ -610,8 +763,13 @@ fn arm_shell_json_watches(
         }
     }
     for target in targets {
-        if !watched.contains(&target) && add_watch(inotify_fd, &target, mask).is_ok() {
-            watched.push(target);
+        // Follow symlinks via fs::metadata so a replaced/symlinked shell.json gets
+        // re-watched whenever its underlying (dev, ino) changes.
+        if let Ok(meta) = fs::metadata(&target) {
+            let key = (meta.dev(), meta.ino());
+            if !watched_inodes.contains(&key) && add_watch(inotify_fd, &target, mask).is_ok() {
+                watched_inodes.insert(key);
+            }
         }
     }
 }
@@ -627,7 +785,7 @@ impl Drop for LinuxShellJsonWatcher {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use outpost_drive_ipc::LeaseClock;
 
@@ -659,10 +817,13 @@ mod tests {
         }
     }
 
-    struct FakeClock(AtomicI64);
+    struct FakeClock(AtomicU64);
     impl LeaseClock for FakeClock {
+        fn now_monotonic(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::SeqCst))
+        }
         fn now_unix_secs(&self) -> i64 {
-            self.0.load(Ordering::SeqCst)
+            1_700_000_000 + self.0.load(Ordering::SeqCst) as i64
         }
     }
 
@@ -726,7 +887,7 @@ mod tests {
         assert!(!stale_file.omarchy_active);
         assert!(stale_file.effective_show_generic_tray);
 
-        // Active lease suppresses generic tray; dropping lease re-enables immediately.
+        // Active lease suppresses generic tray.
         let leased = evaluate_tray_mode(
             TrayModeName::Auto,
             OmarchyProbeResult::default(),
@@ -735,6 +896,13 @@ mod tests {
         );
         assert!(leased.omarchy_active);
         assert!(!leased.effective_show_generic_tray);
+
+        // shell.json disabled with no active lease IMMEDIATELY re-enables generic tray
+        // even if a lagging listPlugins still transiently reports enabled=true.
+        let disabled_lagging_probe =
+            evaluate_tray_mode(TrayModeName::Auto, probe_on, Some(false), Vec::new());
+        assert!(!disabled_lagging_probe.omarchy_active);
+        assert!(disabled_lagging_probe.effective_show_generic_tray);
 
         // Explicitly disabled in shell.json + listPlugins false re-enables immediately
         // even if a stale lease has not timed out yet.
@@ -780,7 +948,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn live_inotify_watch_detects_atomic_shell_json_toggle_without_sleeps() {
+    async fn live_inotify_watch_detects_atomic_shell_json_toggle_even_when_list_plugins_lags() {
         let tmp = tempfile::tempdir().unwrap();
         let omarchy_dir = tmp.path().join("omarchy");
         fs::create_dir_all(&omarchy_dir).unwrap();
@@ -792,7 +960,7 @@ mod tests {
         .unwrap();
 
         let probe = Arc::new(StaticProbe::new(true, Some(true)));
-        let clock = Arc::new(FakeClock(AtomicI64::new(1_000)));
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_000)));
         let leases = PluginLeaseRegistry::new(clock);
         let ctrl = TrayModeController::new(
             TrayModeName::Auto,
@@ -800,15 +968,16 @@ mod tests {
             probe.clone(),
             leases,
         );
+        // Perform initial probe synchronously for test baseline.
+        ctrl.refresh_with_probe();
         assert!(!ctrl.snapshot().effective_show_generic_tray);
 
         let shutdown = CancellationToken::new();
         let mut rx = ctrl.subscribe();
         let watcher_task = ctrl.spawn_watcher(shutdown.clone(), Arc::new(|_| {}));
 
-        // Simulate user disabling plugin in Omarchy: listPlugins now reports false and
-        // shell.json is atomically rewritten via temp file + rename.
-        probe.set(true, Some(false));
+        // Simulate user disabling plugin in shell.json BEFORE listPlugins catches up!
+        // Note: probe STILL reports enabled=true here (M12 regression test).
         let tmp_file = omarchy_dir.join("shell.json.tmp");
         fs::write(
             &tmp_file,
@@ -827,7 +996,46 @@ mod tests {
         assert!(updated.effective_show_generic_tray);
         assert_eq!(updated.omarchy_shell_json_enabled, Some(false));
 
+        // Also verify re-enabling after inode replacement still triggers inotify!
+        probe.set(true, Some(true));
+        let tmp_file2 = omarchy_dir.join("shell.json.tmp2");
+        fs::write(
+            &tmp_file2,
+            r#"{"plugins":{"com.tumbleweedlabs.outpost-drive":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        fs::rename(&tmp_file2, &shell_json).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), rx.changed())
+            .await
+            .expect("inotify watcher must continue watching after inode replacement")
+            .unwrap();
+        assert!(rx.borrow().omarchy_active);
+        assert!(!rx.borrow().effective_show_generic_tray);
+
         shutdown.cancel();
         let _ = watcher_task.await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_probe_kills_hung_omarchy_shell_within_timeout() {
+        let probe = CommandOmarchyProbe::new("sleep").with_timeout(Duration::from_millis(80));
+        // Passing "listPlugins" to `sleep` exits quickly with error; use a real hung script.
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-omarchy-shell");
+        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = probe;
+        let hung_probe = CommandOmarchyProbe::new(&script).with_timeout(Duration::from_millis(120));
+        let start = Instant::now();
+        let res = hung_probe.probe();
+        assert!(!res.shell_alive);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hung omarchy-shell must be killed quickly"
+        );
     }
 }

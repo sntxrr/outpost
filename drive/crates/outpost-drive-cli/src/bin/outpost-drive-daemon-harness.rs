@@ -513,8 +513,14 @@ mod linux_harness {
         println!("==> Scenario 2: live LOCK revocation (sign-out-others) immediately unmounts active FUSE mount");
         scenario_live_lock_revocation_unmounts(&server, &outpost_drive_bin, &seed_file_id).await;
 
-        println!("==> Scenario 3: live WIPE revocation (DELETE /api/v1/me/devices/{{id}}) immediately unmounts active FUSE mount");
+        println!("==> Scenario 3: live WIPE revocation (DELETE /api/v1/me/devices/{{id}}) immediately unmounts active FUSE mount even with open file handle");
         scenario_live_wipe_revocation_unmounts(&server, &outpost_drive_bin).await;
+
+        println!("==> Scenario 4: offline-reconnect invalid_grant revocation immediately unmounts active FUSE mount");
+        scenario_offline_invalid_grant_unmounts(&server, &outpost_drive_bin).await;
+
+        println!("==> Scenario 5: startup with revocation_verification_pending stays unmounted until verified");
+        scenario_revocation_verification_pending_blocks_mount(&server, &outpost_drive_bin).await;
 
         println!("==> All outpost-drive daemon live Linux harness scenarios PASSED!");
     }
@@ -684,6 +690,7 @@ mod linux_harness {
         let mc: MountControlResult = rpc
             .request_typed(IpcRequest::MountControl(MountControlParams {
                 command: MountControlCommand::Status,
+                mountpoint: None,
             }))
             .await
             .unwrap();
@@ -842,6 +849,14 @@ mod linux_harness {
             .await;
         }
 
+        // Hold a real open file descriptor inside the FUSE mount while revoking to prove
+        // open files NEVER block immediate revocation unmount (M2 / AC5)!
+        let open_file_path = sb.mountpoint.join("hello-daemon.txt");
+        let held_open_file = tokio::task::spawn_blocking(move || fs::File::open(&open_file_path))
+            .await
+            .unwrap()
+            .expect("open file inside mounted FUSE before wipe revocation");
+
         // Trigger single-device remote revocation -> SSE auth.revoked -> verified WIPE!
         server.revoke_device(&family_id).await;
 
@@ -861,8 +876,9 @@ mod linux_harness {
             "expected Wipe revocation with unmounted=true, got {ev:?}"
         );
 
-        // Active FUSE mount MUST already be unmounted cleanly!
+        // Active FUSE mount MUST already be unmounted cleanly EVEN WHILE held_open_file is still open!
         wait_for_unmount_in_mountinfo(&sb.mountpoint, Duration::from_secs(5));
+        drop(held_open_file);
 
         let post_status: DaemonStatus = rpc.request_typed(IpcRequest::GetStatus).await.unwrap();
         assert!(!post_status.mounted);
@@ -872,6 +888,155 @@ mod linux_harness {
         let paths = sb.roots.account_paths(&sb.account_key);
         assert!(!paths.cache_dir.exists(), "wipe must delete cache tier");
         assert!(!paths.data_dir.exists(), "wipe must delete durable tier");
+
+        // Attempting IPC mount after wipe MUST fail (H5)!
+        let remount_err = rpc
+            .request_raw(IpcRequest::MountControl(MountControlParams {
+                command: MountControlCommand::Mount,
+                mountpoint: None,
+            }))
+            .await;
+        assert!(
+            remount_err.is_err(),
+            "IPC mount must be refused after revocation"
+        );
+
+        let pid = daemon_child.id().unwrap() as i32;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(10), daemon_child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success());
+    }
+
+    async fn scenario_offline_invalid_grant_unmounts(
+        server: &LiveOutpostServer,
+        outpost_drive_bin: &Path,
+    ) {
+        let (_client, creds) = server.login_drive_device("Offline Reconnect Wipe").await;
+        let family_id = creds.family_id.clone().expect("family_id from exchange");
+
+        // Revoke device on the server BEFORE the daemon starts (simulating an offline laptop
+        // whose token was revoked while offline).
+        server.revoke_device(&family_id).await;
+
+        let sb = DaemonSandbox::new(server, &creds, "offline-invalid-grant");
+        let mut daemon_child = sb.spawn_daemon(outpost_drive_bin, &[]);
+        sb.wait_notify_message("READY=1", Duration::from_secs(15))
+            .await;
+
+        // Subscribe immediately (or inspect status if revocation already completed!).
+        let mut sub = AsyncIpcClient::connect(&sb.socket_path)
+            .await
+            .unwrap()
+            .into_subscription(SubscribeParams {
+                events: vec![IpcEventKind::StatusChanged, IpcEventKind::Revocation],
+                roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut rpc = AsyncIpcClient::connect(&sb.socket_path).await.unwrap();
+        let st: DaemonStatus = rpc.request_typed(IpcRequest::GetStatus).await.unwrap();
+        if st.mounted || st.account.signed_in {
+            let ev = wait_for_event(&mut sub, Duration::from_secs(15), |ev| {
+                matches!(ev, IpcEvent::Revocation { .. })
+            })
+            .await;
+            assert!(
+                matches!(
+                    ev,
+                    IpcEvent::Revocation {
+                        action: RevocationAction::Wipe,
+                        unmounted: true,
+                        ..
+                    }
+                ),
+                "expected Wipe revocation on offline invalid_grant, got {ev:?}"
+            );
+        }
+
+        wait_for_unmount_in_mountinfo(&sb.mountpoint, Duration::from_secs(5));
+        let paths = sb.roots.account_paths(&sb.account_key);
+        assert!(!paths.cache_dir.exists());
+        assert!(!paths.data_dir.exists());
+
+        let pid = daemon_child.id().unwrap() as i32;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(10), daemon_child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success());
+    }
+
+    async fn scenario_revocation_verification_pending_blocks_mount(
+        server: &LiveOutpostServer,
+        outpost_drive_bin: &Path,
+    ) {
+        let (_client, creds) = server.login_drive_device("Unverified Restart Box").await;
+        let family_id = creds.family_id.clone().expect("family_id from exchange");
+        let sb = DaemonSandbox::new(server, &creds, "verify-pending");
+
+        // Record revocation_verification_pending in durable.sqlite BEFORE startup (simulating
+        // a crash or reboot after receiving SSE auth.revoked before verification finished)
+        // AND revoke the device on the server.
+        {
+            let storage = AccountStorage::open(&sb.roots, &sb.account_key).unwrap();
+            storage
+                .set_revocation_verification_pending(Some("device_revoked"))
+                .unwrap();
+        }
+        server.revoke_device(&family_id).await;
+
+        let mut daemon_child = sb.spawn_daemon(outpost_drive_bin, &[]);
+        sb.wait_notify_message("READY=1", Duration::from_secs(15))
+            .await;
+
+        // MUST NOT be mounted at startup while revocation_verification_pending is set (H6)!
+        assert!(
+            !is_mounted_in_mountinfo(&sb.mountpoint),
+            "daemon MUST NOT mount when revocation_verification_pending is persisted!"
+        );
+
+        let mut sub = AsyncIpcClient::connect(&sb.socket_path)
+            .await
+            .unwrap()
+            .into_subscription(SubscribeParams {
+                events: vec![IpcEventKind::Revocation, IpcEventKind::StatusChanged],
+                roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut rpc = AsyncIpcClient::connect(&sb.socket_path).await.unwrap();
+        let st: DaemonStatus = rpc.request_typed(IpcRequest::GetStatus).await.unwrap();
+        assert!(!st.mounted);
+        if st.account.signed_in {
+            let ev = wait_for_event(&mut sub, Duration::from_secs(15), |ev| {
+                matches!(ev, IpcEvent::Revocation { .. })
+            })
+            .await;
+            assert!(matches!(
+                ev,
+                IpcEvent::Revocation {
+                    action: RevocationAction::Wipe,
+                    unmounted: true,
+                    ..
+                }
+            ));
+        }
+
+        assert!(!is_mounted_in_mountinfo(&sb.mountpoint));
+        let paths = sb.roots.account_paths(&sb.account_key);
+        assert!(!paths.data_dir.exists());
 
         let pid = daemon_child.id().unwrap() as i32;
         rustix::process::kill_process(

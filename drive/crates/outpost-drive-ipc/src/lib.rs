@@ -13,7 +13,7 @@ pub mod protocol;
 pub mod server;
 pub mod socket;
 
-pub use client::{AsyncIpcClient, EventSubscription, SyncIpcClient};
+pub use client::{AsyncIpcClient, EventSubscription, SyncIpcClient, DEFAULT_IPC_REQUEST_TIMEOUT};
 pub use error::{IpcError, Result};
 pub use lease::{LeaseClock, PluginLeaseEntry, PluginLeaseRegistry, SystemLeaseClock};
 pub use protocol::{
@@ -30,7 +30,9 @@ pub use protocol::{
     UiTab, IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
-pub use server::{IpcHandler, IpcServer, IpcServerConfig, IpcServerHandle, RequestContext};
+pub use server::{
+    IpcEventPublisher, IpcHandler, IpcServer, IpcServerConfig, IpcServerHandle, RequestContext,
+};
 pub use socket::{
     default_runtime_dir, default_socket_path, ensure_private_runtime_dir, prepare_socket_path,
 };

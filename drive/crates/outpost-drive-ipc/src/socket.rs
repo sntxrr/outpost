@@ -45,8 +45,14 @@ pub fn default_socket_path() -> Result<PathBuf> {
     Ok(default_runtime_dir()?.join(SOCKET_FILENAME))
 }
 
-/// Creates (if missing) and hardens `dir` to mode `0700`, verifying that it is
-/// a real directory (not a symlink) owned by the current effective UID.
+/// Creates (if missing) and verifies `dir` is a real directory owned by the current
+/// effective UID with no group/world access.
+///
+/// Newly created directories are created with mode `0700`. Existing directories owned
+/// by the current EUID are hardened to `0700` only if they are named `outpost-drive`
+/// (the dedicated runtime subdir); other pre-existing parent directories (such as a
+/// user-chosen `--socket` directory) must already disallow group/world access (`0700`)
+/// without silently mutating unrelated directories like `$HOME`.
 pub fn ensure_private_runtime_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -73,13 +79,27 @@ pub fn ensure_private_runtime_dir(dir: &Path) -> Result<()> {
                         ),
                     });
                 }
-                if (meta.mode() & 0o777) != 0o700 {
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(
-                        |source| IpcError::Io {
-                            path: Some(dir.to_path_buf()),
-                            source,
-                        },
-                    )?;
+                let mode = meta.mode() & 0o777;
+                if mode != 0o700 {
+                    let is_dedicated_subdir = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == RUNTIME_SUBDIR);
+                    if is_dedicated_subdir {
+                        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(
+                            |source| IpcError::Io {
+                                path: Some(dir.to_path_buf()),
+                                source,
+                            },
+                        )?;
+                    } else if (mode & 0o022) != 0 {
+                        return Err(IpcError::InsecurePath {
+                            path: dir.to_path_buf(),
+                            reason: format!(
+                                "custom socket parent directory has group/world write permissions ({mode:04o}); place the socket in a private 0700 directory"
+                            ),
+                        });
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -97,7 +117,6 @@ pub fn ensure_private_runtime_dir(dir: &Path) -> Result<()> {
                     path: Some(dir.to_path_buf()),
                     source,
                 })?;
-                // Re-apply mode explicitly in case process umask masked bits or parent differed.
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
                     IpcError::Io {
                         path: Some(dir.to_path_buf()),
@@ -125,7 +144,7 @@ pub fn ensure_private_runtime_dir(dir: &Path) -> Result<()> {
 }
 
 /// Prepares `socket_path` for binding:
-/// 1. Ensures parent directory exists with mode `0700` owned by current EUID.
+/// 1. Ensures parent directory exists and is private (`0700`, owned by current EUID).
 /// 2. If `socket_path` already exists:
 ///    - Rejects symlinks or non-socket files (never unlinks arbitrary files!).
 ///    - Probes whether a live listener answers on the socket; if so, returns
@@ -274,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_private_runtime_dir_rejects_symlink() {
+    fn ensure_private_runtime_dir_rejects_symlink_and_does_not_chmod_unrelated_existing_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("real");
         fs::create_dir_all(&target).unwrap();
@@ -283,6 +302,23 @@ mod tests {
 
         assert!(matches!(
             ensure_private_runtime_dir(&link),
+            Err(IpcError::InsecurePath { .. })
+        ));
+
+        // Pre-existing non-world-writable custom dir (0755) is accepted without mutating its mode.
+        let custom = tmp.path().join("custom-dir");
+        fs::create_dir_all(&custom).unwrap();
+        fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_runtime_dir(&custom).unwrap();
+        assert_eq!(
+            fs::metadata(&custom).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Group/world-writable custom dir (0777) is rejected cleanly.
+        fs::set_permissions(&custom, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            ensure_private_runtime_dir(&custom),
             Err(IpcError::InsecurePath { .. })
         ));
     }

@@ -1,5 +1,6 @@
-//! Async NDJSON Unix-domain socket IPC server with framing limits, connection
-//! caps, push event streaming, backpressure protection, and safe socket cleanup
+//! Async NDJSON Unix-domain socket IPC server with cancel-safe bounded framing,
+//! connection caps, lock-free event broadcast, slow-subscriber `ResyncRequired`
+//! tracking, per-connection root filtering, and safe socket cleanup
 //! (Ticket #1295 / ADR-0039).
 
 #![cfg(unix)]
@@ -25,6 +26,8 @@ use crate::protocol::{
     SubscribeResult, IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES, MAX_REGISTERED_ROOTS,
 };
 use crate::socket::{harden_socket_permissions, prepare_socket_path};
+
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Context attached to each incoming IPC request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +80,33 @@ impl Default for IpcServerConfig {
     }
 }
 
+/// Lock-free, cloneable push-event publisher obtained from [`IpcServerHandle::publisher`].
+/// Never contends on a mutex and never silently drops events on publish.
+#[derive(Clone)]
+pub struct IpcEventPublisher {
+    event_tx: broadcast::Sender<PushEventEnvelope>,
+    event_seq: Arc<AtomicU64>,
+}
+
+impl IpcEventPublisher {
+    /// Broadcasts a typed push event to all subscribed connections.
+    pub fn publish(&self, event: IpcEvent) -> u64 {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.event_tx.send(PushEventEnvelope::new(seq, event));
+        seq
+    }
+
+    /// Returns the latest emitted push event sequence number.
+    pub fn current_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::SeqCst)
+    }
+}
+
 /// Running handle for an [`IpcServer`], allowing event broadcast and clean shutdown.
 pub struct IpcServerHandle {
     socket_path: PathBuf,
     bound_inode: Option<(u64, u64)>,
-    event_tx: broadcast::Sender<PushEventEnvelope>,
-    event_seq: Arc<AtomicU64>,
+    publisher: IpcEventPublisher,
     shutdown: CancellationToken,
     accept_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -93,16 +117,19 @@ impl IpcServerHandle {
         &self.socket_path
     }
 
+    /// Returns a lock-free cloneable [`IpcEventPublisher`] for broadcasting events.
+    pub fn publisher(&self) -> IpcEventPublisher {
+        self.publisher.clone()
+    }
+
     /// Returns the latest emitted push event sequence number.
     pub fn current_event_seq(&self) -> u64 {
-        self.event_seq.load(Ordering::SeqCst)
+        self.publisher.current_seq()
     }
 
     /// Broadcasts a typed push event to all subscribed connections.
     pub fn publish_event(&self, event: IpcEvent) -> u64 {
-        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.event_tx.send(PushEventEnvelope::new(seq, event));
-        seq
+        self.publisher.publish(event)
     }
 
     /// Stops accepting new connections, closes active client loops, and removes
@@ -141,7 +168,7 @@ impl Drop for IpcServerHandle {
 pub struct IpcServer;
 
 impl IpcServer {
-    /// Binds a `0600` per-user Unix socket at `socket_path` (inside a `0700` parent
+    /// Binds a `0600` per-user Unix socket at `socket_path` (inside a private `0700`
     /// directory, cleaning stale sockets safely) and spawns the accept loop on the
     /// current Tokio runtime.
     pub fn start<H: IpcHandler>(
@@ -164,12 +191,16 @@ impl IpcServer {
 
         let (event_tx, _) = broadcast::channel(config.event_channel_capacity.max(16));
         let event_seq = Arc::new(AtomicU64::new(0));
+        let publisher = IpcEventPublisher {
+            event_tx: event_tx.clone(),
+            event_seq: Arc::clone(&event_seq),
+        };
         let shutdown = CancellationToken::new();
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let conn_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
 
-        let task_event_tx = event_tx.clone();
-        let task_event_seq = Arc::clone(&event_seq);
+        let task_event_tx = event_tx;
+        let task_event_seq = event_seq;
         let task_shutdown = shutdown.clone();
 
         let accept_task = tokio::spawn(async move {
@@ -179,8 +210,15 @@ impl IpcServer {
                         break;
                     }
                     accepted = listener.accept() => {
-                        let Ok((stream, _addr)) = accepted else {
-                            continue;
+                        let (stream, _addr) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                // Guard against 100% CPU spin on EMFILE / ENFILE.
+                                tokio::select! {
+                                    _ = task_shutdown.cancelled() => break,
+                                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                                }
+                            }
                         };
                         let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
                             drop(stream);
@@ -222,8 +260,7 @@ impl IpcServer {
         Ok(IpcServerHandle {
             socket_path,
             bound_inode,
-            event_tx,
-            event_seq,
+            publisher,
             shutdown,
             accept_task: Some(accept_task),
         })
@@ -247,6 +284,44 @@ enum OutboundMessage {
     Event(String),
 }
 
+struct ConnectionSubscription {
+    event_rx: broadcast::Receiver<PushEventEnvelope>,
+    filter: HashSet<IpcEventKind>,
+    roots: Vec<String>,
+    pending_resync_skipped: u64,
+}
+
+impl ConnectionSubscription {
+    fn matches_event(&self, envelope: &PushEventEnvelope) -> bool {
+        if !self.filter.is_empty() && !self.filter.contains(&envelope.event.kind()) {
+            return false;
+        }
+        if self.roots.is_empty() {
+            return true;
+        }
+        match &envelope.event {
+            IpcEvent::ItemStatusChanged { paths, .. } => {
+                paths.is_empty()
+                    || paths
+                        .iter()
+                        .any(|p| self.roots.iter().any(|root| path_is_under_root(p, root)))
+            }
+            _ => true,
+        }
+    }
+}
+
+fn path_is_under_root(path: &str, root: &str) -> bool {
+    let norm_root = root.trim_end_matches('/');
+    if norm_root.is_empty() {
+        return true;
+    }
+    path == norm_root
+        || path
+            .strip_prefix(norm_root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 async fn handle_connection<H: IpcHandler>(
     stream: UnixStream,
     ctx: RequestContext,
@@ -264,7 +339,7 @@ async fn handle_connection<H: IpcHandler>(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let (out_tx, mut out_rx) =
-        mpsc::channel::<OutboundMessage>(config.per_client_outbound_capacity.max(8));
+        mpsc::channel::<OutboundMessage>(config.per_client_outbound_capacity.max(2));
 
     let write_shutdown = shutdown.clone();
     let writer_task = tokio::spawn(async move {
@@ -287,72 +362,71 @@ async fn handle_connection<H: IpcHandler>(
         }
     });
 
-    let mut subscription: Option<(
-        broadcast::Receiver<PushEventEnvelope>,
-        HashSet<IpcEventKind>,
-    )> = None;
+    let mut subscription: Option<ConnectionSubscription> = None;
+    let mut registered_roots: Vec<String> = Vec::new();
+    // Persistent line buffer preserved across `tokio::select!` cancellations so
+    // interleaved push events NEVER discard partial request frames!
     let mut line_buf = Vec::with_capacity(4096);
 
     loop {
-        if let Some((ref mut event_rx, ref filter)) = subscription {
+        if let Some(ref mut sub) = subscription {
+            // If prior events were dropped due to backpressure, reserve one slot
+            // asynchronously to guarantee `ResyncRequired` is delivered once the
+            // client drains instead of being silently dropped into a full channel.
+            let flush_resync = sub.pending_resync_skipped > 0;
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                read_res = read_bounded_line(&mut reader, &mut line_buf, config.max_frame_bytes) => {
-                    match read_res {
-                        Ok(LineRead::Eof) => break,
-                        Ok(LineRead::Line) => {
-                            if !process_request_line(
-                                &line_buf,
-                                ctx,
-                                &handler,
-                                &event_tx,
-                                &event_seq,
-                                &out_tx,
-                                &mut subscription,
-                            ).await {
-                                break;
-                            }
-                        }
-                        Ok(LineRead::TooLarge) => {
-                            let err = IpcError::FrameTooLarge { max_bytes: config.max_frame_bytes };
-                            let resp = ResponseEnvelope::err(None, err.wire_code(), err.to_string());
-                            if let Ok(encoded) = serde_json::to_string(&resp) {
-                                let _ = out_tx.send(OutboundMessage::Response(encoded)).await;
-                            }
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                ev_res = event_rx.recv() => {
-                    match ev_res {
-                        Ok(envelope) => {
-                            if filter.is_empty() || filter.contains(&envelope.event.kind()) {
-                                if let Ok(encoded) = serde_json::to_string(&envelope) {
-                                    // Non-blocking try_send prevents one slow subscriber from
-                                    // stalling the reader loop; on backpressure notify resync.
-                                    if out_tx.try_send(OutboundMessage::Event(encoded)).is_err() {
-                                        let seq = event_seq.load(Ordering::SeqCst);
-                                        let resync = PushEventEnvelope::new(
-                                            seq,
-                                            IpcEvent::ResyncRequired { skipped: 1 },
-                                        );
-                                        if let Ok(resync_line) = serde_json::to_string(&resync) {
-                                            let _ = out_tx.try_send(OutboundMessage::Event(resync_line));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                permit_res = out_tx.reserve(), if flush_resync => {
+                    match permit_res {
+                        Ok(permit) => {
+                            let skipped = sub.pending_resync_skipped;
                             let seq = event_seq.load(Ordering::SeqCst);
                             let resync = PushEventEnvelope::new(
                                 seq,
                                 IpcEvent::ResyncRequired { skipped },
                             );
                             if let Ok(encoded) = serde_json::to_string(&resync) {
-                                let _ = out_tx.try_send(OutboundMessage::Event(encoded));
+                                permit.send(OutboundMessage::Event(encoded));
+                                sub.pending_resync_skipped = 0;
                             }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                read_res = read_bounded_line(&mut reader, &mut line_buf, config.max_frame_bytes) => {
+                    let keep_going = handle_read_result(
+                        read_res,
+                        &mut line_buf,
+                        ctx,
+                        &handler,
+                        &event_tx,
+                        &event_seq,
+                        &out_tx,
+                        &mut subscription,
+                        &mut registered_roots,
+                        config.max_frame_bytes,
+                    ).await;
+                    if !keep_going {
+                        break;
+                    }
+                }
+                ev_res = sub.event_rx.recv() => {
+                    match ev_res {
+                        Ok(envelope) => {
+                            if sub.matches_event(&envelope) {
+                                // If we already owe a ResyncRequired, coalesce rather than
+                                // delivering out-of-order events before the resync notice.
+                                if sub.pending_resync_skipped > 0 {
+                                    sub.pending_resync_skipped = sub.pending_resync_skipped.saturating_add(1);
+                                } else if let Ok(encoded) = serde_json::to_string(&envelope) {
+                                    if out_tx.try_send(OutboundMessage::Event(encoded)).is_err() {
+                                        sub.pending_resync_skipped = sub.pending_resync_skipped.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            sub.pending_resync_skipped = sub.pending_resync_skipped.saturating_add(skipped);
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -362,30 +436,20 @@ async fn handle_connection<H: IpcHandler>(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 read_res = read_bounded_line(&mut reader, &mut line_buf, config.max_frame_bytes) => {
-                    match read_res {
-                        Ok(LineRead::Eof) => break,
-                        Ok(LineRead::Line) => {
-                            if !process_request_line(
-                                &line_buf,
-                                ctx,
-                                &handler,
-                                &event_tx,
-                                &event_seq,
-                                &out_tx,
-                                &mut subscription,
-                            ).await {
-                                break;
-                            }
-                        }
-                        Ok(LineRead::TooLarge) => {
-                            let err = IpcError::FrameTooLarge { max_bytes: config.max_frame_bytes };
-                            let resp = ResponseEnvelope::err(None, err.wire_code(), err.to_string());
-                            if let Ok(encoded) = serde_json::to_string(&resp) {
-                                let _ = out_tx.send(OutboundMessage::Response(encoded)).await;
-                            }
-                            break;
-                        }
-                        Err(_) => break,
+                    let keep_going = handle_read_result(
+                        read_res,
+                        &mut line_buf,
+                        ctx,
+                        &handler,
+                        &event_tx,
+                        &event_seq,
+                        &out_tx,
+                        &mut subscription,
+                        &mut registered_roots,
+                        config.max_frame_bytes,
+                    ).await;
+                    if !keep_going {
+                        break;
                     }
                 }
             }
@@ -396,6 +460,58 @@ async fn handle_connection<H: IpcHandler>(
     let _ = writer_task.await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_read_result<H: IpcHandler>(
+    read_res: std::io::Result<LineRead>,
+    line_buf: &mut Vec<u8>,
+    ctx: RequestContext,
+    handler: &Arc<H>,
+    event_tx: &broadcast::Sender<PushEventEnvelope>,
+    event_seq: &Arc<AtomicU64>,
+    out_tx: &mpsc::Sender<OutboundMessage>,
+    subscription: &mut Option<ConnectionSubscription>,
+    registered_roots: &mut Vec<String>,
+    max_frame_bytes: usize,
+) -> bool {
+    match read_res {
+        Ok(LineRead::Eof) => {
+            line_buf.clear();
+            false
+        }
+        Ok(LineRead::Line) => {
+            let keep_going = process_request_line(
+                line_buf,
+                ctx,
+                handler,
+                event_tx,
+                event_seq,
+                out_tx,
+                subscription,
+                registered_roots,
+            )
+            .await;
+            line_buf.clear();
+            keep_going
+        }
+        Ok(LineRead::TooLarge) => {
+            line_buf.clear();
+            let err = IpcError::FrameTooLarge {
+                max_bytes: max_frame_bytes,
+            };
+            let resp = ResponseEnvelope::err(None, err.wire_code(), err.to_string());
+            if let Ok(encoded) = serde_json::to_string(&resp) {
+                let _ = out_tx.send(OutboundMessage::Response(encoded)).await;
+            }
+            false
+        }
+        Err(_) => {
+            line_buf.clear();
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_request_line<H: IpcHandler>(
     raw: &[u8],
     ctx: RequestContext,
@@ -403,10 +519,8 @@ async fn process_request_line<H: IpcHandler>(
     event_tx: &broadcast::Sender<PushEventEnvelope>,
     event_seq: &Arc<AtomicU64>,
     out_tx: &mpsc::Sender<OutboundMessage>,
-    subscription: &mut Option<(
-        broadcast::Receiver<PushEventEnvelope>,
-        HashSet<IpcEventKind>,
-    )>,
+    subscription: &mut Option<ConnectionSubscription>,
+    registered_roots: &mut Vec<String>,
 ) -> bool {
     let trimmed = trim_ascii_whitespace(raw);
     if trimmed.is_empty() {
@@ -445,8 +559,16 @@ async fn process_request_line<H: IpcHandler>(
             let filter: HashSet<IpcEventKind> = subscribed.iter().copied().collect();
             let rx = event_tx.subscribe();
             let current_seq = event_seq.load(Ordering::SeqCst);
-            handler.on_client_subscribed(ctx, &params.roots);
-            *subscription = Some((rx, filter));
+            if !params.roots.is_empty() {
+                *registered_roots = params.roots.clone();
+            }
+            handler.on_client_subscribed(ctx, registered_roots);
+            *subscription = Some(ConnectionSubscription {
+                event_rx: rx,
+                filter,
+                roots: registered_roots.clone(),
+                pending_resync_skipped: 0,
+            });
             let result = SubscribeResult {
                 subscribed,
                 current_seq,
@@ -454,6 +576,25 @@ async fn process_request_line<H: IpcHandler>(
             match ResponseEnvelope::ok(envelope.id, &result) {
                 Ok(r) => r,
                 Err(e) => ResponseEnvelope::err(None, "encode_error", e.to_string()),
+            }
+        }
+        IpcRequest::RegisterRoots(params) => {
+            *registered_roots = params.roots.clone();
+            if let Some(ref mut sub) = subscription {
+                sub.roots = params.roots.clone();
+            }
+            match handler
+                .handle_request(ctx, IpcRequest::RegisterRoots(params))
+                .await
+            {
+                Ok(val) => ResponseEnvelope {
+                    v: IPC_PROTOCOL_VERSION,
+                    id: envelope.id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                },
+                Err(err) => ResponseEnvelope::err(envelope.id, err.wire_code(), err.to_string()),
             }
         }
         other => match handler.handle_request(ctx, other).await {
@@ -533,20 +674,22 @@ fn validate_request(req: &IpcRequest) -> Result<()> {
     }
 }
 
-enum LineRead {
+pub(crate) enum LineRead {
     Eof,
     Line,
     TooLarge,
 }
 
-/// Reads a single `\n`-delimited frame into `buf`, strictly capped at `max_bytes`
-/// so an adversarial peer cannot exhaust daemon RAM by omitting newlines.
-async fn read_bounded_line<R: AsyncRead + Unpin>(
+/// Cancel-safe bounded `\n`-delimited frame reader.
+///
+/// IMPORTANT: Does NOT clear `buf` on entry! Callers MUST clear `buf` only after
+/// handling `Line`, `Eof`, or `TooLarge` so dropping this future inside
+/// `tokio::select!` preserves any partial prefix already read from the socket.
+pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<LineRead> {
-    buf.clear();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -705,7 +848,7 @@ mod tests {
     #[tokio::test]
     async fn server_sets_0600_socket_serves_batch_push_events_and_revokes_lease_on_disconnect() {
         let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("run").join("ipc.sock");
+        let sock = tmp.path().join("outpost-drive").join("ipc.sock");
         let handler = Arc::new(TestHandler::new());
 
         let handle = IpcServer::start(&sock, Arc::clone(&handler), IpcServerConfig::default())
@@ -720,7 +863,6 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
         assert_eq!(sock_mode, 0o600);
 
-        // Async client batched query + register_roots.
         let mut client = AsyncIpcClient::connect(&sock).await.unwrap();
         let batch: StatusBatchResult = client
             .request_typed(IpcRequest::GetStatusBatch(StatusBatchParams {
@@ -740,7 +882,6 @@ mod tests {
             .unwrap();
         assert_eq!(roots.registered, vec!["/tmp/Outpost Drive".to_string()]);
 
-        // Sync client works against the same server concurrently.
         let sock_for_sync = sock.clone();
         let sync_batch = tokio::task::spawn_blocking(move || {
             let mut sync_client =
@@ -756,16 +897,23 @@ mod tests {
         .unwrap();
         assert_eq!(sync_batch.items.len(), 1);
 
-        // Subscribe and verify live push events.
+        // Subscribe with a root filter and verify root-scoped ItemStatusChanged filtering.
         let mut sub = AsyncIpcClient::connect(&sock)
             .await
             .unwrap()
-            .into_subscription(SubscribeParams::default())
+            .into_subscription(SubscribeParams {
+                events: Vec::new(),
+                roots: vec!["/tmp/Outpost Drive/Notes".to_string()],
+            })
             .await
             .unwrap();
-        handle.publish_event(IpcEvent::ConflictsChanged {
-            conflicts_count: 2,
-            state_token: 9,
+        handle.publish_event(IpcEvent::ItemStatusChanged {
+            state_token: 4,
+            paths: vec!["/tmp/Outpost Drive/Other/x.txt".to_string()],
+        });
+        handle.publish_event(IpcEvent::ItemStatusChanged {
+            state_token: 5,
+            paths: vec!["/tmp/Outpost Drive/Notes/a.md".to_string()],
         });
         let ev = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
             .await
@@ -773,13 +921,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             ev.event,
-            IpcEvent::ConflictsChanged {
-                conflicts_count: 2,
-                state_token: 9,
+            IpcEvent::ItemStatusChanged {
+                state_token: 5,
+                paths: vec!["/tmp/Outpost Drive/Notes/a.md".to_string()],
             }
         );
 
-        // Lease on a separate connection is automatically released on disconnect.
         let mut plugin_client = AsyncIpcClient::connect(&sock).await.unwrap();
         let lease_res: LeasePluginResult = plugin_client
             .request_typed(IpcRequest::LeasePlugin(LeasePluginParams {
@@ -806,9 +953,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscribed_client_preserves_split_request_across_interleaved_push_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("outpost-drive").join("ipc.sock");
+        let handler = Arc::new(TestHandler::new());
+        let handle = IpcServer::start(&sock, handler, IpcServerConfig::default()).unwrap();
+
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+
+        // Subscribe first.
+        w.write_all(b"{\"v\":1,\"id\":\"s1\",\"method\":\"subscribe\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let mut sub_line = String::new();
+        reader.read_line(&mut sub_line).await.unwrap();
+        let sub_resp: ResponseEnvelope = serde_json::from_str(&sub_line).unwrap();
+        assert!(sub_resp.ok);
+
+        // Write ONLY the first half of a request (no newline yet!).
+        let full_req =
+            "{\"v\":1,\"id\":\"split-1\",\"method\":\"get_status_batch\",\"params\":{\"paths\":[\"a.md\"]}}\n";
+        let (first_half, second_half) = full_req.split_at(full_req.len() / 2);
+        w.write_all(first_half.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+
+        // Publish a push event while the request is half-received, forcing select! to wake on event_rx.
+        handle.publish_event(IpcEvent::ConflictsChanged {
+            conflicts_count: 1,
+            state_token: 77,
+        });
+
+        let mut ev_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut ev_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let ev: PushEventEnvelope = serde_json::from_str(&ev_line).unwrap();
+        assert_eq!(
+            ev.event,
+            IpcEvent::ConflictsChanged {
+                conflicts_count: 1,
+                state_token: 77,
+            }
+        );
+
+        // Now send the second half of the split request; server MUST assemble the full line cleanly.
+        w.write_all(second_half.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut resp_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut resp_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp: ResponseEnvelope = serde_json::from_str(&resp_line).unwrap();
+        assert!(resp.ok, "split request failed: {resp:?}");
+        assert_eq!(resp.id.as_deref(), Some("split-1"));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_subscriber_receives_resync_required_when_lagging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("outpost-drive").join("ipc.sock");
+        let handler = Arc::new(TestHandler::new());
+        let cfg = IpcServerConfig {
+            event_channel_capacity: 16,
+            per_client_outbound_capacity: 2,
+            ..IpcServerConfig::default()
+        };
+        let handle = IpcServer::start(&sock, handler, cfg).unwrap();
+
+        let mut sub = AsyncIpcClient::connect(&sock)
+            .await
+            .unwrap()
+            .into_subscription(SubscribeParams::default())
+            .await
+            .unwrap();
+
+        // Burst far more events than broadcast + outbound capacity while client hasn't read yet.
+        for i in 1..=64u64 {
+            handle.publish_event(IpcEvent::ConflictsChanged {
+                conflicts_count: 1,
+                state_token: i,
+            });
+        }
+
+        let mut saw_resync = false;
+        for _ in 0..80 {
+            match tokio::time::timeout(Duration::from_secs(2), sub.next_event()).await {
+                Ok(Ok(ev)) => {
+                    if matches!(ev.event, IpcEvent::ResyncRequired { skipped } if skipped > 0) {
+                        saw_resync = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_resync,
+            "lagging subscriber must reliably receive ResyncRequired"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn server_rejects_oversized_frame_without_exhausting_memory() {
         let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("run").join("ipc.sock");
+        let sock = tmp.path().join("outpost-drive").join("ipc.sock");
         let handler = Arc::new(TestHandler::new());
         let cfg = IpcServerConfig {
             max_frame_bytes: 256,
@@ -835,7 +1093,7 @@ mod tests {
     #[tokio::test]
     async fn server_rejects_oversized_batch_paths_and_unsupported_version() {
         let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("run").join("ipc.sock");
+        let sock = tmp.path().join("outpost-drive").join("ipc.sock");
         let handler = Arc::new(TestHandler::new());
         let handle = IpcServer::start(&sock, handler, IpcServerConfig::default()).unwrap();
 

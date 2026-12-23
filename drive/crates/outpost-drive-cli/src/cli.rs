@@ -231,7 +231,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             opts.listen_prepare_for_sleep = !args.no_sleep_listener;
             run_daemon(opts).await
         }
-        Command::Mount(_args) => {
+        Command::Mount(args) => {
             let mut client = AsyncIpcClient::connect(&socket_path).await.map_err(|e| {
                 CliError::DaemonUnreachable {
                     socket_path: socket_path.clone(),
@@ -241,12 +241,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             let res: MountControlResult = client
                 .request_typed(IpcRequest::MountControl(MountControlParams {
                     command: MountControlCommand::Mount,
+                    mountpoint: args.mountpoint.map(|p| p.display().to_string()),
                 }))
                 .await?;
             if cli.json {
                 println!("{}", serde_json::to_string(&res)?);
-            } else {
+            } else if res.mounted {
                 println!("Mounted Outpost Drive at {}", res.mountpoint);
+            } else {
+                return Err(CliError::Config(format!(
+                    "Outpost Drive is not mounted at {}",
+                    res.mountpoint
+                )));
             }
             Ok(())
         }
@@ -275,12 +281,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     let res: MountControlResult = client
                         .request_typed(IpcRequest::MountControl(MountControlParams {
                             command: MountControlCommand::Unmount,
+                            mountpoint: args.mountpoint.map(|p| p.display().to_string()),
                         }))
                         .await?;
                     if cli.json {
                         println!("{}", serde_json::to_string(&res)?);
-                    } else {
+                    } else if !res.mounted {
                         println!("Unmounted Outpost Drive at {}", res.mountpoint);
+                    } else {
+                        return Err(CliError::Config(format!(
+                            "Outpost Drive is still mounted at {}",
+                            res.mountpoint
+                        )));
                     }
                     Ok(())
                 }

@@ -2,9 +2,9 @@
 //! background `SyncEngine` + `OfflineWriteEngine` + `RevocationCoordinator`,
 //! `0600` NDJSON IPC server, live Omarchy `tray_mode` watcher, optional session
 //! D-Bus name `com.tumbleweedlabs.OutpostDrive`, post-mount `sd_notify(READY=1)`,
-//! and clean `SIGTERM`/`SIGINT` unmount + shutdown (Ticket #1295 / ADR-0039).
+//! and bounded clean `SIGTERM`/`SIGINT` unmount + shutdown (Ticket #1295 / ADR-0039).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -25,24 +25,27 @@ use outpost_drive_core::keystore::{
 };
 use outpost_drive_core::offline::{ConflictResolution, OfflineWriteEngine, ReplayConfig};
 use outpost_drive_core::protocol::RevocationAction;
-use outpost_drive_core::revocation::{RevocationCoordinator, RevocationOutcome};
+use outpost_drive_core::revocation::{
+    RevocationCoordinator, RevocationOutcome, RevocationVerification,
+};
 use outpost_drive_core::shares::{CreateShareLinkRequest, ShareLinkLifecycle, ShareLinksClient};
 use outpost_drive_core::storage::{AccountStorage, ConflictRecord, StorageRoots};
 use outpost_drive_core::sync::{SseEventOutcome, SyncConfig, SyncEngine};
 use outpost_drive_core::DriveError;
 #[cfg(target_os = "linux")]
 use outpost_drive_fuse::{
-    mount_drive, FuseFsOptions, FuseMountConfig, FuseMountHandle, FuseOsSyncAdapter, OutpostFuseFs,
-    SleepGuard, StaticAccessProvider,
+    find_mountinfo_entry, mount_drive, read_proc_mountinfo, FuseFsOptions, FuseMountConfig,
+    FuseMountHandle, FuseOsSyncAdapter, OutpostFuseFs, SleepGuard, StaticAccessProvider,
 };
 use outpost_drive_ipc::{
     ActionsResult, CacheStatusResult, ConflictResolutionChoice, ConflictSummary, ContextAction,
     ContextActionId, CreateShareResult, DaemonStatus, FreeUpSpaceResult, IpcError, IpcEvent,
-    IpcHandler, IpcRequest, IpcServer, IpcServerConfig, IpcServerHandle, LeasePluginResult,
-    ListConflictsResult, ListSharesResult, MountControlCommand, MountControlResult, OpenUiResult,
-    OpenUiTarget, PathStatusEntry, PathSyncState, PerformActionResult, PluginLeaseRegistry,
-    RegisterRootsResult, RequestContext, ResolveConflictResult, RevokeShareResult,
-    StatusBatchResult, SyncControlCommand, SyncControlResult, TrayModeName, UiTab,
+    IpcEventPublisher, IpcHandler, IpcRequest, IpcServer, IpcServerConfig, IpcServerHandle,
+    LeasePluginResult, ListConflictsResult, ListSharesResult, MountControlCommand,
+    MountControlResult, OpenUiResult, OpenUiTarget, PathStatusEntry, PathSyncState,
+    PerformActionResult, PluginLeaseRegistry, RegisterRootsResult, RequestContext,
+    ResolveConflictResult, RevokeShareResult, StatusBatchResult, SyncControlCommand,
+    SyncControlResult, TrayModeName, UiTab,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -51,15 +54,18 @@ use crate::config::{DriveAppConfig, DEFAULT_KEYSTORE_FILENAME, DEFAULT_SYSTEMD_C
 use crate::dbus::{try_register_session_dbus, DbusDaemonBridge, DBUS_WELL_KNOWN_NAME};
 use crate::error::{CliError, Result};
 use crate::lock::{InstanceLock, DAEMON_LOCK_FILENAME};
-use crate::open_ui::OFFLINE_MANAGER_UI_PLUGIN_ID;
+use crate::open_ui::{run_open_ui, OpenUiOptions, OFFLINE_MANAGER_UI_PLUGIN_ID};
 use crate::sd_notify;
 use crate::tray_mode::{
     resolve_configured_tray_mode, CommandOmarchyProbe, OmarchyProbe, TrayModeController,
-    DEFAULT_OMARCHY_SHELL_BIN, ENV_TRAY_MODE,
+    DEFAULT_OMARCHY_SHELL_BIN, ENV_TRAY_MODE, OMARCHY_PLUGIN_ID,
 };
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const UNMOUNT_JOIN_TIMEOUT: Duration = Duration::from_secs(4);
+const SHUTDOWN_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_ITEM_EVENT_PATHS: usize = 128;
 
 /// Runtime startup options for `outpost-drive daemon`.
 #[derive(Debug, Clone)]
@@ -149,33 +155,84 @@ impl Default for DaemonSyncCounters {
     }
 }
 
+/// Synchronized mount & revocation lifecycle guard ensuring:
+/// - Mount, unmount, and revocation transitions are strictly serialized.
+/// - Once `mount_denied` is set (revocation started, pending revocation, unverified
+///   revocation, or locked account), no concurrent IPC `mount` can race past it.
+/// - If `mount_denied` flips while a mount is in flight, the mount is torn down
+///   immediately without ever being exposed.
+#[derive(Default)]
+struct MountLifecycle {
+    mount_denied: bool,
+    verifying_revocation: bool,
+    #[cfg(target_os = "linux")]
+    handle: Option<FuseMountHandle>,
+    #[cfg(target_os = "linux")]
+    adapter: Option<Arc<FuseOsSyncAdapter>>,
+}
+
 struct DaemonState {
     mountpoint: PathBuf,
+    socket_path: PathBuf,
+    omarchy_shell_bin: PathBuf,
     listen_prepare_for_sleep: bool,
     mounted: AtomicBool,
     state_token: AtomicU64,
     counters: RwLock<DaemonSyncCounters>,
     account: RwLock<Option<Arc<ActiveAccountRuntime>>>,
-    #[cfg(target_os = "linux")]
-    mount_handle: Mutex<Option<FuseMountHandle>>,
-    #[cfg(target_os = "linux")]
-    fuse_adapter: Mutex<Option<Arc<FuseOsSyncAdapter>>>,
+    mount_lifecycle: Mutex<MountLifecycle>,
     leases: PluginLeaseRegistry,
     tray_mode: Arc<TrayModeController>,
     registered_roots: Mutex<BTreeMap<u64, (String, Vec<String>)>>,
-    ipc_handle: RwLock<Option<Arc<IpcEventPublisher>>>,
+    /// Latest requested UI tab stored when `open-ui` fires while UI is starting up,
+    /// delivered immediately once the Offline Manager registers its IPC lease.
+    pending_open_ui_tab: Mutex<Option<UiTab>>,
+    publisher: RwLock<Option<IpcEventPublisher>>,
     sync_wake: Arc<Notify>,
 }
 
-/// Thin wrapper allowing `DaemonState` to publish push events without owning
-/// the `IpcServerHandle` lifecycle.
-struct IpcEventPublisher {
-    publish_fn: Box<dyn Fn(IpcEvent) -> u64 + Send + Sync>,
+/// Preloaded O(1) lookup context created ONCE per `get_status_batch` / `get_actions`
+/// request on a blocking worker thread (never querying SQLite per path on Tokio workers).
+struct BatchLookupContext {
+    conflict_paths: HashSet<String>,
+    conflict_item_ids: HashSet<String>,
+    pending_paths: HashSet<String>,
+    pending_item_ids: HashSet<String>,
+    has_any_conflict: bool,
+    has_any_pending: bool,
 }
 
-impl IpcEventPublisher {
-    fn publish(&self, event: IpcEvent) -> u64 {
-        (self.publish_fn)(event)
+impl BatchLookupContext {
+    fn load(acct: &ActiveAccountRuntime) -> Self {
+        let pending = acct.storage.list_pending_changes().unwrap_or_default();
+        let conflicts = acct.storage.list_conflicts().unwrap_or_default();
+
+        let mut conflict_paths = HashSet::with_capacity(conflicts.len());
+        let mut conflict_item_ids = HashSet::with_capacity(conflicts.len());
+        for c in &conflicts {
+            conflict_paths.insert(c.local_path.clone());
+            conflict_item_ids.insert(c.item_id.clone());
+        }
+
+        let mut pending_paths = HashSet::with_capacity(pending.len());
+        let mut pending_item_ids = HashSet::with_capacity(pending.len());
+        for p in &pending {
+            if let Some(ref lp) = p.local_path {
+                pending_paths.insert(lp.clone());
+            }
+            if let Some(ref id) = p.item_id {
+                pending_item_ids.insert(id.clone());
+            }
+        }
+
+        Self {
+            has_any_conflict: !conflicts.is_empty(),
+            has_any_pending: !pending.is_empty(),
+            conflict_paths,
+            conflict_item_ids,
+            pending_paths,
+            pending_item_ids,
+        }
     }
 }
 
@@ -185,7 +242,7 @@ impl DaemonState {
     }
 
     fn publish_event(&self, event: IpcEvent) {
-        if let Ok(guard) = self.ipc_handle.read() {
+        if let Ok(guard) = self.publisher.read() {
             if let Some(ref pub_ref) = *guard {
                 pub_ref.publish(event);
             }
@@ -224,27 +281,86 @@ impl DaemonState {
         (pending, conflicts)
     }
 
-    #[cfg(target_os = "linux")]
-    fn trigger_immediate_fuse_unmount(&self) {
-        if let Ok(guard) = self.fuse_adapter.lock() {
-            if let Some(ref adapter) = *guard {
-                let _ = adapter.on_revocation_started(None);
-            }
+    /// Atomically denies all future mounts and triggers an immediate FUSE unmount
+    /// when a revocation begins (online SSE `auth.revoked` or offline `invalid_grant`).
+    fn deny_mount_and_unmount_now(&self, verifying: bool) {
+        #[cfg(target_os = "linux")]
+        let adapter_to_unmount = {
+            let mut guard = self
+                .mount_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.mount_denied = true;
+            guard.verifying_revocation = verifying;
+            guard.adapter.clone()
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut guard = self
+                .mount_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.mount_denied = true;
+            guard.verifying_revocation = verifying;
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(adapter) = adapter_to_unmount {
+            let _ = adapter.on_revocation_started(None);
         }
         self.mounted.store(false, Ordering::SeqCst);
     }
 
+    /// Cleanly unmounts any active FUSE3 mount with bounded thread join AND lazy
+    /// `fusermount3 -u -z` detach fallback if open files or a shell working directory
+    /// kept the normal unmount busy (`EBUSY`). Returns `Err` if the mountpoint is
+    /// still present in `/proc/self/mountinfo` afterward.
     #[cfg(target_os = "linux")]
-    fn finalize_unmount_blocking(&self) {
-        self.trigger_immediate_fuse_unmount();
-        if let Ok(mut adapter_guard) = self.fuse_adapter.lock() {
-            *adapter_guard = None;
+    fn finalize_unmount_blocking(&self, deny_future_mounts: bool) -> Result<()> {
+        let (adapter, handle) = {
+            let mut guard = self
+                .mount_lifecycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if deny_future_mounts {
+                guard.mount_denied = true;
+            }
+            (guard.adapter.take(), guard.handle.take())
+        };
+
+        if let Some(adapter) = adapter {
+            let _ = adapter.on_revocation_started(None);
         }
-        let handle = self.mount_handle.lock().ok().and_then(|mut g| g.take());
+
         if let Some(h) = handle {
-            let _ = h.unmount();
+            // Join the FUSE background session on a helper thread with a hard bound so
+            // an open file handle or busy cwd can NEVER hang SIGTERM past TimeoutStopSec=15s
+            // or stall revocation teardown.
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = h.unmount();
+                let _ = done_tx.send(res);
+            });
+            let _ = done_rx.recv_timeout(UNMOUNT_JOIN_TIMEOUT);
         }
+
+        // If still mounted in /proc/self/mountinfo (e.g. open file or cwd caused EBUSY),
+        // force a lazy detach unmount (`fusermount3 -u -z`) so the mount namespace is
+        // immediately cleared!
+        if is_outpost_mounted(&self.mountpoint) {
+            let _ = force_lazy_unmount(&self.mountpoint);
+        }
+
+        if is_outpost_mounted(&self.mountpoint) {
+            self.mounted.store(true, Ordering::SeqCst);
+            return Err(CliError::Config(format!(
+                "failed to unmount Outpost Drive at {} (still active in /proc/self/mountinfo)",
+                self.mountpoint.display()
+            )));
+        }
+
         self.mounted.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -253,9 +369,52 @@ impl DaemonState {
         acct: &Arc<ActiveAccountRuntime>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<()> {
-        if self.mounted.load(Ordering::SeqCst) {
+        // Hold mount_lifecycle across pre-checks and publication so a concurrent
+        // revocation can never slip between checking and publishing the mount handle.
+        let mut guard = self
+            .mount_lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        if guard.mount_denied {
+            return Err(CliError::Config(
+                "mount denied: account is locked, revoked, or pending revocation verification"
+                    .to_string(),
+            ));
+        }
+
+        // Verify durable security state directly from SQLite before mounting (H5 & H6).
+        if acct.storage.pending_revocation()?.is_some() {
+            guard.mount_denied = true;
+            return Err(CliError::Config(
+                "mount denied: pending revocation has not completed".to_string(),
+            ));
+        }
+        if acct.storage.revocation_verification_pending()?.is_some() {
+            guard.mount_denied = true;
+            guard.verifying_revocation = true;
+            return Err(CliError::Config(
+                "mount denied: awaiting server confirmation of revocation".to_string(),
+            ));
+        }
+        if acct.storage.lock_status()?.locked {
+            guard.mount_denied = true;
+            return Err(CliError::Config(
+                "mount denied: account is locked; sign in again to unlock".to_string(),
+            ));
+        }
+
+        if guard.handle.is_some() && is_outpost_mounted(&self.mountpoint) {
+            self.mounted.store(true, Ordering::SeqCst);
             return Ok(());
         }
+
+        // Clean up any stale unmounted handle before mounting fresh (M1).
+        if let Some(old_handle) = guard.handle.take() {
+            guard.adapter = None;
+            let _ = old_handle.unmount();
+        }
+
         let sleep_guard = Arc::new(SleepGuard::new());
         let access_dyn: Arc<dyn outpost_drive_fuse::AccessProvider> = acct.access_provider.clone();
         let fs = OutpostFuseFs::new(
@@ -277,14 +436,20 @@ impl DaemonState {
         let handle = mount_drive(fs, &mount_cfg, runtime_handle)?;
         let adapter = handle.os_sync_adapter(Arc::clone(&acct.storage));
 
-        if let Ok(mut g) = self.fuse_adapter.lock() {
-            *g = Some(adapter);
-        }
-        if let Ok(mut g) = self.mount_handle.lock() {
-            *g = Some(handle);
-        }
+        // Guard is still held, so mount_denied cannot have changed concurrently.
+        guard.adapter = Some(adapter);
+        guard.handle = Some(handle);
         self.mounted.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn clear_mount_denied_after_abort(&self) {
+        let mut guard = self
+            .mount_lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.mount_denied = false;
+        guard.verifying_revocation = false;
     }
 
     fn build_daemon_status(&self) -> DaemonStatus {
@@ -383,7 +548,21 @@ impl DaemonState {
         Some(parts.join("/"))
     }
 
-    fn evaluate_path_status(&self, raw_path: &str) -> PathStatusEntry {
+    fn evaluate_paths_batch(&self, raw_paths: &[String]) -> Vec<PathStatusEntry> {
+        let acct_opt = self.account.read().ok().and_then(|g| g.clone());
+        let lookup = acct_opt.as_ref().map(|a| BatchLookupContext::load(a));
+        raw_paths
+            .iter()
+            .map(|p| self.evaluate_one_path(p, acct_opt.as_deref(), lookup.as_ref()))
+            .collect()
+    }
+
+    fn evaluate_one_path(
+        &self,
+        raw_path: &str,
+        acct_opt: Option<&ActiveAccountRuntime>,
+        lookup_opt: Option<&BatchLookupContext>,
+    ) -> PathStatusEntry {
         let Some(rel_path) = self.resolve_rel_path(raw_path) else {
             return PathStatusEntry {
                 path: raw_path.to_string(),
@@ -418,8 +597,7 @@ impl DaemonState {
             };
         }
 
-        let acct_opt = self.account.read().ok().and_then(|g| g.clone());
-        let Some(acct) = acct_opt else {
+        let (Some(acct), Some(lookup)) = (acct_opt, lookup_opt) else {
             return PathStatusEntry {
                 path: raw_path.to_string(),
                 rel_path: Some(rel_path),
@@ -436,16 +614,10 @@ impl DaemonState {
             };
         };
 
-        let pending = acct.storage.list_pending_changes().unwrap_or_default();
-        let conflicts = acct.storage.list_conflicts().unwrap_or_default();
-
-        // Mount root summary: reflects global conflicts / pending state.
         if rel_path.is_empty() {
-            let has_conflict = !conflicts.is_empty();
-            let has_pending = !pending.is_empty();
-            let sync_state = if has_conflict {
+            let sync_state = if lookup.has_any_conflict {
                 PathSyncState::Conflict
-            } else if has_pending {
+            } else if lookup.has_any_pending {
                 PathSyncState::PendingChanges
             } else {
                 PathSyncState::Cached
@@ -459,8 +631,8 @@ impl DaemonState {
                 display_label: sync_state.display_label().to_string(),
                 emblem: sync_state.emblem_name().map(str::to_string),
                 available_offline: false,
-                has_pending_changes: has_pending,
-                has_conflict,
+                has_pending_changes: lookup.has_any_pending,
+                has_conflict: lookup.has_any_conflict,
                 size_bytes: None,
                 modified_at: None,
             };
@@ -473,15 +645,14 @@ impl DaemonState {
             .flatten();
 
         let item_id = remote_item.as_ref().map(|i| i.id.clone());
-        let has_conflict = conflicts.iter().any(|c| {
-            c.local_path == rel_path || item_id.as_deref().is_some_and(|id| c.item_id == id)
-        });
-        let has_pending = pending.iter().any(|p| {
-            p.local_path.as_deref() == Some(rel_path.as_str())
-                || item_id
-                    .as_deref()
-                    .is_some_and(|id| p.item_id.as_deref() == Some(id))
-        });
+        let has_conflict = lookup.conflict_paths.contains(&rel_path)
+            || item_id
+                .as_deref()
+                .is_some_and(|id| lookup.conflict_item_ids.contains(id));
+        let has_pending = lookup.pending_paths.contains(&rel_path)
+            || item_id
+                .as_deref()
+                .is_some_and(|id| lookup.pending_item_ids.contains(id));
 
         let (available_offline, hydration) = if let Some(ref id) = item_id {
             let avail = acct
@@ -528,11 +699,17 @@ impl DaemonState {
 
     fn dispatch_open_ui(&self, tab: UiTab) -> OpenUiResult {
         let tray = self.tray_mode.snapshot();
+        let omarchy_leased = self.leases.is_active(OMARCHY_PLUGIN_ID);
         let target = if self.leases.is_active(OFFLINE_MANAGER_UI_PLUGIN_ID) {
             OpenUiTarget::ExistingOfflineManager
         } else if tray.omarchy_active {
             OpenUiTarget::OmarchyPanel
         } else {
+            // Remember the requested tab so if an Offline Manager process is mid-startup
+            // and registers its lease moments later, it immediately switches to this tab.
+            if let Ok(mut pending) = self.pending_open_ui_tab.lock() {
+                *pending = Some(tab);
+            }
             OpenUiTarget::SpawnNeeded
         };
 
@@ -544,8 +721,41 @@ impl DaemonState {
             handled_by: target,
             tab,
             omarchy_active: tray.omarchy_active,
+            omarchy_leased,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_outpost_mounted(mountpoint: &Path) -> bool {
+    let entries = read_proc_mountinfo().unwrap_or_default();
+    find_mountinfo_entry(&entries, mountpoint).is_some_and(|e| e.is_outpost_fuse())
+}
+
+#[cfg(target_os = "linux")]
+fn force_lazy_unmount(mountpoint: &Path) -> std::io::Result<()> {
+    for (bin, args) in [
+        ("fusermount3", vec!["-u", "-z"]),
+        ("fusermount", vec!["-u", "-z"]),
+        ("umount", vec!["-l"]),
+    ] {
+        if let Ok(status) = std::process::Command::new(bin)
+            .args(&args)
+            .arg(mountpoint)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "lazy unmount failed for {}",
+        mountpoint.display()
+    )))
 }
 
 struct DaemonOsSyncAdapter {
@@ -555,18 +765,35 @@ struct DaemonOsSyncAdapter {
 impl OsSyncAdapter for DaemonOsSyncAdapter {
     fn on_tree_reconciled(&self, batch: &TreeChangeBatch) -> outpost_drive_core::Result<()> {
         #[cfg(target_os = "linux")]
-        if let Ok(guard) = self.daemon.fuse_adapter.lock() {
-            if let Some(ref adapter) = *guard {
+        {
+            let adapter = self
+                .daemon
+                .mount_lifecycle
+                .lock()
+                .ok()
+                .and_then(|g| g.adapter.clone());
+            if let Some(adapter) = adapter {
                 let _ = adapter.on_tree_reconciled(batch);
             }
         }
+
         let token = self.daemon.bump_state_token();
-        let paths: Vec<String> = batch
-            .upserted
-            .iter()
-            .take(128)
-            .map(|i| self.daemon.mountpoint.join(&i.path).display().to_string())
-            .collect();
+        let total_changes = batch.upserted.len().saturating_add(batch.removed.len());
+        // If this is a full snapshot, includes deletions (whose old paths may not be
+        // present in `upserted`), or exceeds the per-event path cap, emit empty `paths`
+        // (wildcard refresh signal) so subscribed file managers refresh all visible roots.
+        let paths = if batch.full_snapshot
+            || !batch.removed.is_empty()
+            || total_changes > MAX_ITEM_EVENT_PATHS
+        {
+            Vec::new()
+        } else {
+            batch
+                .upserted
+                .iter()
+                .map(|i| self.daemon.mountpoint.join(&i.path).display().to_string())
+                .collect()
+        };
         self.daemon.publish_event(IpcEvent::ItemStatusChanged {
             state_token: token,
             paths,
@@ -576,14 +803,17 @@ impl OsSyncAdapter for DaemonOsSyncAdapter {
     }
 
     fn on_revocation_started(&self, _reason: Option<&str>) -> outpost_drive_core::Result<()> {
-        #[cfg(target_os = "linux")]
-        self.daemon.trigger_immediate_fuse_unmount();
+        self.daemon.deny_mount_and_unmount_now(true);
+        Ok(())
+    }
+
+    fn on_revocation_aborted(&self) -> outpost_drive_core::Result<()> {
+        self.daemon.clear_mount_denied_after_abort();
         Ok(())
     }
 
     fn on_account_locked(&self, reason: Option<&str>) -> outpost_drive_core::Result<()> {
-        #[cfg(target_os = "linux")]
-        self.daemon.trigger_immediate_fuse_unmount();
+        self.daemon.deny_mount_and_unmount_now(false);
         if let Ok(mut c) = self.daemon.counters.write() {
             c.state = "locked".to_string();
             c.online = false;
@@ -596,8 +826,7 @@ impl OsSyncAdapter for DaemonOsSyncAdapter {
     }
 
     fn on_account_wiped(&self, reason: Option<&str>) -> outpost_drive_core::Result<()> {
-        #[cfg(target_os = "linux")]
-        self.daemon.trigger_immediate_fuse_unmount();
+        self.daemon.deny_mount_and_unmount_now(false);
         if let Ok(mut c) = self.daemon.counters.write() {
             c.state = "signed_out".to_string();
             c.online = false;
@@ -650,27 +879,36 @@ impl IpcHandler for DaemonIpcHandler {
         Box::pin(async move {
             match request {
                 IpcRequest::GetStatus => {
-                    Ok(serde_json::to_value(self.daemon.build_daemon_status())?)
+                    let daemon = Arc::clone(&self.daemon);
+                    let status = tokio::task::spawn_blocking(move || daemon.build_daemon_status())
+                        .await
+                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                    Ok(serde_json::to_value(status)?)
                 }
                 IpcRequest::GetStatusBatch(params) => {
-                    let items: Vec<PathStatusEntry> = params
-                        .paths
-                        .iter()
-                        .map(|p| self.daemon.evaluate_path_status(p))
-                        .collect();
-                    Ok(serde_json::to_value(StatusBatchResult {
-                        mountpoint: self.daemon.mountpoint.display().to_string(),
-                        state_token: self.daemon.state_token.load(Ordering::SeqCst),
-                        items,
-                    })?)
+                    let daemon = Arc::clone(&self.daemon);
+                    let paths = params.paths;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let items = daemon.evaluate_paths_batch(&paths);
+                        StatusBatchResult {
+                            mountpoint: daemon.mountpoint.display().to_string(),
+                            state_token: daemon.state_token.load(Ordering::SeqCst),
+                            items,
+                        }
+                    })
+                    .await
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                    Ok(serde_json::to_value(res)?)
                 }
                 IpcRequest::GetActions(params) => {
-                    let statuses: Vec<PathStatusEntry> = params
-                        .paths
-                        .iter()
-                        .map(|p| self.daemon.evaluate_path_status(p))
-                        .collect();
-                    let actions = build_context_actions(&statuses);
+                    let daemon = Arc::clone(&self.daemon);
+                    let paths = params.paths;
+                    let actions = tokio::task::spawn_blocking(move || {
+                        let statuses = daemon.evaluate_paths_batch(&paths);
+                        build_context_actions(&statuses)
+                    })
+                    .await
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                     Ok(serde_json::to_value(ActionsResult { actions })?)
                 }
                 IpcRequest::RegisterRoots(params) => {
@@ -697,6 +935,7 @@ impl IpcHandler for DaemonIpcHandler {
                     Ok(serde_json::to_value(res)?)
                 }
                 IpcRequest::LeasePlugin(params) => {
+                    let is_ui_plugin = params.plugin_id == OFFLINE_MANAGER_UI_PLUGIN_ID;
                     let (active, expires_at_unix, lease_changed) = if params.release {
                         let changed = self.daemon.leases.release(&params.plugin_id, ctx.conn_id);
                         (false, None, changed)
@@ -709,7 +948,11 @@ impl IpcHandler for DaemonIpcHandler {
                         );
                         (true, Some(exp), changed)
                     };
-                    let (tray_mode, tray_changed) = self.daemon.tray_mode.refresh_now();
+
+                    // Never run blocking `omarchy-shell` subprocess on the async IPC worker;
+                    // compute immediate state from leases + shell.json + cached probe and
+                    // trigger async re-probe via the background watcher!
+                    let (tray_mode, tray_changed) = self.daemon.tray_mode.refresh_fast();
                     if tray_changed {
                         self.daemon.publish_event(IpcEvent::TrayModeChanged {
                             tray_mode: tray_mode.clone(),
@@ -718,6 +961,24 @@ impl IpcHandler for DaemonIpcHandler {
                     if lease_changed {
                         self.daemon.tray_mode.notify_change();
                     }
+
+                    // If the Offline Manager UI just registered its lease while a queued
+                    // open-ui tab was pending from a double-click during startup, deliver it.
+                    if active && is_ui_plugin {
+                        let pending_tab = self
+                            .daemon
+                            .pending_open_ui_tab
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        if let Some(tab) = pending_tab {
+                            self.daemon.publish_event(IpcEvent::OpenUiRequested {
+                                tab,
+                                target: OpenUiTarget::ExistingOfflineManager,
+                            });
+                        }
+                    }
+
                     Ok(serde_json::to_value(LeasePluginResult {
                         plugin_id: params.plugin_id,
                         active,
@@ -727,13 +988,16 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcRequest::ListConflicts => {
                     let acct = self.require_account()?;
-                    let conflicts = acct
-                        .storage
-                        .list_conflicts()
-                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                        .into_iter()
-                        .map(conflict_to_summary)
-                        .collect();
+                    let conflicts = tokio::task::spawn_blocking(move || {
+                        acct.storage.list_conflicts().map(|list| {
+                            list.into_iter()
+                                .map(conflict_to_summary)
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .await
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                     Ok(serde_json::to_value(ListConflictsResult { conflicts })?)
                 }
                 IpcRequest::ResolveConflict(params) => {
@@ -923,26 +1187,33 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcRequest::CacheStatus => {
                     let acct = self.require_account()?;
-                    let status = compute_cache_status(&acct)
+                    let status = tokio::task::spawn_blocking(move || compute_cache_status(&acct))
+                        .await
+                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
                         .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                     Ok(serde_json::to_value(status)?)
                 }
                 IpcRequest::FreeUpSpace(params) => {
                     let acct = self.require_account()?;
-                    let report = if let Some(raw_path) = params.path {
-                        let rel = self.daemon.resolve_rel_path(&raw_path).ok_or_else(|| {
-                            IpcError::InvalidRequest(
-                                "path is outside Outpost Drive mount".to_string(),
-                            )
-                        })?;
-                        acct.content_cache
-                            .free_up_space_path(&rel)
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                    } else {
-                        acct.content_cache
-                            .free_up_space_global()
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                    };
+                    let daemon = Arc::clone(&self.daemon);
+                    let report = tokio::task::spawn_blocking(move || {
+                        if let Some(raw_path) = params.path {
+                            let rel = daemon.resolve_rel_path(&raw_path).ok_or_else(|| {
+                                IpcError::InvalidRequest(
+                                    "path is outside Outpost Drive mount".to_string(),
+                                )
+                            })?;
+                            acct.content_cache
+                                .free_up_space_path(&rel)
+                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))
+                        } else {
+                            acct.content_cache
+                                .free_up_space_global()
+                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))
+                        }
+                    })
+                    .await
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))??;
                     self.daemon.bump_state_token();
                     self.daemon.publish_status_changed();
                     Ok(serde_json::to_value(FreeUpSpaceResult {
@@ -954,16 +1225,28 @@ impl IpcHandler for DaemonIpcHandler {
                     })?)
                 }
                 IpcRequest::MountControl(params) => {
+                    if let Some(ref requested_mp) = params.mountpoint {
+                        let req_path = Path::new(requested_mp);
+                        if req_path != self.daemon.mountpoint.as_path() {
+                            return Err(IpcError::InvalidRequest(format!(
+                                "requested mountpoint {} does not match daemon mountpoint {}",
+                                req_path.display(),
+                                self.daemon.mountpoint.display()
+                            )));
+                        }
+                    }
                     match params.command {
                         MountControlCommand::Status => {}
                         MountControlCommand::Unmount => {
                             #[cfg(target_os = "linux")]
                             {
                                 let daemon = Arc::clone(&self.daemon);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    daemon.finalize_unmount_blocking();
+                                tokio::task::spawn_blocking(move || {
+                                    daemon.finalize_unmount_blocking(false)
                                 })
-                                .await;
+                                .await
+                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
+                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                             }
                             self.daemon.publish_status_changed();
                         }
@@ -1012,7 +1295,8 @@ impl IpcHandler for DaemonIpcHandler {
         }
         let lease_changed = self.daemon.leases.release_connection(conn_id);
         if lease_changed {
-            let (tray_mode, tray_changed) = self.daemon.tray_mode.refresh_now();
+            // Fast non-blocking refresh only — never spawn subprocesses in Drop!
+            let (tray_mode, tray_changed) = self.daemon.tray_mode.refresh_fast();
             if tray_changed {
                 self.daemon
                     .publish_event(IpcEvent::TrayModeChanged { tray_mode });
@@ -1052,29 +1336,57 @@ impl DaemonIpcHandler {
     ) -> std::result::Result<PerformActionResult, IpcError> {
         match action {
             ContextActionId::ResolveConflicts => {
-                self.daemon.dispatch_open_ui(UiTab::Conflicts);
-                Ok(PerformActionResult {
-                    action,
-                    affected: paths.len(),
-                    share_url: None,
-                    message: Some("Opened conflicts view".to_string()),
-                })
-            }
-            ContextActionId::MakeAvailableOffline => {
-                let acct = self.require_account()?;
-                let mut affected = 0usize;
-                for raw in paths {
-                    if let Some(rel) = self.daemon.resolve_rel_path(raw) {
-                        if !rel.is_empty()
-                            && acct
-                                .content_cache
-                                .mark_available_offline_by_path(&rel)
-                                .is_ok()
-                        {
-                            affected += 1;
+                let dispatched = self.daemon.dispatch_open_ui(UiTab::Conflicts);
+                match dispatched.handled_by {
+                    OpenUiTarget::OmarchyPanel | OpenUiTarget::ExistingOfflineManager => {
+                        Ok(PerformActionResult {
+                            action,
+                            affected: paths.len(),
+                            share_url: None,
+                            message: Some("Focused conflicts view".to_string()),
+                        })
+                    }
+                    OpenUiTarget::SpawnNeeded => {
+                        let open_opts = OpenUiOptions::new(
+                            UiTab::Conflicts,
+                            self.daemon.socket_path.clone(),
+                            Some(self.daemon.omarchy_shell_bin.clone()),
+                            None,
+                        );
+                        match run_open_ui(&open_opts).await {
+                            Ok(_) => Ok(PerformActionResult {
+                                action,
+                                affected: paths.len(),
+                                share_url: None,
+                                message: Some("Opened conflicts view".to_string()),
+                            }),
+                            Err(err) => Err(IpcError::InvalidRequest(err.to_string())),
                         }
                     }
                 }
+            }
+            ContextActionId::MakeAvailableOffline => {
+                let acct = self.require_account()?;
+                let daemon = Arc::clone(&self.daemon);
+                let paths_owned = paths.to_vec();
+                let affected = tokio::task::spawn_blocking(move || {
+                    let mut count = 0usize;
+                    for raw in &paths_owned {
+                        if let Some(rel) = daemon.resolve_rel_path(raw) {
+                            if !rel.is_empty()
+                                && acct
+                                    .content_cache
+                                    .mark_available_offline_by_path(&rel)
+                                    .is_ok()
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    count
+                })
+                .await
+                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                 self.daemon.bump_state_token();
                 self.daemon.sync_wake.notify_one();
                 self.daemon.publish_status_changed();
@@ -1087,14 +1399,23 @@ impl DaemonIpcHandler {
             }
             ContextActionId::FreeUpSpace => {
                 let acct = self.require_account()?;
-                let mut affected = 0usize;
-                for raw in paths {
-                    if let Some(rel) = self.daemon.resolve_rel_path(raw) {
-                        if !rel.is_empty() && acct.content_cache.free_up_space_path(&rel).is_ok() {
-                            affected += 1;
+                let daemon = Arc::clone(&self.daemon);
+                let paths_owned = paths.to_vec();
+                let affected = tokio::task::spawn_blocking(move || {
+                    let mut count = 0usize;
+                    for raw in &paths_owned {
+                        if let Some(rel) = daemon.resolve_rel_path(raw) {
+                            if !rel.is_empty()
+                                && acct.content_cache.free_up_space_path(&rel).is_ok()
+                            {
+                                count += 1;
+                            }
                         }
                     }
-                }
+                    count
+                })
+                .await
+                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
                 self.daemon.bump_state_token();
                 self.daemon.publish_status_changed();
                 Ok(PerformActionResult {
@@ -1244,13 +1565,27 @@ fn conflict_to_summary(c: ConflictRecord) -> ConflictSummary {
 
 /// Runs the Outpost Drive daemon until `SIGTERM` / `SIGINT` or cancellation.
 pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
-    // 1. Single-instance lock in the private runtime directory.
-    let lock_path = opts
+    // 0. Install SIGTERM/SIGINT handlers IMMEDIATELY before mounting or binding anything
+    //    so a signal arriving during startup cancels cleanly instead of leaving a stale mount.
+    let shutdown = CancellationToken::new();
+    let _signal_task = spawn_shutdown_signal_listener(shutdown.clone());
+
+    // 1. Single-instance locks: both the runtime-dir lock AND the storage data-root lock
+    //    (so two daemons with different --socket values can never corrupt one mount/storage).
+    let runtime_lock_path = opts
         .socket_path
         .parent()
         .map(|p| p.join(DAEMON_LOCK_FILENAME))
         .unwrap_or_else(|| PathBuf::from(DAEMON_LOCK_FILENAME));
-    let _instance_lock = InstanceLock::acquire(&lock_path)?;
+    let _runtime_lock = InstanceLock::acquire(&runtime_lock_path)?;
+
+    let storage_roots = StorageRoots::from_xdg_env()?;
+    let storage_lock_path = storage_roots.data_root.join(DAEMON_LOCK_FILENAME);
+    let _storage_lock = if storage_lock_path != runtime_lock_path {
+        Some(InstanceLock::acquire(&storage_lock_path)?)
+    } else {
+        None
+    };
 
     // 2. Load config & merge CLI overrides.
     let mut cfg = DriveAppConfig::load_or_default(&opts.config_path)?;
@@ -1277,7 +1612,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     }
 
     let mountpoint = cfg.resolved_mountpoint()?;
-    let storage_roots = StorageRoots::from_xdg_env()?;
 
     let env_tray = std::env::var(ENV_TRAY_MODE).ok();
     let configured_tray_mode =
@@ -1285,6 +1619,8 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
     let leases = PluginLeaseRegistry::default();
     let probe: Arc<dyn OmarchyProbe> = Arc::new(CommandOmarchyProbe::new(&opts.omarchy_shell_bin));
+    // Non-blocking construction: initial `omarchy-shell` probe runs asynchronously in
+    // `spawn_watcher` AFTER mount + READY=1 so a hung shell never blocks startup.
     let tray_mode = TrayModeController::new(
         configured_tray_mode,
         opts.omarchy_shell_json_path.clone(),
@@ -1294,24 +1630,28 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
     let daemon = Arc::new(DaemonState {
         mountpoint: mountpoint.clone(),
+        socket_path: opts.socket_path.clone(),
+        omarchy_shell_bin: opts.omarchy_shell_bin.clone(),
         listen_prepare_for_sleep: opts.listen_prepare_for_sleep,
         mounted: AtomicBool::new(false),
         state_token: AtomicU64::new(1),
         counters: RwLock::new(DaemonSyncCounters::default()),
         account: RwLock::new(None),
-        #[cfg(target_os = "linux")]
-        mount_handle: Mutex::new(None),
-        #[cfg(target_os = "linux")]
-        fuse_adapter: Mutex::new(None),
+        mount_lifecycle: Mutex::new(MountLifecycle::default()),
         leases,
         tray_mode: Arc::clone(&tray_mode),
         registered_roots: Mutex::new(BTreeMap::new()),
-        ipc_handle: RwLock::new(None),
+        pending_open_ui_tab: Mutex::new(None),
+        publisher: RwLock::new(None),
         sync_wake: Arc::new(Notify::new()),
     });
 
-    // 3. Resolve account & keystore, resume any interrupted revocation, and mount FUSE3
-    //    strictly BEFORE sending sd_notify("READY=1").
+    if shutdown.is_cancelled() {
+        return Ok(());
+    }
+
+    // 3. Resolve account & keystore, enforce pending/unverified revocation checks, and
+    //    mount FUSE3 offline-first strictly BEFORE sending sd_notify("READY=1").
     let maybe_account_key = resolve_active_account_key(&cfg, &storage_roots)?;
     let mut active_runtime: Option<Arc<ActiveAccountRuntime>> = None;
 
@@ -1349,8 +1689,9 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             &os_adapter,
         );
         if coord.resume_pending_revocation()?.is_some() {
-            // Revocation resumed and completed; remain unmounted.
+            daemon.deny_mount_and_unmount_now(false);
         } else if storage.lock_status()?.locked {
+            daemon.deny_mount_and_unmount_now(false);
             if let Ok(mut c) = daemon.counters.write() {
                 let lock = storage.lock_status()?;
                 c.state = "locked".to_string();
@@ -1360,97 +1701,131 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 c.instance_url = Some(account_key.instance_url.to_string());
                 c.user_id = Some(account_key.user_id.clone());
             }
-        } else if let Some(creds) = keystore.load(&account_key)? {
-            let content_cache = Arc::new(ContentCache::new(
-                client.clone(),
-                Arc::clone(&storage),
-                CacheConfig::default(),
-            )?);
-            let offline_engine = Arc::new(OfflineWriteEngine::new(
-                client.clone(),
-                Arc::clone(&storage),
-                Arc::clone(&content_store),
-                ReplayConfig::default(),
-            ));
-            let shares_client = ShareLinksClient::new(client.clone());
+        } else {
+            // Check unverified revocation flag persisted before a crash/offline restart (H6).
+            let verification_pending = storage.revocation_verification_pending()?;
 
-            #[cfg(target_os = "linux")]
-            let access_provider = Arc::new(StaticAccessProvider::online(
-                creds.access_token.expose_secret().to_string(),
-            ));
-            #[cfg(not(target_os = "linux"))]
-            let _ = &creds;
+            // Load credentials carefully: a transient keyring read error (e.g. locked keyring
+            // right after login) must NOT block offline-first mounting of an unlocked account.
+            let initial_creds = match keystore.load(&account_key) {
+                Ok(Some(c)) => Some(c),
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!(
+                        "outpost-drive: keystore temporarily unavailable at startup ({err}); starting offline"
+                    );
+                    None
+                }
+            };
 
-            let runtime = Arc::new(ActiveAccountRuntime {
-                account_key: account_key.clone(),
-                client,
-                keystore,
-                storage,
-                content_store,
-                content_cache,
-                offline_engine,
-                shares_client,
+            let should_activate_runtime = initial_creds.is_some()
+                || verification_pending.is_some()
+                || storage.sync_state()?.snapshot_complete;
+
+            if should_activate_runtime {
+                let content_cache = Arc::new(ContentCache::new(
+                    client.clone(),
+                    Arc::clone(&storage),
+                    CacheConfig::default(),
+                )?);
+                let offline_engine = Arc::new(OfflineWriteEngine::new(
+                    client.clone(),
+                    Arc::clone(&storage),
+                    Arc::clone(&content_store),
+                    ReplayConfig::default(),
+                ));
+                let shares_client = ShareLinksClient::new(client.clone());
+
                 #[cfg(target_os = "linux")]
-                access_provider,
-            });
+                let access_provider = match initial_creds {
+                    Some(ref creds) => Arc::new(StaticAccessProvider::online(
+                        creds.access_token.expose_secret().to_string(),
+                    )),
+                    None => Arc::new(StaticAccessProvider::offline()),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = &initial_creds;
 
-            if let Ok(mut guard) = daemon.account.write() {
-                *guard = Some(Arc::clone(&runtime));
-            }
-            if let Ok(mut c) = daemon.counters.write() {
-                c.state = "idle".to_string();
-                c.signed_in = true;
-                c.locked = false;
-                c.instance_url = Some(account_key.instance_url.to_string());
-                c.user_id = Some(account_key.user_id.clone());
-            }
+                let runtime = Arc::new(ActiveAccountRuntime {
+                    account_key: account_key.clone(),
+                    client,
+                    keystore,
+                    storage,
+                    content_store,
+                    content_cache,
+                    offline_engine,
+                    shares_client,
+                    #[cfg(target_os = "linux")]
+                    access_provider,
+                });
 
-            // Offline-first FUSE3 mount MUST succeed BEFORE binding readiness & sd_notify(READY=1).
-            #[cfg(target_os = "linux")]
-            {
-                let daemon_for_mount = Arc::clone(&daemon);
-                let runtime_for_mount = Arc::clone(&runtime);
-                let handle = tokio::runtime::Handle::current();
-                tokio::task::spawn_blocking(move || {
-                    daemon_for_mount.mount_account_blocking(&runtime_for_mount, handle)
-                })
-                .await
-                .map_err(|e| CliError::Config(format!("mount task panicked: {e}")))??;
-            }
+                if let Ok(mut guard) = daemon.account.write() {
+                    *guard = Some(Arc::clone(&runtime));
+                }
 
-            active_runtime = Some(runtime);
+                if verification_pending.is_some() {
+                    // MUST stay unmounted until server confirms token status (H6)!
+                    daemon.deny_mount_and_unmount_now(true);
+                    if let Ok(mut c) = daemon.counters.write() {
+                        c.state = "verifying_revocation".to_string();
+                        c.signed_in = true;
+                        c.locked = false;
+                        c.instance_url = Some(account_key.instance_url.to_string());
+                        c.user_id = Some(account_key.user_id.clone());
+                    }
+                } else {
+                    if let Ok(mut c) = daemon.counters.write() {
+                        c.state = "idle".to_string();
+                        c.signed_in = true;
+                        c.locked = false;
+                        c.instance_url = Some(account_key.instance_url.to_string());
+                        c.user_id = Some(account_key.user_id.clone());
+                    }
+
+                    // Offline-first FUSE3 mount MUST succeed BEFORE binding readiness & READY=1.
+                    #[cfg(target_os = "linux")]
+                    if !shutdown.is_cancelled() {
+                        let daemon_for_mount = Arc::clone(&daemon);
+                        let runtime_for_mount = Arc::clone(&runtime);
+                        let handle = tokio::runtime::Handle::current();
+                        tokio::task::spawn_blocking(move || {
+                            daemon_for_mount.mount_account_blocking(&runtime_for_mount, handle)
+                        })
+                        .await
+                        .map_err(|e| CliError::Config(format!("mount task panicked: {e}")))??;
+                    }
+                }
+
+                active_runtime = Some(runtime);
+            }
         }
     }
 
-    // 4. Bind the 0600 NDJSON Unix-domain socket IPC server.
+    if shutdown.is_cancelled() {
+        #[cfg(target_os = "linux")]
+        {
+            let daemon_for_unmount = Arc::clone(&daemon);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = daemon_for_unmount.finalize_unmount_blocking(true);
+            })
+            .await;
+        }
+        return Ok(());
+    }
+
+    // 4. Bind the 0600 NDJSON Unix-domain socket IPC server & attach lock-free publisher.
     let handler = Arc::new(DaemonIpcHandler {
         daemon: Arc::clone(&daemon),
         runtime_handle: tokio::runtime::Handle::current(),
     });
     let ipc_server: IpcServerHandle =
         IpcServer::start(&opts.socket_path, handler, IpcServerConfig::default())?;
-
-    // Wire event publishing without transferring ownership of IpcServerHandle.
-    let ipc_handle = Arc::new(tokio::sync::Mutex::new(Some(ipc_server)));
-    {
-        let ipc_for_pub = Arc::clone(&ipc_handle);
-        let publisher = Arc::new(IpcEventPublisher {
-            publish_fn: Box::new(move |event| {
-                if let Ok(guard) = ipc_for_pub.try_lock() {
-                    if let Some(ref srv) = *guard {
-                        return srv.publish_event(event);
-                    }
-                }
-                0
-            }),
-        });
-        if let Ok(mut g) = daemon.ipc_handle.write() {
-            *g = Some(publisher);
-        }
+    let publisher = ipc_server.publisher();
+    if let Ok(mut g) = daemon.publisher.write() {
+        *g = Some(publisher);
     }
 
-    // 5. Start live tray_mode watcher (inotify on shell.json + lease deadlines).
-    let shutdown = CancellationToken::new();
+    // 5. Start live tray_mode watcher (inotify on shell.json + initial async probe + lease timers).
     let tray_daemon = Arc::clone(&daemon);
     let tray_watcher = tray_mode.spawn_watcher(
         shutdown.clone(),
@@ -1478,42 +1853,52 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     // 7. Notify systemd READY=1 strictly AFTER mount succeeded and IPC is listening.
     let _ = sd_notify::notify_ready();
 
-    // 8. Spawn background offline-first sync + SSE + replay supervisor loop.
+    // 8. Spawn background offline-first sync + SSE + concurrent replay supervisor loop.
+    let rt_handle = tokio::runtime::Handle::current();
     let sync_task = active_runtime.map(|acct| {
         let sync_daemon = Arc::clone(&daemon);
         let sync_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            run_sync_supervisor(sync_daemon, acct, sync_shutdown).await;
+            run_sync_supervisor(sync_daemon, acct, sync_shutdown, rt_handle).await;
         })
     });
 
-    // 9. Wait for SIGTERM / SIGINT for clean unmount and teardown.
-    wait_for_shutdown_signal().await;
-
+    // 9. Wait for SIGTERM / SIGINT for clean bounded unmount and teardown.
+    shutdown.cancelled().await;
     let _ = sd_notify::notify_stopping();
-    shutdown.cancel();
 
-    if let Some(task) = sync_task {
-        let _ = task.await;
-    }
-    let _ = tray_watcher.await;
-
-    if let Ok(mut g) = daemon.ipc_handle.write() {
-        *g = None;
-    }
-    let srv_to_close = ipc_handle.lock().await.take();
-    if let Some(srv) = srv_to_close {
-        srv.shutdown().await;
-    }
-
+    // Unmount FUSE3 FIRST (with bounded join + lazy detach fallback) so SIGTERM is
+    // guaranteed to unmount cleanly well within systemd's TimeoutStopSec=15s even if
+    // a network request or subprocess is stalled (H2 & M2).
     #[cfg(target_os = "linux")]
     {
         let daemon_for_unmount = Arc::clone(&daemon);
         let _ = tokio::task::spawn_blocking(move || {
-            daemon_for_unmount.finalize_unmount_blocking();
+            let _ = daemon_for_unmount.finalize_unmount_blocking(true);
         })
         .await;
     }
+
+    if let Some(mut task) = sync_task {
+        if tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
+    let mut tray_watcher = tray_watcher;
+    if tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, &mut tray_watcher)
+        .await
+        .is_err()
+    {
+        tray_watcher.abort();
+    }
+
+    if let Ok(mut g) = daemon.publisher.write() {
+        *g = None;
+    }
+    let _ = tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, ipc_server.shutdown()).await;
 
     Ok(())
 }
@@ -1522,6 +1907,7 @@ async fn run_sync_supervisor(
     daemon: Arc<DaemonState>,
     acct: Arc<ActiveAccountRuntime>,
     shutdown: CancellationToken,
+    runtime_handle: tokio::runtime::Handle,
 ) {
     let os_adapter: Arc<dyn OsSyncAdapter> = Arc::new(DaemonOsSyncAdapter {
         daemon: Arc::clone(&daemon),
@@ -1535,61 +1921,160 @@ async fn run_sync_supervisor(
     );
 
     let mut backoff = INITIAL_BACKOFF;
+    let mut consecutive_401_refreshes: u32 = 0;
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
 
-        let is_paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
-        if is_paused {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = daemon.sync_wake.notified() => continue,
+        // H6: If an unverified revocation was recorded before restart, verify against
+        // POST /api/v1/oauth/token FIRST before syncing or allowing mounts!
+        if acct
+            .storage
+            .revocation_verification_pending()
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let coord = RevocationCoordinator::new(
+                &acct.client,
+                acct.keystore.as_ref().as_ref(),
+                &acct.account_key,
+                &acct.storage,
+                &acct.content_store,
+                &os_adapter,
+            );
+            let verify_res = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                res = coord.verify_with_token_endpoint() => res,
+            };
+            match verify_res {
+                Ok(RevocationVerification::Confirmed(decision)) => {
+                    let reason = acct
+                        .storage
+                        .revocation_verification_pending()
+                        .ok()
+                        .flatten();
+                    if coord
+                        .execute_action(decision.action, reason.as_deref())
+                        .is_ok()
+                    {
+                        finish_revocation_teardown(&daemon, &acct, decision.action, reason).await;
+                    } else {
+                        fail_closed_revocation_error(&daemon, &acct, "revocation teardown failed")
+                            .await;
+                    }
+                    return;
+                }
+                Ok(RevocationVerification::StillValid(rotated)) => {
+                    let _ = acct.storage.clear_revocation_verification_pending();
+                    let _ = os_adapter.on_revocation_aborted();
+                    #[cfg(target_os = "linux")]
+                    {
+                        acct.access_provider
+                            .set_online(rotated.access_token.expose_secret());
+                        let d = Arc::clone(&daemon);
+                        let a = Arc::clone(&acct);
+                        let rt = runtime_handle.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || d.mount_account_blocking(&a, rt))
+                                .await;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = &rotated;
+                    backoff = INITIAL_BACKOFF;
+                }
+                Err(err) => {
+                    mark_offline_backoff(&daemon, &acct, &err.to_string());
+                    if !sleep_or_wake(&shutdown, &daemon.sync_wake, backoff).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
             }
         }
 
-        let Some(creds) = acct.keystore.load(&acct.account_key).ok().flatten() else {
-            break;
+        // Load credentials; distinguish Ok(None) (signed out/wiped) from transient Err (M10).
+        let creds = match acct.keystore.load(&acct.account_key) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(err) => {
+                mark_offline_backoff(&daemon, &acct, &err.to_string());
+                if !sleep_or_wake(&shutdown, &daemon.sync_wake, backoff).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
         };
-        let mut access_token = creds.access_token.expose_secret().to_string();
 
+        let mut access_token = creds.access_token.expose_secret().to_string();
         #[cfg(target_os = "linux")]
         acct.access_provider.set_online(&access_token);
 
-        if let Ok(mut c) = daemon.counters.write() {
-            c.state = "syncing".to_string();
-            c.last_error = None;
+        let is_paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
+        if !is_paused {
+            if let Ok(mut c) = daemon.counters.write() {
+                c.state = "syncing".to_string();
+                c.last_error = None;
+            }
+            daemon.publish_status_changed();
         }
-        daemon.publish_status_changed();
 
-        // Catch up delta/snapshot & open live SSE stream.
-        let sse_result = sync_engine.sync_and_open_sse(&access_token).await;
+        // Always connect SSE (even while paused! — M3) so auth.revoked fires immediately.
+        // When paused, open SSE directly without running delta/snapshot mutations.
+        let sse_result = if is_paused {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                res = acct.client.open_events_stream(&access_token, None) => res,
+            }
+        } else {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                res = sync_engine.sync_and_open_sse(&access_token) => res.map(|(_, s)| s),
+            }
+        };
+
         let mut sse_stream = match sse_result {
-            Ok((_step, stream)) => {
+            Ok(stream) => {
                 backoff = INITIAL_BACKOFF;
+                consecutive_401_refreshes = 0;
                 if let Ok(mut c) = daemon.counters.write() {
                     c.online = true;
-                    c.state = "idle".to_string();
+                    c.state = if c.paused {
+                        "paused".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
                     c.last_error = None;
                 }
                 daemon.publish_status_changed();
-                // Replay any queued offline writes cleanly on reconnect.
-                let _ = acct.offline_engine.replay_all(&access_token).await;
                 stream
             }
             Err(DriveError::ApiError { status: 401, .. }) => {
-                match refresh_and_persist(
-                    &acct.client,
-                    acct.keystore.as_ref().as_ref(),
-                    &acct.account_key,
-                )
-                .await
-                {
+                let refresh_res = tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    res = refresh_and_persist(
+                        &acct.client,
+                        acct.keystore.as_ref().as_ref(),
+                        &acct.account_key,
+                    ) => res,
+                };
+                match refresh_res {
                     Ok(rotated) => {
                         access_token = rotated.access_token.expose_secret().to_string();
                         #[cfg(target_os = "linux")]
                         acct.access_provider.set_online(&access_token);
+                        consecutive_401_refreshes = consecutive_401_refreshes.saturating_add(1);
+                        if consecutive_401_refreshes > 1 {
+                            // Guard against tight CPU/network loop on repeated 401s (M11).
+                            if !sleep_or_wake(&shutdown, &daemon.sync_wake, backoff).await {
+                                break;
+                            }
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
                         continue;
                     }
                     Err(DriveError::OAuthInvalidGrant {
@@ -1638,14 +2123,25 @@ async fn run_sync_supervisor(
             }
         };
 
+        // Run replay_all concurrently in a cancelable background task so live SSE
+        // `auth.revoked` events interrupt and unmount IMMEDIATELY even mid-replay (M4)!
+        let mut replay_task: Option<tokio::task::JoinHandle<()>> = if !is_paused {
+            Some(spawn_replay_task(Arc::clone(&acct), access_token.clone()))
+        } else {
+            None
+        };
+
         // Stream SSE events until disconnect, revocation, or shutdown.
         loop {
             let next_ev = tokio::select! {
-                _ = shutdown.cancelled() => return,
+                _ = shutdown.cancelled() => {
+                    abort_replay_task(&mut replay_task);
+                    return;
+                }
                 _ = daemon.sync_wake.notified() => {
                     let paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
-                    if !paused {
-                        let _ = acct.offline_engine.replay_all(&access_token).await;
+                    if !paused && replay_task.as_ref().is_none_or(|h| h.is_finished()) {
+                        replay_task = Some(spawn_replay_task(Arc::clone(&acct), access_token.clone()));
                     }
                     continue;
                 }
@@ -1653,86 +2149,144 @@ async fn run_sync_supervisor(
             };
 
             match next_ev {
-                Ok(Some(event)) => match sync_engine.apply_sse_event(&access_token, event).await {
-                    Ok(SseEventOutcome::AuthRevoked { reason }) => {
-                        let coord = RevocationCoordinator::new(
-                            &acct.client,
-                            acct.keystore.as_ref().as_ref(),
-                            &acct.account_key,
-                            &acct.storage,
-                            &acct.content_store,
-                            &os_adapter,
-                        );
-                        match coord.handle_sse_auth_revoked(&reason).await {
-                            Ok(RevocationOutcome::Executed {
-                                decision,
-                                trigger_reason,
-                            }) => {
-                                finish_revocation_teardown(
-                                    &daemon,
-                                    &acct,
-                                    decision.action,
-                                    trigger_reason,
-                                )
-                                .await;
-                                return;
-                            }
-                            Ok(RevocationOutcome::TokenStillValid(rotated)) => {
-                                access_token = rotated.access_token.expose_secret().to_string();
-                                #[cfg(target_os = "linux")]
-                                acct.access_provider.set_online(&access_token);
-                                break;
-                            }
-                            Err(_) => {
-                                // Keep mount unmounted while verifying on retry.
-                                break;
-                            }
-                        }
-                    }
-                    Ok(SseEventOutcome::AuthExpired { .. }) => {
-                        match refresh_and_persist(
-                            &acct.client,
-                            acct.keystore.as_ref().as_ref(),
-                            &acct.account_key,
+                Ok(Some(event)) => {
+                    let paused_now = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
+                    // While paused, still process AuthRevoked / AuthExpired immediately (M3).
+                    if paused_now
+                        && !matches!(
+                            event,
+                            outpost_drive_core::sse::SseEvent::AuthRevoked(_)
+                                | outpost_drive_core::sse::SseEvent::AuthExpired(_)
                         )
-                        .await
-                        {
-                            Ok(rotated) => {
-                                access_token = rotated.access_token.expose_secret().to_string();
-                                #[cfg(target_os = "linux")]
-                                acct.access_provider.set_online(&access_token);
-                                break;
-                            }
-                            Err(DriveError::OAuthInvalidGrant {
-                                revocation_action, ..
-                            }) => {
-                                execute_confirmed_refresh_revocation(
-                                    &daemon,
-                                    &acct,
-                                    &os_adapter,
-                                    revocation_action,
-                                    Some("auth_expired"),
-                                )
-                                .await;
-                                return;
-                            }
-                            Err(_) => break,
-                        }
+                    {
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
-                },
+
+                    let outcome_res = tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            abort_replay_task(&mut replay_task);
+                            return;
+                        }
+                        res = sync_engine.apply_sse_event(&access_token, event) => res,
+                    };
+
+                    match outcome_res {
+                        Ok(SseEventOutcome::AuthRevoked { reason }) => {
+                            abort_replay_task(&mut replay_task);
+                            let coord = RevocationCoordinator::new(
+                                &acct.client,
+                                acct.keystore.as_ref().as_ref(),
+                                &acct.account_key,
+                                &acct.storage,
+                                &acct.content_store,
+                                &os_adapter,
+                            );
+                            let rev_res = tokio::select! {
+                                _ = shutdown.cancelled() => return,
+                                res = coord.handle_sse_auth_revoked(&reason) => res,
+                            };
+                            match rev_res {
+                                Ok(RevocationOutcome::Executed {
+                                    decision,
+                                    trigger_reason,
+                                }) => {
+                                    finish_revocation_teardown(
+                                        &daemon,
+                                        &acct,
+                                        decision.action,
+                                        trigger_reason,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Ok(RevocationOutcome::TokenStillValid(rotated)) => {
+                                    access_token = rotated.access_token.expose_secret().to_string();
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        acct.access_provider.set_online(&access_token);
+                                        // M1: Remount cleanly after false-alarm revocation aborted!
+                                        let d = Arc::clone(&daemon);
+                                        let a = Arc::clone(&acct);
+                                        let rt = runtime_handle.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            d.mount_account_blocking(&a, rt)
+                                        })
+                                        .await;
+                                    }
+                                    daemon.publish_status_changed();
+                                    break;
+                                }
+                                Err(_) => {
+                                    // Keep mount_denied = true; retry verification on next loop!
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(SseEventOutcome::AuthExpired { .. }) => {
+                            abort_replay_task(&mut replay_task);
+                            let refresh_res = tokio::select! {
+                                _ = shutdown.cancelled() => return,
+                                res = refresh_and_persist(
+                                    &acct.client,
+                                    acct.keystore.as_ref().as_ref(),
+                                    &acct.account_key,
+                                ) => res,
+                            };
+                            match refresh_res {
+                                Ok(rotated) => {
+                                    access_token = rotated.access_token.expose_secret().to_string();
+                                    #[cfg(target_os = "linux")]
+                                    acct.access_provider.set_online(&access_token);
+                                    break;
+                                }
+                                Err(DriveError::OAuthInvalidGrant {
+                                    revocation_action, ..
+                                }) => {
+                                    execute_confirmed_refresh_revocation(
+                                        &daemon,
+                                        &acct,
+                                        &os_adapter,
+                                        revocation_action,
+                                        Some("auth_expired"),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
                 Ok(None) | Err(_) => {
-                    // SSE stream closed; reconnect with backoff.
+                    abort_replay_task(&mut replay_task);
                     break;
                 }
             }
         }
 
+        abort_replay_task(&mut replay_task);
+
         if !sleep_or_wake(&shutdown, &daemon.sync_wake, backoff).await {
             break;
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn spawn_replay_task(
+    acct: Arc<ActiveAccountRuntime>,
+    access_token: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = acct.offline_engine.replay_all(&access_token).await;
+    })
+}
+
+fn abort_replay_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task.take() {
+        handle.abort();
     }
 }
 
@@ -1743,6 +2297,9 @@ async fn execute_confirmed_refresh_revocation(
     revocation_action: Option<RevocationAction>,
     reason: Option<&str>,
 ) {
+    // Deny mounts immediately BEFORE running teardown (H5 & M5).
+    daemon.deny_mount_and_unmount_now(false);
+
     let coord = RevocationCoordinator::new(
         &acct.client,
         acct.keystore.as_ref().as_ref(),
@@ -1751,27 +2308,34 @@ async fn execute_confirmed_refresh_revocation(
         &acct.content_store,
         os_adapter,
     );
-    if let Ok(RevocationOutcome::Executed {
-        decision,
-        trigger_reason,
-    }) = coord.handle_refresh_invalid_grant(revocation_action, reason)
-    {
-        finish_revocation_teardown(daemon, acct, decision.action, trigger_reason).await;
+    match coord.handle_refresh_invalid_grant(revocation_action, reason) {
+        Ok(RevocationOutcome::Executed {
+            decision,
+            trigger_reason,
+        }) => {
+            finish_revocation_teardown(daemon, acct, decision.action, trigger_reason).await;
+        }
+        Ok(RevocationOutcome::TokenStillValid(_)) => {
+            daemon.clear_mount_denied_after_abort();
+        }
+        Err(err) => {
+            // M5: Never swallow revocation teardown failure with an active account left behind!
+            fail_closed_revocation_error(daemon, acct, &err.to_string()).await;
+        }
     }
 }
 
-async fn finish_revocation_teardown(
+async fn fail_closed_revocation_error(
     daemon: &Arc<DaemonState>,
     acct: &Arc<ActiveAccountRuntime>,
-    action: RevocationAction,
-    reason: Option<String>,
+    err_msg: &str,
 ) {
     #[cfg(target_os = "linux")]
     {
         acct.access_provider.set_offline();
         let daemon_for_unmount = Arc::clone(daemon);
         let _ = tokio::task::spawn_blocking(move || {
-            daemon_for_unmount.finalize_unmount_blocking();
+            let _ = daemon_for_unmount.finalize_unmount_blocking(true);
         })
         .await;
     }
@@ -1781,6 +2345,39 @@ async fn finish_revocation_teardown(
     if let Ok(mut guard) = daemon.account.write() {
         *guard = None;
     }
+    if let Ok(mut c) = daemon.counters.write() {
+        c.state = "error".to_string();
+        c.online = false;
+        c.signed_in = false;
+        c.last_error = Some(format!("revocation teardown failed: {err_msg}"));
+    }
+    daemon.publish_status_changed();
+}
+
+async fn finish_revocation_teardown(
+    daemon: &Arc<DaemonState>,
+    acct: &Arc<ActiveAccountRuntime>,
+    action: RevocationAction,
+    reason: Option<String>,
+) {
+    // Clear account BEFORE unmounting/publishing so no concurrent IPC request can
+    // grab `daemon.account` while teardown finishes (H5).
+    if let Ok(mut guard) = daemon.account.write() {
+        *guard = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        acct.access_provider.set_offline();
+        let daemon_for_unmount = Arc::clone(daemon);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = daemon_for_unmount.finalize_unmount_blocking(true);
+        })
+        .await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = acct;
+
     daemon.publish_event(IpcEvent::Revocation {
         action,
         reason,
@@ -1797,7 +2394,7 @@ fn mark_offline_backoff(daemon: &DaemonState, acct: &ActiveAccountRuntime, err_m
 
     if let Ok(mut c) = daemon.counters.write() {
         c.online = false;
-        if !c.paused {
+        if !c.paused && c.state != "verifying_revocation" {
             c.state = "offline".to_string();
         }
         c.last_error = Some(err_msg.to_string());
@@ -1859,34 +2456,42 @@ fn open_configured_keystore(
     })?)
 }
 
-async fn wait_for_shutdown_signal() {
+fn spawn_shutdown_signal_listener(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let sigterm = signal(SignalKind::terminate());
-        let sigint = signal(SignalKind::interrupt());
-        match (sigterm, sigint) {
-            (Ok(mut term), Ok(mut int)) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
+        // Register signal handlers synchronously BEFORE returning so SIGTERM during
+        // startup is immediately caught rather than terminating the process mid-mount (M9).
+        let sigterm = signal(SignalKind::terminate()).ok();
+        let sigint = signal(SignalKind::interrupt()).ok();
+        tokio::spawn(async move {
+            match (sigterm, sigint) {
+                (Some(mut term), Some(mut int)) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                }
+                (Some(mut term), None) => {
+                    let _ = term.recv().await;
+                }
+                (None, Some(mut int)) => {
+                    let _ = int.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
                 }
             }
-            (Ok(mut term), Err(_)) => {
-                let _ = term.recv().await;
-            }
-            (Err(_), Ok(mut int)) => {
-                let _ = int.recv().await;
-            }
-            (Err(_), Err(_)) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
+            shutdown.cancel();
+        })
     }
 
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown.cancel();
+        })
     }
 }
 
