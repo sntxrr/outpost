@@ -175,3 +175,32 @@ func (q *Queries) InsertIdempotencyKey(ctx context.Context, arg InsertIdempotenc
 	)
 	return err
 }
+
+const updateIdempotencyKeyResponse = `-- name: UpdateIdempotencyKeyResponse :exec
+UPDATE idempotency_keys
+SET response_status = ?, response_headers_json = ?, response_body = ?
+WHERE workspace_id = ? AND method = ? AND path = ? AND key = ?
+`
+
+type UpdateIdempotencyKeyResponseParams struct {
+	ResponseStatus      int64  `json:"response_status"`
+	ResponseHeadersJson string `json:"response_headers_json"`
+	ResponseBody        []byte `json:"response_body"`
+	WorkspaceID         string `json:"workspace_id"`
+	Method              string `json:"method"`
+	Path                string `json:"path"`
+	Key                 string `json:"key"`
+}
+
+func (q *Queries) UpdateIdempotencyKeyResponse(ctx context.Context, arg UpdateIdempotencyKeyResponseParams) error {
+	_, err := q.db.ExecContext(ctx, updateIdempotencyKeyResponse,
+		arg.ResponseStatus,
+		arg.ResponseHeadersJson,
+		arg.ResponseBody,
+		arg.WorkspaceID,
+		arg.Method,
+		arg.Path,
+		arg.Key,
+	)
+	return err
+}

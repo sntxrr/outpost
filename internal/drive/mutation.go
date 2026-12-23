@@ -80,6 +80,7 @@ type storageMutation struct {
 	linkResultItemID     string
 	linkReport           *moveLinkReport
 	finalize             func(context.Context, *sqlcgen.Queries, []Item) error
+	afterLinks           func(context.Context, *sqlcgen.Queries, []Item) error
 }
 
 type appliedMutation struct {
@@ -140,6 +141,13 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 		m.linkReport.summary, m.linkReport.rewritten = summary, rewritten
 		if err != nil && s.logger != nil {
 			s.logger.WarnContext(indexCtx, "could not resolve incoming links after a Drive move", "workspace_id", workspaceID, "error", err)
+		}
+		if applyErr == nil && m.afterLinks != nil && m.linkReport.result() != nil {
+			if updateErr := s.store.WriteTx(indexCtx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				return m.afterLinks(ctx, q, items)
+			}); updateErr != nil && s.logger != nil {
+				s.logger.WarnContext(indexCtx, "could not update Drive idempotency response with link updates", "workspace_id", workspaceID, "error", updateErr)
+			}
 		}
 	}
 	if applyErr != nil {

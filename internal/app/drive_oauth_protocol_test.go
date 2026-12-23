@@ -647,7 +647,7 @@ func TestDriveProtocolRevisionEnforcementAndDualHeaders(t *testing.T) {
 	if meta.DriveProtocolRevision != 3 || meta.MinDriveProtocolRevision != 1 || meta.WarnDriveProtocolRevision != 2 {
 		t.Fatalf("meta drive revisions = %+v, want {3 1 2}", meta)
 	}
-	for _, want := range []string{"drive_content_sha256", "drive_device_attribution", "drive_oauth", "drive_recursive_list"} {
+	for _, want := range []string{"drive_content_sha256", "drive_device_attribution", "drive_mutation_preconditions", "drive_oauth", "drive_recursive_list"} {
 		if !slices.Contains(meta.Capabilities, want) {
 			t.Fatalf("meta capabilities = %v, missing %q", meta.Capabilities, want)
 		}
