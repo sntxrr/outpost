@@ -1386,7 +1386,10 @@ mod linux_harness {
         // Newer Linux kernels (6.11+) collapse buffered FUSE page-cache folio read errors
         // (-ETIMEDOUT from fuse_read_folio) into EIO; older kernels surface ETIMEDOUT directly.
         assert!(
-            matches!(timeout_err.raw_os_error(), Some(libc::ETIMEDOUT | libc::EIO)),
+            matches!(
+                timeout_err.raw_os_error(),
+                Some(libc::ETIMEDOUT | libc::EIO)
+            ),
             "expected ETIMEDOUT or EIO from bounded io_timeout, got {:?}",
             timeout_err.raw_os_error()
         );
