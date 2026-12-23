@@ -1,11 +1,13 @@
 //! Linux FUSE3 mount lifecycle manager, `AutoUnmount` `< 3.15` graceful fallback,
-//! `FUSE_DEV_IOC_CLONE` multi-threaded session setup, and `OsSyncAdapter` kernel
-//! cache invalidation & revocation unmount bridge (Ticket #1293 / ADR-0039).
+//! `FUSE_DEV_IOC_CLONE` multi-threaded session setup, event-driven `/proc/self/mountinfo`
+//! `poll(2)` readiness wait, and `OsSyncAdapter` kernel cache invalidation, remote folder
+//! rename local-ignored relocation, and revocation unmount bridge (Ticket #1293 / ADR-0039).
 
 #![cfg(target_os = "linux")]
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,14 +18,15 @@ use fuser::{
 };
 use outpost_drive_core::adapter::{OsSyncAdapter, TreeChangeBatch};
 use outpost_drive_core::storage::AccountStorage;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{FuseError, Result};
-use crate::fs::{InodeLookupHandle, OutpostFuseFs};
-use crate::sleep::{spawn_login1_sleep_listener, SleepGuard};
+use crate::fs::{FuseSyncBridge, OutpostFuseFs};
+use crate::sleep::spawn_login1_sleep_listener;
 use crate::stale::{
-    cleanup_stale_mount, detect_fusermount3_version, find_mountinfo_entry, read_proc_mountinfo,
+    cleanup_stale_mount, detect_fusermount3_version, find_mountinfo_entry, parse_mountinfo,
     supports_unprivileged_auto_unmount, StaleMountCleanup,
 };
 
@@ -73,7 +76,7 @@ pub struct FuseMountHandle {
     session: Option<BackgroundSession>,
     unmounter: Arc<Mutex<Option<SessionUnmounter>>>,
     notifier: Notifier,
-    inode_lookup: Arc<InodeLookupHandle>,
+    sync_bridge: Arc<FuseSyncBridge>,
     sleep_listener_shutdown: CancellationToken,
     sleep_listener_task: Option<tokio::task::JoinHandle<()>>,
     auto_unmount_active: bool,
@@ -107,14 +110,15 @@ impl FuseMountHandle {
         self.notifier.clone()
     }
 
-    /// Creates an [`OsSyncAdapter`] wired to this live mount's kernel [`Notifier`] and
+    /// Creates an [`OsSyncAdapter`] wired to this live mount's kernel [`Notifier`],
+    /// tree cache invalidation, remote folder rename local-ignored relocation, and
     /// immediate idempotent unmount on revocation (`lock` / `wipe`).
     pub fn os_sync_adapter(&self, storage: Arc<AccountStorage>) -> Arc<FuseOsSyncAdapter> {
         Arc::new(FuseOsSyncAdapter {
             storage,
             notifier: self.notifier.clone(),
             unmounter: Arc::clone(&self.unmounter),
-            inode_lookup: Arc::clone(&self.inode_lookup),
+            sync_bridge: Arc::clone(&self.sync_bridge),
         })
     }
 
@@ -124,7 +128,6 @@ impl FuseMountHandle {
         if let Some(task) = self.sleep_listener_task.take() {
             task.abort();
         }
-        // Clear shared unmounter first so Drop doesn't race with `umount_and_join`.
         let _ = self.unmounter.lock().map(|mut g| g.take());
         if let Some(session) = self.session.take() {
             session
@@ -152,6 +155,8 @@ impl Drop for FuseMountHandle {
 
 /// [`OsSyncAdapter`] implementation bridging `outpost_drive_core::sync::SyncEngine` to
 /// a mounted [`OutpostFuseFs`]:
+/// - Invalidates the FUSE tree cache and relocates local-ignored subtrees when remote
+///   folders are renamed.
 /// - Invalidates kernel dentries and inodes via `fuser::Notifier` on remote tree updates.
 /// - Immediately (and idempotently) unmounts the FUSE mount on `on_revocation_started`,
 ///   `on_account_locked`, and `on_account_wiped`.
@@ -159,7 +164,7 @@ pub struct FuseOsSyncAdapter {
     storage: Arc<AccountStorage>,
     notifier: Notifier,
     unmounter: Arc<Mutex<Option<SessionUnmounter>>>,
-    inode_lookup: Arc<InodeLookupHandle>,
+    sync_bridge: Arc<FuseSyncBridge>,
 }
 
 impl FuseOsSyncAdapter {
@@ -173,27 +178,26 @@ impl FuseOsSyncAdapter {
 
 impl OsSyncAdapter for FuseOsSyncAdapter {
     fn on_tree_reconciled(&self, batch: &TreeChangeBatch) -> outpost_drive_core::Result<()> {
-        // Invalidate kernel caches for updated/removed items (best-effort; kernel may not
-        // currently cache every entry, in which case `ENOENT` from `inval_*` is expected).
+        self.sync_bridge.on_remote_batch(&batch.upserted);
+
         for item in &batch.upserted {
-            if let Some(ino) = self.inode_lookup.ino_for_item_id(&item.id) {
+            if let Some(ino) = self.sync_bridge.ino_for_item_id(&item.id) {
                 let _ = self.notifier.inval_inode(ino, 0, 0);
             }
             let parent_ino = if item.parent_id.is_empty() {
                 Some(fuser::INodeNo::ROOT)
             } else {
-                self.inode_lookup.ino_for_item_id(&item.parent_id)
+                self.sync_bridge.ino_for_item_id(&item.parent_id)
             };
             if let Some(pino) = parent_ino {
                 let _ = self.notifier.inval_entry(pino, OsStr::new(&item.name));
             }
         }
         for removed_id in &batch.removed {
-            if let Some(ino) = self.inode_lookup.ino_for_item_id(removed_id) {
+            if let Some(ino) = self.sync_bridge.ino_for_item_id(removed_id) {
                 let _ = self.notifier.inval_inode(ino, 0, 0);
             }
         }
-        // On full snapshots (initial sync or 410 recovery), also invalidate root metadata.
         if batch.full_snapshot {
             let _ = self.notifier.inval_inode(fuser::INodeNo::ROOT, 0, 0);
             if let Ok(items) = self.storage.list_remote_items() {
@@ -223,7 +227,6 @@ impl OsSyncAdapter for FuseOsSyncAdapter {
     }
 
     fn on_protocol_too_old(&self, _min_revision: u32) -> outpost_drive_core::Result<()> {
-        // Non-destructive pause: keep mount accessible locally without wiping data.
         Ok(())
     }
 }
@@ -259,14 +262,14 @@ pub fn build_fuser_config(
 /// 2. Ensures `mountpoint` directory exists.
 /// 3. Attempts `AutoUnmount` when `prefer_auto_unmount == true` and `fusermount3 >= 3.15`,
 ///    gracefully falling back without `AutoUnmount` if `fusermount3 < 3.15` or the mount
-///    helper rejects `AutoUnmount` (e.g. missing `user_allow_other` on older `fusermount3`).
+///    helper rejects `AutoUnmount`.
 /// 4. Enables `FUSE_DEV_IOC_CLONE` (`clone_fd = true`) when configured, with clean fallback
 ///    if the kernel refuses `clone_fd`.
-/// 5. Spawns the `org.freedesktop.login1.Manager.PrepareForSleep` D-Bus listener when enabled.
-/// 6. Waits on observable `/proc/self/mountinfo` readiness before returning.
+/// 5. Spawns the `org.freedesktop.login1.Manager.PrepareForSleep` D-Bus listener wired to
+///    `fs.sleep_guard()` on `runtime_handle` when enabled.
+/// 6. Waits on event-driven `poll(2)` of `/proc/self/mountinfo` until ready.
 pub fn mount_drive(
     fs: OutpostFuseFs,
-    sleep_guard: Arc<SleepGuard>,
     mount_config: &FuseMountConfig,
     runtime_handle: Handle,
 ) -> Result<FuseMountHandle> {
@@ -282,14 +285,15 @@ pub fn mount_drive(
         source,
     })?;
 
-    let inode_lookup = fs.inode_lookup_handle();
+    let sync_bridge = fs.sync_bridge();
+    let sleep_guard = fs.sleep_guard();
     let fusermount_supports_auto = detect_fusermount3_version()
         .map(supports_unprivileged_auto_unmount)
         .unwrap_or(false);
     let try_auto_unmount = mount_config.prefer_auto_unmount && fusermount_supports_auto;
 
     let (mut session, auto_unmount_active, clone_fd_active) =
-        start_session_with_fallbacks(fs, mount_config, runtime_handle, try_auto_unmount)?;
+        start_session_with_fallbacks(fs, mount_config, runtime_handle.clone(), try_auto_unmount)?;
 
     let notifier = session.notifier();
     let unmounter = Arc::new(Mutex::new(Some(session.unmount_callable())));
@@ -310,6 +314,7 @@ pub fn mount_drive(
         Some(spawn_login1_sleep_listener(
             sleep_guard,
             sleep_listener_shutdown.clone(),
+            &runtime_handle,
         ))
     } else {
         None
@@ -320,7 +325,7 @@ pub fn mount_drive(
         session: Some(bg_session),
         unmounter,
         notifier,
-        inode_lookup,
+        sync_bridge,
         sleep_listener_shutdown,
         sleep_listener_task,
         auto_unmount_active,
@@ -335,11 +340,6 @@ fn start_session_with_fallbacks(
     runtime_handle: Handle,
     try_auto_unmount: bool,
 ) -> Result<(Session<AsyncAdapter<OutpostFuseFs>>, bool, bool)> {
-    // Ordered fallback attempts:
-    // 1. Requested (AutoUnmount if >= 3.15, clone_fd if requested)
-    // 2. Graceful fallback without AutoUnmount (handles fusermount3 < 3.15 or missing user_allow_other)
-    // 3. Graceful fallback without clone_fd (handles kernels without FUSE_DEV_IOC_CLONE)
-    // 4. Without both AutoUnmount and clone_fd
     let mut attempts = Vec::with_capacity(4);
     attempts.push((try_auto_unmount, mount_config.clone_fd));
     if try_auto_unmount {
@@ -372,22 +372,40 @@ fn start_session_with_fallbacks(
     })
 }
 
-/// Polls `/proc/self/mountinfo` synchronously (yielding the CPU, zero fixed wall-clock sleep)
-/// until the mounted Outpost FUSE entry is observable in the kernel mount table.
+/// Waits for `mountpoint` to appear as an Outpost FUSE mount in `/proc/self/mountinfo`
+/// using Linux's `poll(2)` (`POLLPRI | POLLERR`) notification on `/proc/self/mountinfo`
+/// — zero CPU busy-spinning and zero fixed wall-clock sleeps.
 pub fn wait_for_mount_in_mountinfo(mountpoint: &Path, timeout: Duration) -> Result<()> {
+    let mountinfo_path = PathBuf::from("/proc/self/mountinfo");
+    let mut file = File::open(&mountinfo_path).map_err(|source| FuseError::Io {
+        path: mountinfo_path.clone(),
+        source,
+    })?;
     let deadline = Instant::now() + timeout;
+
     loop {
-        if let Ok(entries) = read_proc_mountinfo() {
+        let mut content = String::new();
+        let _ = file.seek(SeekFrom::Start(0));
+        if file.read_to_string(&mut content).is_ok() {
+            let entries = parse_mountinfo(&content);
             if find_mountinfo_entry(&entries, mountpoint).is_some_and(|e| e.is_outpost_fuse()) {
                 return Ok(());
             }
         }
-        if Instant::now() >= deadline {
+
+        let now = Instant::now();
+        if now >= deadline {
             return Err(FuseError::MountReadyTimeout {
                 path: mountpoint.to_path_buf(),
             });
         }
-        std::thread::yield_now();
+        let remaining = deadline.saturating_duration_since(now);
+        let ts = Timespec {
+            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(&file, PollFlags::PRI | PollFlags::ERR)];
+        let _ = poll(&mut fds, Some(&ts));
     }
 }
 

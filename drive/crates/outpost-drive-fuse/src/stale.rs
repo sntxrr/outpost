@@ -251,6 +251,9 @@ pub fn detect_fusermount3_version() -> Option<(u32, u32, u32)> {
     })
 }
 
+/// Maximum stacked stale Outpost FUSE mount layers cleared in a single cleanup call.
+const MAX_STALE_STACK_LAYERS: usize = 8;
+
 /// Runs idempotent stale-mount detection & cleanup on `mountpoint`.
 ///
 /// Checks both `lstat` (`ENOTCONN`) and `/proc/self/mountinfo`:
@@ -258,23 +261,59 @@ pub fn detect_fusermount3_version() -> Option<(u32, u32, u32)> {
 ///   [`StaleMountCleanup::Clean`].
 /// - If `mountpoint` is listed in `/proc/self/mountinfo` and `lstat` succeeds: returns
 ///   [`StaleMountCleanup::ActiveHealthyMount`] without touching the live mount.
-/// - If `mountpoint` returns `ENOTCONN` (stale dead FUSE transport endpoint): runs
-///   `fusermount3 -u <mountpoint>` and falls back to `fusermount3 -uz <mountpoint>`
-///   (and `fusermount` if `fusermount3` is absent). Safe to call repeatedly.
+/// - If `mountpoint` returns `ENOTCONN`: verifies the top-most mount at `mountpoint` is
+///   an Outpost FUSE mount (`is_outpost_fuse()`) so unrelated FUSE mounts are never
+///   unmounted, then cleans up (including stacked stale Outpost layers) via
+///   `fusermount3 -u`, falling back to `fusermount3 -uz`. Safe to call repeatedly.
 pub fn cleanup_stale_mount(mountpoint: &Path) -> Result<StaleMountCleanup> {
-    let entries = read_proc_mountinfo()?;
-    let mounted_entry = find_mountinfo_entry(&entries, mountpoint);
-    let enotconn = is_mountpoint_enotconn(mountpoint);
+    let mut last_unmount: Option<StaleMountCleanup> = None;
 
-    if !enotconn {
-        return match mounted_entry {
-            Some(_) => Ok(StaleMountCleanup::ActiveHealthyMount),
-            None => Ok(StaleMountCleanup::Clean),
-        };
+    for _ in 0..MAX_STALE_STACK_LAYERS {
+        let entries = read_proc_mountinfo()?;
+        let mounted_entry = find_mountinfo_entry(&entries, mountpoint);
+        let enotconn = is_mountpoint_enotconn(mountpoint);
+
+        if !enotconn {
+            return match (last_unmount, mounted_entry) {
+                (Some(done), None) => Ok(done),
+                (None, None) => Ok(StaleMountCleanup::Clean),
+                (_, Some(_)) => Ok(StaleMountCleanup::ActiveHealthyMount),
+            };
+        }
+
+        if let Some(entry) = mounted_entry {
+            if !entry.is_outpost_fuse() {
+                return Err(FuseError::StaleCleanupFailed {
+                    path: mountpoint.to_path_buf(),
+                    detail: format!(
+                        "refusing to unmount non-Outpost stale mount (fs_type={}, source={})",
+                        entry.fs_type, entry.source
+                    ),
+                });
+            }
+        } else {
+            return Err(FuseError::StaleCleanupFailed {
+                path: mountpoint.to_path_buf(),
+                detail:
+                    "mountpoint returned ENOTCONN but has no matching /proc/self/mountinfo entry"
+                        .to_string(),
+            });
+        }
+
+        let step = unmount_with_fusermount(mountpoint)?;
+        last_unmount = Some(step);
     }
 
-    // Stale ENOTCONN mount detected! Clean with `fusermount3 -u`, falling back to `-uz`.
-    unmount_with_fusermount(mountpoint)
+    if is_mountpoint_enotconn(mountpoint) {
+        return Err(FuseError::StaleCleanupFailed {
+            path: mountpoint.to_path_buf(),
+            detail: format!(
+                "mountpoint remained ENOTCONN after clearing {MAX_STALE_STACK_LAYERS} stacked mounts"
+            ),
+        });
+    }
+
+    Ok(last_unmount.unwrap_or(StaleMountCleanup::Clean))
 }
 
 /// Explicitly unmounts `mountpoint` using `fusermount3 -u`, falling back to `fusermount3 -uz`

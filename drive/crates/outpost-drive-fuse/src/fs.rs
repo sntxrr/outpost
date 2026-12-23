@@ -2,27 +2,39 @@
 //!
 //! Implements:
 //! - Accurate `st_blocks` (`0` for `online_only`, actual 512-byte blocks for cached/offline/pending/ignored)
-//! - Atomic editor save coalescing (temp-file write + `rename()` over existing file, preserving
-//!   stable `item_id` and active `Share Link`s, with kernel VFS dentry inode rebinding)
-//! - POSIX edges: `chmod`/`chown` return `0` (silent no-op), internal `symlink()`/`link()`
-//!   return `EOPNOTSUPP`, external host symlinks work natively
+//! - Atomic editor save coalescing (Obsidian, LibreOffice, VS Code temp-write+rename,
+//!   `O_TRUNC` via `FUSE_ATOMIC_O_TRUNC`, and Vim/Emacs rename-to-backup + create/rename
+//!   preserving stable `item_id` and active `Share Link`s)
+//! - Shared reference-counted per-item working files with write/commit generation tracking
+//!   and durable crash/error recovery (`<data_dir>/recovery/`)
+//! - Real OS file descriptors (`Arc<File>`) on local-ignored & local-trash handles so
+//!   open-then-unlink and open-then-rename work with full POSIX semantics
+//! - Stable `opendir` / `readdir` / `releasedir` directory snapshots
+//! - Cached `EffectiveTree` projection invalidated on local mutations, pending-op changes,
+//!   and remote sync updates
+//! - POSIX edges: `chmod`/`chown` return `0` (silent no-op), `utimensat` preserves `mtime`,
+//!   internal `symlink()`/`link()` return `EOPNOTSUPP`, external host symlinks work natively
 //! - Local-only non-synced ignore layer (`.git/`, `.DS_Store`, `*.swp`, `.~lock.*#`, `*~`, `#*#`)
 //!   while `.obsidian/` and regular dotfiles sync normally
 //! - `unlink`/`rmdir` on synced items AND FreeDesktop `.Trash-$UID/files/...` moves mapped
-//!   directly to Outpost server Trash (`POST /api/v1/drive/trash` via `OfflineWriteEngine`)
+//!   directly to Outpost server Trash (`POST /api/v1/drive/trash` via `OfflineWriteEngine`),
+//!   preserving any local-only `.git/`/ignored subtree inside local Trash and refusing
+//!   0-byte stub restores
 //! - Bounded interruptible FUSE waits via `RequestContext::interruptible` + `SleepGuard`
-//!   (`org.freedesktop.login1.Manager.PrepareForSleep`) + configurable `io_timeout`
+//!   (`org.freedesktop.login1.Manager.PrepareForSleep`) + configurable `io_timeout`,
+//!   with seamless offline fallback for cached/`Available Offline` files
 //! - Decoupled `ReadGuard` and `VirtualEntryProvider` seams for Ticket #1294
 
 #![cfg(target_os = "linux")]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,10 +44,12 @@ use fuser::asynchronous::{
 };
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags, Forget, Generation, INodeNo,
-    KernelConfig, LockOwner, Mode, OpenAccMode, OpenFlags, Owner, RenameFlags, SecurityContext,
-    WriteFlags,
+    InitFlags, KernelConfig, LockOwner, Mode, OpenAccMode, OpenFlags, Owner, RenameFlags,
+    SecurityContext, TimeOrNow, WriteFlags,
 };
-use outpost_drive_core::content::{ContentCache, OpenedFile, ReadMode};
+use outpost_drive_core::content::{
+    ContentCache, ItemHydrationState, OpenedFile, ReadMode, CACHE_BLOCK_SIZE,
+};
 use outpost_drive_core::ignore::is_ignored_path;
 use outpost_drive_core::offline::{is_local_temp_id, OfflineWriteEngine};
 use outpost_drive_core::storage::{AccountStorage, RemoteDriveItem};
@@ -56,9 +70,9 @@ const DIR_PERM: u16 = 0o755;
 const FILE_PERM: u16 = 0o644;
 const BLOCK_SIZE: u32 = 4096;
 const GENERATION_ZERO: Generation = Generation(0);
-/// Keep kernel entry/attribute caches fresh on local mutations, hydration state changes
-/// (`st_blocks`), and remote SSE updates without stale windows.
 const METADATA_TTL: Duration = Duration::ZERO;
+const DEFAULT_BACKUP_RENAME_GRACE: Duration = Duration::from_secs(5);
+const STUB_MARKER_DIR: &str = ".outpost-stubs";
 
 /// Runtime options governing [`OutpostFuseFs`] behavior.
 #[derive(Debug, Clone)]
@@ -66,21 +80,28 @@ pub struct FuseFsOptions {
     /// Maximum time any single remote network wait inside a FUSE request may block
     /// before failing with `ETIMEDOUT`.
     pub io_timeout: Duration,
+    /// Grace window for Vim/Emacs backup-by-rename saves (`note.md -> note.md~` followed
+    /// by creating or renaming into `note.md`) before an unclaimed vacated file is trashed.
+    pub backup_rename_grace: Duration,
     /// Optional override for local-only ignored files (defaults to `<data_dir>/local-ignored`).
     pub local_ignored_dir: Option<PathBuf>,
-    /// Optional override for local non-synced `.Trash-$UID` metadata (defaults to `<cache_dir>/local-trash`).
+    /// Optional override for local non-synced `.Trash-$UID` directory (defaults to `<data_dir>/local-trash`).
     pub local_trash_dir: Option<PathBuf>,
-    /// Optional override for open dirty handle staging files (defaults to `<cache_dir>/open-handles`).
+    /// Optional override for open working staging files (defaults to `<cache_dir>/open-handles`).
     pub open_handles_dir: Option<PathBuf>,
+    /// Optional override for durable failed-commit recovery files (defaults to `<data_dir>/recovery`).
+    pub recovery_dir: Option<PathBuf>,
 }
 
 impl Default for FuseFsOptions {
     fn default() -> Self {
         Self {
             io_timeout: Duration::from_secs(30),
+            backup_rename_grace: DEFAULT_BACKUP_RENAME_GRACE,
             local_ignored_dir: None,
             local_trash_dir: None,
             open_handles_dir: None,
+            recovery_dir: None,
         }
     }
 }
@@ -106,7 +127,7 @@ enum NodeKind {
     Unlinked {
         size: u64,
         mtime: SystemTime,
-        backing_path: Option<PathBuf>,
+        backing_file: Option<Arc<File>>,
     },
 }
 
@@ -116,19 +137,41 @@ struct InodeEntry {
     nlookup: u64,
 }
 
-#[derive(Debug, Clone)]
+/// Shared per-item working file owned by all active open write handles targeting the
+/// same synced item. Prevents concurrent writers from overwriting each other and uses
+/// monotonic `write_gen` / `committed_gen` counters so writes landing during a commit
+/// are never dropped.
+#[derive(Debug)]
+struct SharedWorkingFile {
+    path: PathBuf,
+    file: File,
+    size: u64,
+    write_gen: u64,
+    committed_gen: u64,
+    ref_count: usize,
+    orphaned: bool,
+}
+
+impl SharedWorkingFile {
+    fn is_dirty(&self) -> bool {
+        self.write_gen > self.committed_gen
+    }
+}
+
+#[derive(Clone)]
 enum OpenHandleKind {
     Synced {
         item_id: String,
         opened_cache: Option<OpenedFile>,
-        working_file: Option<PathBuf>,
-        dirty: bool,
-        working_size: u64,
+        working: Option<Arc<Mutex<SharedWorkingFile>>>,
         append: bool,
         writable: bool,
+        /// Set when the underlying item was unlinked, trashed, or replaced so closing
+        /// never queues a stale `OP_EDIT` while existing readers finish cleanly.
+        orphaned: bool,
     },
     LocalFile {
-        path: PathBuf,
+        file: Arc<File>,
         append: bool,
         writable: bool,
     },
@@ -137,13 +180,44 @@ enum OpenHandleKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct OpenHandleEntry {
     ino: u64,
     kind: OpenHandleKind,
 }
 
 #[derive(Debug)]
+struct VacatedReservation {
+    item_id: String,
+    expiry_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFingerprintEntry {
+    id: String,
+    seq: i64,
+    state: String,
+    local_size_bytes: Option<u64>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeCacheKey {
+    cursor_seq: i64,
+    snapshot_complete: bool,
+    invalidation_gen: u64,
+    pending_fingerprint: Vec<PendingFingerprintEntry>,
+}
+
+struct CachedTree {
+    key: TreeCacheKey,
+    tree: Arc<EffectiveTree>,
+}
+
+struct OpenDirSnapshot {
+    entries: Vec<(String, INodeNo, FileType)>,
+}
+
 struct FuseState {
     next_ino: u64,
     next_fh: u64,
@@ -153,7 +227,20 @@ struct FuseState {
     trash_path_to_ino: HashMap<String, u64>,
     virtual_name_to_ino: HashMap<String, u64>,
     open_handles: HashMap<u64, OpenHandleEntry>,
-    dirty_item_handles: HashMap<String, u64>,
+    open_dirs: HashMap<u64, OpenDirSnapshot>,
+    /// Shared active working files keyed by `item_id`.
+    working_files: HashMap<String, Arc<Mutex<SharedWorkingFile>>>,
+    /// Vacated synced paths awaiting potential immediate editor recreate (Vim/Emacs
+    /// `note.md -> note.md~` backup-by-rename saves).
+    vacated_by_path: HashMap<String, VacatedReservation>,
+    vacated_item_ids: HashSet<String>,
+    /// Local mtime overrides from `utimensat` (`cp -p`, `rsync`).
+    mtime_overrides: HashMap<String, SystemTime>,
+    /// Known synced folder `item_id -> rel_path` for relocating local-ignored subtrees
+    /// when another device renames a folder remotely.
+    known_folder_paths: HashMap<String, String>,
+    /// Cached `EffectiveTree` projection to avoid O(N^2) SQLite reloads during `ls -l`.
+    cached_tree: Option<CachedTree>,
 }
 
 impl FuseState {
@@ -175,7 +262,13 @@ impl FuseState {
             trash_path_to_ino: HashMap::new(),
             virtual_name_to_ino: HashMap::new(),
             open_handles: HashMap::new(),
-            dirty_item_handles: HashMap::new(),
+            open_dirs: HashMap::new(),
+            working_files: HashMap::new(),
+            vacated_by_path: HashMap::new(),
+            vacated_item_ids: HashSet::new(),
+            mtime_overrides: HashMap::new(),
+            known_folder_paths: HashMap::new(),
+            cached_tree: None,
         }
     }
 
@@ -326,19 +419,55 @@ impl FuseState {
         }
     }
 
+    /// Marks all open handles and any active working file for `item_id` as orphaned so
+    /// closing them never queues stale edits while existing readers continue reading.
+    fn orphan_item_handles(&mut self, item_id: &str) {
+        if let Some(wf) = self.working_files.remove(item_id) {
+            if let Ok(mut guard) = wf.lock() {
+                guard.orphaned = true;
+            }
+        }
+        for handle in self.open_handles.values_mut() {
+            if let OpenHandleKind::Synced {
+                item_id: hid,
+                orphaned,
+                working,
+                ..
+            } = &mut handle.kind
+            {
+                if hid == item_id {
+                    *orphaned = true;
+                    if let Some(wf) = working {
+                        if let Ok(mut guard) = wf.lock() {
+                            guard.orphaned = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Rebinds `ino` to a new [`NodeKind`] (used after POSIX `rename()` because the Linux
     /// kernel VFS moves the destination dentry to point at the source's inode number).
-    fn rebind_inode(&mut self, ino: u64, new_kind: NodeKind) {
+    /// When displacing an existing inode (`old_ino`), preserves `old_size` and `old_mtime`
+    /// on the displaced inode so existing open readers never see premature EOF.
+    fn rebind_inode(
+        &mut self,
+        ino: u64,
+        new_kind: NodeKind,
+        displaced_meta: Option<(u64, SystemTime)>,
+    ) {
         self.detach_reverse_index(ino);
+        let (fallback_size, fallback_mtime) = displaced_meta.unwrap_or((0, SystemTime::now()));
         match &new_kind {
             NodeKind::Synced { item_id, .. } => {
                 if let Some(&old_ino) = self.item_id_to_ino.get(item_id) {
                     if old_ino != ino {
                         if let Some(old_entry) = self.inodes.get_mut(&old_ino) {
                             old_entry.kind = NodeKind::Unlinked {
-                                size: 0,
-                                mtime: SystemTime::now(),
-                                backing_path: None,
+                                size: fallback_size,
+                                mtime: fallback_mtime,
+                                backing_file: None,
                             };
                         }
                     }
@@ -350,9 +479,9 @@ impl FuseState {
                     if old_ino != ino {
                         if let Some(old_entry) = self.inodes.get_mut(&old_ino) {
                             old_entry.kind = NodeKind::Unlinked {
-                                size: 0,
-                                mtime: SystemTime::now(),
-                                backing_path: None,
+                                size: fallback_size,
+                                mtime: fallback_mtime,
+                                backing_file: None,
                             };
                         }
                     }
@@ -364,9 +493,9 @@ impl FuseState {
                     if old_ino != ino {
                         if let Some(old_entry) = self.inodes.get_mut(&old_ino) {
                             old_entry.kind = NodeKind::Unlinked {
-                                size: 0,
-                                mtime: SystemTime::now(),
-                                backing_path: None,
+                                size: fallback_size,
+                                mtime: fallback_mtime,
+                                backing_file: None,
                             };
                         }
                     }
@@ -383,28 +512,43 @@ impl FuseState {
         }
     }
 
-    fn mark_unlinked(&mut self, ino: u64, size: u64, mtime: SystemTime, backing: Option<PathBuf>) {
+    fn mark_unlinked(
+        &mut self,
+        ino: u64,
+        size: u64,
+        mtime: SystemTime,
+        backing_file: Option<Arc<File>>,
+    ) {
         self.detach_reverse_index(ino);
         if let Some(entry) = self.inodes.get_mut(&ino) {
             entry.kind = NodeKind::Unlinked {
                 size,
                 mtime,
-                backing_path: backing,
+                backing_file,
             };
         }
     }
 
-    fn active_dirty_working_file(&self, item_id: &str) -> Option<(PathBuf, u64)> {
-        let &fh = self.dirty_item_handles.get(item_id)?;
-        let handle = self.open_handles.get(&fh)?;
-        match &handle.kind {
-            OpenHandleKind::Synced {
-                working_file: Some(path),
-                working_size,
-                ..
-            } => Some((path.clone(), *working_size)),
-            _ => None,
+    fn maybe_reap_unlinked_inode(&mut self, ino: u64) {
+        if ino == INodeNo::ROOT.0 {
+            return;
         }
+        let is_reapable = self
+            .inodes
+            .get(&ino)
+            .is_some_and(|e| e.nlookup == 0 && matches!(e.kind, NodeKind::Unlinked { .. }));
+        if !is_reapable {
+            return;
+        }
+        let has_open_handle = self.open_handles.values().any(|h| h.ino == ino);
+        if !has_open_handle {
+            self.inodes.remove(&ino);
+        }
+    }
+
+    fn active_working_size(&self, item_id: &str) -> Option<u64> {
+        let wf = self.working_files.get(item_id)?;
+        wf.lock().ok().map(|g| g.size)
     }
 
     /// Updates cached `LocalIgnored` inode paths when a parent directory is renamed.
@@ -432,7 +576,6 @@ impl FuseState {
         }
     }
 
-    /// Looks up the current FUSE inode number for a synced `item_id`, if mapped.
     pub(crate) fn ino_for_item_id(&self, item_id: &str) -> Option<u64> {
         self.item_id_to_ino.get(item_id).copied()
     }
@@ -452,8 +595,10 @@ pub struct OutpostFuseFs {
     local_ignored_dir: PathBuf,
     local_trash_dir: PathBuf,
     open_handles_dir: PathBuf,
+    recovery_dir: PathBuf,
     uid: u32,
     gid: u32,
+    tree_invalidation_gen: Arc<AtomicU64>,
     state: Arc<Mutex<FuseState>>,
 }
 
@@ -500,15 +645,20 @@ impl OutpostFuseFs {
         let local_trash_dir = options
             .local_trash_dir
             .clone()
-            .unwrap_or_else(|| storage.paths().cache_dir.join("local-trash"));
+            .unwrap_or_else(|| storage.paths().data_dir.join("local-trash"));
         let open_handles_dir = options
             .open_handles_dir
             .clone()
             .unwrap_or_else(|| storage.paths().cache_dir.join("open-handles"));
+        let recovery_dir = options
+            .recovery_dir
+            .clone()
+            .unwrap_or_else(|| storage.paths().data_dir.join("recovery"));
 
         ensure_private_dir(&local_ignored_dir)?;
         ensure_private_dir(&local_trash_dir)?;
         ensure_private_dir(&open_handles_dir)?;
+        ensure_private_dir(&recovery_dir)?;
         clean_dir_entries(&open_handles_dir);
 
         let uid = rustix::process::getuid().as_raw();
@@ -526,16 +676,59 @@ impl OutpostFuseFs {
             local_ignored_dir,
             local_trash_dir,
             open_handles_dir,
+            recovery_dir,
             uid,
             gid,
+            tree_invalidation_gen: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(FuseState::new())),
         })
     }
 
-    /// Returns a shared handle to internal inode lookup state for [`crate::mount::FuseOsSyncAdapter`].
-    pub(crate) fn inode_lookup_handle(&self) -> Arc<InodeLookupHandle> {
-        Arc::new(InodeLookupHandle {
+    /// Returns the [`SleepGuard`] wired into this filesystem.
+    pub fn sleep_guard(&self) -> Arc<SleepGuard> {
+        Arc::clone(&self.sleep_guard)
+    }
+
+    /// Returns the durable recovery directory where failed commit working files are preserved.
+    pub fn recovery_dir(&self) -> &Path {
+        &self.recovery_dir
+    }
+
+    /// Forces the cached `EffectiveTree` projection to refresh on the next request.
+    pub fn invalidate_tree_cache(&self) {
+        self.tree_invalidation_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Flushes any unclaimed Vim/Emacs backup-rename vacated items immediately into
+    /// Outpost server Trash.
+    pub fn flush_vacated_trashes(&self) {
+        let expired: Vec<String> = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let drained: Vec<_> = state.vacated_by_path.drain().collect();
+            let mut ids = Vec::with_capacity(drained.len());
+            for (_, mut res) in drained {
+                if let Some(handle) = res.expiry_task.take() {
+                    handle.abort();
+                }
+                state.vacated_item_ids.remove(&res.item_id);
+                ids.push(res.item_id);
+            }
+            ids
+        };
+        for id in expired {
+            let _ = self.offline_engine.queue_trash(&id);
+        }
+        self.invalidate_tree_cache();
+    }
+
+    /// Returns a shared handle for [`crate::mount::FuseOsSyncAdapter`].
+    pub(crate) fn sync_bridge(&self) -> Arc<FuseSyncBridge> {
+        Arc::new(FuseSyncBridge {
             state: Arc::clone(&self.state),
+            tree_invalidation_gen: Arc::clone(&self.tree_invalidation_gen),
+            local_ignored_dir: self.local_ignored_dir.clone(),
         })
     }
 
@@ -591,8 +784,73 @@ impl OutpostFuseFs {
         current
     }
 
-    fn load_tree(&self) -> FuseResult<EffectiveTree> {
-        EffectiveTree::load(&self.storage).map_err(|_| Errno::EIO)
+    /// Returns a cached [`EffectiveTree`] projection, rebuilding from SQLite only when
+    /// `sync_state`, `tree_invalidation_gen`, or `pending_changes` changed.
+    fn load_tree(&self) -> FuseResult<Arc<EffectiveTree>> {
+        let sync_state = self.storage.sync_state().map_err(|_| Errno::EIO)?;
+        let pending_ops = self
+            .storage
+            .list_pending_changes()
+            .map_err(|_| Errno::EIO)?;
+        let inv_gen = self.tree_invalidation_gen.load(Ordering::SeqCst);
+        let pending_fingerprint: Vec<PendingFingerprintEntry> = pending_ops
+            .iter()
+            .map(|p| PendingFingerprintEntry {
+                id: p.id.clone(),
+                seq: p.seq,
+                state: p.state.clone(),
+                local_size_bytes: p.local_size_bytes,
+                name: p.name.clone(),
+            })
+            .collect();
+        let key = TreeCacheKey {
+            cursor_seq: sync_state.cursor_seq,
+            snapshot_complete: sync_state.snapshot_complete,
+            invalidation_gen: inv_gen,
+            pending_fingerprint,
+        };
+
+        {
+            let state = self.lock_state()?;
+            if let Some(cached) = &state.cached_tree {
+                if cached.key == key {
+                    return Ok(Arc::clone(&cached.tree));
+                }
+            }
+        }
+
+        let built = Arc::new(EffectiveTree::load(&self.storage).map_err(|_| Errno::EIO)?);
+        let mut state = self.lock_state()?;
+        // Track current synced folder paths so remote folder renames can relocate local-ignored subtrees.
+        for item in built.items_by_id.values() {
+            if item.is_dir {
+                state
+                    .known_folder_paths
+                    .insert(item.id.clone(), item.rel_path.clone());
+            }
+        }
+        state.cached_tree = Some(CachedTree {
+            key,
+            tree: Arc::clone(&built),
+        });
+        Ok(built)
+    }
+
+    fn is_item_vacated(&self, item_id: &str) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|s| s.vacated_item_ids.contains(item_id))
+    }
+
+    fn claim_vacated_path(&self, rel_path: &str) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        let mut res = state.vacated_by_path.remove(rel_path)?;
+        if let Some(handle) = res.expiry_task.take() {
+            handle.abort();
+        }
+        state.vacated_item_ids.remove(&res.item_id);
+        Some(res.item_id)
     }
 
     fn make_attr(
@@ -629,6 +887,7 @@ impl OutpostFuseFs {
         ino: u64,
         item: &EffectiveSyncedItem,
         open_dirty_size: Option<u64>,
+        mtime_override: Option<SystemTime>,
     ) -> FileAttr {
         let (kind, size, perm) = if item.is_dir {
             (FileType::Directory, 0, DIR_PERM)
@@ -640,7 +899,8 @@ impl OutpostFuseFs {
             )
         };
         let blocks = compute_synced_st_blocks(item, &self.content_cache, open_dirty_size);
-        self.make_attr(ino, kind, size, blocks, item.modified_at, perm)
+        let mtime = mtime_override.unwrap_or(item.modified_at);
+        self.make_attr(ino, kind, size, blocks, mtime, perm)
     }
 
     fn attr_for_local_disk(
@@ -701,6 +961,27 @@ impl OutpostFuseFs {
         safe_join_rel(&self.local_trash_dir, rel_path)
     }
 
+    fn stub_marker_path(&self, trash_rel_path: &str) -> PathBuf {
+        let encoded = trash_rel_path.replace('/', "__");
+        self.local_trash_dir.join(STUB_MARKER_DIR).join(encoded)
+    }
+
+    fn mark_trash_stub(&self, trash_rel_path: &str, item_id: &str) -> io::Result<()> {
+        let marker = self.stub_marker_path(trash_rel_path);
+        if let Some(parent) = marker.parent() {
+            ensure_private_dir(parent)?;
+        }
+        fs::write(&marker, item_id.as_bytes())
+    }
+
+    fn is_trash_stub(&self, trash_rel_path: &str) -> bool {
+        self.stub_marker_path(trash_rel_path).exists()
+    }
+
+    fn remove_trash_stub_marker(&self, trash_rel_path: &str) {
+        let _ = fs::remove_file(self.stub_marker_path(trash_rel_path));
+    }
+
     fn resolve_node_kind(&self, ino: u64) -> FuseResult<NodeKind> {
         let kind = {
             let state = self.lock_state()?;
@@ -714,8 +995,11 @@ impl OutpostFuseFs {
             let resolved = self.resolve_mapped_id(&item_id);
             if resolved != item_id {
                 let mut state = self.lock_state()?;
-                state.item_id_to_ino.remove(&item_id);
-                state.item_id_to_ino.insert(resolved.clone(), ino);
+                if state.item_id_to_ino.get(&item_id) == Some(&ino) {
+                    state.item_id_to_ino.remove(&item_id);
+                }
+                // Keep a single canonical mapping per resolved item_id.
+                state.item_id_to_ino.entry(resolved.clone()).or_insert(ino);
                 if let Some(entry) = state.inodes.get_mut(&ino) {
                     entry.kind = NodeKind::Synced {
                         item_id: resolved.clone(),
@@ -742,6 +1026,9 @@ impl OutpostFuseFs {
             NodeKind::Synced { item_id, is_dir } => {
                 if !is_dir {
                     return Err(Errno::ENOTDIR);
+                }
+                if self.is_item_vacated(&item_id) {
+                    return Err(Errno::ENOENT);
                 }
                 let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
                 Ok(ParentInfo {
@@ -770,11 +1057,12 @@ impl OutpostFuseFs {
                     zone: PathZone::LocalTrash,
                 })
             }
-            NodeKind::VirtualFile { .. } | NodeKind::Unlinked { .. } => Err(Errno::ENOTDIR),
+            NodeKind::VirtualFile { .. } => Err(Errno::ENOTDIR),
+            NodeKind::Unlinked { .. } => Err(Errno::ENOENT),
         }
     }
 
-    fn create_working_file(&self, initial_bytes: &[u8]) -> FuseResult<PathBuf> {
+    fn create_working_file(&self, initial_bytes: &[u8]) -> FuseResult<(PathBuf, File)> {
         ensure_private_dir(&self.open_handles_dir).map_err(io_err_to_errno)?;
         let path = self
             .open_handles_dir
@@ -786,38 +1074,39 @@ impl OutpostFuseFs {
             file.write_all_at(initial_bytes, 0)
                 .map_err(io_err_to_errno)?;
         }
-        Ok(path)
+        Ok((path, file))
     }
 
-    /// Reads the complete current bytes of a synced file (checking active dirty write
-    /// handle -> staged `Pending Change` -> `ContentCache` offline/online).
-    async fn read_full_synced_bytes(
+    /// Streams an existing synced file's content into a fresh private working file,
+    /// downloading block-by-block (`CACHE_BLOCK_SIZE`) with per-block interruptible timeout
+    /// so large files do not expire a single whole-file timeout.
+    async fn hydrate_working_file_from_item(
         &self,
         ctx: &RequestContext,
         item: &EffectiveSyncedItem,
-    ) -> FuseResult<Vec<u8>> {
-        if let Some((dirty_path, _)) = self.lock_state()?.active_dirty_working_file(&item.id) {
-            return fs::read(&dirty_path).map_err(io_err_to_errno);
-        }
+    ) -> FuseResult<(PathBuf, File, u64)> {
         if let Some(staged_path) = item.staged_payload_path.as_ref() {
-            return fs::read(staged_path).map_err(io_err_to_errno);
+            let bytes = fs::read(staged_path).map_err(io_err_to_errno)?;
+            let len = bytes.len() as u64;
+            let (path, file) = self.create_working_file(&bytes)?;
+            return Ok((path, file, len));
         }
         if item.size_bytes == 0 {
-            return Ok(Vec::new());
+            let (path, file) = self.create_working_file(&[])?;
+            return Ok((path, file, 0));
         }
+
+        let (path, file) = self.create_working_file(&[])?;
         let access = self.access_provider.current_access();
-        let size = usize::try_from(item.size_bytes).map_err(|_| Errno::EFBIG)?;
-        match access {
+        let mut opened = match &access {
             AccessState::Online { access_token } => {
                 let res = self
                     .run_interruptible(ctx, async {
                         self.content_cache
-                            .read_range(
+                            .open_file(
                                 &item.id,
-                                0,
-                                size,
                                 ReadMode::Online {
-                                    access_token: &access_token,
+                                    access_token: access_token.as_str(),
                                 },
                             )
                             .await
@@ -825,93 +1114,266 @@ impl OutpostFuseFs {
                     })
                     .await;
                 match res {
-                    Ok(bytes) => Ok(bytes),
-                    Err(Errno::EINTR) | Err(Errno::ETIMEDOUT) => Err(res.unwrap_err_or(Errno::EIO)),
-                    Err(err) => {
-                        // Fall back to offline copy if transport failed.
-                        match self
-                            .content_cache
-                            .read_range(&item.id, 0, size, ReadMode::Offline)
-                            .await
-                        {
-                            Ok(bytes) => Ok(bytes),
-                            Err(_) => Err(err),
-                        }
+                    Ok(o) => o,
+                    Err(Errno::EINTR) => {
+                        let _ = fs::remove_file(&path);
+                        return Err(Errno::EINTR);
                     }
+                    Err(err) => match self
+                        .content_cache
+                        .open_file(&item.id, ReadMode::Offline)
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(_) => {
+                            let _ = fs::remove_file(&path);
+                            return Err(err);
+                        }
+                    },
                 }
             }
-            AccessState::Offline => self
+            AccessState::Offline => match self
                 .content_cache
-                .read_range(&item.id, 0, size, ReadMode::Offline)
+                .open_file(&item.id, ReadMode::Offline)
                 .await
-                .map_err(drive_err_to_errno),
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(drive_err_to_errno(e));
+                }
+            },
+        };
+
+        let mut offset = 0u64;
+        while offset < opened.size_bytes {
+            let chunk_len = (opened.size_bytes - offset).min(CACHE_BLOCK_SIZE) as usize;
+            let chunk = match &access {
+                AccessState::Online { access_token } => {
+                    let res = self
+                        .run_interruptible(ctx, async {
+                            self.content_cache
+                                .read_opened_range(
+                                    &mut opened,
+                                    offset,
+                                    chunk_len,
+                                    ReadMode::Online {
+                                        access_token: access_token.as_str(),
+                                    },
+                                )
+                                .await
+                                .map_err(drive_err_to_errno)
+                        })
+                        .await;
+                    match res {
+                        Ok(b) => b,
+                        Err(Errno::EINTR) => {
+                            let _ = fs::remove_file(&path);
+                            return Err(Errno::EINTR);
+                        }
+                        Err(err) => match self
+                            .content_cache
+                            .read_opened_range(&mut opened, offset, chunk_len, ReadMode::Offline)
+                            .await
+                        {
+                            Ok(b) => b,
+                            Err(_) => {
+                                let _ = fs::remove_file(&path);
+                                return Err(err);
+                            }
+                        },
+                    }
+                }
+                AccessState::Offline => match self
+                    .content_cache
+                    .read_opened_range(&mut opened, offset, chunk_len, ReadMode::Offline)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = fs::remove_file(&path);
+                        return Err(drive_err_to_errno(e));
+                    }
+                },
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            if let Err(e) = file.write_all_at(&chunk, offset) {
+                let _ = fs::remove_file(&path);
+                return Err(io_err_to_errno(e));
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
         }
+        Ok((path, file, offset))
     }
 
-    /// Commits any dirty working file attached to `fh` into `OfflineWriteEngine`.
+    /// Reads the complete current bytes of a synced file (checking shared working file
+    /// -> staged `Pending Change` -> `ContentCache` block-by-block).
+    async fn read_full_synced_bytes(
+        &self,
+        ctx: &RequestContext,
+        item: &EffectiveSyncedItem,
+    ) -> FuseResult<Vec<u8>> {
+        if let Some(wf) = self.lock_state()?.working_files.get(&item.id).cloned() {
+            let guard = wf.lock().map_err(|_| Errno::EIO)?;
+            return read_fd_all(&guard.file, guard.size);
+        }
+        if let Some(staged_path) = item.staged_payload_path.as_ref() {
+            return fs::read(staged_path).map_err(io_err_to_errno);
+        }
+        if item.size_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let (tmp_path, tmp_file, len) = self.hydrate_working_file_from_item(ctx, item).await?;
+        let res = read_fd_all(&tmp_file, len);
+        drop(tmp_file);
+        let _ = fs::remove_file(tmp_path);
+        res
+    }
+
+    /// Obtains or lazily creates the shared per-item working file for `item_id` and
+    /// increments its `ref_count` when attaching it to a handle.
+    async fn acquire_or_create_working_file(
+        &self,
+        ctx: &RequestContext,
+        item_id: &str,
+        truncate_empty: bool,
+    ) -> FuseResult<Arc<Mutex<SharedWorkingFile>>> {
+        // Fast path: reuse existing shared working file if present.
+        {
+            let state = self.lock_state()?;
+            if let Some(existing) = state.working_files.get(item_id).cloned() {
+                let mut wf = existing.lock().map_err(|_| Errno::EIO)?;
+                if truncate_empty {
+                    wf.file.set_len(0).map_err(io_err_to_errno)?;
+                    wf.size = 0;
+                    wf.write_gen = wf.write_gen.saturating_add(1);
+                }
+                wf.ref_count = wf.ref_count.saturating_add(1);
+                return Ok(Arc::clone(&existing));
+            }
+        }
+
+        // Slow path: hydrate outside global FuseState lock.
+        let (path, file, size, initial_write_gen) = if truncate_empty {
+            let (p, f) = self.create_working_file(&[])?;
+            (p, f, 0u64, 1u64)
+        } else {
+            let tree = self.load_tree()?;
+            if let Some(item) = tree.items_by_id.get(item_id) {
+                let (p, f, sz) = self.hydrate_working_file_from_item(ctx, item).await?;
+                (p, f, sz, 0u64)
+            } else {
+                let (p, f) = self.create_working_file(&[])?;
+                (p, f, 0u64, 0u64)
+            }
+        };
+
+        // Re-check under lock in case a concurrent handle raced us.
+        let mut state = self.lock_state()?;
+        if let Some(existing) = state.working_files.get(item_id).cloned() {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            let mut wf = existing.lock().map_err(|_| Errno::EIO)?;
+            if truncate_empty {
+                wf.file.set_len(0).map_err(io_err_to_errno)?;
+                wf.size = 0;
+                wf.write_gen = wf.write_gen.saturating_add(1);
+            }
+            wf.ref_count = wf.ref_count.saturating_add(1);
+            return Ok(Arc::clone(&existing));
+        }
+
+        let shared = Arc::new(Mutex::new(SharedWorkingFile {
+            path,
+            file,
+            size,
+            write_gen: initial_write_gen,
+            committed_gen: 0,
+            ref_count: 1,
+            orphaned: false,
+        }));
+        state
+            .working_files
+            .insert(item_id.to_string(), Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    /// Commits a shared working file to `OfflineWriteEngine` if `write_gen > committed_gen`
+    /// and not orphaned. Uses generation snapshotting so concurrent writes landing during
+    /// `queue_edit_file` remain dirty for the next flush/release.
+    fn commit_working_file(
+        &self,
+        raw_item_id: &str,
+        wf: &Arc<Mutex<SharedWorkingFile>>,
+    ) -> FuseResult<()> {
+        let (bytes, snapshot_gen) = {
+            let guard = wf.lock().map_err(|_| Errno::EIO)?;
+            if guard.orphaned || !guard.is_dirty() {
+                return Ok(());
+            }
+            let bytes = read_fd_all(&guard.file, guard.size)?;
+            (bytes, guard.write_gen)
+        };
+
+        let resolved_id = self.resolve_mapped_id(raw_item_id);
+        self.offline_engine
+            .queue_edit_file(&resolved_id, &bytes)
+            .map_err(drive_err_to_errno)?;
+        self.invalidate_tree_cache();
+
+        if let Ok(mut guard) = wf.lock() {
+            guard.committed_gen = guard.committed_gen.max(snapshot_gen);
+        }
+        Ok(())
+    }
+
     fn commit_handle_if_dirty(&self, fh: u64) -> FuseResult<()> {
-        let to_commit = {
+        let target = {
             let state = self.lock_state()?;
             match state.open_handles.get(&fh) {
                 Some(OpenHandleEntry {
                     kind:
                         OpenHandleKind::Synced {
                             item_id,
-                            working_file: Some(path),
-                            dirty: true,
+                            working: Some(wf),
+                            orphaned: false,
                             ..
                         },
                     ..
-                }) => Some((item_id.clone(), path.clone())),
+                }) => Some((item_id.clone(), Arc::clone(wf))),
                 _ => None,
             }
         };
-
-        let Some((raw_item_id, path)) = to_commit else {
-            return Ok(());
-        };
-        let resolved_id = self.resolve_mapped_id(&raw_item_id);
-        let bytes = fs::read(&path).map_err(io_err_to_errno)?;
-        self.offline_engine
-            .queue_edit_file(&resolved_id, &bytes)
-            .map_err(drive_err_to_errno)?;
-
-        let mut state = self.lock_state()?;
-        if let Some(OpenHandleEntry {
-            kind: OpenHandleKind::Synced { dirty, item_id, .. },
-            ..
-        }) = state.open_handles.get_mut(&fh)
-        {
-            *dirty = false;
-            *item_id = resolved_id.clone();
-        }
-        if state.dirty_item_handles.get(&raw_item_id) == Some(&fh) {
-            state.dirty_item_handles.remove(&raw_item_id);
-        }
-        if state.dirty_item_handles.get(&resolved_id) == Some(&fh) {
-            state.dirty_item_handles.remove(&resolved_id);
+        if let Some((item_id, wf)) = target {
+            self.commit_working_file(&item_id, &wf)?;
         }
         Ok(())
     }
 
-    fn flush_all_dirty_handles_for_item(&self, item_id: &str) -> FuseResult<()> {
-        let fhs: Vec<u64> = {
-            let state = self.lock_state()?;
-            state
-                .open_handles
-                .iter()
-                .filter_map(|(&fh, entry)| match &entry.kind {
-                    OpenHandleKind::Synced {
-                        item_id: hid,
-                        dirty: true,
-                        ..
-                    } if hid == item_id || self.resolve_mapped_id(hid) == item_id => Some(fh),
-                    _ => None,
-                })
-                .collect()
-        };
-        for fh in fhs {
-            self.commit_handle_if_dirty(fh)?;
+    fn preserve_failed_working_file(&self, item_id: &str, src_path: &Path) {
+        let _ = ensure_private_dir(&self.recovery_dir);
+        let safe_id: String = item_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest = self
+            .recovery_dir
+            .join(format!("{safe_id}-{}.bin", uuid::Uuid::new_v4()));
+        let _ = move_local_path(src_path, &dest);
+    }
+
+    fn flush_working_file_for_item(&self, item_id: &str) -> FuseResult<()> {
+        let wf = self.lock_state()?.working_files.get(item_id).cloned();
+        if let Some(wf) = wf {
+            self.commit_working_file(item_id, &wf)?;
         }
         Ok(())
     }
@@ -925,6 +1387,9 @@ impl OutpostFuseFs {
             let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
+            if name == STUB_MARKER_DIR {
+                continue;
+            }
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             out.push((name, is_dir));
         }
@@ -949,21 +1414,365 @@ impl OutpostFuseFs {
             .and_then(|mut rd| rd.next())
             .is_some()
     }
+
+    fn resolve_parent_ino_for_dir(&self, kind: &NodeKind, tree: &EffectiveTree) -> INodeNo {
+        match kind {
+            NodeKind::Root => INodeNo::ROOT,
+            NodeKind::Synced { item_id, .. } => {
+                let Some(item) = tree.items_by_id.get(item_id) else {
+                    return INodeNo::ROOT;
+                };
+                if item.parent_id.is_empty() {
+                    INodeNo::ROOT
+                } else {
+                    self.state
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.ino_for_item_id(&item.parent_id))
+                        .map(INodeNo)
+                        .unwrap_or(INodeNo::ROOT)
+                }
+            }
+            NodeKind::LocalIgnored { rel_path, .. } => {
+                let Some((parent_rel, _)) = rel_path.rsplit_once('/') else {
+                    return INodeNo::ROOT;
+                };
+                if let Ok(state) = self.state.lock() {
+                    if let Some(&pino) = state.ignored_path_to_ino.get(parent_rel) {
+                        return INodeNo(pino);
+                    }
+                    if let Some(synced_parent) =
+                        tree.items_by_id.values().find(|i| i.rel_path == parent_rel)
+                    {
+                        if let Some(&pino) = state.item_id_to_ino.get(&synced_parent.id) {
+                            return INodeNo(pino);
+                        }
+                    }
+                }
+                INodeNo::ROOT
+            }
+            NodeKind::LocalTrash { rel_path, .. } => {
+                let Some((parent_rel, _)) = rel_path.rsplit_once('/') else {
+                    return INodeNo::ROOT;
+                };
+                self.state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.trash_path_to_ino.get(parent_rel).copied())
+                    .map(INodeNo)
+                    .unwrap_or(INodeNo::ROOT)
+            }
+            NodeKind::VirtualFile { .. } | NodeKind::Unlinked { .. } => INodeNo::ROOT,
+        }
+    }
+
+    fn build_dir_snapshot(&self, ino: INodeNo) -> FuseResult<Vec<(String, INodeNo, FileType)>> {
+        let kind = self.resolve_node_kind(ino.0)?;
+        let tree = self.load_tree()?;
+        let parent_ino = self.resolve_parent_ino_for_dir(&kind, &tree);
+
+        let mut entries: Vec<(String, INodeNo, FileType)> = vec![
+            (".".to_string(), ino, FileType::Directory),
+            ("..".to_string(), parent_ino, FileType::Directory),
+        ];
+
+        match kind {
+            NodeKind::Root => {
+                let mut seen_names: BTreeMap<String, (INodeNo, FileType)> = BTreeMap::new();
+
+                // 1. Virtual root files (e.g. `.trackerignore`).
+                for vfile in self.virtual_entries.root_virtual_files() {
+                    let vino = self.lock_state()?.get_or_insert_virtual(&vfile.name, false);
+                    seen_names.insert(vfile.name, (INodeNo(vino), FileType::RegularFile));
+                }
+
+                // 2. Effective synced root children (skipping ignored/trash/vacated items).
+                let synced_children: Vec<&EffectiveSyncedItem> = tree
+                    .children_of("")
+                    .into_iter()
+                    .filter(|c| {
+                        !is_ignored_path(&c.rel_path)
+                            && !is_trash_path(&c.rel_path)
+                            && !self.is_item_vacated(&c.id)
+                    })
+                    .collect();
+                let remote_children: Vec<RemoteDriveItem> = synced_children
+                    .iter()
+                    .filter_map(|c| c.remote.clone())
+                    .collect();
+                self.read_guard.on_readdir("", &remote_children);
+
+                for child in synced_children {
+                    let resolved = self.resolve_mapped_id(&child.id);
+                    let cino =
+                        self.lock_state()?
+                            .get_or_insert_synced(&resolved, child.is_dir, false);
+                    let ftype = if child.is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    seen_names.insert(child.name.clone(), (INodeNo(cino), ftype));
+                }
+
+                // 3. Local-only ignored entries at root.
+                for (name, is_dir) in self.list_local_dir_names(&self.local_ignored_dir) {
+                    if !is_ignored_path(&name) || seen_names.contains_key(&name) {
+                        continue;
+                    }
+                    let cino = self
+                        .lock_state()?
+                        .get_or_insert_ignored(&name, is_dir, false);
+                    let ftype = if is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    seen_names.insert(name, (INodeNo(cino), ftype));
+                }
+
+                // 4. Local `.Trash-$UID` directories at root (never synced).
+                for (name, is_dir) in self.list_local_dir_names(&self.local_trash_dir) {
+                    if !is_trash_path(&name) || seen_names.contains_key(&name) {
+                        continue;
+                    }
+                    let cino = self.lock_state()?.get_or_insert_trash(&name, is_dir, false);
+                    let ftype = if is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    seen_names.insert(name, (INodeNo(cino), ftype));
+                }
+
+                for (name, (cino, ftype)) in seen_names {
+                    entries.push((name, cino, ftype));
+                }
+            }
+            NodeKind::Synced { item_id, is_dir } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                if self.is_item_vacated(&item_id) {
+                    return Err(Errno::ENOENT);
+                }
+                let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
+                let mut seen_names: BTreeMap<String, (INodeNo, FileType)> = BTreeMap::new();
+
+                let synced_children: Vec<&EffectiveSyncedItem> = tree
+                    .children_of(&item.id)
+                    .into_iter()
+                    .filter(|c| {
+                        !is_ignored_path(&c.rel_path)
+                            && !is_trash_path(&c.rel_path)
+                            && !self.is_item_vacated(&c.id)
+                    })
+                    .collect();
+                let remote_children: Vec<RemoteDriveItem> = synced_children
+                    .iter()
+                    .filter_map(|c| c.remote.clone())
+                    .collect();
+                self.read_guard.on_readdir(&item.rel_path, &remote_children);
+
+                for child in synced_children {
+                    let resolved = self.resolve_mapped_id(&child.id);
+                    let cino =
+                        self.lock_state()?
+                            .get_or_insert_synced(&resolved, child.is_dir, false);
+                    let ftype = if child.is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    seen_names.insert(child.name.clone(), (INodeNo(cino), ftype));
+                }
+
+                if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {
+                    for (name, child_is_dir) in self.list_local_dir_names(&shadow_dir) {
+                        let child_rel = join_rel_path(&item.rel_path, &name);
+                        if !is_ignored_path(&child_rel) || seen_names.contains_key(&name) {
+                            continue;
+                        }
+                        let cino = self.lock_state()?.get_or_insert_ignored(
+                            &child_rel,
+                            child_is_dir,
+                            false,
+                        );
+                        let ftype = if child_is_dir {
+                            FileType::Directory
+                        } else {
+                            FileType::RegularFile
+                        };
+                        seen_names.insert(name, (INodeNo(cino), ftype));
+                    }
+                }
+
+                for (name, (cino, ftype)) in seen_names {
+                    entries.push((name, cino, ftype));
+                }
+            }
+            NodeKind::LocalIgnored { rel_path, is_dir } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                let dir_path = self.disk_path_for_ignored(&rel_path)?;
+                for (name, child_is_dir) in self.list_local_dir_names(&dir_path) {
+                    let child_rel = join_rel_path(&rel_path, &name);
+                    let cino =
+                        self.lock_state()?
+                            .get_or_insert_ignored(&child_rel, child_is_dir, false);
+                    let ftype = if child_is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    entries.push((name, INodeNo(cino), ftype));
+                }
+            }
+            NodeKind::LocalTrash { rel_path, is_dir } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                let dir_path = self.disk_path_for_trash(&rel_path)?;
+                for (name, child_is_dir) in self.list_local_dir_names(&dir_path) {
+                    let child_rel = join_rel_path(&rel_path, &name);
+                    let cino =
+                        self.lock_state()?
+                            .get_or_insert_trash(&child_rel, child_is_dir, false);
+                    let ftype = if child_is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    entries.push((name, INodeNo(cino), ftype));
+                }
+            }
+            NodeKind::VirtualFile { .. } => return Err(Errno::ENOTDIR),
+            NodeKind::Unlinked { .. } => return Err(Errno::ENOENT),
+        }
+
+        Ok(entries)
+    }
+
+    fn apply_synced_move_and_rename(
+        &self,
+        src_item: &EffectiveSyncedItem,
+        src_parent_id: &str,
+        dst_parent_id: Option<&str>,
+        dst_name: &str,
+        tree: &EffectiveTree,
+    ) -> FuseResult<()> {
+        let dst_parent_key = dst_parent_id.unwrap_or("");
+        let same_parent = src_parent_id == dst_parent_key;
+        let same_name = src_item.name == dst_name;
+
+        if same_parent && !same_name {
+            self.offline_engine
+                .queue_rename(&src_item.id, dst_name)
+                .map_err(drive_err_to_errno)?;
+        } else if !same_parent && same_name {
+            self.offline_engine
+                .queue_move(&src_item.id, dst_parent_id)
+                .map_err(drive_err_to_errno)?;
+        } else if !same_parent && !same_name {
+            let dst_has_src_name = tree.find_child(dst_parent_key, &src_item.name).is_some();
+            let src_has_dst_name = tree.find_child(src_parent_id, dst_name).is_some();
+            if dst_has_src_name && !src_has_dst_name {
+                self.offline_engine
+                    .queue_rename(&src_item.id, dst_name)
+                    .map_err(drive_err_to_errno)?;
+                self.offline_engine
+                    .queue_move(&src_item.id, dst_parent_id)
+                    .map_err(drive_err_to_errno)?;
+            } else {
+                self.offline_engine
+                    .queue_move(&src_item.id, dst_parent_id)
+                    .map_err(drive_err_to_errno)?;
+                self.offline_engine
+                    .queue_rename(&src_item.id, dst_name)
+                    .map_err(drive_err_to_errno)?;
+            }
+        }
+        self.invalidate_tree_cache();
+        Ok(())
+    }
+
+    fn relocate_ignored_shadow_dir(&self, old_rel: &str, new_rel: &str) -> FuseResult<()> {
+        let src_dir = self.disk_path_for_ignored(old_rel)?;
+        if !src_dir.exists() {
+            return Ok(());
+        }
+        let dst_dir = Self::ensure_local_parent_dir(&self.local_ignored_dir, new_rel)?;
+        move_local_path(&src_dir, &dst_dir).map_err(io_err_to_errno)?;
+        if let Ok(mut state) = self.lock_state() {
+            state.rewrite_ignored_prefix(old_rel, new_rel);
+        }
+        Ok(())
+    }
 }
 
-/// Lightweight handle allowing [`crate::mount::FuseOsSyncAdapter`] to look up mapped
-/// inode numbers for kernel invalidation without borrowing the full FUSE struct.
-pub(crate) struct InodeLookupHandle {
+/// Shared bridge allowing [`crate::mount::FuseOsSyncAdapter`] to invalidate the tree cache,
+/// look up inodes for kernel invalidation, and relocate local-ignored subtrees on remote
+/// folder renames.
+pub(crate) struct FuseSyncBridge {
     state: Arc<Mutex<FuseState>>,
+    tree_invalidation_gen: Arc<AtomicU64>,
+    local_ignored_dir: PathBuf,
 }
 
-impl InodeLookupHandle {
+impl FuseSyncBridge {
     pub(crate) fn ino_for_item_id(&self, item_id: &str) -> Option<INodeNo> {
         self.state
             .lock()
             .ok()
             .and_then(|s| s.ino_for_item_id(item_id))
             .map(INodeNo)
+    }
+
+    pub(crate) fn on_remote_batch(&self, upserted: &[RemoteDriveItem]) {
+        // Detect remote folder renames/moves and relocate any local-ignored subtree (e.g. `.git/`).
+        let moves: Vec<(String, String)> = {
+            let Ok(mut state) = self.state.lock() else {
+                self.tree_invalidation_gen.fetch_add(1, Ordering::SeqCst);
+                return;
+            };
+            let mut relocations = Vec::new();
+            for item in upserted {
+                if item.kind != "folder" {
+                    continue;
+                }
+                let new_rel = item.path.trim_matches('/').to_string();
+                if let Some(old_rel) = state
+                    .known_folder_paths
+                    .insert(item.id.clone(), new_rel.clone())
+                {
+                    if old_rel != new_rel && !old_rel.is_empty() && !new_rel.is_empty() {
+                        relocations.push((old_rel, new_rel));
+                    }
+                }
+            }
+            relocations
+        };
+
+        for (old_rel, new_rel) in moves {
+            if let (Ok(src), Ok(dst)) = (
+                safe_join_rel(&self.local_ignored_dir, &old_rel),
+                safe_join_rel(&self.local_ignored_dir, &new_rel),
+            ) {
+                if src.exists() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if move_local_path(&src, &dst).is_ok() {
+                        if let Ok(mut state) = self.state.lock() {
+                            state.rewrite_ignored_prefix(&old_rel, &new_rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.tree_invalidation_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -992,11 +1801,16 @@ fn classify_zone(rel_path: &str, parent_zone: PathZone) -> PathZone {
 }
 
 impl AsyncFilesystem for OutpostFuseFs {
-    async fn init(&self, _config: &mut KernelConfig) -> io::Result<()> {
+    async fn init(&self, config: &mut KernelConfig) -> io::Result<()> {
+        // Request FUSE_ATOMIC_O_TRUNC so `open(O_WRONLY | O_TRUNC)` delivers O_TRUNC
+        // directly to `open()` rather than a standalone path-based `setattr(size=0)`
+        // that would prematurely queue a 0-byte edit before new bytes are written.
+        let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         Ok(())
     }
 
     async fn destroy(&self) {
+        self.flush_vacated_trashes();
         clean_dir_entries(&self.open_handles_dir);
     }
 
@@ -1010,7 +1824,6 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
-        // Virtual root files (e.g. `.trackerignore` from Ticket #1294).
         if parent == INodeNo::ROOT {
             if let Some(vfile) = self.find_virtual_root_file(name_str) {
                 let ino = self.lock_state()?.get_or_insert_virtual(name_str, true);
@@ -1029,6 +1842,9 @@ impl AsyncFilesystem for OutpostFuseFs {
 
         match zone {
             PathZone::LocalTrash => {
+                if name_str == STUB_MARKER_DIR {
+                    return Err(Errno::ENOENT);
+                }
                 let disk_path = self.disk_path_for_trash(&child_rel)?;
                 let meta = fs::symlink_metadata(&disk_path).map_err(io_err_to_errno)?;
                 let ino = self
@@ -1059,13 +1875,18 @@ impl AsyncFilesystem for OutpostFuseFs {
             PathZone::Synced => {
                 let parent_id = parent_info.synced_parent_id.as_deref().unwrap_or("");
                 let item = tree.find_child(parent_id, name_str).ok_or(Errno::ENOENT)?;
-                let (ino, dirty_size) = {
+                if self.is_item_vacated(&item.id) {
+                    return Err(Errno::ENOENT);
+                }
+                let resolved = self.resolve_mapped_id(&item.id);
+                let (ino, dirty_size, mtime_ov) = {
                     let mut state = self.lock_state()?;
-                    let ino = state.get_or_insert_synced(&item.id, item.is_dir, true);
-                    let dirty_size = state.active_dirty_working_file(&item.id).map(|(_, sz)| sz);
-                    (ino, dirty_size)
+                    let ino = state.get_or_insert_synced(&resolved, item.is_dir, true);
+                    let dirty_size = state.active_working_size(&resolved);
+                    let mtime_ov = state.mtime_overrides.get(&resolved).copied();
+                    (ino, dirty_size, mtime_ov)
                 };
-                let attr = self.attr_for_synced(ino, item, dirty_size);
+                let attr = self.attr_for_synced(ino, item, dirty_size, mtime_ov);
                 Ok(EntryResponse::new(
                     METADATA_TTL,
                     METADATA_TTL,
@@ -1077,37 +1898,17 @@ impl AsyncFilesystem for OutpostFuseFs {
     }
 
     async fn forget(&self, forgets: &[Forget]) {
-        let mut stale_paths = Vec::new();
         if let Ok(mut state) = self.state.lock() {
             for f in forgets {
                 let ino = f.ino().0;
                 if ino == INodeNo::ROOT.0 {
                     continue;
                 }
-                let should_remove = if let Some(entry) = state.inodes.get_mut(&ino) {
+                if let Some(entry) = state.inodes.get_mut(&ino) {
                     entry.nlookup = entry.nlookup.saturating_sub(f.nlookup());
-                    entry.nlookup == 0 && matches!(entry.kind, NodeKind::Unlinked { .. })
-                } else {
-                    false
-                };
-                if should_remove {
-                    let has_open_handle = state.open_handles.values().any(|h| h.ino == ino);
-                    if !has_open_handle {
-                        if let Some(removed) = state.inodes.remove(&ino) {
-                            if let NodeKind::Unlinked {
-                                backing_path: Some(p),
-                                ..
-                            } = removed.kind
-                            {
-                                stale_paths.push(p);
-                            }
-                        }
-                    }
                 }
+                state.maybe_reap_unlinked_inode(ino);
             }
-        }
-        for path in stale_paths {
-            let _ = fs::remove_file(path);
         }
     }
 
@@ -1115,7 +1916,7 @@ impl AsyncFilesystem for OutpostFuseFs {
         &self,
         _context: &RequestContext,
         ino: INodeNo,
-        _file_handle: Option<FileHandle>,
+        file_handle: Option<FileHandle>,
     ) -> FuseResult<AttrResponse> {
         let kind = self.resolve_node_kind(ino.0)?;
         match kind {
@@ -1131,16 +1932,47 @@ impl AsyncFilesystem for OutpostFuseFs {
                 Ok(AttrResponse::new(METADATA_TTL, attr))
             }
             NodeKind::Synced { item_id, .. } => {
+                if self.is_item_vacated(&item_id) {
+                    return Err(Errno::ENOENT);
+                }
                 let tree = self.load_tree()?;
                 let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
-                let dirty_size = self
-                    .lock_state()?
-                    .active_dirty_working_file(&item.id)
-                    .map(|(_, sz)| sz);
-                let attr = self.attr_for_synced(ino.0, item, dirty_size);
+                let (dirty_size, mtime_ov) = {
+                    let state = self.lock_state()?;
+                    (
+                        state.active_working_size(&item.id),
+                        state.mtime_overrides.get(&item.id).copied(),
+                    )
+                };
+                let attr = self.attr_for_synced(ino.0, item, dirty_size, mtime_ov);
                 Ok(AttrResponse::new(METADATA_TTL, attr))
             }
             NodeKind::LocalIgnored { rel_path, .. } => {
+                if let Some(fh) = file_handle {
+                    if let Ok(state) = self.lock_state() {
+                        if let Some(OpenHandleEntry {
+                            kind: OpenHandleKind::LocalFile { file, .. },
+                            ..
+                        }) = state.open_handles.get(&fh.0)
+                        {
+                            if let Ok(meta) = file.metadata() {
+                                let size = meta.len();
+                                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                                return Ok(AttrResponse::new(
+                                    METADATA_TTL,
+                                    self.make_attr(
+                                        ino.0,
+                                        FileType::RegularFile,
+                                        size,
+                                        bytes_to_stat_blocks(size),
+                                        mtime,
+                                        FILE_PERM,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let disk_path = self.disk_path_for_ignored(&rel_path)?;
                 let attr = self.attr_for_local_disk(ino.0, &disk_path, false)?;
                 Ok(AttrResponse::new(METADATA_TTL, attr))
@@ -1160,18 +1992,19 @@ impl AsyncFilesystem for OutpostFuseFs {
             NodeKind::Unlinked {
                 size,
                 mtime,
-                backing_path,
+                backing_file,
             } => {
-                let actual_size = backing_path
+                let (actual_size, actual_mtime) = backing_file
                     .as_ref()
-                    .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
-                    .unwrap_or(size);
+                    .and_then(|f| f.metadata().ok())
+                    .map(|m| (m.len(), m.modified().unwrap_or(mtime)))
+                    .unwrap_or((size, mtime));
                 let attr = self.make_attr(
                     ino.0,
                     FileType::RegularFile,
                     actual_size,
                     bytes_to_stat_blocks(actual_size),
-                    mtime,
+                    actual_mtime,
                     FILE_PERM,
                 );
                 Ok(AttrResponse::new(METADATA_TTL, attr))
@@ -1189,10 +2022,7 @@ impl AsyncFilesystem for OutpostFuseFs {
     ) -> FuseResult<AttrResponse> {
         let kind = self.resolve_node_kind(ino.0)?;
         match kind {
-            NodeKind::Root => {
-                // `chmod`/`chown`/`utimensat` on root succeed silently (no-op).
-                self.getattr(context, ino, file_handle).await
-            }
+            NodeKind::Root => self.getattr(context, ino, file_handle).await,
             NodeKind::VirtualFile { .. } => {
                 if changes.size.is_some() {
                     return Err(Errno::EROFS);
@@ -1211,6 +2041,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .map_err(io_err_to_errno)?;
                     file.set_len(new_size).map_err(io_err_to_errno)?;
                 }
+                apply_local_times(&disk_path, is_dir, changes.atime, changes.mtime);
                 // `chmod` / `chown` return 0 (silent no-op).
                 self.getattr(context, ino, file_handle).await
             }
@@ -1226,17 +2057,18 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .map_err(io_err_to_errno)?;
                     file.set_len(new_size).map_err(io_err_to_errno)?;
                 }
+                apply_local_times(&disk_path, is_dir, changes.atime, changes.mtime);
                 self.getattr(context, ino, file_handle).await
             }
-            NodeKind::Unlinked { backing_path, .. } => {
+            NodeKind::Unlinked { backing_file, .. } => {
                 if let Some(new_size) = changes.size {
-                    if let Some(path) = backing_path {
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .open(&path)
-                            .map_err(io_err_to_errno)?;
-                        file.set_len(new_size).map_err(io_err_to_errno)?;
+                    if let Some(f) = &backing_file {
+                        f.set_len(new_size).map_err(io_err_to_errno)?;
                     }
+                }
+                if let (Some(f), Some(mtime)) = (&backing_file, resolve_time_or_now(changes.mtime))
+                {
+                    let _ = f.set_times(FileTimes::new().set_modified(mtime));
                 }
                 self.getattr(context, ino, file_handle).await
             }
@@ -1245,60 +2077,59 @@ impl AsyncFilesystem for OutpostFuseFs {
                     if is_dir {
                         return Err(Errno::EISDIR);
                     }
-                    // If truncate came through an open writable file handle, update its working file.
-                    let existing_working = if let Some(fh) = file_handle {
-                        let state = self.lock_state()?;
-                        match state.open_handles.get(&fh.0) {
-                            Some(OpenHandleEntry {
-                                kind:
-                                    OpenHandleKind::Synced {
-                                        working_file,
-                                        writable: true,
-                                        ..
-                                    },
-                                ..
-                            }) => Some((fh.0, working_file.clone())),
-                            _ => None,
+                    // Update any active shared working file (whether `file_handle` was passed or path-based truncate!).
+                    let existing_wf = self.lock_state()?.working_files.get(&item_id).cloned();
+                    if let Some(wf) = existing_wf {
+                        {
+                            let mut guard = wf.lock().map_err(|_| Errno::EIO)?;
+                            guard.file.set_len(new_size).map_err(io_err_to_errno)?;
+                            guard.size = new_size;
+                            guard.write_gen = guard.write_gen.saturating_add(1);
                         }
-                    } else {
-                        None
-                    };
-
-                    if let Some((fh_id, maybe_path)) = existing_working {
-                        let work_path = if let Some(path) = maybe_path {
-                            path
-                        } else if new_size == 0 {
-                            self.create_working_file(&[])?
+                        if file_handle.is_none() {
+                            self.commit_working_file(&item_id, &wf)?;
+                        }
+                    } else if let Some(fh) = file_handle {
+                        let is_writable_handle =
+                            self.lock_state()?.open_handles.get(&fh.0).is_some_and(|h| {
+                                matches!(h.kind, OpenHandleKind::Synced { writable: true, .. })
+                            });
+                        if is_writable_handle {
+                            let wf = self
+                                .acquire_or_create_working_file(context, &item_id, new_size == 0)
+                                .await?;
+                            {
+                                let mut guard = wf.lock().map_err(|_| Errno::EIO)?;
+                                if new_size != 0 {
+                                    guard.file.set_len(new_size).map_err(io_err_to_errno)?;
+                                    guard.size = new_size;
+                                    guard.write_gen = guard.write_gen.saturating_add(1);
+                                }
+                            }
+                            let mut state = self.lock_state()?;
+                            if let Some(OpenHandleEntry {
+                                kind: OpenHandleKind::Synced { working, .. },
+                                ..
+                            }) = state.open_handles.get_mut(&fh.0)
+                            {
+                                *working = Some(wf);
+                            }
                         } else {
                             let tree = self.load_tree()?;
                             let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
-                            let bytes = self.read_full_synced_bytes(context, item).await?;
-                            self.create_working_file(&bytes)?
-                        };
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .open(&work_path)
-                            .map_err(io_err_to_errno)?;
-                        file.set_len(new_size).map_err(io_err_to_errno)?;
-                        let mut state = self.lock_state()?;
-                        if let Some(OpenHandleEntry {
-                            kind:
-                                OpenHandleKind::Synced {
-                                    working_file,
-                                    working_size,
-                                    dirty,
-                                    ..
-                                },
-                            ..
-                        }) = state.open_handles.get_mut(&fh_id)
-                        {
-                            *working_file = Some(work_path);
-                            *working_size = new_size;
-                            *dirty = true;
+                            let mut bytes = if new_size == 0 {
+                                Vec::new()
+                            } else {
+                                self.read_full_synced_bytes(context, item).await?
+                            };
+                            let target_len = usize::try_from(new_size).map_err(|_| Errno::EFBIG)?;
+                            bytes.resize(target_len, 0);
+                            self.offline_engine
+                                .queue_edit_file(&item.id, &bytes)
+                                .map_err(drive_err_to_errno)?;
+                            self.invalidate_tree_cache();
                         }
-                        state.dirty_item_handles.insert(item_id.clone(), fh_id);
                     } else {
-                        // Path-based truncate(2): stage new truncated/zero-extended bytes immediately.
                         let tree = self.load_tree()?;
                         let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
                         let mut bytes = if new_size == 0 {
@@ -1311,9 +2142,13 @@ impl AsyncFilesystem for OutpostFuseFs {
                         self.offline_engine
                             .queue_edit_file(&item.id, &bytes)
                             .map_err(drive_err_to_errno)?;
+                        self.invalidate_tree_cache();
                     }
                 }
-                // `chmod` / `chown` / `utimensat` succeed silently (return 0).
+                if let Some(mtime) = resolve_time_or_now(changes.mtime) {
+                    self.lock_state()?.mtime_overrides.insert(item_id, mtime);
+                }
+                // `chmod` / `chown` return 0 (silent no-op).
                 self.getattr(context, ino, file_handle).await
             }
         }
@@ -1342,6 +2177,9 @@ impl AsyncFilesystem for OutpostFuseFs {
 
         match zone {
             PathZone::LocalTrash => {
+                if name_str == STUB_MARKER_DIR {
+                    return Err(Errno::EACCES);
+                }
                 let disk_path = Self::ensure_local_parent_dir(&self.local_trash_dir, &child_rel)?;
                 if disk_path.exists() {
                     return Err(Errno::EEXIST);
@@ -1377,13 +2215,17 @@ impl AsyncFilesystem for OutpostFuseFs {
             }
             PathZone::Synced => {
                 let parent_id = parent_info.synced_parent_id.as_deref();
-                if tree.find_child(parent_id.unwrap_or(""), name_str).is_some() {
+                if tree
+                    .find_child(parent_id.unwrap_or(""), name_str)
+                    .is_some_and(|c| !self.is_item_vacated(&c.id))
+                {
                     return Err(Errno::EEXIST);
                 }
                 let rec = self
                     .offline_engine
                     .queue_create_folder(parent_id, name_str)
                     .map_err(drive_err_to_errno)?;
+                self.invalidate_tree_cache();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
                 let ino = self
                     .lock_state()?
@@ -1459,6 +2301,9 @@ impl AsyncFilesystem for OutpostFuseFs {
 
         match zone {
             PathZone::LocalTrash => {
+                if name_str == STUB_MARKER_DIR {
+                    return Err(Errno::EACCES);
+                }
                 let disk_path = Self::ensure_local_parent_dir(&self.local_trash_dir, &child_rel)?;
                 let mut opts = OpenOptions::new();
                 opts.read(true).write(true).mode(0o600);
@@ -1470,7 +2315,8 @@ impl AsyncFilesystem for OutpostFuseFs {
                         opts.truncate(true);
                     }
                 }
-                let _ = opts.open(&disk_path).map_err(io_err_to_errno)?;
+                let file = Arc::new(opts.open(&disk_path).map_err(io_err_to_errno)?);
+                self.remove_trash_stub_marker(&child_rel);
                 let (ino, fh) = {
                     let mut state = self.lock_state()?;
                     let ino = state.get_or_insert_trash(&child_rel, false, true);
@@ -1480,7 +2326,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         OpenHandleEntry {
                             ino,
                             kind: OpenHandleKind::LocalFile {
-                                path: disk_path.clone(),
+                                file,
                                 append,
                                 writable,
                             },
@@ -1506,7 +2352,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         opts.truncate(true);
                     }
                 }
-                let _ = opts.open(&disk_path).map_err(io_err_to_errno)?;
+                let file = Arc::new(opts.open(&disk_path).map_err(io_err_to_errno)?);
                 let (ino, fh) = {
                     let mut state = self.lock_state()?;
                     let ino = state.get_or_insert_ignored(&child_rel, false, true);
@@ -1516,7 +2362,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         OpenHandleEntry {
                             ino,
                             kind: OpenHandleKind::LocalFile {
-                                path: disk_path.clone(),
+                                file,
                                 append,
                                 writable,
                             },
@@ -1531,6 +2377,47 @@ impl AsyncFilesystem for OutpostFuseFs {
                 ))
             }
             PathZone::Synced => {
+                // Vim/Emacs backup-by-rename save pattern (`note.md -> note.md~`, then create `note.md`):
+                // reclaim the vacated `item_id` so the new file becomes an in-place edit preserving
+                // stable `item_id` and active `Share Link`s!
+                if let Some(reclaimed_id) = self.claim_vacated_path(&child_rel) {
+                    let wf = self
+                        .acquire_or_create_working_file(context, &reclaimed_id, true)
+                        .await?;
+                    let (ino, fh) = {
+                        let mut state = self.lock_state()?;
+                        let ino = state.get_or_insert_synced(&reclaimed_id, false, true);
+                        let fh = state.alloc_fh();
+                        state.open_handles.insert(
+                            fh,
+                            OpenHandleEntry {
+                                ino,
+                                kind: OpenHandleKind::Synced {
+                                    item_id: reclaimed_id,
+                                    opened_cache: None,
+                                    working: Some(wf),
+                                    append,
+                                    writable: true,
+                                    orphaned: false,
+                                },
+                            },
+                        );
+                        (ino, fh)
+                    };
+                    let attr = self.make_attr(
+                        ino,
+                        FileType::RegularFile,
+                        0,
+                        0,
+                        SystemTime::now(),
+                        FILE_PERM,
+                    );
+                    return Ok((
+                        EntryResponse::new(METADATA_TTL, METADATA_TTL, attr, GENERATION_ZERO),
+                        OpenResponse::new(FileHandle(fh), FopenFlags::empty()),
+                    ));
+                }
+
                 let parent_id = parent_info.synced_parent_id.as_deref();
                 if let Some(existing) = tree.find_child(parent_id.unwrap_or(""), name_str) {
                     if (flags.0 & libc::O_EXCL) != 0 {
@@ -1539,9 +2426,10 @@ impl AsyncFilesystem for OutpostFuseFs {
                     if existing.is_dir {
                         return Err(Errno::EISDIR);
                     }
+                    let resolved = self.resolve_mapped_id(&existing.id);
                     let ino = self
                         .lock_state()?
-                        .get_or_insert_synced(&existing.id, false, false);
+                        .get_or_insert_synced(&resolved, false, false);
                     let open_resp = self
                         .open(context, INodeNo(ino), flags, kill_suid_gid)
                         .await?;
@@ -1566,25 +2454,37 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_create_file(parent_id, name_str, &[])
                     .map_err(drive_err_to_errno)?;
+                self.invalidate_tree_cache();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
-                let work_path = self.create_working_file(&[])?;
+                let (work_path, work_file) = self.create_working_file(&[])?;
+                let shared = Arc::new(Mutex::new(SharedWorkingFile {
+                    path: work_path,
+                    file: work_file,
+                    size: 0,
+                    write_gen: 0,
+                    committed_gen: 0,
+                    ref_count: 1,
+                    orphaned: false,
+                }));
 
                 let (ino, fh) = {
                     let mut state = self.lock_state()?;
                     let ino = state.get_or_insert_synced(&item_id, false, true);
                     let fh = state.alloc_fh();
+                    state
+                        .working_files
+                        .insert(item_id.clone(), Arc::clone(&shared));
                     state.open_handles.insert(
                         fh,
                         OpenHandleEntry {
                             ino,
                             kind: OpenHandleKind::Synced {
-                                item_id: item_id.clone(),
+                                item_id,
                                 opened_cache: None,
-                                working_file: Some(work_path),
-                                dirty: false,
-                                working_size: 0,
+                                working: Some(shared),
                                 append,
                                 writable: true,
+                                orphaned: false,
                             },
                         },
                     );
@@ -1645,16 +2545,12 @@ impl AsyncFilesystem for OutpostFuseFs {
                     return Err(Errno::EISDIR);
                 }
                 let disk_path = self.disk_path_for_ignored(&rel_path)?;
-                if !disk_path.exists() {
-                    return Err(Errno::ENOENT);
-                }
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(writable);
                 if trunc && writable {
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .open(&disk_path)
-                        .map_err(io_err_to_errno)?;
-                    file.set_len(0).map_err(io_err_to_errno)?;
+                    opts.truncate(true);
                 }
+                let file = Arc::new(opts.open(&disk_path).map_err(io_err_to_errno)?);
                 let fh = {
                     let mut state = self.lock_state()?;
                     let fh = state.alloc_fh();
@@ -1663,7 +2559,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         OpenHandleEntry {
                             ino: ino.0,
                             kind: OpenHandleKind::LocalFile {
-                                path: disk_path,
+                                file,
                                 append,
                                 writable,
                             },
@@ -1678,16 +2574,12 @@ impl AsyncFilesystem for OutpostFuseFs {
                     return Err(Errno::EISDIR);
                 }
                 let disk_path = self.disk_path_for_trash(&rel_path)?;
-                if !disk_path.exists() {
-                    return Err(Errno::ENOENT);
-                }
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(writable);
                 if trunc && writable {
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .open(&disk_path)
-                        .map_err(io_err_to_errno)?;
-                    file.set_len(0).map_err(io_err_to_errno)?;
+                    opts.truncate(true);
                 }
+                let file = Arc::new(opts.open(&disk_path).map_err(io_err_to_errno)?);
                 let fh = {
                     let mut state = self.lock_state()?;
                     let fh = state.alloc_fh();
@@ -1696,7 +2588,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         OpenHandleEntry {
                             ino: ino.0,
                             kind: OpenHandleKind::LocalFile {
-                                path: disk_path,
+                                file,
                                 append,
                                 writable,
                             },
@@ -1706,8 +2598,8 @@ impl AsyncFilesystem for OutpostFuseFs {
                 };
                 Ok(OpenResponse::new(FileHandle(fh), FopenFlags::empty()))
             }
-            NodeKind::Unlinked { backing_path, .. } => {
-                let path = backing_path.ok_or(Errno::ENOENT)?;
+            NodeKind::Unlinked { backing_file, .. } => {
+                let file = backing_file.ok_or(Errno::ENOENT)?;
                 let fh = {
                     let mut state = self.lock_state()?;
                     let fh = state.alloc_fh();
@@ -1716,7 +2608,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                         OpenHandleEntry {
                             ino: ino.0,
                             kind: OpenHandleKind::LocalFile {
-                                path,
+                                file,
                                 append,
                                 writable,
                             },
@@ -1730,11 +2622,16 @@ impl AsyncFilesystem for OutpostFuseFs {
                 if is_dir {
                     return Err(Errno::EISDIR);
                 }
+                if self.is_item_vacated(&item_id) {
+                    return Err(Errno::ENOENT);
+                }
                 let tree = self.load_tree()?;
                 let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
 
                 if trunc && writable {
-                    let work_path = self.create_working_file(&[])?;
+                    let wf = self
+                        .acquire_or_create_working_file(context, &item.id, true)
+                        .await?;
                     let fh = {
                         let mut state = self.lock_state()?;
                         let fh = state.alloc_fh();
@@ -1745,26 +2642,29 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 kind: OpenHandleKind::Synced {
                                     item_id: item.id.clone(),
                                     opened_cache: None,
-                                    working_file: Some(work_path),
-                                    dirty: true,
-                                    working_size: 0,
+                                    working: Some(wf),
                                     append,
                                     writable: true,
+                                    orphaned: false,
                                 },
                             },
                         );
-                        state.dirty_item_handles.insert(item.id.clone(), fh);
                         fh
                     };
                     return Ok(OpenResponse::new(FileHandle(fh), FopenFlags::empty()));
                 }
 
-                // If locally staged or locally open/dirty, zero remote metadata check needed on open.
-                let has_local_payload = item.staged_payload_path.is_some()
-                    || self
-                        .lock_state()?
-                        .active_dirty_working_file(&item.id)
-                        .is_some();
+                // Attach to existing shared working file if one is already open for this item.
+                let existing_wf = {
+                    let state = self.lock_state()?;
+                    state.working_files.get(&item.id).cloned().inspect(|wf| {
+                        if let Ok(mut g) = wf.lock() {
+                            g.ref_count = g.ref_count.saturating_add(1);
+                        }
+                    })
+                };
+
+                let has_local_payload = item.staged_payload_path.is_some() || existing_wf.is_some();
 
                 let opened_cache = if has_local_payload || is_local_temp_id(&item.id) {
                     None
@@ -1787,21 +2687,21 @@ impl AsyncFilesystem for OutpostFuseFs {
                             match res {
                                 Ok(opened) => Some(opened),
                                 Err(Errno::EINTR) => return Err(Errno::EINTR),
-                                Err(Errno::ETIMEDOUT) => return Err(Errno::ETIMEDOUT),
                                 Err(Errno::ENOENT) => return Err(Errno::ENOENT),
-                                Err(Errno::EIO) if self.sleep_guard.is_sleeping() => {
-                                    // While preparing for sleep, still allow opening already-offline/cached files.
-                                    self.content_cache
+                                Err(err) => {
+                                    // On timeout, sleep, or transport failure, fall back seamlessly
+                                    // to durable offline / auto-cached local copy if available.
+                                    match self
+                                        .content_cache
                                         .open_file(&item.id, ReadMode::Offline)
                                         .await
-                                        .ok()
-                                }
-                                Err(_) => {
-                                    // Network/transport failure: gracefully degrade to offline handle.
-                                    self.content_cache
-                                        .open_file(&item.id, ReadMode::Offline)
-                                        .await
-                                        .ok()
+                                    {
+                                        Ok(opened) => Some(opened),
+                                        Err(_) if err == Errno::ETIMEDOUT => {
+                                            return Err(Errno::ETIMEDOUT);
+                                        }
+                                        Err(_) => None,
+                                    }
                                 }
                             }
                         }
@@ -1823,11 +2723,10 @@ impl AsyncFilesystem for OutpostFuseFs {
                             kind: OpenHandleKind::Synced {
                                 item_id: item.id.clone(),
                                 opened_cache,
-                                working_file: None,
-                                dirty: false,
-                                working_size: item.size_bytes,
+                                working: existing_wf,
                                 append,
                                 writable,
+                                orphaned: false,
                             },
                         },
                     );
@@ -1865,74 +2764,110 @@ impl AsyncFilesystem for OutpostFuseFs {
                 let end = start.saturating_add(size as usize).min(data.len());
                 Ok(ReadResponse::new(data[start..end].to_vec()))
             }
-            OpenHandleKind::LocalFile { path, .. } => {
-                let buf = read_file_slice(&path, offset, size as usize)?;
+            OpenHandleKind::LocalFile { file, .. } => {
+                let buf = read_fd_slice(&file, offset, size as usize)?;
                 Ok(ReadResponse::new(buf))
             }
             OpenHandleKind::Synced {
                 item_id,
                 opened_cache,
-                working_file,
+                working,
+                orphaned,
                 ..
             } => {
                 let resolved_id = self.resolve_mapped_id(&item_id);
 
-                // 1. Read from this handle's active working file if present.
-                if let Some(work_path) = working_file {
-                    let buf = read_file_slice(&work_path, offset, size as usize)?;
+                // 1. Read from this handle's attached working file (works even when orphaned!).
+                if let Some(wf) = working {
+                    let guard = wf.lock().map_err(|_| Errno::EIO)?;
+                    let buf = read_fd_slice(&guard.file, offset, size as usize)?;
                     return Ok(ReadResponse::new(buf));
                 }
 
-                // 2. Read from another open dirty handle on the same item, if present.
-                if let Some((dirty_path, _)) =
-                    self.lock_state()?.active_dirty_working_file(&resolved_id)
-                {
-                    let buf = read_file_slice(&dirty_path, offset, size as usize)?;
-                    return Ok(ReadResponse::new(buf));
+                // 2. If not orphaned, read from any active shared working file on this item.
+                if !orphaned {
+                    if let Some(wf) = self.lock_state()?.working_files.get(&resolved_id).cloned() {
+                        let guard = wf.lock().map_err(|_| Errno::EIO)?;
+                        let buf = read_fd_slice(&guard.file, offset, size as usize)?;
+                        return Ok(ReadResponse::new(buf));
+                    }
                 }
 
-                // 3. Read from staged Pending Change payload if present.
+                // 3. Read from staged Pending Change payload if present (and not orphaned).
                 let tree = self.load_tree()?;
                 let item = tree.items_by_id.get(&resolved_id);
-                if let Some(staged) = item.and_then(|i| i.staged_payload_path.as_ref()) {
-                    let buf = read_file_slice(staged, offset, size as usize)?;
-                    return Ok(ReadResponse::new(buf));
+                if !orphaned {
+                    if let Some(staged) = item.and_then(|i| i.staged_payload_path.as_ref()) {
+                        let buf = read_path_slice(staged, offset, size as usize)?;
+                        return Ok(ReadResponse::new(buf));
+                    }
                 }
 
-                // 4. Invoke ReadGuard (e.g. Ticket #1294 thumbnailer guard) inside interruptible wait!
+                // 4. Determine local hydration state.
                 let hydration_state = self
                     .content_cache
                     .item_state(&resolved_id)
-                    .unwrap_or(outpost_drive_core::content::ItemHydrationState::OnlineOnly);
-                let rel_path = item.map(|i| i.rel_path.as_str()).unwrap_or("");
-                let item_size = item
-                    .map(|i| i.size_bytes)
-                    .or_else(|| opened_cache.as_ref().map(|o| o.size_bytes))
-                    .unwrap_or(0);
-                let mime_type = item.and_then(|i| i.mime_type.as_deref());
+                    .unwrap_or(ItemHydrationState::OnlineOnly);
 
-                let decision = self
-                    .run_interruptible(context, async {
-                        let guard_ctx = ReadGuardContext {
-                            pid: context.pid(),
-                            uid: context.uid(),
-                            item_id: &resolved_id,
-                            rel_path,
-                            size_bytes: item_size,
-                            offset,
-                            len: size,
-                            hydration_state,
-                            mime_type,
-                        };
-                        Ok(self.read_guard.check_read(guard_ctx).await)
-                    })
-                    .await?;
-
-                if let ReadGuardDecision::Deny(errno_code) = decision {
-                    return Err(Errno::from_i32(errno_code));
+                // If the file is already fully local (Cached or AvailableOffline) and the system
+                // is sleeping or offline, serve directly from local storage without network waits!
+                let is_locally_complete = matches!(
+                    hydration_state,
+                    ItemHydrationState::Cached | ItemHydrationState::AvailableOffline
+                );
+                if is_locally_complete && self.sleep_guard.is_sleeping() {
+                    let offline_res = if let Some(mut opened) = opened_cache.clone() {
+                        self.content_cache
+                            .read_opened_range(
+                                &mut opened,
+                                offset,
+                                size as usize,
+                                ReadMode::Offline,
+                            )
+                            .await
+                    } else {
+                        self.content_cache
+                            .read_range(&resolved_id, offset, size as usize, ReadMode::Offline)
+                            .await
+                    };
+                    if let Ok(bytes) = offline_res {
+                        return Ok(ReadResponse::new(bytes));
+                    }
                 }
 
-                // 5. Read via ContentCache (durable offline -> auto-cache -> Range download).
+                // 5. Invoke ReadGuard (e.g. Ticket #1294 thumbnailer guard) for non-complete
+                //    (or online_only) reads inside the interruptible wait wrapper!
+                if !is_locally_complete {
+                    let rel_path = item.map(|i| i.rel_path.as_str()).unwrap_or("");
+                    let item_size = item
+                        .map(|i| i.size_bytes)
+                        .or_else(|| opened_cache.as_ref().map(|o| o.size_bytes))
+                        .unwrap_or(0);
+                    let mime_type = item.and_then(|i| i.mime_type.as_deref());
+
+                    let decision = self
+                        .run_interruptible(context, async {
+                            let guard_ctx = ReadGuardContext {
+                                pid: context.pid(),
+                                uid: context.uid(),
+                                item_id: &resolved_id,
+                                rel_path,
+                                size_bytes: item_size,
+                                offset,
+                                len: size,
+                                hydration_state,
+                                mime_type,
+                            };
+                            Ok(self.read_guard.check_read(guard_ctx).await)
+                        })
+                        .await?;
+
+                    if let ReadGuardDecision::Deny(errno_code) = decision {
+                        return Err(Errno::from_i32(errno_code));
+                    }
+                }
+
+                // 6. Read via ContentCache (durable offline -> auto-cache -> Range download).
                 let access = self.access_provider.current_access();
                 match access {
                     AccessState::Online { access_token } => {
@@ -1999,10 +2934,9 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 Ok(ReadResponse::new(bytes))
                             }
                             Err(Errno::EINTR) => Err(Errno::EINTR),
-                            Err(Errno::ETIMEDOUT) => Err(Errno::ETIMEDOUT),
                             Err(err) => {
-                                // If sleep cancelled the network wait, still serve locally cached/offline
-                                // blocks without network, otherwise fail fast with `err` (`EIO`).
+                                // On timeout, sleep, or transport drop, still serve locally
+                                // available cached/offline bytes before surfacing the error.
                                 let offline_try = if let Some(mut opened) = maybe_opened {
                                     self.content_cache
                                         .read_opened_range(
@@ -2076,17 +3010,13 @@ impl AsyncFilesystem for OutpostFuseFs {
         match handle_kind {
             OpenHandleKind::VirtualFile { .. } => Err(Errno::EROFS),
             OpenHandleKind::LocalFile {
-                path,
+                file,
                 append,
                 writable,
             } => {
                 if !writable {
                     return Err(Errno::EBADF);
                 }
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(io_err_to_errno)?;
                 let write_offset = if append {
                     file.metadata().map_err(io_err_to_errno)?.len()
                 } else {
@@ -2098,56 +3028,64 @@ impl AsyncFilesystem for OutpostFuseFs {
             }
             OpenHandleKind::Synced {
                 item_id,
-                working_file,
+                working,
                 append,
                 writable,
+                orphaned,
                 ..
             } => {
                 if !writable {
                     return Err(Errno::EBADF);
                 }
                 let resolved_id = self.resolve_mapped_id(&item_id);
-                let work_path = if let Some(path) = working_file {
-                    path
-                } else {
-                    // Lazy materialization on first write (for O_RDWR / O_APPEND / partial write).
-                    let tree = self.load_tree()?;
-                    let existing_bytes = if let Some(item) = tree.items_by_id.get(&resolved_id) {
-                        self.read_full_synced_bytes(context, item).await?
-                    } else {
-                        Vec::new()
-                    };
-                    self.create_working_file(&existing_bytes)?
-                };
-
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&work_path)
-                    .map_err(io_err_to_errno)?;
-                let cur_len = file.metadata().map_err(io_err_to_errno)?.len();
-                let write_offset = if append { cur_len } else { offset };
-                file.write_all_at(data.as_ref(), write_offset)
-                    .map_err(io_err_to_errno)?;
-                let new_len = cur_len.max(write_offset.saturating_add(data.len() as u64));
-
-                {
+                let wf = if let Some(existing) = working {
+                    existing
+                } else if orphaned {
+                    let (p, f) = self.create_working_file(&[])?;
+                    let orphan_wf = Arc::new(Mutex::new(SharedWorkingFile {
+                        path: p,
+                        file: f,
+                        size: 0,
+                        write_gen: 0,
+                        committed_gen: 0,
+                        ref_count: 1,
+                        orphaned: true,
+                    }));
                     let mut state = self.lock_state()?;
                     if let Some(OpenHandleEntry {
-                        kind:
-                            OpenHandleKind::Synced {
-                                working_file: slot,
-                                working_size,
-                                dirty,
-                                ..
-                            },
+                        kind: OpenHandleKind::Synced { working: slot, .. },
                         ..
                     }) = state.open_handles.get_mut(&file_handle.0)
                     {
-                        *slot = Some(work_path);
-                        *working_size = new_len;
-                        *dirty = true;
+                        *slot = Some(Arc::clone(&orphan_wf));
                     }
-                    state.dirty_item_handles.insert(resolved_id, file_handle.0);
+                    orphan_wf
+                } else {
+                    let wf = self
+                        .acquire_or_create_working_file(context, &resolved_id, false)
+                        .await?;
+                    let mut state = self.lock_state()?;
+                    if let Some(OpenHandleEntry {
+                        kind: OpenHandleKind::Synced { working: slot, .. },
+                        ..
+                    }) = state.open_handles.get_mut(&file_handle.0)
+                    {
+                        *slot = Some(Arc::clone(&wf));
+                    }
+                    wf
+                };
+
+                {
+                    let mut guard = wf.lock().map_err(|_| Errno::EIO)?;
+                    let write_offset = if append { guard.size } else { offset };
+                    guard
+                        .file
+                        .write_all_at(data.as_ref(), write_offset)
+                        .map_err(io_err_to_errno)?;
+                    guard.size = guard
+                        .size
+                        .max(write_offset.saturating_add(data.len() as u64));
+                    guard.write_gen = guard.write_gen.saturating_add(1);
                 }
 
                 u32::try_from(data.len()).map_err(|_| Errno::EFBIG)
@@ -2173,58 +3111,79 @@ impl AsyncFilesystem for OutpostFuseFs {
         _datasync: bool,
     ) -> FuseResult<()> {
         self.commit_handle_if_dirty(file_handle.0)?;
-        let local_path = {
+        let local_file = {
             let state = self.lock_state()?;
             match state.open_handles.get(&file_handle.0) {
                 Some(OpenHandleEntry {
-                    kind: OpenHandleKind::LocalFile { path, .. },
+                    kind: OpenHandleKind::LocalFile { file, .. },
                     ..
-                }) => Some(path.clone()),
+                }) => Some(Arc::clone(file)),
                 _ => None,
             }
         };
-        if let Some(path) = local_path {
-            if let Ok(file) = File::open(&path) {
-                let _ = file.sync_all();
-            }
+        if let Some(file) = local_file {
+            let _ = file.sync_all();
         }
         Ok(())
     }
 
     async fn release(
         &self,
-        _ino: INodeNo,
+        ino: INodeNo,
         file_handle: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
     ) -> FuseResult<()> {
-        let _ = self.commit_handle_if_dirty(file_handle.0);
-        let cleanup_path = {
+        let commit_res = self.commit_handle_if_dirty(file_handle.0);
+
+        let cleanup = {
             let mut state = self.lock_state()?;
             let removed = state.open_handles.remove(&file_handle.0);
+            state.maybe_reap_unlinked_inode(ino.0);
+
             if let Some(OpenHandleEntry {
                 kind:
                     OpenHandleKind::Synced {
                         item_id,
-                        working_file,
+                        working: Some(wf),
                         ..
                     },
                 ..
             }) = removed
             {
-                if state.dirty_item_handles.get(&item_id) == Some(&file_handle.0) {
-                    state.dirty_item_handles.remove(&item_id);
+                let mut should_remove_from_map = false;
+                let mut file_to_dispose: Option<(PathBuf, bool)> = None;
+                if let Ok(mut guard) = wf.lock() {
+                    guard.ref_count = guard.ref_count.saturating_sub(1);
+                    if guard.ref_count == 0 {
+                        should_remove_from_map = true;
+                        let failed_uncommitted = !guard.orphaned && guard.is_dirty();
+                        file_to_dispose = Some((guard.path.clone(), failed_uncommitted));
+                    }
                 }
-                working_file
+                if should_remove_from_map {
+                    if let Some(mapped) = state.working_files.get(&item_id) {
+                        if Arc::ptr_eq(mapped, &wf) {
+                            state.working_files.remove(&item_id);
+                        }
+                    }
+                }
+                file_to_dispose.map(|(p, failed)| (item_id, p, failed))
             } else {
                 None
             }
         };
-        if let Some(path) = cleanup_path {
-            let _ = fs::remove_file(path);
+
+        if let Some((item_id, path, failed_uncommitted)) = cleanup {
+            if failed_uncommitted || commit_res.is_err() {
+                // Preserve user's unsaved bytes in durable recovery directory instead of deleting!
+                self.preserve_failed_working_file(&item_id, &path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
-        Ok(())
+        commit_res
     }
 
     async fn unlink(
@@ -2246,15 +3205,26 @@ impl AsyncFilesystem for OutpostFuseFs {
 
         match zone {
             PathZone::LocalTrash => {
+                if name_str == STUB_MARKER_DIR {
+                    return Err(Errno::EACCES);
+                }
                 let disk_path = self.disk_path_for_trash(&child_rel)?;
                 let meta = fs::symlink_metadata(&disk_path).map_err(io_err_to_errno)?;
                 if meta.is_dir() {
                     return Err(Errno::EISDIR);
                 }
+                let open_fd = File::open(&disk_path).ok().map(Arc::new);
                 fs::remove_file(&disk_path).map_err(io_err_to_errno)?;
+                self.remove_trash_stub_marker(&child_rel);
                 let mut state = self.lock_state()?;
                 if let Some(&ino) = state.trash_path_to_ino.get(&child_rel) {
-                    state.mark_unlinked(ino, 0, SystemTime::now(), None);
+                    state.mark_unlinked(
+                        ino,
+                        meta.len(),
+                        meta.modified().unwrap_or(UNIX_EPOCH),
+                        open_fd,
+                    );
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
@@ -2264,16 +3234,26 @@ impl AsyncFilesystem for OutpostFuseFs {
                 if meta.is_dir() {
                     return Err(Errno::EISDIR);
                 }
+                let open_fd = File::open(&disk_path).ok().map(Arc::new);
                 fs::remove_file(&disk_path).map_err(io_err_to_errno)?;
                 let mut state = self.lock_state()?;
                 if let Some(&ino) = state.ignored_path_to_ino.get(&child_rel) {
-                    state.mark_unlinked(ino, 0, SystemTime::now(), None);
+                    state.mark_unlinked(
+                        ino,
+                        meta.len(),
+                        meta.modified().unwrap_or(UNIX_EPOCH),
+                        open_fd,
+                    );
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
             PathZone::Synced => {
                 let parent_id = parent_info.synced_parent_id.as_deref().unwrap_or("");
                 let item = tree.find_child(parent_id, name_str).ok_or(Errno::ENOENT)?;
+                if self.is_item_vacated(&item.id) {
+                    return Err(Errno::ENOENT);
+                }
                 if item.is_dir {
                     return Err(Errno::EISDIR);
                 }
@@ -2281,9 +3261,12 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
+                self.invalidate_tree_cache();
                 let mut state = self.lock_state()?;
+                state.orphan_item_handles(&item.id);
                 if let Some(&ino) = state.item_id_to_ino.get(&item.id) {
                     state.mark_unlinked(ino, item.size_bytes, item.modified_at, None);
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
@@ -2305,15 +3288,20 @@ impl AsyncFilesystem for OutpostFuseFs {
 
         match zone {
             PathZone::LocalTrash => {
+                if name_str == STUB_MARKER_DIR {
+                    return Err(Errno::EACCES);
+                }
                 let disk_path = self.disk_path_for_trash(&child_rel)?;
                 let meta = fs::symlink_metadata(&disk_path).map_err(io_err_to_errno)?;
                 if !meta.is_dir() {
                     return Err(Errno::ENOTDIR);
                 }
                 fs::remove_dir(&disk_path).map_err(io_err_to_errno)?;
+                self.remove_trash_stub_marker(&child_rel);
                 let mut state = self.lock_state()?;
                 if let Some(&ino) = state.trash_path_to_ino.get(&child_rel) {
                     state.mark_unlinked(ino, 0, SystemTime::now(), None);
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
@@ -2327,31 +3315,38 @@ impl AsyncFilesystem for OutpostFuseFs {
                 let mut state = self.lock_state()?;
                 if let Some(&ino) = state.ignored_path_to_ino.get(&child_rel) {
                     state.mark_unlinked(ino, 0, SystemTime::now(), None);
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
             PathZone::Synced => {
                 let parent_id = parent_info.synced_parent_id.as_deref().unwrap_or("");
                 let item = tree.find_child(parent_id, name_str).ok_or(Errno::ENOENT)?;
+                if self.is_item_vacated(&item.id) {
+                    return Err(Errno::ENOENT);
+                }
                 if !item.is_dir {
                     return Err(Errno::ENOTDIR);
                 }
-                if !tree.children_of(&item.id).is_empty()
-                    || self.has_local_ignored_children(&item.rel_path)
-                {
+                let has_visible_synced_children = tree
+                    .children_of(&item.id)
+                    .into_iter()
+                    .any(|c| !is_ignored_path(&c.rel_path) && !self.is_item_vacated(&c.id));
+                if has_visible_synced_children || self.has_local_ignored_children(&item.rel_path) {
                     return Err(Errno::ENOTEMPTY);
                 }
                 let _ = self
                     .offline_engine
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
-                // Remove empty shadow directory in local_ignored_dir if one existed.
+                self.invalidate_tree_cache();
                 if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {
                     let _ = fs::remove_dir(shadow_dir);
                 }
                 let mut state = self.lock_state()?;
                 if let Some(&ino) = state.item_id_to_ino.get(&item.id) {
                     state.mark_unlinked(ino, 0, item.modified_at, None);
+                    state.maybe_reap_unlinked_inode(ino);
                 }
                 Ok(())
             }
@@ -2391,49 +3386,73 @@ impl AsyncFilesystem for OutpostFuseFs {
         let src_zone = classify_zone(&src_rel, src_parent.zone);
         let dst_zone = classify_zone(&dst_rel, dst_parent.zone);
 
-        // Same path rename is a POSIX no-op (after confirming source exists).
+        // Same-path rename: confirm source exists before succeeding as POSIX no-op.
         if src_rel == dst_rel {
+            match src_zone {
+                PathZone::LocalTrash => {
+                    let disk_path = self.disk_path_for_trash(&src_rel)?;
+                    let _ = fs::symlink_metadata(&disk_path).map_err(io_err_to_errno)?;
+                }
+                PathZone::LocalIgnored => {
+                    let disk_path = self.disk_path_for_ignored(&src_rel)?;
+                    let _ = fs::symlink_metadata(&disk_path).map_err(io_err_to_errno)?;
+                }
+                PathZone::Synced => {
+                    let src_pid = src_parent.synced_parent_id.as_deref().unwrap_or("");
+                    let item = tree.find_child(src_pid, src_name).ok_or(Errno::ENOENT)?;
+                    if self.is_item_vacated(&item.id) {
+                        return Err(Errno::ENOENT);
+                    }
+                }
+            }
             return Ok(());
         }
 
         match (src_zone, dst_zone) {
             // 1. FreeDesktop `.Trash-$UID/files/...` move of a SYNCED item -> Outpost server Trash!
             (PathZone::Synced, PathZone::LocalTrash) => {
+                // Only moves into `.Trash-$UID/files/...` represent FreeDesktop trashing;
+                // refuse moving synced items into `.Trash-$UID/info/...` or root.
+                if !is_trash_files_entry(&dst_rel) {
+                    return Err(Errno::EINVAL);
+                }
                 let src_parent_id = src_parent.synced_parent_id.as_deref().unwrap_or("");
                 let src_item = tree
                     .find_child(src_parent_id, src_name)
                     .ok_or(Errno::ENOENT)?
                     .clone();
+                if self.is_item_vacated(&src_item.id) {
+                    return Err(Errno::ENOENT);
+                }
                 let dst_disk = Self::ensure_local_parent_dir(&self.local_trash_dir, &dst_rel)?;
                 if no_replace && dst_disk.exists() {
                     return Err(Errno::EEXIST);
                 }
 
-                // Flush any pending dirty writes before trashing? No need if trashing,
-                // just drop dirty tracking and queue server Trash.
-                if is_trash_files_entry(&dst_rel) || is_trash_path(&dst_rel) {
-                    let _ = self
-                        .offline_engine
-                        .queue_trash(&src_item.id)
-                        .map_err(drive_err_to_errno)?;
-                }
-                if src_item.is_dir {
-                    if let Ok(shadow_dir) = self.disk_path_for_ignored(&src_item.rel_path) {
-                        if shadow_dir.exists() {
-                            let _ = fs::remove_dir_all(&shadow_dir);
-                        }
-                    }
+                // Prepare local Trash target BEFORE queuing server Trash so a local I/O error
+                // never leaves the server item trashed while returning an error!
+                if dst_disk.is_dir() {
+                    fs::remove_dir_all(&dst_disk).map_err(io_err_to_errno)?;
+                } else if dst_disk.exists() {
+                    fs::remove_file(&dst_disk).map_err(io_err_to_errno)?;
                 }
 
-                // Create a zero-byte local stub so file managers immediately stat'ing
-                // `.Trash-$UID/files/<name>` succeed without ESTALE while holding zero synced data.
-                if dst_disk.is_dir() {
-                    let _ = fs::remove_dir_all(&dst_disk);
-                } else if dst_disk.exists() {
-                    let _ = fs::remove_file(&dst_disk);
-                }
+                let mut moved_ignored_shadow = false;
+                let shadow_src = self.disk_path_for_ignored(&src_item.rel_path).ok();
                 if src_item.is_dir {
-                    fs::create_dir_all(&dst_disk).map_err(io_err_to_errno)?;
+                    // CRITICAL DATA SAFETY: Preserve any local-only ignored subtree (such as
+                    // `.git/` with unpushed commits!) inside `.Trash-$UID/files/<folder>/`
+                    // instead of deleting it!
+                    if let Some(ref shadow) = shadow_src {
+                        if shadow.exists() {
+                            move_local_path(shadow, &dst_disk).map_err(io_err_to_errno)?;
+                            moved_ignored_shadow = true;
+                        } else {
+                            fs::create_dir_all(&dst_disk).map_err(io_err_to_errno)?;
+                        }
+                    } else {
+                        fs::create_dir_all(&dst_disk).map_err(io_err_to_errno)?;
+                    }
                 } else {
                     OpenOptions::new()
                         .create(true)
@@ -2444,7 +3463,32 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .map_err(io_err_to_errno)?;
                 }
 
+                if let Err(err) = self.mark_trash_stub(&dst_rel, &src_item.id) {
+                    if moved_ignored_shadow {
+                        if let Some(ref shadow) = shadow_src {
+                            let _ = move_local_path(&dst_disk, shadow);
+                        }
+                    } else {
+                        let _ = remove_any_local(&dst_disk);
+                    }
+                    return Err(io_err_to_errno(err));
+                }
+
+                if let Err(err) = self.offline_engine.queue_trash(&src_item.id) {
+                    self.remove_trash_stub_marker(&dst_rel);
+                    if moved_ignored_shadow {
+                        if let Some(ref shadow) = shadow_src {
+                            let _ = move_local_path(&dst_disk, shadow);
+                        }
+                    } else {
+                        let _ = remove_any_local(&dst_disk);
+                    }
+                    return Err(drive_err_to_errno(err));
+                }
+
+                self.invalidate_tree_cache();
                 let mut state = self.lock_state()?;
+                state.orphan_item_handles(&src_item.id);
                 if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
                     state.rebind_inode(
                         src_ino,
@@ -2452,6 +3496,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: src_item.is_dir,
                         },
+                        None,
                     );
                 }
                 Ok(())
@@ -2466,6 +3511,12 @@ impl AsyncFilesystem for OutpostFuseFs {
                     return Err(Errno::EEXIST);
                 }
                 fs::rename(&src_disk, &dst_disk).map_err(io_err_to_errno)?;
+                if self.is_trash_stub(&src_rel) {
+                    let _ = fs::rename(
+                        self.stub_marker_path(&src_rel),
+                        self.stub_marker_path(&dst_rel),
+                    );
+                }
                 let mut state = self.lock_state()?;
                 if let Some(&src_ino) = state.trash_path_to_ino.get(&src_rel) {
                     state.rebind_inode(
@@ -2474,6 +3525,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: meta.is_dir(),
                         },
+                        None,
                     );
                 }
                 Ok(())
@@ -2494,6 +3546,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: meta.is_dir(),
                         },
+                        None,
                     );
                 }
                 Ok(())
@@ -2518,6 +3571,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: false,
                         },
+                        None,
                     );
                 }
                 Ok(())
@@ -2532,35 +3586,44 @@ impl AsyncFilesystem for OutpostFuseFs {
                     return Err(Errno::EXDEV);
                 }
                 let dst_parent_id = dst_parent.synced_parent_id.as_deref();
+                let reclaimed_id = self.claim_vacated_path(&dst_rel);
                 let existing_dst = tree
                     .find_child(dst_parent_id.unwrap_or(""), dst_name)
+                    .filter(|c| !self.is_item_vacated(&c.id))
                     .cloned();
                 if no_replace && existing_dst.is_some() {
                     return Err(Errno::EEXIST);
                 }
                 let bytes = fs::read(&src_disk).map_err(io_err_to_errno)?;
 
-                let target_item_id = match existing_dst {
-                    Some(dst_item) => {
-                        if dst_item.is_dir {
-                            return Err(Errno::EISDIR);
-                        }
-                        self.offline_engine
-                            .queue_atomic_save(None, &dst_item.id, Some(&bytes))
-                            .map_err(drive_err_to_errno)?;
-                        dst_item.id
+                let (target_item_id, displaced_meta) = if let Some(vacated_id) = reclaimed_id {
+                    self.offline_engine
+                        .queue_atomic_save(None, &vacated_id, Some(&bytes))
+                        .map_err(drive_err_to_errno)?;
+                    (vacated_id, None)
+                } else if let Some(dst_item) = existing_dst {
+                    if dst_item.is_dir {
+                        return Err(Errno::EISDIR);
                     }
-                    None => {
-                        let rec = self
-                            .offline_engine
-                            .queue_create_file(dst_parent_id, dst_name, &bytes)
-                            .map_err(drive_err_to_errno)?;
-                        rec.item_id.ok_or(Errno::EIO)?
-                    }
+                    self.offline_engine
+                        .queue_atomic_save(None, &dst_item.id, Some(&bytes))
+                        .map_err(drive_err_to_errno)?;
+                    (
+                        dst_item.id,
+                        Some((dst_item.size_bytes, dst_item.modified_at)),
+                    )
+                } else {
+                    let rec = self
+                        .offline_engine
+                        .queue_create_file(dst_parent_id, dst_name, &bytes)
+                        .map_err(drive_err_to_errno)?;
+                    (rec.item_id.ok_or(Errno::EIO)?, None)
                 };
+                self.invalidate_tree_cache();
                 let _ = fs::remove_file(&src_disk);
 
                 let mut state = self.lock_state()?;
+                state.orphan_item_handles(&target_item_id);
                 if let Some(&src_ino) = state.ignored_path_to_ino.get(&src_rel) {
                     state.rebind_inode(
                         src_ino,
@@ -2568,19 +3631,26 @@ impl AsyncFilesystem for OutpostFuseFs {
                             item_id: target_item_id,
                             is_dir: false,
                         },
+                        displaced_meta,
                     );
                 }
                 Ok(())
             }
 
-            // 5. Synced file renamed to an ignored filename (e.g. `mv doc.md doc.md~`):
-            //    preserve bytes locally in ignored layer and Trash the synced server item.
+            // 5. Synced file renamed to an ignored backup filename (e.g. Vim/Emacs `note.md -> note.md~`):
+            //    Copy bytes to the local backup and hold a vacated reservation for `src_rel` so
+            //    an immediate editor create/rename back to `note.md` preserves `item_id` and
+            //    active `Share Link`s (instead of trashing and triggering a Share-Link hold!).
+            //    If unclaimed after `backup_rename_grace` (or on unmount), queues server Trash.
             (PathZone::Synced, PathZone::LocalIgnored) => {
                 let src_parent_id = src_parent.synced_parent_id.as_deref().unwrap_or("");
                 let src_item = tree
                     .find_child(src_parent_id, src_name)
                     .ok_or(Errno::ENOENT)?
                     .clone();
+                if self.is_item_vacated(&src_item.id) {
+                    return Err(Errno::ENOENT);
+                }
                 if src_item.is_dir {
                     return Err(Errno::EXDEV);
                 }
@@ -2588,15 +3658,59 @@ impl AsyncFilesystem for OutpostFuseFs {
                 if no_replace && dst_disk.exists() {
                     return Err(Errno::EEXIST);
                 }
-                self.flush_all_dirty_handles_for_item(&src_item.id)?;
+                self.flush_working_file_for_item(&src_item.id)?;
                 let bytes = self.read_full_synced_bytes(context, &src_item).await?;
                 fs::write(&dst_disk, &bytes).map_err(io_err_to_errno)?;
-                let _ = self
-                    .offline_engine
-                    .queue_trash(&src_item.id)
-                    .map_err(drive_err_to_errno)?;
+
+                let grace = self.options.backup_rename_grace;
+                let fs_clone = self.clone();
+                let rel_key = src_rel.clone();
+                let item_id_for_task = src_item.id.clone();
+                let expiry_task = if grace.is_zero() {
+                    let _ = self
+                        .offline_engine
+                        .queue_trash(&src_item.id)
+                        .map_err(drive_err_to_errno)?;
+                    self.invalidate_tree_cache();
+                    None
+                } else {
+                    Some(tokio::spawn(async move {
+                        tokio::time::sleep(grace).await;
+                        let should_trash = {
+                            let Ok(mut state) = fs_clone.state.lock() else {
+                                return;
+                            };
+                            if let Some(res) = state.vacated_by_path.get(&rel_key) {
+                                if res.item_id == item_id_for_task {
+                                    state.vacated_by_path.remove(&rel_key);
+                                    state.vacated_item_ids.remove(&item_id_for_task);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if should_trash {
+                            let _ = fs_clone.offline_engine.queue_trash(&item_id_for_task);
+                            fs_clone.invalidate_tree_cache();
+                        }
+                    }))
+                };
 
                 let mut state = self.lock_state()?;
+                state.orphan_item_handles(&src_item.id);
+                if let Some(task) = expiry_task {
+                    state.vacated_item_ids.insert(src_item.id.clone());
+                    state.vacated_by_path.insert(
+                        src_rel,
+                        VacatedReservation {
+                            item_id: src_item.id.clone(),
+                            expiry_task: Some(task),
+                        },
+                    );
+                }
                 if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
                     state.rebind_inode(
                         src_ino,
@@ -2604,56 +3718,22 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: false,
                         },
+                        None,
                     );
                 }
                 Ok(())
             }
 
-            // 6. LocalTrash -> Synced or LocalIgnored (e.g. restoring out of local trash stub).
+            // 6. LocalTrash -> Synced or LocalIgnored:
+            //    Refuse restoring server-trashed 0-byte stubs (`EOPNOTSUPP`) so file managers
+            //    can never overwrite or upload an empty file while real bytes sit in Outpost Trash.
             (PathZone::LocalTrash, PathZone::Synced) => {
-                let src_disk = self.disk_path_for_trash(&src_rel)?;
-                let meta = fs::symlink_metadata(&src_disk).map_err(io_err_to_errno)?;
-                if meta.is_dir() {
-                    return Err(Errno::EXDEV);
+                if self.is_trash_stub(&src_rel) {
+                    return Err(Errno::EOPNOTSUPP);
                 }
-                let dst_parent_id = dst_parent.synced_parent_id.as_deref();
-                let existing_dst = tree
-                    .find_child(dst_parent_id.unwrap_or(""), dst_name)
-                    .cloned();
-                if no_replace && existing_dst.is_some() {
-                    return Err(Errno::EEXIST);
-                }
-                let bytes = fs::read(&src_disk).map_err(io_err_to_errno)?;
-                let target_item_id = match existing_dst {
-                    Some(dst_item) => {
-                        if dst_item.is_dir {
-                            return Err(Errno::EISDIR);
-                        }
-                        self.offline_engine
-                            .queue_atomic_save(None, &dst_item.id, Some(&bytes))
-                            .map_err(drive_err_to_errno)?;
-                        dst_item.id
-                    }
-                    None => {
-                        let rec = self
-                            .offline_engine
-                            .queue_create_file(dst_parent_id, dst_name, &bytes)
-                            .map_err(drive_err_to_errno)?;
-                        rec.item_id.ok_or(Errno::EIO)?
-                    }
-                };
-                let _ = fs::remove_file(&src_disk);
-                let mut state = self.lock_state()?;
-                if let Some(&src_ino) = state.trash_path_to_ino.get(&src_rel) {
-                    state.rebind_inode(
-                        src_ino,
-                        NodeKind::Synced {
-                            item_id: target_item_id,
-                            is_dir: false,
-                        },
-                    );
-                }
-                Ok(())
+                // Non-stub files inside `.Trash-$UID` (e.g. a local-only file moved into Trash)
+                // should also not accidentally restore as a synced file unless regular non-stub.
+                Err(Errno::EOPNOTSUPP)
             }
             (PathZone::LocalTrash, PathZone::LocalIgnored) => {
                 let src_disk = self.disk_path_for_trash(&src_rel)?;
@@ -2663,6 +3743,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     return Err(Errno::EEXIST);
                 }
                 move_local_path(&src_disk, &dst_disk).map_err(io_err_to_errno)?;
+                self.remove_trash_stub_marker(&src_rel);
                 let mut state = self.lock_state()?;
                 if let Some(&src_ino) = state.trash_path_to_ino.get(&src_rel) {
                     state.rebind_inode(
@@ -2671,6 +3752,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             rel_path: dst_rel,
                             is_dir: meta.is_dir(),
                         },
+                        None,
                     );
                 }
                 Ok(())
@@ -2686,15 +3768,55 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .find_child(src_parent_id, src_name)
                     .ok_or(Errno::ENOENT)?
                     .clone();
-                let dst_item = tree.find_child(dst_parent_key, dst_name).cloned();
+                if self.is_item_vacated(&src_item.id) {
+                    return Err(Errno::ENOENT);
+                }
 
-                if no_replace && dst_item.is_some() {
+                // Check for a vacated backup-rename reservation at `dst_rel` (two-step swap save).
+                let reclaimed_id = if !src_item.is_dir {
+                    self.claim_vacated_path(&dst_rel)
+                } else {
+                    None
+                };
+
+                let dst_item = tree
+                    .find_child(dst_parent_key, dst_name)
+                    .filter(|c| !self.is_item_vacated(&c.id))
+                    .cloned();
+
+                if no_replace && (dst_item.is_some() || reclaimed_id.is_some()) {
                     return Err(Errno::EEXIST);
                 }
 
-                // Flush any still-open dirty writes on `src_item` so atomic save sees final bytes.
                 if !src_item.is_dir {
-                    self.flush_all_dirty_handles_for_item(&src_item.id)?;
+                    self.flush_working_file_for_item(&src_item.id)?;
+                }
+
+                if let Some(target_id) = reclaimed_id {
+                    let refreshed_tree = self.load_tree()?;
+                    let refreshed_src = refreshed_tree
+                        .items_by_id
+                        .get(&src_item.id)
+                        .unwrap_or(&src_item);
+                    let bytes = self.read_full_synced_bytes(context, refreshed_src).await?;
+                    self.offline_engine
+                        .queue_atomic_save(Some(&src_item.id), &target_id, Some(&bytes))
+                        .map_err(drive_err_to_errno)?;
+                    self.invalidate_tree_cache();
+                    let mut state = self.lock_state()?;
+                    state.orphan_item_handles(&src_item.id);
+                    state.orphan_item_handles(&target_id);
+                    if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
+                        state.rebind_inode(
+                            src_ino,
+                            NodeKind::Synced {
+                                item_id: target_id,
+                                is_dir: false,
+                            },
+                            None,
+                        );
+                    }
+                    return Ok(());
                 }
 
                 match dst_item {
@@ -2709,7 +3831,11 @@ impl AsyncFilesystem for OutpostFuseFs {
                             return Err(Errno::EISDIR);
                         }
                         if src_item.is_dir && existing_dst.is_dir {
-                            if !tree.children_of(&existing_dst.id).is_empty()
+                            let has_visible =
+                                tree.children_of(&existing_dst.id).into_iter().any(|c| {
+                                    !is_ignored_path(&c.rel_path) && !self.is_item_vacated(&c.id)
+                                });
+                            if has_visible
                                 || self.has_local_ignored_children(&existing_dst.rel_path)
                             {
                                 return Err(Errno::ENOTEMPTY);
@@ -2725,61 +3851,40 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 dst_name,
                                 &tree,
                             )?;
-                            self.relocate_ignored_shadow_dir(&src_item.rel_path, &dst_rel);
+                            self.relocate_ignored_shadow_dir(&src_item.rel_path, &dst_rel)?;
                             return Ok(());
                         }
 
                         // Regular file renamed over an existing regular file:
                         // Coalesce into an in-place update preserving `existing_dst.id`
                         // and all active `Share Link`s (Obsidian / LibreOffice / VS Code)!
+                        // Never trash `existing_dst` if reading `src_item` fails.
                         let refreshed_tree = self.load_tree()?;
                         let refreshed_src = refreshed_tree
                             .items_by_id
                             .get(&src_item.id)
                             .unwrap_or(&src_item);
 
-                        match self.read_full_synced_bytes(context, refreshed_src).await {
-                            Ok(bytes) => {
-                                self.offline_engine
-                                    .queue_atomic_save(
-                                        Some(&src_item.id),
-                                        &existing_dst.id,
-                                        Some(&bytes),
-                                    )
-                                    .map_err(drive_err_to_errno)?;
+                        let bytes = self.read_full_synced_bytes(context, refreshed_src).await?;
+                        self.offline_engine
+                            .queue_atomic_save(Some(&src_item.id), &existing_dst.id, Some(&bytes))
+                            .map_err(drive_err_to_errno)?;
+                        self.invalidate_tree_cache();
 
-                                // Linux kernel VFS moves the destination dentry to point to
-                                // `src_ino`, so rebind `src_ino` -> `existing_dst.id`!
-                                let mut state = self.lock_state()?;
-                                if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
-                                    state.rebind_inode(
-                                        src_ino,
-                                        NodeKind::Synced {
-                                            item_id: existing_dst.id.clone(),
-                                            is_dir: false,
-                                        },
-                                    );
-                                }
-                                Ok(())
-                            }
-                            Err(Errno::EINTR) => Err(Errno::EINTR),
-                            Err(Errno::ETIMEDOUT) => Err(Errno::ETIMEDOUT),
-                            Err(_) => {
-                                // Offline fallback when `src_item` is cloud-only and cannot be
-                                // read: trash `existing_dst` and move/rename `src_item`.
-                                let _ = self
-                                    .offline_engine
-                                    .queue_trash(&existing_dst.id)
-                                    .map_err(drive_err_to_errno)?;
-                                self.apply_synced_move_and_rename(
-                                    &src_item,
-                                    src_parent_id,
-                                    dst_parent_id,
-                                    dst_name,
-                                    &tree,
-                                )
-                            }
+                        let mut state = self.lock_state()?;
+                        state.orphan_item_handles(&src_item.id);
+                        state.orphan_item_handles(&existing_dst.id);
+                        if let Some(&src_ino) = state.item_id_to_ino.get(&src_item.id) {
+                            state.rebind_inode(
+                                src_ino,
+                                NodeKind::Synced {
+                                    item_id: existing_dst.id.clone(),
+                                    is_dir: false,
+                                },
+                                Some((existing_dst.size_bytes, existing_dst.modified_at)),
+                            );
                         }
+                        Ok(())
                     }
                     None => {
                         self.apply_synced_move_and_rename(
@@ -2790,7 +3895,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                             &tree,
                         )?;
                         if src_item.is_dir {
-                            self.relocate_ignored_shadow_dir(&src_item.rel_path, &dst_rel);
+                            self.relocate_ignored_shadow_dir(&src_item.rel_path, &dst_rel)?;
                         }
                         Ok(())
                     }
@@ -2799,176 +3904,53 @@ impl AsyncFilesystem for OutpostFuseFs {
         }
     }
 
+    async fn opendir(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        _flags: OpenFlags,
+    ) -> FuseResult<OpenResponse> {
+        let entries = self.build_dir_snapshot(ino)?;
+        let fh = {
+            let mut state = self.lock_state()?;
+            let fh = state.alloc_fh();
+            state.open_dirs.insert(fh, OpenDirSnapshot { entries });
+            fh
+        };
+        Ok(OpenResponse::new(FileHandle(fh), FopenFlags::empty()))
+    }
+
+    async fn releasedir(
+        &self,
+        _ino: INodeNo,
+        file_handle: FileHandle,
+        _flags: OpenFlags,
+    ) -> FuseResult<()> {
+        if let Ok(mut state) = self.lock_state() {
+            state.open_dirs.remove(&file_handle.0);
+        }
+        Ok(())
+    }
+
     async fn readdir(
         &self,
         _context: &RequestContext,
         ino: INodeNo,
-        _file_handle: FileHandle,
+        file_handle: FileHandle,
         offset: u64,
         mut builder: DirEntListBuilder,
     ) -> FuseResult<DirEntList> {
-        let kind = self.resolve_node_kind(ino.0)?;
-        let tree = self.load_tree()?;
-
-        let mut entries: Vec<(String, INodeNo, FileType)> = vec![
-            (".".to_string(), ino, FileType::Directory),
-            ("..".to_string(), INodeNo::ROOT, FileType::Directory),
-        ];
-
-        match kind {
-            NodeKind::Root => {
-                let mut seen_names: BTreeMap<String, (INodeNo, FileType)> = BTreeMap::new();
-
-                // 1. Virtual root files (e.g. `.trackerignore`).
-                for vfile in self.virtual_entries.root_virtual_files() {
-                    let vino = self.lock_state()?.get_or_insert_virtual(&vfile.name, false);
-                    seen_names.insert(vfile.name, (INodeNo(vino), FileType::RegularFile));
-                }
-
-                // 2. Effective synced root children.
-                let synced_children = tree.children_of("");
-                if offset == 0 {
-                    let remote_children: Vec<RemoteDriveItem> = synced_children
-                        .iter()
-                        .filter_map(|c| c.remote.clone())
-                        .collect();
-                    self.read_guard.on_readdir("", &remote_children);
-                }
-                for child in synced_children {
-                    let cino =
-                        self.lock_state()?
-                            .get_or_insert_synced(&child.id, child.is_dir, false);
-                    let ftype = if child.is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    seen_names.insert(child.name.clone(), (INodeNo(cino), ftype));
-                }
-
-                // 3. Local-only ignored entries at root.
-                for (name, is_dir) in self.list_local_dir_names(&self.local_ignored_dir) {
-                    if !is_ignored_path(&name) || seen_names.contains_key(&name) {
-                        continue;
-                    }
-                    let cino = self
-                        .lock_state()?
-                        .get_or_insert_ignored(&name, is_dir, false);
-                    let ftype = if is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    seen_names.insert(name, (INodeNo(cino), ftype));
-                }
-
-                // 4. Local `.Trash-$UID` directories at root (never synced).
-                for (name, is_dir) in self.list_local_dir_names(&self.local_trash_dir) {
-                    if !is_trash_path(&name) || seen_names.contains_key(&name) {
-                        continue;
-                    }
-                    let cino = self.lock_state()?.get_or_insert_trash(&name, is_dir, false);
-                    let ftype = if is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    seen_names.insert(name, (INodeNo(cino), ftype));
-                }
-
-                for (name, (cino, ftype)) in seen_names {
-                    entries.push((name, cino, ftype));
-                }
-            }
-            NodeKind::Synced { item_id, is_dir } => {
-                if !is_dir {
-                    return Err(Errno::ENOTDIR);
-                }
-                let item = tree.items_by_id.get(&item_id).ok_or(Errno::ENOENT)?;
-                let mut seen_names: BTreeMap<String, (INodeNo, FileType)> = BTreeMap::new();
-
-                let synced_children = tree.children_of(&item.id);
-                if offset == 0 {
-                    let remote_children: Vec<RemoteDriveItem> = synced_children
-                        .iter()
-                        .filter_map(|c| c.remote.clone())
-                        .collect();
-                    self.read_guard.on_readdir(&item.rel_path, &remote_children);
-                }
-                for child in synced_children {
-                    let cino =
-                        self.lock_state()?
-                            .get_or_insert_synced(&child.id, child.is_dir, false);
-                    let ftype = if child.is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    seen_names.insert(child.name.clone(), (INodeNo(cino), ftype));
-                }
-
-                if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {
-                    for (name, is_dir) in self.list_local_dir_names(&shadow_dir) {
-                        let child_rel = join_rel_path(&item.rel_path, &name);
-                        if !is_ignored_path(&child_rel) || seen_names.contains_key(&name) {
-                            continue;
-                        }
-                        let cino = self
-                            .lock_state()?
-                            .get_or_insert_ignored(&child_rel, is_dir, false);
-                        let ftype = if is_dir {
-                            FileType::Directory
-                        } else {
-                            FileType::RegularFile
-                        };
-                        seen_names.insert(name, (INodeNo(cino), ftype));
-                    }
-                }
-
-                for (name, (cino, ftype)) in seen_names {
-                    entries.push((name, cino, ftype));
-                }
-            }
-            NodeKind::LocalIgnored { rel_path, is_dir } => {
-                if !is_dir {
-                    return Err(Errno::ENOTDIR);
-                }
-                let dir_path = self.disk_path_for_ignored(&rel_path)?;
-                for (name, child_is_dir) in self.list_local_dir_names(&dir_path) {
-                    let child_rel = join_rel_path(&rel_path, &name);
-                    let cino =
-                        self.lock_state()?
-                            .get_or_insert_ignored(&child_rel, child_is_dir, false);
-                    let ftype = if child_is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    entries.push((name, INodeNo(cino), ftype));
-                }
-            }
-            NodeKind::LocalTrash { rel_path, is_dir } => {
-                if !is_dir {
-                    return Err(Errno::ENOTDIR);
-                }
-                let dir_path = self.disk_path_for_trash(&rel_path)?;
-                for (name, child_is_dir) in self.list_local_dir_names(&dir_path) {
-                    let child_rel = join_rel_path(&rel_path, &name);
-                    let cino =
-                        self.lock_state()?
-                            .get_or_insert_trash(&child_rel, child_is_dir, false);
-                    let ftype = if child_is_dir {
-                        FileType::Directory
-                    } else {
-                        FileType::RegularFile
-                    };
-                    entries.push((name, INodeNo(cino), ftype));
-                }
-            }
-            NodeKind::VirtualFile { .. } | NodeKind::Unlinked { .. } => {
-                return Err(Errno::ENOTDIR);
-            }
-        }
+        let entries = {
+            let state = self.lock_state()?;
+            state
+                .open_dirs
+                .get(&file_handle.0)
+                .map(|s| s.entries.clone())
+        };
+        let entries = match entries {
+            Some(snap) => snap,
+            None => self.build_dir_snapshot(ino)?,
+        };
 
         for (idx, (name, child_ino, ftype)) in entries.into_iter().enumerate() {
             let entry_offset = (idx as u64) + 1;
@@ -3014,67 +3996,6 @@ impl AsyncFilesystem for OutpostFuseFs {
     }
 }
 
-impl OutpostFuseFs {
-    fn apply_synced_move_and_rename(
-        &self,
-        src_item: &EffectiveSyncedItem,
-        src_parent_id: &str,
-        dst_parent_id: Option<&str>,
-        dst_name: &str,
-        tree: &EffectiveTree,
-    ) -> FuseResult<()> {
-        let dst_parent_key = dst_parent_id.unwrap_or("");
-        let same_parent = src_parent_id == dst_parent_key;
-        let same_name = src_item.name == dst_name;
-
-        if same_parent && !same_name {
-            self.offline_engine
-                .queue_rename(&src_item.id, dst_name)
-                .map_err(drive_err_to_errno)?;
-        } else if !same_parent && same_name {
-            self.offline_engine
-                .queue_move(&src_item.id, dst_parent_id)
-                .map_err(drive_err_to_errno)?;
-        } else if !same_parent && !same_name {
-            // Avoid intermediate name collision in destination parent when possible.
-            let dst_has_src_name = tree.find_child(dst_parent_key, &src_item.name).is_some();
-            let src_has_dst_name = tree.find_child(src_parent_id, dst_name).is_some();
-            if dst_has_src_name && !src_has_dst_name {
-                self.offline_engine
-                    .queue_rename(&src_item.id, dst_name)
-                    .map_err(drive_err_to_errno)?;
-                self.offline_engine
-                    .queue_move(&src_item.id, dst_parent_id)
-                    .map_err(drive_err_to_errno)?;
-            } else {
-                self.offline_engine
-                    .queue_move(&src_item.id, dst_parent_id)
-                    .map_err(drive_err_to_errno)?;
-                self.offline_engine
-                    .queue_rename(&src_item.id, dst_name)
-                    .map_err(drive_err_to_errno)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn relocate_ignored_shadow_dir(&self, old_rel: &str, new_rel: &str) {
-        let Ok(src_dir) = self.disk_path_for_ignored(old_rel) else {
-            return;
-        };
-        if !src_dir.exists() {
-            return;
-        }
-        if let Ok(dst_dir) = Self::ensure_local_parent_dir(&self.local_ignored_dir, new_rel) {
-            if fs::rename(&src_dir, &dst_dir).is_ok() {
-                if let Ok(mut state) = self.lock_state() {
-                    state.rewrite_ignored_prefix(old_rel, new_rel);
-                }
-            }
-        }
-    }
-}
-
 fn attr_from_response(
     fs_ref: &OutpostFuseFs,
     ino: u64,
@@ -3093,20 +4014,40 @@ fn attr_from_response(
             FILE_PERM,
         )
     } else {
-        fs_ref.attr_for_synced(ino, existing, None)
+        fs_ref.attr_for_synced(ino, existing, None, None)
     }
 }
 
-trait UnwrapErrOr<E> {
-    fn unwrap_err_or(self, fallback: E) -> E;
+fn resolve_time_or_now(t: Option<TimeOrNow>) -> Option<SystemTime> {
+    match t? {
+        TimeOrNow::SpecificTime(st) => Some(st),
+        TimeOrNow::Now => Some(SystemTime::now()),
+    }
 }
 
-impl<T, E> UnwrapErrOr<E> for std::result::Result<T, E> {
-    fn unwrap_err_or(self, fallback: E) -> E {
-        match self {
-            Ok(_) => fallback,
-            Err(e) => e,
+fn apply_local_times(
+    path: &Path,
+    is_dir: bool,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+) {
+    if is_dir {
+        return;
+    }
+    let atime_v = resolve_time_or_now(atime);
+    let mtime_v = resolve_time_or_now(mtime);
+    if atime_v.is_none() && mtime_v.is_none() {
+        return;
+    }
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let mut times = FileTimes::new();
+        if let Some(a) = atime_v {
+            times = times.set_accessed(a);
         }
+        if let Some(m) = mtime_v {
+            times = times.set_modified(m);
+        }
+        let _ = file.set_times(times);
     }
 }
 
@@ -3137,8 +4078,7 @@ fn safe_join_rel(base: &Path, rel: &str) -> FuseResult<PathBuf> {
     Ok(out)
 }
 
-fn read_file_slice(path: &Path, offset: u64, len: usize) -> FuseResult<Vec<u8>> {
-    let file = File::open(path).map_err(io_err_to_errno)?;
+fn read_fd_slice(file: &File, offset: u64, len: usize) -> FuseResult<Vec<u8>> {
     let file_len = file.metadata().map_err(io_err_to_errno)?.len();
     if offset >= file_len || len == 0 {
         return Ok(Vec::new());
@@ -3159,6 +4099,16 @@ fn read_file_slice(path: &Path, offset: u64, len: usize) -> FuseResult<Vec<u8>> 
     Ok(buf)
 }
 
+fn read_fd_all(file: &File, size: u64) -> FuseResult<Vec<u8>> {
+    let len = usize::try_from(size).map_err(|_| Errno::EFBIG)?;
+    read_fd_slice(file, 0, len)
+}
+
+fn read_path_slice(path: &Path, offset: u64, len: usize) -> FuseResult<Vec<u8>> {
+    let file = File::open(path).map_err(io_err_to_errno)?;
+    read_fd_slice(&file, offset, len)
+}
+
 fn move_local_path(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -3172,6 +4122,15 @@ fn move_local_path(src: &Path, dst: &Path) -> io::Result<()> {
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+fn remove_any_local(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

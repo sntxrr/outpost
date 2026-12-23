@@ -556,13 +556,8 @@ mod linux_harness {
 
         let mut mount_cfg = FuseMountConfig::new(&mountpoint);
         mount_cfg.listen_prepare_for_sleep = false; // We test real D-Bus PrepareForSleep explicitly below!
-        let mount_handle = mount_drive(
-            fuse_fs,
-            Arc::clone(&sleep_guard),
-            &mount_cfg,
-            tokio::runtime::Handle::current(),
-        )
-        .expect("mount Outpost Drive FUSE3");
+        let mount_handle = mount_drive(fuse_fs, &mount_cfg, tokio::runtime::Handle::current())
+            .expect("mount Outpost Drive FUSE3");
 
         let os_adapter = mount_handle.os_sync_adapter(Arc::clone(&storage));
         let sync_engine = SyncEngine::new(
@@ -755,6 +750,50 @@ mod linux_harness {
             b"v5-vscode-trunc"
         );
 
+        // 4D. Vim/Emacs backup-by-rename pattern: rename target -> target~ then create new target!
+        let vim_backup = notes_dir.join("shared-doc.md~");
+        fs::rename(&shared_path, &vim_backup).unwrap();
+        assert_eq!(fs::read(&vim_backup).unwrap(), b"v5-vscode-trunc");
+        assert!(!shared_path.exists());
+        fs::write(&shared_path, b"v6-vim-backup-rename").unwrap();
+        assert_eq!(fs::read(&shared_path).unwrap(), b"v6-vim-backup-rename");
+        let rep = offline_engine.replay_all(&access_token).await.unwrap();
+        assert!(
+            rep.failed.is_empty() && rep.trash_impact_held.is_empty(),
+            "Vim/Emacs backup-by-rename must preserve item_id without triggering Trash hold: failed={:?} held={:?}",
+            rep.failed,
+            rep.trash_impact_held
+        );
+        assert_eq!(
+            server.public_download_share(&share_token).await,
+            b"v6-vim-backup-rename"
+        );
+        fs::remove_file(&vim_backup).unwrap();
+
+        // 4E. Two concurrent open writers on the same synced file share one working copy.
+        {
+            use std::os::unix::fs::FileExt;
+            let concurrent_path = notes_dir.join("concurrent.txt");
+            fs::write(&concurrent_path, b"0000000000").unwrap();
+            let f1 = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&concurrent_path)
+                .unwrap();
+            let f2 = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&concurrent_path)
+                .unwrap();
+            f1.write_all_at(b"AAAA", 0).unwrap();
+            f2.write_all_at(b"BBBB", 6).unwrap();
+            drop(f1);
+            drop(f2);
+            assert_eq!(fs::read(&concurrent_path).unwrap(), b"AAAA00BBBB");
+            let rep = offline_engine.replay_all(&access_token).await.unwrap();
+            assert!(rep.failed.is_empty());
+        }
+
         // Verify item_id remained identical and ZERO temp/lock files hit the server!
         let srv_page = client
             .list_drive_items_recursive(&access_token, None, Some(1000), true)
@@ -843,6 +882,24 @@ mod linux_harness {
         fs::write(vault_dir.join("#autosave.md#"), b"emacs-autosave").unwrap();
         fs::write(vault_dir.join(".~lock.Budget.ods#"), b"lo-lock").unwrap();
 
+        // Open-then-unlink POSIX pattern on local-only ignored temp file keeps working via live OS fd!
+        {
+            use std::os::unix::fs::FileExt;
+            let unlinked_tmp = vault_dir.join("ephemeral.swp");
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&unlinked_tmp)
+                .unwrap();
+            fs::remove_file(&unlinked_tmp).unwrap();
+            f.write_all_at(b"still-writable-after-unlink", 0).unwrap();
+            let mut buf = vec![0u8; 27];
+            f.read_exact_at(&mut buf, 0).unwrap();
+            assert_eq!(&buf, b"still-writable-after-unlink");
+        }
+
         assert!(
             storage.list_pending_changes().unwrap().is_empty(),
             "ignored files and .git/ MUST NEVER create Pending Changes"
@@ -910,6 +967,14 @@ mod linux_harness {
         fs::write(mountpoint.join("freedesktop-trash-me.txt"), b"bye-trash").unwrap();
         fs::create_dir(mountpoint.join("TrashFolder")).unwrap();
         fs::write(mountpoint.join("TrashFolder/inside.txt"), b"nested").unwrap();
+        // Put a local-only `.git/HEAD` inside TrashFolder to prove trashing a synced folder
+        // preserves local-only unpushed git data inside `.Trash-$UID/files/TrashFolder/.git/`!
+        fs::create_dir_all(mountpoint.join("TrashFolder/.git")).unwrap();
+        fs::write(
+            mountpoint.join("TrashFolder/.git/HEAD"),
+            b"ref: refs/heads/unpushed\n",
+        )
+        .unwrap();
         let rep = offline_engine.replay_all(&access_token).await.unwrap();
         assert!(rep.failed.is_empty());
 
@@ -918,6 +983,16 @@ mod linux_harness {
         fs::remove_dir(mountpoint.join("EmptyDir")).unwrap();
         assert!(!mountpoint.join("unlink-me.txt").exists());
         assert!(!mountpoint.join("EmptyDir").exists());
+
+        // Large-folder delete while listing (proves opendir snapshot stability — zero ENOTEMPTY):
+        let large_dir = mountpoint.join("LargeDeleteDir");
+        fs::create_dir(&large_dir).unwrap();
+        for i in 0..120 {
+            fs::write(large_dir.join(format!("item-{i:03}.txt")), b"x").unwrap();
+        }
+        fs::remove_dir_all(&large_dir)
+            .expect("remove_dir_all on 120-file dir must not skip entries");
+        assert!(!large_dir.exists());
 
         // FreeDesktop .Trash-$UID file-manager move:
         let uid = rustix::process::getuid().as_raw();
@@ -941,6 +1016,19 @@ mod linux_harness {
         .unwrap();
         assert!(!mountpoint.join("freedesktop-trash-me.txt").exists());
         assert!(!mountpoint.join("TrashFolder").exists());
+        // Local-only `.git/` inside the trashed folder MUST survive in local Trash!
+        assert_eq!(
+            fs::read(trash_root.join("files/TrashFolder/.git/HEAD")).unwrap(),
+            b"ref: refs/heads/unpushed\n"
+        );
+        // Restoring a 0-byte server-trashed stub back into the synced tree MUST be refused
+        // rather than silently uploading 0 bytes!
+        let restore_err = fs::rename(
+            trash_root.join("files/freedesktop-trash-me.txt"),
+            mountpoint.join("restored-from-stub.txt"),
+        )
+        .expect_err("restoring synced Trash stub must be refused");
+        assert_eq!(restore_err.raw_os_error(), Some(libc::EOPNOTSUPP));
 
         let rep = offline_engine.replay_all(&access_token).await.unwrap();
         assert!(
@@ -1066,6 +1154,12 @@ mod linux_harness {
         );
         assert!(sleep_guard.is_sleeping());
 
+        // Already-cached files MUST STILL BE READABLE while sleeping (zero network needed)!
+        assert_eq!(
+            fs::read(mountpoint.join("guarded.bin")).unwrap(),
+            guard_payload
+        );
+
         // Emit PrepareForSleep(false) (resume!) and verify post-resume read succeeds.
         *read_guard.stall_filename.lock().unwrap() = None;
         sender_conn
@@ -1087,6 +1181,34 @@ mod linux_harness {
             );
             tokio::task::yield_now().await;
         }
+        assert_eq!(fs::read(&cloud_path).unwrap(), cloud_payload);
+
+        // 7B-2. Real kernel FUSE_INTERRUPT: spawn a child reading an online_only file stalled
+        //       in ReadGuard, wait deterministically until it enters check_read, then SIGKILL
+        //       the child so Linux sends FUSE_INTERRUPT into RequestContext::interruptible!
+        content_cache.free_up_space_path("cloud-doc.txt").unwrap();
+        let (intr_tx, mut intr_rx) = mpsc::unbounded_channel();
+        *read_guard.stalled_tx.lock().unwrap() = Some(intr_tx);
+        *read_guard.stall_filename.lock().unwrap() = Some("cloud-doc.txt".to_string());
+        let mut reader_child = Command::new("cat")
+            .arg(&cloud_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat child for FUSE_INTERRUPT test");
+        let intr_rel = tokio::time::timeout(Duration::from_secs(5), intr_rx.recv())
+            .await
+            .expect("timed out waiting for cat child to enter stalled FUSE read")
+            .expect("intr channel closed");
+        assert_eq!(intr_rel, "cloud-doc.txt");
+        reader_child
+            .kill()
+            .await
+            .expect("SIGKILL stalled cat child");
+        let _ = tokio::time::timeout(Duration::from_secs(5), reader_child.wait())
+            .await
+            .expect("killed FUSE reader child MUST exit promptly via FUSE_INTERRUPT");
+        *read_guard.stall_filename.lock().unwrap() = None;
         assert_eq!(fs::read(&cloud_path).unwrap(), cloud_payload);
 
         dbus_shutdown.cancel();
@@ -1118,13 +1240,8 @@ mod linux_harness {
         let mut short_cfg = FuseMountConfig::new(&short_mountpoint);
         short_cfg.prefer_auto_unmount = false;
         short_cfg.listen_prepare_for_sleep = false;
-        let short_handle = mount_drive(
-            short_fs,
-            Arc::new(SleepGuard::new()),
-            &short_cfg,
-            tokio::runtime::Handle::current(),
-        )
-        .unwrap();
+        let short_handle =
+            mount_drive(short_fs, &short_cfg, tokio::runtime::Handle::current()).unwrap();
         assert!(!short_handle.auto_unmount_active());
         let timeout_err = fs::read(short_mountpoint.join("cloud-doc.txt"))
             .expect_err("stalled read MUST hit bounded io_timeout");
@@ -1202,7 +1319,6 @@ mod linux_harness {
         recovered_cfg.listen_prepare_for_sleep = false;
         let recovered_handle = mount_drive(
             recovered_fs,
-            Arc::new(SleepGuard::new()),
             &recovered_cfg,
             tokio::runtime::Handle::current(),
         )
