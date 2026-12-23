@@ -10,12 +10,10 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
-	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
-	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 func strPtr(s string) *string { return &s }
@@ -349,113 +347,6 @@ func TestCalendarTrashRestoreRecordsChangeAndDropsInvitationOnUIDClash(t *testin
 	}
 	if !sawTrashDelete {
 		t.Fatalf("expected calendar_trash delete change on restore, got %+v", changes)
-	}
-}
-
-func TestCalendarTrashMigrationUpgradeAndTriggers(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	dataDir := t.TempDir()
-
-	// 1. Migrate strictly BEFORE calendar_trash (referenced by migration name).
-	store, err := db.Open(ctx, db.OpenOptions{
-		DataDir:      dataDir,
-		MigrationsFS: testutil.MigrationsBefore(t, "calendar_trash"),
-	})
-	if err != nil {
-		t.Fatalf("open pre-migration db: %v", err)
-	}
-	if err := store.Migrate(ctx); err != nil {
-		_ = store.Close()
-		t.Fatalf("migrate before calendar_trash: %v", err)
-	}
-
-	now := "2027-03-10T12:00:00.000000Z"
-	userID := id.MustNew(id.PrefixUser)
-	wsID := "ws_" + strings.TrimPrefix(userID, "usr_")
-	calID := id.MustNew(id.PrefixCalendar)
-	preEvtID := id.MustNew(id.PrefixEvent)
-	sampleIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:pre-upgrade@example.test\r\nDTSTART:20270316T090000Z\r\nDTEND:20270316T100000Z\r\nSUMMARY:Pre Upgrade Review\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-
-	for _, stmt := range []struct {
-		q    string
-		args []any
-	}{
-		{`INSERT INTO users (id, email, username, display_name, password_hash, is_admin, status, storage_slug, created_at, updated_at) VALUES (?, 'mig@example.test', 'mig', 'Mig', 'hash', 0, 'active', 'mig', ?, ?)`, []any{userID, now, now}},
-		{`INSERT INTO workspaces (id, user_id, created_at) VALUES (?, ?, ?)`, []any{wsID, userID, now}},
-		{`INSERT INTO calendars (id, workspace_id, slug, name, color) VALUES (?, ?, 'projects', 'Projects', '#10b981')`, []any{calID, wsID}},
-		{`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, uid, ical, summary, starts_at, ends_at, deleted_at) VALUES (?, ?, ?, 'pre-upgrade@example.test', ?, 'Pre Upgrade Review', '2027-03-16T09:00:00Z', '2027-03-16T10:00:00Z', ?)`, []any{preEvtID, wsID, calID, sampleIcal, now}},
-	} {
-		if _, err := store.Writer().ExecContext(ctx, stmt.q, stmt.args...); err != nil {
-			_ = store.Close()
-			t.Fatalf("seed pre-migration row %q: %v", stmt.q, err)
-		}
-	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("close pre-migration store: %v", err)
-	}
-
-	// 2. Upgrade through calendar_trash to HEAD.
-	store, err = db.Open(ctx, db.OpenOptions{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("reopen db: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("migrate to HEAD: %v", err)
-	}
-
-	// Verify backfilled metadata on pre-existing row.
-	var origCalID, calName, calColor string
-	var calTrashID sql.NullString
-	if err := store.Reader().QueryRowContext(ctx,
-		`SELECT original_calendar_id, calendar_name, calendar_color, calendar_trash_id FROM calendar_event_trash WHERE id = ?`,
-		preEvtID,
-	).Scan(&origCalID, &calName, &calColor, &calTrashID); err != nil {
-		t.Fatalf("read backfilled calendar_event_trash: %v", err)
-	}
-	if origCalID != calID || calName != "Projects" || calColor != "#10b981" || calTrashID.Valid {
-		t.Fatalf("unexpected backfill: origCalID=%q calName=%q calColor=%q calTrashID=%+v", origCalID, calName, calColor, calTrashID)
-	}
-	var preUpgradeFTSHits int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH '"Pre Upgrade Review"'`).Scan(&preUpgradeFTSHits); err != nil || preUpgradeFTSHits != 1 {
-		t.Fatalf("expected pre-upgrade trashed event to remain searchable in calendar_trash_fts, got %d err=%v", preUpgradeFTSHits, err)
-	}
-
-	// Verify ON DELETE SET NULL on calendar_id preserves the trashed row and its snapshotted name/color.
-	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM calendars WHERE id = ?`, calID); err != nil {
-		t.Fatalf("delete calendar: %v", err)
-	}
-	var nullCalID sql.NullString
-	if err := store.Reader().QueryRowContext(ctx,
-		`SELECT calendar_id, calendar_name, calendar_color FROM calendar_event_trash WHERE id = ?`,
-		preEvtID,
-	).Scan(&nullCalID, &calName, &calColor); err != nil {
-		t.Fatalf("read row after calendar delete: %v", err)
-	}
-	if nullCalID.Valid || calName != "Projects" || calColor != "#10b981" {
-		t.Fatalf("expected calendar_id NULL with preserved metadata, got calID=%+v name=%q color=%q", nullCalID, calName, calColor)
-	}
-
-	// Verify recreated index_calendar_event_trash and unindex_calendar_event_trash triggers fire cleanly.
-	postEvtID := id.MustNew(id.PrefixEvent)
-	postIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:post-upgrade@example.test\r\nDTSTART:20270320T090000Z\r\nDTEND:20270320T100000Z\r\nSUMMARY:PostTriggerToken\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-	if _, err := store.Writer().ExecContext(ctx,
-		`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, ends_at, deleted_at)
-		 VALUES (?, ?, NULL, '', 'Projects', '#10b981', NULL, 'post-upgrade@example.test', ?, 'PostTriggerToken', '2027-03-20T09:00:00Z', '2027-03-20T10:00:00Z', ?)`,
-		postEvtID, wsID, postIcal, now,
-	); err != nil {
-		t.Fatalf("insert post-upgrade trash row: %v", err)
-	}
-	var ftsHits int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PostTriggerToken'`).Scan(&ftsHits); err != nil || ftsHits != 1 {
-		t.Fatalf("expected index_calendar_event_trash trigger hit=1, got %d err=%v", ftsHits, err)
-	}
-	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM calendar_event_trash WHERE id = ?`, postEvtID); err != nil {
-		t.Fatalf("delete post-upgrade trash row: %v", err)
-	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PostTriggerToken'`).Scan(&ftsHits); err != nil || ftsHits != 0 {
-		t.Fatalf("expected unindex_calendar_event_trash trigger hit=0, got %d err=%v", ftsHits, err)
 	}
 }
 

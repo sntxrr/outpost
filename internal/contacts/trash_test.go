@@ -2,24 +2,17 @@ package contacts_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"io"
-	"log/slog"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/tumbleweedlabs/outpost/internal/authctx"
-	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
-	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 func TestContactsTrashLifecycleGroupsSearchAndCascade(t *testing.T) {
@@ -395,149 +388,55 @@ func TestContactsTrashRestoreBareUIDAndRawGroupMemberUID(t *testing.T) {
 	}
 }
 
-func TestContactTrashMigrationUpgradeAndTriggers(t *testing.T) {
+func TestContactTrashSearchAndVIPCleanup(t *testing.T) {
 	t.Parallel()
+	h := newHarness(t)
 	ctx := t.Context()
-	dataDir := filepath.Join(t.TempDir(), "data")
-	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	fc := clock.NewFake(t0)
-	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	wsID := h.principal.WorkspaceID
+	userOrigin := contacts.OriginUser(h.principal.UserID)
 
-	// 1. Open and migrate strictly BEFORE address_book_trash (by migration name).
-	preStore, err := db.Open(ctx, db.OpenOptions{
-		DataDir:      dataDir,
-		MigrationsFS: testutil.MigrationsBefore(t, "address_book_trash"),
-		Logger:       discard,
-		Clock:        fc,
-	})
-	if err != nil {
-		t.Fatalf("db.Open pre-migration: %v", err)
-	}
-	if err := preStore.Migrate(ctx); err != nil {
-		_ = preStore.Close()
-		t.Fatalf("preStore.Migrate: %v", err)
-	}
-
-	userID := id.MustNew(id.PrefixUser)
-	wsID := "ws_" + userID
-	bookID := id.MustNew(id.PrefixAddressBook)
-	preTrashedID := id.MustNew(id.PrefixContact)
-	preVIPID := id.MustNew(id.PrefixMailVIP)
-	now := db.FormatTime(t0)
-	preCard := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + contacts.NormalizeUID(preTrashedID) + "\r\nFN:Pre Upgrade Contact\r\nN:Contact;Pre Upgrade;;;\r\nEMAIL:pre@example.test\r\nEND:VCARD\r\n"
-
-	execPre := func(q string, args ...any) {
-		t.Helper()
-		if _, err := preStore.Writer().ExecContext(ctx, q, args...); err != nil {
-			t.Fatalf("pre exec %q: %v", q, err)
-		}
-	}
-	execPre(`INSERT INTO users (id, email, username, display_name, password_hash, is_admin, status, storage_slug, created_at, updated_at)
-		VALUES (?, 'mig@example.test', 'mig', 'Mig', 'hash', 0, 'active', 'mig', ?, ?)`, userID, now, now)
-	execPre(`INSERT INTO workspaces (id, user_id, created_at) VALUES (?, ?, ?)`, wsID, userID, now)
-	execPre(`INSERT INTO address_books (id, workspace_id, name, slug) VALUES (?, ?, 'Legacy Book', 'legacy-book')`, bookID, wsID)
-	execPre(`INSERT INTO contact_trash (id, workspace_id, address_book_id, uid, first_name, last_name, organization, card, groups_json, groups_text, deleted_at)
-		VALUES (?, ?, ?, ?, 'Pre Upgrade', 'Contact', '', ?, '[]', 'LegacyGroup', ?)`,
-		preTrashedID, wsID, bookID, contacts.NormalizeUID(preTrashedID), preCard, now)
-	execPre(`INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`, preVIPID, wsID, preTrashedID, now)
-	if err := preStore.Close(); err != nil {
-		t.Fatalf("close preStore: %v", err)
-	}
-
-	// 2. Upgrade through address_book_trash to HEAD.
-	store, err := db.Open(ctx, db.OpenOptions{
-		DataDir: dataDir,
-		Logger:  discard,
-		Clock:   fc,
-	})
-	if err != nil {
-		t.Fatalf("db.Open post-migration: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("post migrate: %v", err)
-	}
-
-	// Verify all three triggers exist on the rebuilt contact_trash table.
-	for _, trig := range []string{"index_contact_trash", "unindex_contact_trash", "cleanup_mail_vips_on_contact_trash_delete"} {
-		var found string
-		err := store.Reader().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'contact_trash' AND name = ?`, trig).Scan(&found)
-		if err != nil || found != trig {
-			t.Fatalf("missing trigger %q on contact_trash after rebuild: err=%v", trig, err)
-		}
-	}
-
-	// Verify pre-upgrade row backfilled address_book_name and preserved mail_vips + FTS.
-	var backfilledName string
-	var trashBookID sql.NullString
-	if err := store.Reader().QueryRowContext(ctx, `SELECT address_book_name, address_book_trash_id FROM contact_trash WHERE id = ?`, preTrashedID).Scan(&backfilledName, &trashBookID); err != nil {
-		t.Fatalf("query upgraded contact_trash row: %v", err)
-	}
-	if backfilledName != "Legacy Book" || trashBookID.Valid {
-		t.Fatalf("upgraded contact_trash row = (name=%q, trashBookID=%+v), want ('Legacy Book', NULL)", backfilledName, trashBookID)
-	}
-
-	svc, err := contacts.NewService(contacts.Options{
-		Store:             store,
-		Jobs:              newFakeJobQueue(),
-		Clock:             fc,
-		AuthorizeMutation: func(context.Context, *sqlcgen.Queries, *authctx.Principal, bool, bool) error { return nil },
-		ProviderOutbox:    &recordingOutbox{},
-		OnWorkspaceChange: func(wsync.Change) {},
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	p := &authctx.Principal{UserID: userID, WorkspaceID: wsID}
-	userOrigin := contacts.OriginUser(userID)
-
-	// 3. Verify index_contact_trash trigger on fresh insert + in:trash search.
+	var book sqlcgen.AddressBook
 	var freshContact sqlcgen.Contact
-	if err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		var cerr error
-		freshContact, cerr = svc.CreateContactTx(ctx, q, userOrigin, wsID, bookID, contacts.Edit{
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		book, err = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Legacy Book")
+		if err != nil {
+			return err
+		}
+		freshContact, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, book.ID, contacts.Edit{
 			FirstName: strPtr("Triggered"),
 			LastName:  strPtr("Searchable"),
 			Details:   []contacts.Detail{{Line: -1, Kind: "EMAIL", Value: "trig@example.test"}},
 		})
-		return cerr
+		return err
 	}); err != nil {
-		t.Fatalf("CreateContactTx: %v", err)
+		t.Fatalf("seed contact: %v", err)
 	}
+
 	freshVIPID := id.MustNew(id.PrefixMailVIP)
-	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`,
-		freshVIPID, wsID, freshContact.ID, now); err != nil {
+	if _, err := h.store.Writer().ExecContext(ctx, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`,
+		freshVIPID, wsID, freshContact.ID, db.FormatTime(h.clk.Now())); err != nil {
 		t.Fatalf("seed fresh VIP: %v", err)
 	}
-	if err := svc.DeleteContact(ctx, p, userOrigin, freshContact.ID, contacts.ContactETag(freshContact.ID, freshContact.Version)); err != nil {
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, freshContact.ID, contacts.ContactETag(freshContact.ID, freshContact.Version)); err != nil {
 		t.Fatalf("DeleteContact: %v", err)
 	}
 
-	hits, err := svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
+	hits, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
 	if err != nil || len(hits.Items) != 1 || hits.Items[0].ID != freshContact.ID || hits.Items[0].AddressBook != "Legacy Book" {
 		t.Fatalf("in:trash search after trigger insert = %+v err=%v", hits.Items, err)
 	}
 
-	// 4. Verify unindex_contact_trash + cleanup_mail_vips_on_contact_trash_delete on purge.
-	if err := svc.PermanentDeleteTrashContact(ctx, p, freshContact.ID); err != nil {
+	if err := h.svc.PermanentDeleteTrashContact(ctx, h.principal, freshContact.ID); err != nil {
 		t.Fatalf("PermanentDeleteTrashContact: %v", err)
 	}
-	hitsAfterPurge, err := svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
+	hitsAfterPurge, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
 	if err != nil || len(hitsAfterPurge.Items) != 0 {
 		t.Fatalf("expected unindex_contact_trash to clear FTS on purge, got %+v err=%v", hitsAfterPurge.Items, err)
 	}
 	var freshVIPCount int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, freshVIPID).Scan(&freshVIPCount); err != nil || freshVIPCount != 0 {
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, freshVIPID).Scan(&freshVIPCount); err != nil || freshVIPCount != 0 {
 		t.Fatalf("expected cleanup_mail_vips_on_contact_trash_delete to remove VIP, got count=%d err=%v", freshVIPCount, err)
-	}
-
-	// Pre-upgrade VIP row is also cleaned when pre-upgrade trashed row is purged.
-	if err := svc.PermanentDeleteTrashContact(ctx, p, preTrashedID); err != nil {
-		t.Fatalf("PermanentDeleteTrashContact(pre): %v", err)
-	}
-	var preVIPCount int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, preVIPID).Scan(&preVIPCount); err != nil || preVIPCount != 0 {
-		t.Fatalf("expected pre-upgrade VIP removed on purge, got count=%d err=%v", preVIPCount, err)
 	}
 }
 

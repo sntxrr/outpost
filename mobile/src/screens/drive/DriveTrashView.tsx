@@ -51,7 +51,7 @@ export function DriveTrashView({
     <View style={[styles.header, { padding: spacing.md, gap: spacing.sm, borderBottomColor: colors.borderHairline }]}>
       {retentionDays !== null ? (
         <Text style={[typography.caption, { color: colors.textMuted }]}>
-          {`Items in Trash are deleted forever after ${pluralize(retentionDays, 'day', 'days')}.`}
+          {`Items in Trash are deleted permanently after ${pluralize(retentionDays, 'day', 'days')}.`}
         </Text>
       ) : null}
       {isOffline ? (

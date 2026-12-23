@@ -13,6 +13,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	_ "github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
@@ -1619,6 +1620,158 @@ func TestSQLMigrationBackfills(t *testing.T) {
 		`SELECT COUNT(*) FROM task_waiting_on WHERE task_id = 'tsk_1'`,
 	).Scan(&tsk1WaitCount); err != nil || tsk1WaitCount != 5 {
 		t.Fatalf("task_waiting_on_email tsk_1 row count = (%d, %v), want 5", tsk1WaitCount, err)
+	}
+	_ = s.Close()
+
+	// -------------------------------------------------------------------------
+	// 34. address_book_trash: rebuilds contact_trash preserving rows,
+	//     backfilling original_address_book_id & address_book_name, switching
+	//     address_book_id to ON DELETE SET NULL, and recreating FTS & VIP triggers.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("address_book_trash")
+	preBookID := id.MustNew(id.PrefixAddressBook)
+	preTrashedContactID := id.MustNew(id.PrefixContact)
+	preVIPID := id.MustNew(id.PrefixMailVIP)
+	preCard := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + contacts.NormalizeUID(preTrashedContactID) + "\r\nFN:Pre Upgrade Contact\r\nN:Contact;Pre Upgrade;;;\r\nEMAIL:pre@example.test\r\nEND:VCARD\r\n"
+	mustExec(s, `INSERT INTO address_books (id, workspace_id, name, slug) VALUES (?, ?, 'Legacy Book', 'legacy-book')`, preBookID, wsID)
+	mustExec(s, `INSERT INTO contact_trash (id, workspace_id, address_book_id, uid, first_name, last_name, organization, card, groups_json, groups_text, deleted_at)
+		VALUES (?, ?, ?, ?, 'Pre Upgrade', 'Contact', '', ?, '[]', 'LegacyGroup', ?)`,
+		preTrashedContactID, wsID, preBookID, contacts.NormalizeUID(preTrashedContactID), preCard, now)
+	mustExec(s, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`, preVIPID, wsID, preTrashedContactID, now)
+	_ = s.Close()
+
+	s = migrateThrough("address_book_trash")
+	for _, trig := range []struct {
+		tbl  string
+		name string
+	}{
+		{"contact_trash", "index_contact_trash"},
+		{"contact_trash", "unindex_contact_trash"},
+		{"contact_trash", "cleanup_mail_vips_on_contact_trash_delete"},
+		{"contacts", "cleanup_mail_vips_on_contact_delete"},
+	} {
+		var found string
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND name = ?`,
+			trig.tbl, trig.name,
+		).Scan(&found); err != nil || found != trig.name {
+			t.Fatalf("address_book_trash missing trigger %s.%s: err=%v", trig.tbl, trig.name, err)
+		}
+	}
+
+	var backfilledOrigBookID, backfilledBookName string
+	var trashBookID sql.NullString
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT original_address_book_id, address_book_name, address_book_trash_id FROM contact_trash WHERE id = ?`,
+		preTrashedContactID,
+	).Scan(&backfilledOrigBookID, &backfilledBookName, &trashBookID); err != nil {
+		t.Fatalf("address_book_trash read upgraded row: %v", err)
+	}
+	if backfilledOrigBookID != preBookID || backfilledBookName != "Legacy Book" || trashBookID.Valid {
+		t.Fatalf("address_book_trash upgraded row = (orig=%q, name=%q, trashBookID=%+v), want (%q, 'Legacy Book', NULL)",
+			backfilledOrigBookID, backfilledBookName, trashBookID, preBookID)
+	}
+
+	// Verify ON DELETE SET NULL on address_book_id preserves the trashed contact and its snapshotted book name.
+	mustExec(s, `DELETE FROM address_books WHERE id = ?`, preBookID)
+	var nullBookID sql.NullString
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT address_book_id, address_book_name FROM contact_trash WHERE id = ?`,
+		preTrashedContactID,
+	).Scan(&nullBookID, &backfilledBookName); err != nil {
+		t.Fatalf("address_book_trash read row after book delete: %v", err)
+	}
+	if nullBookID.Valid || backfilledBookName != "Legacy Book" {
+		t.Fatalf("address_book_trash after book delete = (bookID=%+v, name=%q), want (NULL, 'Legacy Book')", nullBookID, backfilledBookName)
+	}
+
+	// Verify recreated index_contact_trash, unindex_contact_trash, and cleanup_mail_vips_on_contact_trash_delete triggers fire cleanly.
+	postTrashedContactID := id.MustNew(id.PrefixContact)
+	postVIPID := id.MustNew(id.PrefixMailVIP)
+	postCard := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + contacts.NormalizeUID(postTrashedContactID) + "\r\nFN:Triggered Searchable\r\nN:Searchable;Triggered;;;\r\nEMAIL:trig@example.test\r\nEND:VCARD\r\n"
+	mustExec(s, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`, postVIPID, wsID, postTrashedContactID, now)
+	mustExec(s, `INSERT INTO contact_trash (id, workspace_id, address_book_id, original_address_book_id, address_book_name, address_book_trash_id, uid, first_name, last_name, organization, card, groups_json, groups_text, deleted_at)
+		VALUES (?, ?, NULL, '', 'Legacy Book', NULL, ?, 'Triggered', 'Searchable', '', ?, '[]', '', ?)`,
+		postTrashedContactID, wsID, contacts.NormalizeUID(postTrashedContactID), postCard, now)
+	var ctFTSHits int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_trash_fts MATCH 'Triggered'`).Scan(&ctFTSHits); err != nil || ctFTSHits != 1 {
+		t.Fatalf("address_book_trash index_contact_trash FTS hits = (%d, %v), want 1", ctFTSHits, err)
+	}
+	mustExec(s, `DELETE FROM contact_trash WHERE id = ?`, postTrashedContactID)
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_trash_fts MATCH 'Triggered'`).Scan(&ctFTSHits); err != nil || ctFTSHits != 0 {
+		t.Fatalf("address_book_trash unindex_contact_trash FTS hits = (%d, %v), want 0", ctFTSHits, err)
+	}
+	var postVIPCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, postVIPID).Scan(&postVIPCount); err != nil || postVIPCount != 0 {
+		t.Fatalf("address_book_trash post-upgrade VIP cleanup count = (%d, %v), want 0", postVIPCount, err)
+	}
+	mustExec(s, `DELETE FROM contact_trash WHERE id = ?`, preTrashedContactID)
+	var preVIPCount int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, preVIPID).Scan(&preVIPCount); err != nil || preVIPCount != 0 {
+		t.Fatalf("address_book_trash pre-upgrade VIP cleanup count = (%d, %v), want 0", preVIPCount, err)
+	}
+	_ = s.Close()
+
+	// -------------------------------------------------------------------------
+	// 35. calendar_trash: rebuilds calendar_event_trash preserving rows,
+	//     backfilling original_calendar_id / calendar_name / calendar_color,
+	//     switching calendar_id to ON DELETE SET NULL, and recreating FTS triggers.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("calendar_trash")
+	preCalID := id.MustNew(id.PrefixCalendar)
+	preEvtID := id.MustNew(id.PrefixEvent)
+	preEventIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:pre-upgrade@example.test\r\nDTSTART:20270316T090000Z\r\nDTEND:20270316T100000Z\r\nSUMMARY:Pre Upgrade Review\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	mustExec(s, `INSERT INTO calendars (id, workspace_id, slug, name, color) VALUES (?, ?, 'projects', 'Projects', '#10b981')`, preCalID, wsID)
+	mustExec(s, `INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, uid, ical, summary, starts_at, ends_at, deleted_at)
+		VALUES (?, ?, ?, 'pre-upgrade@example.test', ?, 'Pre Upgrade Review', '2027-03-16T09:00:00Z', '2027-03-16T10:00:00Z', ?)`,
+		preEvtID, wsID, preCalID, preEventIcal, now)
+	_ = s.Close()
+
+	s = migrateThrough("calendar_trash")
+	var origCalID, calName, calColor string
+	var calTrashID sql.NullString
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT original_calendar_id, calendar_name, calendar_color, calendar_trash_id FROM calendar_event_trash WHERE id = ?`,
+		preEvtID,
+	).Scan(&origCalID, &calName, &calColor, &calTrashID); err != nil {
+		t.Fatalf("calendar_trash read backfilled row: %v", err)
+	}
+	if origCalID != preCalID || calName != "Projects" || calColor != "#10b981" || calTrashID.Valid {
+		t.Fatalf("calendar_trash backfill = (orig=%q, name=%q, color=%q, trashID=%+v), want (%q, 'Projects', '#10b981', NULL)",
+			origCalID, calName, calColor, calTrashID, preCalID)
+	}
+	var preCalFTSHits int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH '"Pre Upgrade Review"'`).Scan(&preCalFTSHits); err != nil || preCalFTSHits != 1 {
+		t.Fatalf("calendar_trash pre-upgrade FTS hits = (%d, %v), want 1", preCalFTSHits, err)
+	}
+
+	// Verify ON DELETE SET NULL on calendar_id preserves the trashed event and its snapshotted metadata.
+	mustExec(s, `DELETE FROM calendars WHERE id = ?`, preCalID)
+	var nullCalID sql.NullString
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT calendar_id, calendar_name, calendar_color FROM calendar_event_trash WHERE id = ?`,
+		preEvtID,
+	).Scan(&nullCalID, &calName, &calColor); err != nil {
+		t.Fatalf("calendar_trash read row after calendar delete: %v", err)
+	}
+	if nullCalID.Valid || calName != "Projects" || calColor != "#10b981" {
+		t.Fatalf("calendar_trash after calendar delete = (calID=%+v, name=%q, color=%q), want (NULL, 'Projects', '#10b981')",
+			nullCalID, calName, calColor)
+	}
+
+	// Verify recreated index_calendar_event_trash and unindex_calendar_event_trash triggers fire cleanly.
+	postEvtID := id.MustNew(id.PrefixEvent)
+	postEventIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:post-upgrade@example.test\r\nDTSTART:20270320T090000Z\r\nDTEND:20270320T100000Z\r\nSUMMARY:PostTriggerToken\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	mustExec(s, `INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, ends_at, deleted_at)
+		VALUES (?, ?, NULL, '', 'Projects', '#10b981', NULL, 'post-upgrade@example.test', ?, 'PostTriggerToken', '2027-03-20T09:00:00Z', '2027-03-20T10:00:00Z', ?)`,
+		postEvtID, wsID, postEventIcal, now)
+	var postCalFTSHits int
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PostTriggerToken'`).Scan(&postCalFTSHits); err != nil || postCalFTSHits != 1 {
+		t.Fatalf("calendar_trash index_calendar_event_trash hits = (%d, %v), want 1", postCalFTSHits, err)
+	}
+	mustExec(s, `DELETE FROM calendar_event_trash WHERE id = ?`, postEvtID)
+	if err := s.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PostTriggerToken'`).Scan(&postCalFTSHits); err != nil || postCalFTSHits != 0 {
+		t.Fatalf("calendar_trash unindex_calendar_event_trash hits = (%d, %v), want 0", postCalFTSHits, err)
 	}
 	_ = s.Close()
 

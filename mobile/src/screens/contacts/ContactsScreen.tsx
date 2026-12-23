@@ -1967,7 +1967,7 @@ export function ContactsScreen({
                 {
                   id: 'keep',
                   testID: 'contact-delete-following-keep',
-                  label: 'Move contact only',
+                  label: 'Move only the contact to Trash',
                   disabled: mutationBusy,
                   onPress: () => {
                     void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'keep');

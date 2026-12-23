@@ -130,7 +130,7 @@ export function ContactsDialogs({
                   finishDeleteContacts([choice.contact], choice.bookID, 'keep');
                 }}
               >
-                Move contact only
+                Move only the contact to Trash
               </button>
               <button
                 type="button"

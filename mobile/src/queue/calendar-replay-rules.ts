@@ -1356,7 +1356,7 @@ export async function enqueueCalendarEventDelete(
       isRecurring: false,
       ...buildAttendeeEnqueueFields(input),
     },
-    displayLabel: input.displayLabel ?? 'Delete event',
+    displayLabel: input.displayLabel ?? 'Move event to Trash',
     onAfterDurableCommit: input.onAfterDurableCommit,
   });
 }

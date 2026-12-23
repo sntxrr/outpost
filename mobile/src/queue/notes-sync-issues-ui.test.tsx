@@ -354,14 +354,15 @@ describe('PendingCalendarConfirmPrompt — held Note delete with an active Share
     );
   }
 
-  it('asks before trashing and Delete anyway sends the held delete', async () => {
+  it('asks before trashing and Move to Trash anyway sends the held delete', async () => {
     const harness = await createNotesQueueHarness();
     try {
       const record = await holdSharedDelete(harness);
       expect(harness.requests.some((req) => req.url.endsWith('/api/v1/drive/trash'))).toBe(false);
 
       await renderPrompt(harness);
-      expect(screen.getByText('Delete shared note?')).toBeTruthy();
+      expect(screen.getByText('Move shared note to Trash?')).toBeTruthy();
+      expect(screen.getByText('Move to Trash anyway')).toBeTruthy();
       expect(screen.getByText(/2 active Share Links/)).toBeTruthy();
       expect(screen.getByText('Delete “Shared plan”')).toBeTruthy();
 
@@ -375,7 +376,7 @@ describe('PendingCalendarConfirmPrompt — held Note delete with an active Share
       expect(trash).toHaveLength(1);
       expect(trash[0]?.body).toEqual({ item_ids: ['nte_shared'] });
       expect(harness.engine.getSnapshot().items).toHaveLength(0);
-      expect(screen.queryByText('Delete shared note?')).toBeNull();
+      expect(screen.queryByText('Move shared note to Trash?')).toBeNull();
     } finally {
       await harness.cleanup();
     }
@@ -392,7 +393,7 @@ describe('PendingCalendarConfirmPrompt — held Note delete with an active Share
         expect(harness.engine.getSnapshot().items).toHaveLength(0);
       });
       expect(harness.requests.some((req) => req.url.endsWith('/api/v1/drive/trash'))).toBe(false);
-      expect(screen.queryByText('Delete shared note?')).toBeNull();
+      expect(screen.queryByText('Move shared note to Trash?')).toBeNull();
     } finally {
       await harness.cleanup();
     }

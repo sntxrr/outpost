@@ -705,13 +705,13 @@ test('offers plain action buttons on local event and contact deletes with follow
 
   await page.goto(`/calendar?view=agenda&date=${eventDay}`);
 
-  // 1. Single following task: Cancel keeps everything, "Move event only" keeps the task cleanly.
+  // 1. Single following task: Cancel keeps everything, "Move only the event to Trash" keeps the task cleanly.
   await page.getByRole('button', { name: 'Dentist appointment', exact: true }).click();
   await page.getByRole('button', { name: 'Move to Trash' }).click();
   const deleteDialog = page.locator('dialog[open]');
   await expect(deleteDialog).toBeVisible();
   await expect(deleteDialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
-  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move event only');
+  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move only the event to Trash');
   await expect(deleteDialog.getByTestId('calendar-delete-event-and-tasks')).toHaveText('Move event and task to Trash');
 
   await deleteDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -733,7 +733,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await page.getByRole('button', { name: 'Board offsite', exact: true }).click();
   await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(deleteDialog).toBeVisible();
-  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move event only');
+  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move only the event to Trash');
   await expect(deleteDialog.getByTestId('calendar-delete-event-and-tasks')).toHaveText('Move event and 2 tasks to Trash');
   await deleteDialog.getByTestId('calendar-delete-event-and-tasks').click();
   const multiToast = page.getByTestId('toast').filter({ hasText: 'Moved "Board offsite" to Trash' });
@@ -754,7 +754,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveCount(0);
   await expect(deleteDialog.getByRole('button', { name: 'Move to Trash', exact: true })).toBeVisible();
   await deleteDialog.getByLabel('Entire series').check();
-  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move event only');
+  await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Move only the event to Trash');
   await expect(deleteDialog.getByTestId('calendar-delete-event-and-tasks')).toHaveText('Move event and task to Trash');
   await deleteDialog.getByLabel('This occurrence').check();
   await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveCount(0);
@@ -767,20 +767,20 @@ test('offers plain action buttons on local event and contact deletes with follow
     return `${t.due_date}|${t.deleted_at ?? ''}|${t.follow?.kind ?? ''}|${Boolean(t.follow_event_deleted)}`;
   }).toBe(`${nextWeekDay}||event|false`);
 
-  // 4. Local Contact delete with birthday-following task: test Cancel, "Move contact only", and "Move contact and task to Trash".
+  // 4. Local Contact delete with birthday-following task: test Cancel, "Move only the contact to Trash", and "Move contact and task to Trash".
   await page.goto(`/contacts?contact=${contactKeep.id}`);
   await page.getByRole('button', { name: 'Actions for this contact' }).click();
   await page.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   const contactDeleteDialog = page.getByTestId('contact-delete-following-dialog');
   await expect(contactDeleteDialog).toBeVisible();
-  await expect(contactDeleteDialog.getByTestId('contact-delete-only')).toHaveText('Move contact only');
+  await expect(contactDeleteDialog.getByTestId('contact-delete-only')).toHaveText('Move only the contact to Trash');
   await expect(contactDeleteDialog.getByTestId('contact-delete-with-tasks')).toHaveText('Move contact and task to Trash');
   // Cancel keeps contact and task intact.
   await contactDeleteDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(contactDeleteDialog).toHaveCount(0);
   expect((await readTask(context, origin, birthdayKeepTask.id)).follow?.kind).toBe('birthday');
 
-  // "Move contact only" trashes the contact while keeping the task detached with no deleted-event flag.
+  // "Move only the contact to Trash" trashes the contact while keeping the task detached with no deleted-event flag.
   await page.getByRole('button', { name: 'Actions for this contact' }).click();
   await page.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   await expect(contactDeleteDialog).toBeVisible();

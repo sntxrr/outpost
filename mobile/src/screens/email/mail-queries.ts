@@ -2955,7 +2955,7 @@ export function formatMailActionToastLabel(
     case 'trash':
       return `Moved to Trash${plural}`;
     case 'delete':
-      return `Deleted forever${plural}`;
+      return `Deleted permanently${plural}`;
     case 'spam':
       return `Marked as spam${plural}`;
     case 'not_spam':

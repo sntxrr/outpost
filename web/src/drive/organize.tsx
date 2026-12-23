@@ -111,7 +111,7 @@ export async function runDriveAction(action: DriveAction, value?: string): Promi
       });
       checkResponse(response);
       // Queued work (S3) has no Undo: it has not happened yet when this returns.
-      if (response.response.status === 202) return { message: 'Trash operation queued in Activity & Uploads.', toast: true };
+      if (response.response.status === 202) return { message: 'Moving to Trash…', toast: true };
       const items = [...action.items];
       const copy = items.length === 1
         ? formatSingleTrashToast(items[0]!.name, 'item')

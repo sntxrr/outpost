@@ -1172,7 +1172,7 @@ export function DriveScreen({
   const emptyTrash = useCallback(async () => {
     const ok = await runConfirmDestructive({
       title: 'Empty Trash?',
-      message: 'Everything in Trash is deleted forever. This can’t be undone.',
+      message: 'Everything in Trash is deleted permanently. This can’t be undone.',
       confirmLabel: 'Empty Trash',
     });
     if (ok) {

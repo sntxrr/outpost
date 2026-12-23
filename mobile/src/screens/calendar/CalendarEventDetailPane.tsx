@@ -3276,7 +3276,7 @@ export function CalendarEventDetailPane({
                   ]}
                 >
                   <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Move event only
+                    Move only the event to Trash
                   </Text>
                 </Pressable>
                 <Pressable

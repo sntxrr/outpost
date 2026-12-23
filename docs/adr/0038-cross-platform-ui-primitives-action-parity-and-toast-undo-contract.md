@@ -66,6 +66,7 @@ Multi-select action trays across **Notes**, **Mail**, **Tasks**, **Drive**, and 
 - **Unified Trash/Undo toast copy across all six Apps on both web and mobile:**
   - Single item moved to Trash: `Moved "<title>" to Trash` + inline `Undo`.
   - Multiple items moved to Trash: `Moved X <items> to Trash` + inline `Undo`.
+  - Queued async Trash operations (e.g., S3 Drive/Notes `202 Accepted` jobs where inline `Undo` is not yet available): `Moving "<title>" to Trash…` or `Moving to Trash…`.
   - Offline mobile deletes: `Moved "<title>" to Trash · Offline` (or `Moved X <items> to Trash · Offline`) with a working inline `Undo` that cancels the queued offline delete mutation by ID in the local queue.
   - Deleting an open item from a detail sheet or overlay closes that detail surface immediately so the Trash/Undo toast is clearly visible and no stale `404` flashes behind it.
 

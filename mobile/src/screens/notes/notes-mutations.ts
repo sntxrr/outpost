@@ -821,6 +821,6 @@ export async function deleteNoteForever(
   const result = await apiClient.DELETE('/api/v1/drive/trash/{id}', {
     params: { path: { id: item.id } },
   });
-  check(result, 'Could not delete the note forever.');
+  check(result, 'Could not delete the note permanently.');
   invalidateNotesQueries(ctx.queryClient);
 }

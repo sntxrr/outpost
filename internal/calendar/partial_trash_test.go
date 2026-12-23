@@ -2,18 +2,15 @@ package calendar_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
-	"github.com/tumbleweedlabs/outpost/internal/testutil"
 )
 
 func expandOccurrenceKeys(t *testing.T, ctx context.Context, raw, start, end string) []calendar.Occurrence {
@@ -697,88 +694,34 @@ func TestCalendarPartialTrashRestoreFallbacksReadOnlyAndQuietOriginRestore(t *te
 	}
 }
 
-func TestCalendarPartialTrashMigrationUpgradePreservesRowsAndTriggers(t *testing.T) {
+func TestCalendarPartialTrashFTSTriggers(t *testing.T) {
 	t.Parallel()
+	h := newTestHarness(t)
 	ctx := t.Context()
-	dataDir := t.TempDir()
+	wsID := h.principal.WorkspaceID
+	cal := h.createCalendar(t, "Work", false, false)
 
-	// 1. Migrate strictly BEFORE calendar_partial_trash (referenced by migration name).
-	store, err := db.Open(ctx, db.OpenOptions{
-		DataDir:      dataDir,
-		MigrationsFS: testutil.MigrationsBefore(t, "calendar_partial_trash"),
-	})
-	if err != nil {
-		t.Fatalf("open before calendar_partial_trash: %v", err)
-	}
-	if err := store.Migrate(ctx); err != nil {
-		_ = store.Close()
-		t.Fatalf("migrate before calendar_partial_trash: %v", err)
-	}
-
-	now := db.FormatTime(time.Date(2027, 3, 15, 10, 0, 0, 0, time.UTC))
-	userID := id.MustNew(id.PrefixUser)
-	wsID := "ws_01965f00-0000-7000-8000-000000000138"
-	calID := id.MustNew(id.PrefixCalendar)
-	preEvtID := id.MustNew(id.PrefixEvent)
-	sampleIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:pre-partial@example.test\r\nDTSTART:20270316T090000Z\r\nDTEND:20270316T100000Z\r\nSUMMARY:Pre Partial Event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-
-	for _, stmt := range []struct {
-		q    string
-		args []any
-	}{
-		{`INSERT INTO users (id, email, username, display_name, password_hash, is_admin, status, storage_slug, created_at, updated_at) VALUES (?, 'partialmig@example.test', 'partialmig', 'Partial Mig', 'hash', 0, 'active', 'partialmig', ?, ?)`, []any{userID, now, now}},
-		{`INSERT INTO workspaces (id, user_id, created_at) VALUES (?, ?, ?)`, []any{wsID, userID, now}},
-		{`INSERT INTO calendars (id, workspace_id, slug, name, color) VALUES (?, ?, 'work', 'Work', '#2563eb')`, []any{calID, wsID}},
-		{`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, ends_at, deleted_at) VALUES (?, ?, ?, ?, 'Work', '#2563eb', NULL, 'pre-partial@example.test', ?, 'Pre Partial Event', '2027-03-16T09:00:00Z', '2027-03-16T10:00:00Z', ?)`, []any{preEvtID, wsID, calID, calID, sampleIcal, now}},
-	} {
-		if _, err := store.Writer().ExecContext(ctx, stmt.q, stmt.args...); err != nil {
-			_ = store.Close()
-			t.Fatalf("seed pre-migration row: %v", err)
-		}
-	}
-	_ = store.Close()
-
-	// 2. Upgrade through calendar_partial_trash to HEAD.
-	store, err = db.Open(ctx, db.OpenOptions{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("open upgraded store: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("migrate to HEAD: %v", err)
-	}
-
-	var trashKind, parentID, recID, metaJSON string
-	if err := store.Reader().QueryRowContext(ctx,
-		`SELECT trash_kind, parent_event_id, recurrence_id, recurrence_meta_json FROM calendar_event_trash WHERE id = ?`,
-		preEvtID,
-	).Scan(&trashKind, &parentID, &recID, &metaJSON); err != nil {
-		t.Fatalf("read upgraded row: %v", err)
-	}
-	if trashKind != calendar.TrashKindEvent || parentID != "" || recID != "" || metaJSON != "" {
-		t.Fatalf("unexpected upgraded defaults: kind=%q parent=%q rec=%q meta=%q", trashKind, parentID, recID, metaJSON)
-	}
-
-	// Inserting and deleting a partial row fires FTS triggers cleanly.
+	now := db.FormatTime(h.clk.Now())
+	parentID := id.MustNew(id.PrefixEvent)
 	partialID := id.MustNew(id.PrefixEvent)
-	partialIcal := strings.ReplaceAll(sampleIcal, "Pre Partial Event", "PartialTriggerToken")
-	if _, err := store.Writer().ExecContext(ctx,
+	partialIcal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Outpost//Test//EN\r\nBEGIN:VEVENT\r\nUID:partial-fts@example.test\r\nDTSTART:20270316T090000Z\r\nDTEND:20270316T100000Z\r\nSUMMARY:PartialTriggerToken\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	// Inserting and deleting a partial Trash row fires FTS triggers cleanly.
+	if _, err := h.store.Writer().ExecContext(ctx,
 		`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, trash_kind, parent_event_id, recurrence_id, recurrence_meta_json, uid, ical, summary, starts_at, ends_at, deleted_at)
-		 VALUES (?, ?, ?, ?, 'Work', '#2563eb', NULL, 'occurrence', ?, '2027-03-16T09:00:00Z', '{}', 'pre-partial@example.test', ?, 'PartialTriggerToken', '2027-03-16T09:00:00Z', '2027-03-16T10:00:00Z', ?)`,
-		partialID, wsID, calID, calID, preEvtID, partialIcal, now,
+		 VALUES (?, ?, ?, ?, 'Work', '#2563eb', NULL, 'occurrence', ?, '2027-03-16T09:00:00Z', '{}', 'partial-fts@example.test', ?, 'PartialTriggerToken', '2027-03-16T09:00:00Z', '2027-03-16T10:00:00Z', ?)`,
+		partialID, wsID, cal.ID, cal.ID, parentID, partialIcal, now,
 	); err != nil {
 		t.Fatalf("insert partial trash row: %v", err)
 	}
 	var hits int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PartialTriggerToken'`).Scan(&hits); err != nil || hits != 1 {
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PartialTriggerToken'`).Scan(&hits); err != nil || hits != 1 {
 		t.Fatalf("expected FTS hit=1 on partial row insert, got %d err=%v", hits, err)
 	}
-	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM calendar_event_trash WHERE id = ?`, partialID); err != nil {
+	if _, err := h.store.Writer().ExecContext(ctx, `DELETE FROM calendar_event_trash WHERE id = ?`, partialID); err != nil {
 		t.Fatalf("delete partial row: %v", err)
 	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PartialTriggerToken'`).Scan(&hits); err != nil || hits != 0 {
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'PartialTriggerToken'`).Scan(&hits); err != nil || hits != 0 {
 		t.Fatalf("expected FTS hit=0 on partial row delete, got %d err=%v", hits, err)
 	}
-	var ignored sql.NullString
-	_ = ignored
 }

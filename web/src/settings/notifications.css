@@ -104,12 +104,6 @@
     border-color: color-mix(in oklab, var(--status-err) 42%, var(--border-hairline));
   }
 
-  .push-device-pill[data-tone="muted"] {
-    color: var(--text-muted);
-    background: var(--bg-subtle);
-    border-color: var(--border-hairline);
-  }
-
   .push-device-meta {
     @apply m-0 text-xs;
   }
@@ -165,21 +159,7 @@
     background: var(--bg-elevated);
   }
 
-  :root[data-surface="hybrid"] .push-device-icon {
-    background: var(--bg-subtle);
-  }
-
-  :root[data-surface="hybrid"] .push-device-pill[data-tone="warn"] {
-    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-subtle));
-  }
-
-  :root[data-surface="hybrid"] .push-device-pill[data-tone="err"] {
-    background: color-mix(in oklab, var(--status-err) 12%, var(--bg-subtle));
-  }
-
-  :root[data-surface="hybrid"] .push-device-pill[data-tone="muted"] {
-    background: var(--bg-subtle);
-  }
+  /* Hybrid inherits the base --bg-subtle surfaces above (distinct from Inset's --bg-elevated and Flat's --bg-canvas). */
 
   :root[data-surface="flat"] .push-device-icon {
     border-radius: 0.25rem;

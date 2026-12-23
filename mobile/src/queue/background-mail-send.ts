@@ -4,6 +4,7 @@ import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-sto
 import {
   mergeCapabilities,
   normalizeCapabilities,
+  supportsUnifiedContacts,
   type CapabilitySource,
 } from '../auth/capabilities';
 import {
@@ -1724,8 +1725,7 @@ async function prefetchSavedTextHeadless(options: {
   const cacheStore = await options.openCache();
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   const diskFullGuard = createDiskFullGuard();
-  const hasUnifiedContacts =
-    capabilities.length === 0 || capabilities.includes('unified_contacts');
+  const hasUnifiedContacts = supportsUnifiedContacts(capabilities);
   try {
     const apiClient = createOutpostClient({
       baseUrl,

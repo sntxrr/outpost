@@ -50,6 +50,7 @@ import {
   mergeCapabilities,
   registerDeviceWipeParticipants,
   runStartupWipeRecovery,
+  supportsUnifiedContacts,
   type AppProtocolPolicy,
   type AuthSignOutController,
   type NativeAuthStoreBridge,
@@ -2957,7 +2958,7 @@ export function RootProviders({
               }
               const authState = liveAuthStore.getState();
               const caps = authState.status === 'signed_in' ? authState.capabilities : [];
-              const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
+              const hasUnifiedContacts = supportsUnifiedContacts(caps);
               const targetContactIds = changes
                 .filter(
                   (c) =>
@@ -3567,7 +3568,7 @@ export function RootProviders({
               const diskFullGuard = createDiskFullGuard();
               const authState = liveAuthStore.getState();
               const caps = authState.status === 'signed_in' ? authState.capabilities : [];
-              const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
+              const hasUnifiedContacts = supportsUnifiedContacts(caps);
               const result = await runBackgroundReadPrefetch({
                 queryClient,
                 signal,
@@ -3913,7 +3914,7 @@ export function RootProviders({
       inFlight = true;
       const authState = liveAuthStore?.getState();
       const caps = authState?.status === 'signed_in' ? authState.capabilities : [];
-      const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
+      const hasUnifiedContacts = supportsUnifiedContacts(caps);
       void prefetchAllContactsToCache({
         apiClient: backgroundApiClient ?? wiredApiClient,
         queryClient,

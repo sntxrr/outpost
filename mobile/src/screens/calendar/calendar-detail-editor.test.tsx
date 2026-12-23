@@ -597,7 +597,7 @@ describe('Slice 2: Pinned RSVP & counter-proposal (offline single-event vs capab
 });
 
 describe('Slice 3: 3-way event-following delete prompt (online and offline #1113)', () => {
-  it('presents web-parity Cancel, "Move event only", and "Move event and task(s) to Trash" and passes following_tasks_action online', async () => {
+  it('presents web-parity Cancel, "Move only the event to Trash", and "Move event and task(s) to Trash" and passes following_tasks_action online', async () => {
     expect(deleteEventWithFollowingTasksLabel(1)).toBe('Move event and task to Trash');
     expect(deleteEventWithFollowingTasksLabel(3)).toBe('Move event and 3 tasks to Trash');
 
@@ -630,7 +630,7 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
     await fireEvent.press(screen.getByTestId('calendar-detail-delete-button'));
     expect(screen.getByTestId('calendar-delete-modal')).toBeTruthy();
     expect(screen.getByTestId('calendar-delete-cancel')).toBeTruthy();
-    expect(screen.getByText('Move event only')).toBeTruthy();
+    expect(screen.getByText('Move only the event to Trash')).toBeTruthy();
     expect(screen.getByText('Move event and 2 tasks to Trash')).toBeTruthy();
 
     // Cancel closes prompt without deleting
@@ -663,7 +663,7 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
     });
   });
 
-  it('queues offline 3-way event-following delete ("Move event only") via #1113 enqueueCalendarEventDelete', async () => {
+  it('queues offline 3-way event-following delete ("Move only the event to Trash") via #1113 enqueueCalendarEventDelete', async () => {
     const harness = await createRealQueueHarness();
     try {
       const doc = makeEventDocument({
