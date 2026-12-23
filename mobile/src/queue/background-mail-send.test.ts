@@ -26,8 +26,12 @@ import {
   registerBackgroundMailSendTask,
   runBackgroundMailSendPass,
   setActiveBackgroundMailSendProvider,
+  setActiveBackgroundRefreshProvider,
+  setBackgroundForegroundStateReader,
   unregisterBackgroundMailSendTask,
   type BackgroundMailSendTaskAdapter,
+  type BackgroundTaskExecutionBody,
+  type BackgroundTaskExpirationEvent,
 } from './background-mail-send';
 import { createPendingChangesEngine } from './engine';
 import {
@@ -311,8 +315,16 @@ function makeAuthRecord(
 function createFakeBackgroundTaskAdapter(options?: {
   readonly status?: number;
 }) {
-  const definedTasks = new Map<string, () => Promise<number>>();
-  const registeredTasks = new Map<string, { readonly minimumInterval?: number }>();
+  const definedTasks = new Map<string, (body?: BackgroundTaskExecutionBody) => Promise<number>>();
+  const registeredTasks = new Map<
+    string,
+    {
+      readonly minimumInterval?: number;
+      readonly processingInterval?: number;
+      readonly processingRequiresExternalPower?: boolean;
+    }
+  >();
+  const expirationListeners = new Set<(event?: BackgroundTaskExpirationEvent) => void>();
   let registerCalls = 0;
   let unregisterCalls = 0;
 
@@ -329,6 +341,9 @@ function createFakeBackgroundTaskAdapter(options?: {
     async isTaskRegisteredAsync(taskName) {
       return registeredTasks.has(taskName);
     },
+    async getTaskOptionsAsync(taskName) {
+      return registeredTasks.get(taskName) ?? null;
+    },
     async registerTaskAsync(taskName, taskOptions) {
       registerCalls += 1;
       registeredTasks.set(taskName, taskOptions ?? {});
@@ -337,12 +352,25 @@ function createFakeBackgroundTaskAdapter(options?: {
       unregisterCalls += 1;
       registeredTasks.delete(taskName);
     },
+    addExpirationListener(listener) {
+      expirationListeners.add(listener);
+      return {
+        remove: () => {
+          expirationListeners.delete(listener);
+        },
+      };
+    },
   };
 
   return {
     adapter,
     definedTasks,
     registeredTasks,
+    emitExpired(event?: BackgroundTaskExpirationEvent) {
+      for (const listener of [...expirationListeners]) {
+        listener(event);
+      }
+    },
     registerCalls: () => registerCalls,
     unregisterCalls: () => unregisterCalls,
   };
@@ -359,6 +387,8 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
 
   afterEach(async () => {
     setActiveBackgroundMailSendProvider(null);
+    setActiveBackgroundRefreshProvider(null);
+    setBackgroundForegroundStateReader(null);
     if (durableStore) {
       await durableStore.close().catch(() => undefined);
     }
@@ -956,7 +986,8 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
     await engine.stop();
   });
 
-  it('defines, registers, executes, and unregisters the expo-background-task cleanly and handles terminal revocation + app_too_old', async () => {
+  it('defines, registers, executes, and unregisters the background refresh task cleanly and handles terminal revocation + app_too_old', async () => {
+    setBackgroundForegroundStateReader(() => false);
     const fakeClock = createFakeClock('2026-12-19T12:00:00.000Z');
     await openTestStores(fakeClock.clock);
     const taskAdapter = createFakeBackgroundTaskAdapter();
@@ -1255,5 +1286,224 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
 
     expect(raceResult.status).toBe('cancelled_before_schedule');
     expect(scheduledIds.size).toBe(0);
+  });
+
+  it('defers to the active foreground sync engine when open and propagates iOS app_refresh/processing and Android periodic triggers', async () => {
+    const fakeClock = createFakeClock('2026-12-19T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const taskAdapter = createFakeBackgroundTaskAdapter();
+
+    const fetchImpl = jest.fn(async () => jsonResponse({ ok: true })) as unknown as typeof fetch;
+    const bridge = createMemoryAuthStoreBridge({
+      initialRecord: makeAuthRecord(fakeClock.now(), {
+        accessExpiresAt: new Date(fakeClock.now() + 15 * 60_000).toISOString(),
+      }),
+      initialInstallMarker: true,
+      fetchImpl,
+      now: fakeClock.now,
+    });
+    const authStore = createAuthStore({ bridge, fetchImpl, now: fakeClock.now });
+    await authStore.initialize();
+
+    let foreground = true;
+    const deferCalls = jest.fn();
+    const beginCalls = jest.fn();
+    const endCalls = jest.fn();
+    const observedRuns: { readonly trigger: string; readonly budget: string }[] = [];
+
+    setActiveBackgroundMailSendProvider(() => ({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      stagingStore,
+      authSession: authStore,
+      fetchImpl,
+      clock: fakeClock.clock,
+    }));
+    setActiveBackgroundRefreshProvider(() => ({
+      isForeground: () => foreground,
+      onDeferToForeground: deferCalls,
+      begin: beginCalls,
+      end: endCalls,
+      readConditions: async () => ({
+        networkConnected: true,
+        batteryLevel: 0.9,
+        charging: false,
+        lowPowerMode: false,
+      }),
+      steps: {
+        read_prefetch: async (ctx) => {
+          observedRuns.push({ trigger: ctx.trigger, budget: ctx.budget });
+        },
+      },
+    }));
+
+    await registerBackgroundMailSendTask({
+      adapter: taskAdapter.adapter,
+      minimumIntervalMinutes: 15,
+      processingIntervalMinutes: 60,
+      processingRequiresExternalPower: true,
+    });
+    expect(taskAdapter.registeredTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)).toEqual({
+      minimumInterval: 15,
+      processingInterval: 60,
+      processingRequiresExternalPower: true,
+    });
+
+    const executor = taskAdapter.definedTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)!;
+
+    // 1. App is foregrounded -> defers cleanly to foreground sync engine without touching background steps.
+    const fgResult = await executor({ data: { trigger: 'periodic', platform: 'android' } });
+    expect(fgResult).toBe(BACKGROUND_TASK_RESULT.Success);
+    expect(deferCalls).toHaveBeenCalledTimes(1);
+    expect(beginCalls).not.toHaveBeenCalled();
+    expect(observedRuns).toEqual([]);
+
+    // 2. App is backgrounded -> iOS daytime BGAppRefreshTask delivers short budget, BGProcessingTask & Android periodic deliver full budget.
+    foreground = false;
+    await expect(
+      executor({ data: { trigger: 'app_refresh', platform: 'ios' } }),
+    ).resolves.toBe(BACKGROUND_TASK_RESULT.Success);
+    await expect(
+      executor({ data: { trigger: 'processing', platform: 'ios' } }),
+    ).resolves.toBe(BACKGROUND_TASK_RESULT.Success);
+    await expect(
+      executor({ data: { trigger: 'periodic', platform: 'android' } }),
+    ).resolves.toBe(BACKGROUND_TASK_RESULT.Success);
+
+    expect(beginCalls).toHaveBeenCalledTimes(3);
+    expect(endCalls).toHaveBeenCalledTimes(3);
+    expect(observedRuns).toEqual([
+      { trigger: 'app_refresh', budget: 'short' },
+      { trigger: 'processing', budget: 'full' },
+      { trigger: 'periodic', budget: 'full' },
+    ]);
+  });
+
+  it('defers when foregrounded even before providers mount or with only the mail provider set (ADR-0036)', async () => {
+    const fakeClock = createFakeClock('2026-12-19T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const taskAdapter = createFakeBackgroundTaskAdapter();
+    defineBackgroundMailSendTask({ adapter: taskAdapter.adapter });
+    const executor = taskAdapter.definedTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)!;
+
+    // 1. App is foregrounded with NO providers mounted yet (cold boot / storage failure):
+    // must return Success immediately without opening durable.db or cache.db headlessly.
+    setBackgroundForegroundStateReader(() => true);
+    setActiveBackgroundMailSendProvider(null);
+    setActiveBackgroundRefreshProvider(null);
+    await expect(
+      executor({ data: { trigger: 'periodic', platform: 'android' } }),
+    ).resolves.toBe(BACKGROUND_TASK_RESULT.Success);
+
+    // 2. App is foregrounded with ONLY the mail provider mounted (before refresh provider attaches):
+    // must still defer and never invoke mail send or token refresh.
+    const mailProviderSpy = jest.fn(() => {
+      throw new Error('mail provider must not run while foregrounded');
+    });
+    setActiveBackgroundMailSendProvider(mailProviderSpy);
+    setActiveBackgroundRefreshProvider(null);
+    await expect(
+      executor({ data: { trigger: 'periodic', platform: 'android' } }),
+    ).resolves.toBe(BACKGROUND_TASK_RESULT.Success);
+    expect(mailProviderSpy).not.toHaveBeenCalled();
+  });
+
+  it('re-registers when schedule options change and scopes OS expiration events to the matching trigger', async () => {
+    const fakeClock = createFakeClock('2026-12-19T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const taskAdapter = createFakeBackgroundTaskAdapter();
+
+    // Register with defaults, then re-register identically (idempotent), then change interval (updates!).
+    await registerBackgroundMailSendTask({
+      adapter: taskAdapter.adapter,
+      minimumIntervalMinutes: 15,
+      processingIntervalMinutes: 60,
+      processingRequiresExternalPower: true,
+    });
+    await registerBackgroundMailSendTask({
+      adapter: taskAdapter.adapter,
+      minimumIntervalMinutes: 15,
+      processingIntervalMinutes: 60,
+      processingRequiresExternalPower: true,
+    });
+    expect(taskAdapter.registerCalls()).toBe(1);
+
+    await registerBackgroundMailSendTask({
+      adapter: taskAdapter.adapter,
+      minimumIntervalMinutes: 30,
+      processingIntervalMinutes: 90,
+      processingRequiresExternalPower: false,
+    });
+    expect(taskAdapter.registerCalls()).toBe(2);
+    expect(taskAdapter.registeredTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)).toEqual({
+      minimumInterval: 30,
+      processingInterval: 90,
+      processingRequiresExternalPower: false,
+    });
+
+    // Trigger-scoped expiration: an app_refresh expiry must NOT abort a running processing pass,
+    // while a matching processing expiry MUST abort it.
+    const fetchImpl = jest.fn(async () => jsonResponse({ ok: true })) as unknown as typeof fetch;
+    const bridge = createMemoryAuthStoreBridge({
+      initialRecord: makeAuthRecord(fakeClock.now(), {
+        accessExpiresAt: new Date(fakeClock.now() + 15 * 60_000).toISOString(),
+      }),
+      initialInstallMarker: true,
+      fetchImpl,
+      now: fakeClock.now,
+    });
+    const authStore = createAuthStore({ bridge, fetchImpl, now: fakeClock.now });
+    await authStore.initialize();
+
+    let releaseStep!: () => void;
+    let stepStarted!: () => void;
+    const stepStartedPromise = new Promise<void>((resolve) => {
+      stepStarted = resolve;
+    });
+    let observedAbortedAfterOtherExpiry = false;
+    let observedAbortedAfterMatchingExpiry = false;
+
+    setBackgroundForegroundStateReader(() => false);
+    setActiveBackgroundMailSendProvider(() => ({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      stagingStore,
+      authSession: authStore,
+      fetchImpl,
+      clock: fakeClock.clock,
+    }));
+    setActiveBackgroundRefreshProvider(() => ({
+      isForeground: () => false,
+      readConditions: async () => ({
+        networkConnected: true,
+        batteryLevel: 0.9,
+        charging: true,
+        lowPowerMode: false,
+      }),
+      steps: {
+        read_prefetch: async (ctx) => {
+          stepStarted();
+          await new Promise<void>((resolve) => {
+            releaseStep = resolve;
+          });
+          observedAbortedAfterOtherExpiry = ctx.signal.aborted;
+          taskAdapter.emitExpired({ trigger: 'processing' });
+          observedAbortedAfterMatchingExpiry = ctx.signal.aborted;
+        },
+      },
+    }));
+
+    const executor = taskAdapter.definedTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)!;
+    const runPromise = executor({ data: { trigger: 'processing', platform: 'ios' } });
+    await stepStartedPromise;
+
+    // Unrelated app_refresh expiry should NOT abort the running processing pass.
+    taskAdapter.emitExpired({ trigger: 'app_refresh' });
+    releaseStep();
+    const result = await runPromise;
+
+    expect(observedAbortedAfterOtherExpiry).toBe(false);
+    expect(observedAbortedAfterMatchingExpiry).toBe(true);
+    expect(result).toBe(BACKGROUND_TASK_RESULT.Failed);
   });
 });
