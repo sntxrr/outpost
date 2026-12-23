@@ -82,6 +82,7 @@ export {
   type StorageStartupErrorBannerProps,
 } from './StorageStartupErrorBanner';
 export {
+  COLD_LAUNCH_HYDRATION_TIMEOUT_MS,
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   createReactNativeForegroundLifecycleSource,

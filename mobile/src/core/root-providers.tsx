@@ -553,6 +553,12 @@ export interface LiveMobileRuntimeConfig {
   readonly onExternalIntentToast?: (toast: ExternalIntentToast) => void;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
   readonly profileRetryInitialDelayMs?: number;
+  /**
+   * Maximum time (ms) to hold the native splash screen while cold-launch local
+   * storage opens and compact hot query snapshots hydrate when `signedInUserId`
+   * is already known from persisted session metadata (default `COLD_LAUNCH_HYDRATION_TIMEOUT_MS` = 1500ms).
+   */
+  readonly coldLaunchHydrationTimeoutMs?: number;
   /** Optional callback invoked when boot wipe recovery + pre-first-paint hydration complete. */
   readonly onReady?: () => void;
 }
@@ -961,6 +967,14 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
 export const OFFLINE_PERSISTED_QUERY_GC_TIME_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * Fail-safe ceiling (ms) for holding the native splash screen while local
+ * storage opens and compact first-frame query snapshots hydrate on signed-in
+ * cold launch (ADR-0036 / #1313). Storage errors still fall through immediately
+ * to `StorageStartupErrorBanner` without waiting for this cap.
+ */
+export const COLD_LAUNCH_HYDRATION_TIMEOUT_MS = 1_500;
+
+/**
  * Root composition boundary for Stage B mobile adapters.
  * Keeps auth (#1042/#1043), storage & TanStack Query (#1044), sync & offline
  * reachability (#1045), Pending Changes (#1046), and final Settings/wipe wiring (#1047)
@@ -1130,6 +1144,9 @@ export function RootProviders({
   });
 
   const [liveReady, setLiveReady] = useState(!isLiveMode);
+  const [liveBootCompleted, setLiveBootCompleted] = useState(!isLiveMode);
+  const coldLaunchReleasedRef = useRef(!isLiveMode);
+  const coldLaunchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [liveCredsTemporarilyUnavailable, setLiveCredsTemporarilyUnavailable] = useState(false);
   const [liveAuthStore, setLiveAuthStore] = useState<OutpostAuthStore | null>(null);
   const [liveSignOutController, setLiveSignOutController] = useState<AuthSignOutController | null>(
@@ -1178,6 +1195,29 @@ export function RootProviders({
     setLiveRetryingStartupStorage(true);
     setSessionStartRetryNonce((n) => n + 1);
   }, []);
+
+  const clearColdLaunchTimer = useCallback(() => {
+    if (coldLaunchTimerRef.current !== null) {
+      clearTimeout(coldLaunchTimerRef.current);
+      coldLaunchTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseColdLaunchSplash = useCallback(() => {
+    clearColdLaunchTimer();
+    if (coldLaunchReleasedRef.current) {
+      return;
+    }
+    coldLaunchReleasedRef.current = true;
+    setLiveReady(true);
+    liveRuntimeConfigRef.current?.onReady?.();
+  }, [clearColdLaunchTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearColdLaunchTimer();
+    };
+  }, [clearColdLaunchTimer]);
 
   const pushBridge = useMemo<OutpostPushBridge>(
     () => liveRuntime?.pushBridge ?? createNativeOutpostPushBridge(),
@@ -1896,8 +1936,36 @@ export function RootProviders({
           }
         }
 
+        let holdSplashForHydration = false;
         if (!cancelled) {
-          setLiveAuthState(store.getState());
+          const finalAuthState = store.getState();
+          holdSplashForHydration =
+            finalAuthState.status === 'signed_in' &&
+            typeof finalAuthState.userId === 'string' &&
+            finalAuthState.userId.trim().length > 0 &&
+            typeof finalAuthState.instanceUrl === 'string' &&
+            finalAuthState.instanceUrl.trim().length > 0;
+          setLiveAuthState(finalAuthState);
+        }
+        if (!cancelled) {
+          setLiveBootCompleted(true);
+          if (holdSplashForHydration && !coldLaunchReleasedRef.current) {
+            const rawTimeoutMs =
+              liveRuntimeConfigRef.current?.coldLaunchHydrationTimeoutMs ??
+              COLD_LAUNCH_HYDRATION_TIMEOUT_MS;
+            const timeoutMs = Number.isFinite(rawTimeoutMs) ? Math.max(0, rawTimeoutMs) : COLD_LAUNCH_HYDRATION_TIMEOUT_MS;
+            if (timeoutMs === 0) {
+              releaseColdLaunchSplash();
+            } else {
+              clearColdLaunchTimer();
+              coldLaunchTimerRef.current = setTimeout(() => {
+                coldLaunchTimerRef.current = null;
+                releaseColdLaunchSplash();
+              }, timeoutMs);
+            }
+          } else {
+            releaseColdLaunchSplash();
+          }
         }
       } catch (error: unknown) {
         // H3: Never leave the app stuck on the splash screen if boot fails,
@@ -1912,11 +1980,15 @@ export function RootProviders({
           );
           setLiveCredsTemporarilyUnavailable(false);
           setLiveAuthState({ status: 'signed_out', reason: 'initial' });
+          setLiveBootCompleted(true);
+          releaseColdLaunchSplash();
         }
       } finally {
         if (!cancelled) {
-          setLiveReady(true);
-          cfg?.onReady?.();
+          setLiveBootCompleted(true);
+          if (coldLaunchTimerRef.current === null && !coldLaunchReleasedRef.current) {
+            releaseColdLaunchSplash();
+          }
         }
       }
     };
@@ -1925,10 +1997,11 @@ export function RootProviders({
 
     return () => {
       cancelled = true;
+      clearColdLaunchTimer();
       unsubscribeAuth?.();
       unregisterWipe?.();
     };
-  }, [isLiveMode, queryClient, reachabilityTracker, terminalWipe]);
+  }, [isLiveMode, queryClient, reachabilityTracker, terminalWipe, clearColdLaunchTimer, releaseColdLaunchSplash]);
 
   // Wired AuthSessionProvider whose signOut routes through AuthSignOutController
   // so durable wipe-in-progress marker is ALWAYS persisted before credential deletion.
@@ -2552,13 +2625,22 @@ export function RootProviders({
     }
   }, [signedInInstanceUrl, signedInUserId]);
 
-  // Open per-(Instance, User) MobileStorage, hydrate cached QueryClient snapshots
-  // BEFORE network fetch, attach query persistence, and start MobileSyncEngine +
-  // PendingChangesEngine cleanly with zero leaked handles on unmount or sign-out.
+  // Safety net: if boot completed and we are no longer in a known-user signed-in
+  // scope while the splash gate is still held, release immediately so launch never hangs.
+  useEffect(() => {
+    if (isLiveMode && liveBootCompleted && !liveReady && (!signedInInstanceUrl || !signedInUserId)) {
+      releaseColdLaunchSplash();
+    }
+  }, [isLiveMode, liveBootCompleted, liveReady, signedInInstanceUrl, signedInUserId, releaseColdLaunchSplash]);
+
+  // Open per-(Instance, User) MobileStorage, hydrate compact first-frame
+  // QueryClient snapshots BEFORE releasing the cold-launch splash screen (bounded
+  // by COLD_LAUNCH_HYDRATION_TIMEOUT_MS), attach compact query persistence, and
+  // start MobileSyncEngine + PendingChangesEngine cleanly with zero leaked handles.
   useEffect(() => {
     if (
       !isLiveMode ||
-      !liveReady ||
+      !liveBootCompleted ||
       !signedInInstanceUrl ||
       !signedInUserId ||
       !liveAuthStore ||
@@ -2574,6 +2656,7 @@ export function RootProviders({
     const filesystem = liveFilesystemRef.current;
     const binaryFileStore = liveBinaryFileStoreRef.current ?? createExpoBinaryFileStore();
     if (!roots || !sqliteDriver || !filesystem) {
+      releaseColdLaunchSplash();
       return;
     }
 
@@ -2645,6 +2728,26 @@ export function RootProviders({
       openedStorage = storage;
       liveStorageRef.current = storage;
 
+      // Instant cached startup BEFORE network fetch AND before hiding the native
+      // splash screen on cold launch (ADR-0036 / #1313).
+      await hydrateQueryClientFromCache(queryClient, storage.cache).catch(() => undefined);
+      if (cancelled) {
+        liveStorageRef.current = null;
+        await storage.close().catch(() => undefined);
+        return;
+      }
+
+      // Persist strictly the compact first-frame launch snapshot set into
+      // `query_snapshots` (enforcing ADR-0034 mail HTML exclusion & page-1 caps
+      // inside `query-persistence.ts`).
+      persistenceHandle = attachQueryCachePersistence(queryClient, storage.cache);
+      livePersistenceRef.current = persistenceHandle;
+
+      // Release the cold-launch splash gate as soon as local storage is open and
+      // the compact hot launch snapshot set is hydrated, so the very first frame
+      // renders cached data without waiting for network sync or queue startup.
+      releaseColdLaunchSplash();
+
       // Reconcile the persisted per-device "Drive in Files app" toggle before starting
       // sync so the first Drive delta catch-up signals native Files when enabled (#1246).
       if (liveFilesProviderRef.current) {
@@ -2654,8 +2757,6 @@ export function RootProviders({
           .catch(() => undefined);
       }
       if (cancelled) {
-        liveStorageRef.current = null;
-        await storage.close().catch(() => undefined);
         return;
       }
 
@@ -2676,27 +2777,6 @@ export function RootProviders({
       });
       // Reconcile any pre-mount fallback writes or crash-leftover orphans on startup.
       void automaticFileCache.reconcile().catch(() => undefined);
-
-      // Instant cached startup BEFORE network fetch (ADR-0036).
-      await hydrateQueryClientFromCache(queryClient, storage.cache).catch(() => undefined);
-      if (cancelled) {
-        liveStorageRef.current = null;
-        await storage.close().catch(() => undefined);
-        return;
-      }
-
-      persistenceHandle = attachQueryCachePersistence(queryClient, storage.cache, {
-        // ADR-0034: Never persist mail message HTML (especially load_remote=true with
-        // 24-hour signed proxy URLs) in cache.db query_snapshots; offline HTML storage
-        // is strictly managed by createMailHtmlOfflineCache (load_remote=false only).
-        shouldPersistQuery: (query) =>
-          !(
-            Array.isArray(query.queryKey) &&
-            query.queryKey[0] === 'mail' &&
-            query.queryKey[1] === 'message-html'
-          ),
-      });
-      livePersistenceRef.current = persistenceHandle;
 
       const cfg = liveRuntimeConfigRef.current;
       const protocolRevision =
@@ -3390,6 +3470,9 @@ export function RootProviders({
       setLiveStartupStorageError(recorded);
       setLiveStartupStorageErrors((prev) => [recorded, ...prev].slice(0, MAX_STARTUP_STORAGE_ERRORS));
       setLiveRetryingStartupStorage(false);
+      // Fall through immediately to the startup recovery banner instead of
+      // waiting for the cold-launch fail-safe timeout (#1313).
+      releaseColdLaunchSplash();
     });
 
     return () => {
@@ -3397,7 +3480,7 @@ export function RootProviders({
     };
   }, [
     isLiveMode,
-    liveReady,
+    liveBootCompleted,
     signedInInstanceUrl,
     signedInUserId,
     wiredApiClient,
@@ -3410,6 +3493,7 @@ export function RootProviders({
     queryClient,
     foregroundLifecycleSource,
     sessionStartRetryNonce,
+    releaseColdLaunchSplash,
   ]);
 
   const effectiveReachability = providedReachability ?? liveReachabilityState;

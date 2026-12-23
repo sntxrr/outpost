@@ -225,7 +225,7 @@ async function syncAndWaitForMessages(
   return messages;
 }
 
-describe('Wave 3 cache.db v4, orphan-free 2 GiB LRU cache, 500 MiB Notes hydrator, and FTS5 over real TLS', () => {
+describe('Wave 3 cache.db v5, orphan-free 2 GiB LRU cache, 500 MiB Notes hydrator, and FTS5 over real TLS', () => {
   it('enforces LRU eviction + real If-None-Match 304 + orphan-free 410 rebuild (re-hydrating notes while preserving durable.db and available-offline/)', async (t) => {
     const server = await startTestOutpostServer({ signal: t.signal });
     t.after(async () => {
@@ -273,7 +273,7 @@ describe('Wave 3 cache.db v4, orphan-free 2 GiB LRU cache, 500 MiB Notes hydrato
     });
 
     assert.equal(storage.cache.schemaVersion, CACHE_SCHEMA_VERSION);
-    assert.equal(CACHE_SCHEMA_VERSION, 4);
+    assert.equal(CACHE_SCHEMA_VERSION, 5);
 
     // 1. Prove 2 GiB LRU cache (configured with 240-byte ceiling for test) + real If-None-Match 304!
     let clockMs = 1_766_000_000_000;
@@ -676,7 +676,7 @@ describe('Wave 3 cache.db v4, orphan-free 2 GiB LRU cache, 500 MiB Notes hydrato
       await storage.close();
     });
 
-    // Hydrate Mail, Notes, and Drive into cache.db v4 FTS5!
+    // Hydrate Mail, Notes, and Drive into cache.db v5 FTS5!
     await upsertMailMessagesFromSummaries(storage.cache, syncedMessages);
 
     const hydrator = createOfflineNotesHydrator({

@@ -18,6 +18,9 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
   const { theme } = useTheme();
   const pathname = usePathname();
   const mobileRuntime = useOptionalMobileRuntime();
+  // `mobileRuntime.ready` stays false until startup wipe recovery, appearance
+  // hydration, and (when `signedInUserId` is already persisted) local storage
+  // open + compact hot launch snapshot hydration finish (capped at ~1.5s).
   const runtimeReady = mobileRuntime ? mobileRuntime.ready : true;
 
   useEffect(() => {
