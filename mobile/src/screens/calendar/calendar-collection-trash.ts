@@ -37,11 +37,52 @@ export type CalendarTrashEntry =
 
 /**
  * Returns true when the connected Instance advertises `calendar_trash`
- * (ADR-0037), meaning local Calendar deletion (`DELETE /api/v1/calendars/{id}`)
- * and trashed local Calendar bundle endpoints are available.
+ * (ADR-0037), meaning local Calendar deletion (`DELETE /api/v1/calendars/{id}`),
+ * trashed local Calendar bundle endpoints, and recurring partial
+ * (`occurrence`/`following`) Calendar Trash are available.
  */
 export function supportsCalendarTrash(capabilities: CapabilitySource): boolean {
   return hasCapability(capabilities, MOBILE_CAPABILITIES.CALENDAR_TRASH);
+}
+
+export interface RecurringDeleteScopeCopy {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly occurrenceLabel: string;
+  readonly followingLabel: string;
+  readonly seriesLabel: string;
+  readonly partialScopesMoveToTrash: boolean;
+}
+
+/**
+ * Resolves the recurring Event scope-delete sheet copy based on server
+ * capabilities (ADR-0037). Servers advertising `calendar_trash` move all three
+ * scopes (`occurrence`, `following`, `series`) to 30-day Calendar Trash; older
+ * Instances only trash `series` and remove `occurrence`/`following` immediately.
+ */
+export function resolveRecurringDeleteScopeCopy(
+  capabilities: CapabilitySource,
+  retentionDays = 30,
+): RecurringDeleteScopeCopy {
+  if (supportsCalendarTrash(capabilities)) {
+    return {
+      title: 'Move repeating event to Trash',
+      subtitle: `Deleted occurrences stay in Calendar Trash for ${retentionDays} days.`,
+      occurrenceLabel: 'This event only',
+      followingLabel: 'This and following events',
+      seriesLabel: 'All events',
+      partialScopesMoveToTrash: true,
+    };
+  }
+  return {
+    title: 'Delete repeating event',
+    subtitle:
+      'Deleting “This event only” or “This and following events” removes them permanently on this server. “All events” moves the series to Trash.',
+    occurrenceLabel: 'This event only',
+    followingLabel: 'This and following events',
+    seriesLabel: 'All events',
+    partialScopesMoveToTrash: false,
+  };
 }
 
 /**

@@ -1,23 +1,27 @@
 -- name: InsertCalendarEventTrash :one
 INSERT INTO calendar_event_trash (
     id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id,
+    trash_kind, parent_event_id, recurrence_id, recurrence_meta_json,
     uid, dav_name, ical, summary,
     starts_at, unresolved_start_zone, ends_at, unresolved_end_zone,
     editable_start, recurring, email_link_json, invitation_json, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetCalendarEventTrash :one
 SELECT t.id, t.workspace_id, t.calendar_id, t.original_calendar_id,
     CAST(COALESCE(c.name, t.calendar_name) AS TEXT) AS resolved_calendar_name,
     CAST(COALESCE(c.color, t.calendar_color) AS TEXT) AS resolved_calendar_color,
-    t.calendar_trash_id, t.uid, t.dav_name, t.ical, t.summary,
+    t.calendar_trash_id, t.trash_kind, t.parent_event_id, t.recurrence_id, t.recurrence_meta_json,
+    t.uid, t.dav_name, t.ical, t.summary,
     t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone,
     t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
     CAST(COALESCE(c.read_only, 0) AS BOOLEAN) AS calendar_read_only,
-    c.sync_connection_id AS calendar_sync_connection_id
+    c.sync_connection_id AS calendar_sync_connection_id,
+    CAST(COALESCE(sc.kind, '') AS TEXT) AS calendar_sync_kind
 FROM calendar_event_trash t
 LEFT JOIN calendars c ON c.workspace_id = t.workspace_id AND c.id = t.calendar_id
+LEFT JOIN sync_connections sc ON sc.workspace_id = c.workspace_id AND sc.id = c.sync_connection_id
 WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND t.id = sqlc.arg(id)
   AND t.deleted_at > sqlc.arg(cutoff);
@@ -26,7 +30,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
 SELECT t.id, t.workspace_id, t.calendar_id, t.original_calendar_id,
     CAST(COALESCE(c.name, t.calendar_name) AS TEXT) AS resolved_calendar_name,
     CAST(COALESCE(c.color, t.calendar_color) AS TEXT) AS resolved_calendar_color,
-    t.calendar_trash_id, t.uid, t.dav_name, t.ical, t.summary,
+    t.calendar_trash_id, t.trash_kind, t.parent_event_id, t.recurrence_id,
+    t.uid, t.dav_name, t.ical, t.summary,
     t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone,
     t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
     CAST(COALESCE(c.read_only, 0) AS BOOLEAN) AS calendar_read_only
@@ -103,6 +108,7 @@ SELECT id, calendar_id, calendar_trash_id, uid, summary, starts_at, recurring, d
 FROM calendar_event_trash
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND uid = sqlc.arg(uid)
+  AND trash_kind = 'event'
   AND deleted_at > sqlc.arg(cutoff)
 ORDER BY deleted_at DESC, id DESC
 LIMIT 1;
@@ -220,3 +226,9 @@ SELECT EXISTS (
 -- name: GetCalendarEventInvitationRaw :one
 SELECT * FROM calendar_event_invitations
 WHERE workspace_id = ? AND event_id = ?;
+
+-- name: GetCalendarSyncKind :one
+SELECT CAST(COALESCE(sc.kind, '') AS TEXT) AS sync_kind
+FROM calendars c
+LEFT JOIN sync_connections sc ON sc.workspace_id = c.workspace_id AND sc.id = c.sync_connection_id
+WHERE c.workspace_id = ? AND c.id = ?;

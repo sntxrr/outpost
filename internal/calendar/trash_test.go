@@ -57,19 +57,33 @@ func TestCalendarTrashLifecycleAndSearch(t *testing.T) {
 		t.Fatalf("create events: %v", err)
 	}
 
-	// Deleting a single occurrence of a recurring series is an EXDATE edit, NOT Trash.
-	if err := h.svc.DeleteEvent(ctx, h.principal, userOrigin, series.ID, calendar.CollectionETag(series.ID, series.Version), calendar.EventScope{
+	// Deleting a single occurrence of a recurring series moves that occurrence
+	// snapshot into Calendar Trash with a unique evt_... ID while keeping the
+	// live parent series active.
+	delRes, err := h.svc.DeleteEventWithResult(ctx, h.principal, userOrigin, series.ID, calendar.CollectionETag(series.ID, series.Version), calendar.EventScope{
 		Scope:        "occurrence",
 		RecurrenceID: "2027-03-15T10:00:00",
-	}); err != nil {
+	}, calendar.EventFollowActionKeep)
+	if err != nil {
 		t.Fatalf("delete single occurrence: %v", err)
+	}
+	if delRes.TrashID == "" || delRes.TrashID == series.ID {
+		t.Fatalf("expected unique partial TrashID != series.ID, got %q", delRes.TrashID)
 	}
 	trash, err := h.svc.ListTrash(ctx, wsID, "", 50)
 	if err != nil {
-		t.Fatalf("ListTrash after EXDATE: %v", err)
+		t.Fatalf("ListTrash after occurrence delete: %v", err)
 	}
-	if len(trash.Items) != 0 {
-		t.Fatalf("expected 0 trashed items after single-occurrence EXDATE delete, got %d", len(trash.Items))
+	if len(trash.Items) != 1 || trash.Items[0].ID != delRes.TrashID || trash.Items[0].TrashKind != calendar.TrashKindOccurrence {
+		t.Fatalf("expected 1 partial occurrence trash item, got %+v", trash.Items)
+	}
+	// Restore the single occurrence so the rest of this test starts with empty Trash.
+	if _, err := h.svc.RestoreTrashEvent(ctx, h.principal, delRes.TrashID); err != nil {
+		t.Fatalf("restore single occurrence: %v", err)
+	}
+	trash, err = h.svc.ListTrash(ctx, wsID, "", 50)
+	if err != nil || len(trash.Items) != 0 {
+		t.Fatalf("expected 0 trashed items after restoring single occurrence, got %d err=%v", len(trash.Items), err)
 	}
 
 	// Deleting the standalone event moves it to Trash and hides it from live reads and live search.

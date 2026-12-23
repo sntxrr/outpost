@@ -35,12 +35,12 @@ export type PendingDelete = {
 
 export interface CalendarDeleteTransport {
   getEventETag: (id: string) => Promise<string | undefined>;
-  deleteEvent: (item: PendingDelete, etag: string) => Promise<void>;
+  deleteEvent: (item: PendingDelete, etag: string) => Promise<string | void>;
   deleteEventKeepalive: (item: PendingDelete) => void;
 }
 
 export interface CalendarDeleteQueue {
-  send: (item: PendingDelete) => Promise<void>;
+  send: (item: PendingDelete) => Promise<string | undefined>;
   sendKeepalive: (item: PendingDelete) => void;
 }
 
@@ -96,9 +96,11 @@ const defaultTransport: CalendarDeleteTransport = {
     return current.data?.etag;
   },
   async deleteEvent(item, etag) {
-    checkResponse(await apiClient.DELETE('/api/v1/calendar/events/{id}', {
+    const res = await apiClient.DELETE('/api/v1/calendar/events/{id}', {
       params: { path: { id: item.id }, query: calendarDeleteQuery(item), header: { 'If-Match': etag } },
-    }));
+    });
+    checkResponse(res);
+    return res.response.headers.get('X-Outpost-Trash-Id')?.trim() || undefined;
   },
   deleteEventKeepalive(item) {
     void fetch(calendarDeleteURL(item), {
@@ -121,15 +123,16 @@ export function createCalendarDeleteQueue(
 ): CalendarDeleteQueue {
   const queues = new Map<string, Promise<boolean>>();
 
-  function send(item: PendingDelete): Promise<void> {
+  function send(item: PendingDelete): Promise<string | undefined> {
     const before = queues.get(item.id);
-    const request = (async () => {
+    const request = (async (): Promise<string | undefined> => {
       let etag = item.etag;
       if (before && await before) {
         const currentETag = await transport.getEventETag(item.id);
         if (currentETag) etag = currentETag;
       }
-      await transport.deleteEvent(item, etag);
+      const trashID = await transport.deleteEvent(item, etag);
+      return trashID || undefined;
     })();
     const done = request.then(() => true, () => false);
     queues.set(item.id, done);
@@ -150,9 +153,28 @@ export function createCalendarDeleteQueue(
 
 const calendarDeleteQueue = createCalendarDeleteQueue();
 
-const messages: Record<RecurrenceScope | 'event', string> = {
-  event: 'Event deleted', occurrence: 'Event deleted', following: 'Following events deleted', series: 'Series deleted',
-};
+/**
+ * Optimistically hides the deleted event/occurrence immediately, serializes
+ * overlapping deletes on the same recurring series through the ETag-chaining
+ * queue (returning `X-Outpost-Trash-Id` when present), and removes the pending
+ * entry only after `settled` refreshes the Calendar queries.
+ */
+export async function sendCalendarDeleteImmediate(
+  item: PendingDelete,
+  settled: () => Promise<void> | void,
+  queue: CalendarDeleteQueue = calendarDeleteQueue,
+): Promise<string | undefined> {
+  set([...pending, item]);
+  try {
+    return await queue.send(item);
+  } finally {
+    try {
+      await settled();
+    } finally {
+      set(pending.filter((entry) => entry !== item));
+    }
+  }
+}
 
 /**
  * Hides the event and offers Undo via the Shell Held-Delete Coordinator; the
@@ -176,23 +198,19 @@ export function deleteWithUndo(
     }
   };
   const sendsCancellations = Boolean(item.sendFrom && item.sendTo?.length);
-  const movesToTrash = !item.scope || item.scope === 'series';
-  const trashCopy = sendsCancellations && movesToTrash
-    ? (item.scope === 'series'
-      ? formatSeriesTrashToast(item.title)
-      : formatSingleTrashToast(item.title, 'event'))
-    : undefined;
-  const message = trashCopy?.message ?? messages[item.scope ?? 'event'];
+  const trashCopy = item.scope === 'series'
+    ? formatSeriesTrashToast(item.title)
+    : formatSingleTrashToast(item.title, 'event');
   const detail = sendsCancellations
     ? (item.followingTasksAction === 'delete'
       ? 'Cancellation emails send and linked tasks move to Tasks Trash when this closes.'
       : 'Cancellation emails send when this closes.')
     : undefined;
   coordinator.hold({
-    message,
-    ...(trashCopy?.titleParts ? { titleParts: trashCopy.titleParts } : {}),
+    message: trashCopy.message,
+    ...(trashCopy.titleParts ? { titleParts: trashCopy.titleParts } : {}),
     ...(detail ? { detail } : {}),
-    commit: () => queue.send(item),
+    commit: async () => { await queue.send(item); },
     commitSync: () => queue.sendKeepalive(item),
     onUndo: removePending,
     onCommitted: finish,

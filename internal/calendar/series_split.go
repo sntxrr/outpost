@@ -13,7 +13,10 @@ import (
 
 // SplitSeries partitions the series by original recurrence identity, even for
 // an occurrence that has moved. A nil result for either half means that half
-// has no events. With no fields this is a truncation for "delete following".
+// has no events. With no fields this is a truncation for "delete following",
+// returning both the truncated past half and (when splittable) the future half
+// snapshot for Calendar Trash, with a safe fallback to past-only truncation so
+// exotic unsplittable rules never regress existing deletes.
 func SplitSeries(ctx context.Context, raw, key string, fields *Fields) (*Payload, *Payload, error) {
 	s, err := readSeriesSelection(ctx, raw, key)
 	if err != nil {
@@ -22,14 +25,38 @@ func SplitSeries(ctx context.Context, raw, key string, fields *Fields) (*Payload
 	if s.master.event.Component == nil {
 		return nil, nil, ErrSeriesSplit
 	}
-	retainSchedule := fields != nil && fields.Recurrence == nil
+	if fields == nil {
+		if pastPart, futurePart, err := s.partitionSeries(ctx, true); err == nil {
+			past, pastErr := s.buildPast(pastPart)
+			if pastErr != nil {
+				return nil, nil, pastErr
+			}
+			if past == nil {
+				orig, origErr := Inspect(s.raw)
+				if origErr != nil {
+					return nil, nil, origErr
+				}
+				return nil, &orig, nil
+			}
+			if future, futErr := s.buildFuture(ctx, futurePart, Fields{}, true); futErr == nil && future != nil {
+				return past, future, nil
+			}
+		}
+		pastPart, _, err := s.partitionSeries(ctx, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		past, err := s.buildPast(pastPart)
+		return past, nil, err
+	}
+	retainSchedule := fields.Recurrence == nil
 	pastPart, futurePart, err := s.partitionSeries(ctx, retainSchedule)
 	if err != nil {
 		return nil, nil, err
 	}
 	past, err := s.buildPast(pastPart)
-	if err != nil || fields == nil {
-		return past, nil, err
+	if err != nil {
+		return nil, nil, err
 	}
 	future, err := s.buildFuture(ctx, futurePart, *fields, retainSchedule)
 	if err != nil {
