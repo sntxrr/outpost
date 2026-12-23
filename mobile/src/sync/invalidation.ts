@@ -58,11 +58,16 @@ export function defaultQueryKeysForChange(change: SyncChangeItem): readonly Quer
       ];
     case 'tasks':
       return [['tasks'], ['tags']];
-    case 'settings':
-      if (change.resource_type === 'preferences') {
+    case 'settings': {
+      const resourceType = change.resource_type.trim().toLowerCase();
+      if (resourceType === 'preferences') {
         return [['settings'], ['me', 'preferences']];
       }
+      if (resourceType === 'push_device') {
+        return [['push', 'devices']];
+      }
       return [['settings']];
+    }
     case 'notifications':
       return [['notifications']];
     case 'shares':
@@ -78,7 +83,17 @@ export function defaultQueryKeysForChange(change: SyncChangeItem): readonly Quer
 export function isPreferencesSyncChange(change: SyncChangeItem): boolean {
   return (
     change.pillar.trim().toLowerCase() === 'settings' &&
-    change.resource_type === 'preferences'
+    change.resource_type.trim().toLowerCase() === 'preferences'
+  );
+}
+
+/**
+ * Returns true when a Workspace delta change invalidates `['push', 'devices']` (#1328).
+ */
+export function isPushDeviceSyncChange(change: SyncChangeItem): boolean {
+  return (
+    change.pillar.trim().toLowerCase() === 'settings' &&
+    change.resource_type.trim().toLowerCase() === 'push_device'
   );
 }
 
@@ -131,6 +146,24 @@ export function createPreferencesInvalidationRegistry(
       invalidateDefaultQueriesForChange(queryClient, change);
       if (isPreferencesSyncChange(change)) {
         void onPreferencesChanged(change);
+      }
+    },
+  };
+}
+
+/**
+ * Builds a `SyncPillarInvalidationRegistry` that keeps all default `settings`
+ * invalidations intact and invokes `onPushDeviceChanged` whenever a sync change
+ * updates a push device (`pillar: 'settings'`, `resource_type: 'push_device'`).
+ */
+export function createPushDeviceInvalidationRegistry(
+  onPushDeviceChanged: (change: SyncChangeItem) => void | Promise<void>,
+): SyncPillarInvalidationRegistry {
+  return {
+    settings: (queryClient, change) => {
+      invalidateDefaultQueriesForChange(queryClient, change);
+      if (isPushDeviceSyncChange(change)) {
+        void onPushDeviceChanged(change);
       }
     },
   };

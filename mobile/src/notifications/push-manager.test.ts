@@ -18,6 +18,7 @@ import {
   createDurablePushManagerPersistence,
   createPushManager,
   EXPLICIT_REMOVE_WINDOW_MS,
+  PENDING_FALLBACK_POLL_DELAYS_MS,
   PUSH_MANAGER_PERSISTENCE_KEY,
   type PersistedPushManagerRecord,
   type PushManagerPersistence,
@@ -26,16 +27,45 @@ import {
 
 function createFakeClock(initialIso = '2026-12-20T10:00:00Z'): SyncClock & {
   advanceMs(deltaMs: number): void;
+  pendingTimerCount(): number;
 } {
   let currentMs = Date.parse(initialIso);
+  let nextId = 1;
+  const timers = new Map<number, { fireAtMs: number; fn: () => void }>();
+
   return {
     now: () => currentMs,
     nowIso: () => new Date(currentMs).toISOString(),
-    setTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
-    clearTimeout: (handle) => clearTimeout(handle),
-    advanceMs(deltaMs: number) {
-      currentMs += deltaMs;
+    setTimeout: (fn, delayMs) => {
+      const id = nextId++;
+      timers.set(id, { fireAtMs: currentMs + Math.max(0, delayMs), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
     },
+    clearTimeout: (handle) => {
+      timers.delete(handle as unknown as number);
+    },
+    advanceMs(deltaMs: number) {
+      const targetMs = currentMs + Math.max(0, deltaMs);
+      while (true) {
+        let earliestId: number | null = null;
+        let earliestFireAt = Number.POSITIVE_INFINITY;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.fireAtMs <= targetMs && entry.fireAtMs < earliestFireAt) {
+            earliestFireAt = entry.fireAtMs;
+            earliestId = id;
+          }
+        }
+        if (earliestId === null) {
+          break;
+        }
+        const entry = timers.get(earliestId);
+        timers.delete(earliestId);
+        currentMs = earliestFireAt;
+        entry?.fn();
+      }
+      currentMs = targetMs;
+    },
+    pendingTimerCount: () => timers.size,
   };
 }
 
@@ -1182,7 +1212,7 @@ describe('mobile push-manager (#1182)', () => {
     managerRotated.dispose();
   });
 
-  it('on brand-new Android registration returning challenge_pending, persists context and issues one immediate follow-up POST so FCM challenge sees context on disk (M3)', async () => {
+  it('on brand-new Android registration returning challenge_pending, persists PendingChallengeContext once without issuing a redundant second POST now that Android buffers early challenges (#1328)', async () => {
     const androidToken: PushTokenInfo = {
       platform: 'android',
       token: 'fcm-fresh-device-token',
@@ -1241,17 +1271,13 @@ describe('mobile push-manager (#1182)', () => {
       getAppId: () => 'com.tumbleweedlabs.outpost',
       getDeviceLabel: () => 'Pixel 9',
       getTimeZone: () => 'UTC',
+      clock: createFakeClock(),
     });
 
     await manager.start();
-    // First POST returns deviceId + instanceHash -> sets context -> immediately re-POSTs once (never loops).
-    expect(events).toEqual([
-      'POST',
-      'setPending:mpd_and_fresh',
-      'setPending:mpd_and_fresh',
-      'POST',
-      'setPending:mpd_and_fresh',
-    ]);
+    // Single POST returns deviceId + instanceHash -> sets context once so Android's
+    // native early-challenge buffer replays any challenge that beat the HTTP response.
+    expect(events).toEqual(['POST', 'setPending:mpd_and_fresh']);
     expect(manager.getSnapshot().remotePushCoverage).toBe('unknown');
 
     manager.dispose();
@@ -2111,6 +2137,611 @@ describe('mobile push-manager (#1182)', () => {
       expect(manager.getSnapshot().instancePushStatus).toBe('unknown');
       expect(manager.getSnapshot().lastError).toMatch(/404|devices/i);
       manager.dispose();
+    });
+  });
+
+  describe('live confirmation, bounded fallback poll, pending tracking, and structured token errors (#1328)', () => {
+    function waitForSnapshot(
+      manager: {
+        getSnapshot(): PushManagerState;
+        subscribe(listener: (state: PushManagerState) => void): () => void;
+      },
+      predicate: (state: PushManagerState) => boolean,
+    ): Promise<PushManagerState> {
+      const current = manager.getSnapshot();
+      if (predicate(current)) {
+        return Promise.resolve(current);
+      }
+      return new Promise((resolve) => {
+        const unsub = manager.subscribe((next) => {
+          if (predicate(next)) {
+            unsub();
+            resolve(next);
+          }
+        });
+      });
+    }
+
+    async function flushMicrotasks(turns = 20): Promise<void> {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    }
+
+    it('flips pending -> active immediately on native onChallengeVerified and SSE push_device without re-POSTing redundant challenges', async () => {
+      const clock = createFakeClock('2026-12-20T10:00:00Z');
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+      let serverState: 'none' | 'pending' | 'active' = 'none';
+
+      const getMock = jest.fn(async () => ({
+        response: { ok: true, status: 200 },
+        data: {
+          items:
+            serverState === 'none'
+              ? []
+              : [
+                  {
+                    id: 'mpd_live_1',
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: serverState,
+                    timezone: 'UTC',
+                    created_at: '2026-12-20T10:00:00Z',
+                  },
+                ],
+          mobile_push_enabled: true,
+          mobile_push_revoked: false,
+          web_push_enabled: false,
+        },
+      }));
+      const postMock = jest.fn(async () => {
+        serverState = 'pending';
+        return {
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: true,
+            relay_instance_id_hash: 'aa'.repeat(32),
+            device: {
+              id: 'mpd_live_1',
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Maya iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'pending',
+              timezone: 'UTC',
+              created_at: '2026-12-20T10:00:00Z',
+              current: true,
+            },
+          },
+        };
+      });
+
+      const manager = createPushManager({
+        getApiClient: () => ({ GET: getMock, POST: postMock, PATCH: jest.fn() }) as unknown as OutpostApiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+
+      await manager.start();
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(manager.getSnapshot()).toMatchObject({
+        registrationState: 'pending',
+        pendingSinceMs: clock.now(),
+        pendingManualRetry: false,
+      });
+
+      // Native silent challenge verifies -> server flips to active -> onChallengeVerified fires.
+      serverState = 'active';
+      const becameActive = waitForSnapshot(
+        manager,
+        (s) => s.registrationState === 'active',
+      );
+      pushBridge.emitChallengeVerified({
+        deviceId: 'mpd_live_1',
+        verifiedAt: clock.nowIso(),
+      });
+      await becameActive;
+
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(manager.getSnapshot()).toMatchObject({
+        registrationState: 'active',
+        remotePushActive: true,
+        pendingSinceMs: null,
+        pendingManualRetry: false,
+      });
+      expect(clock.pendingTimerCount()).toBe(0);
+      manager.dispose();
+
+      // SSE push_device event flips pending -> active via read-only GET without re-POSTing.
+      serverState = 'none';
+      postMock.mockClear();
+      getMock.mockClear();
+      const sseManager = createPushManager({
+        getApiClient: () => ({ GET: getMock, POST: postMock, PATCH: jest.fn() }) as unknown as OutpostApiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await sseManager.start();
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(sseManager.getSnapshot().registrationState).toBe('pending');
+
+      serverState = 'active';
+      await sseManager.onPushDeviceSyncChange({
+        seq: 55,
+        pillar: 'settings',
+        resource_type: 'push_device',
+        resource_id: 'mpd_live_1',
+        op: 'upsert',
+      });
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(sseManager.getSnapshot().registrationState).toBe('active');
+      expect(sseManager.getSnapshot().pendingSinceMs).toBeNull();
+      sseManager.dispose();
+    });
+
+    it('runs a short bounded GET /api/v1/push/devices fallback poll while pending (never re-POSTing), stops cleanly at the cap, and tracks manual retry while pending', async () => {
+      const clock = createFakeClock('2026-12-20T10:00:00Z');
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+      let serverState: 'none' | 'pending' | 'active' = 'none';
+
+      const getMock = jest.fn(async () => ({
+        response: { ok: true, status: 200 },
+        data: {
+          items:
+            serverState === 'none'
+              ? []
+              : [
+                  {
+                    id: 'mpd_poll_1',
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: serverState,
+                    timezone: 'UTC',
+                    created_at: '2026-12-20T10:00:00Z',
+                  },
+                ],
+          mobile_push_enabled: true,
+          mobile_push_revoked: false,
+          web_push_enabled: false,
+        },
+      }));
+      const postMock = jest.fn(async () => {
+        serverState = 'pending';
+        return {
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: true,
+            relay_instance_id_hash: 'bb'.repeat(32),
+            device: {
+              id: 'mpd_poll_1',
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Maya iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'pending',
+              timezone: 'UTC',
+              created_at: '2026-12-20T10:00:00Z',
+              current: true,
+            },
+          },
+        };
+      });
+
+      const manager = createPushManager({
+        getApiClient: () => ({ GET: getMock, POST: postMock, PATCH: jest.fn() }) as unknown as OutpostApiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+
+      await manager.start();
+      const initialGets = getMock.mock.calls.length;
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(clock.pendingTimerCount()).toBe(1);
+
+      // Step through every bounded fallback poll delay without ever re-POSTing.
+      for (const delay of PENDING_FALLBACK_POLL_DELAYS_MS) {
+        clock.advanceMs(delay);
+        await flushMicrotasks();
+      }
+      expect(getMock.mock.calls.length).toBe(initialGets + PENDING_FALLBACK_POLL_DELAYS_MS.length);
+      expect(postMock).toHaveBeenCalledTimes(1);
+      // Bounded: no more poll timers scheduled once cap is reached.
+      expect(clock.pendingTimerCount()).toBe(0);
+
+      // Advancing further time triggers zero additional GETs.
+      clock.advanceMs(60_000);
+      await flushMicrotasks();
+      expect(getMock.mock.calls.length).toBe(initialGets + PENDING_FALLBACK_POLL_DELAYS_MS.length);
+
+      // Manual retry re-POSTs once, marks pendingManualRetry = true when still pending,
+      // and arms a fresh bounded fallback poll that flips to active once verified.
+      await manager.registerOrRetry();
+      expect(postMock).toHaveBeenCalledTimes(2);
+      expect(manager.getSnapshot().pendingManualRetry).toBe(true);
+      expect(clock.pendingTimerCount()).toBe(1);
+
+      serverState = 'active';
+      clock.advanceMs(PENDING_FALLBACK_POLL_DELAYS_MS[0]!);
+      await flushMicrotasks();
+      expect(manager.getSnapshot()).toMatchObject({
+        registrationState: 'active',
+        remotePushActive: true,
+        pendingSinceMs: null,
+        pendingManualRetry: false,
+      });
+      expect(clock.pendingTimerCount()).toBe(0);
+      expect(postMock).toHaveBeenCalledTimes(2);
+      manager.dispose();
+    });
+
+    it('surfaces structured permanent vs transient token errors, triggers refresh on manual retry, and auto-registers on token arrival', async () => {
+      const clock = createFakeClock('2026-12-20T10:00:00Z');
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+      let registered = false;
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: registered
+              ? [
+                  {
+                    id: 'mpd_recovered_1',
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: 'active',
+                    timezone: 'UTC',
+                    created_at: '2026-12-20T10:00:00Z',
+                  },
+                ]
+              : [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: jest.fn(async () => {
+          registered = true;
+          return {
+            response: { ok: true, status: 201 },
+            data: {
+              challenge_pending: false,
+              relay_instance_id_hash: 'dd'.repeat(32),
+              device: {
+                id: 'mpd_recovered_1',
+                platform: 'ios',
+                app_id: 'com.tumbleweedlabs.outpost',
+                device_label: 'Maya iPhone',
+                enabled: true,
+                os_notifications_enabled: true,
+                registration_state: 'active',
+                timezone: 'UTC',
+                created_at: '2026-12-20T10:00:00Z',
+                current: true,
+              },
+            },
+          };
+        }),
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      // 1. Permanent environment limit (Android firebase_not_configured) -> tokenError.permanent = true, remotePushCoverage = 'inactive'.
+      const unconfiguredBridge = createMemoryOutpostPushBridge({
+        initialTokenStatus: {
+          status: 'unavailable',
+          reason: 'firebase_not_configured',
+          permanent: true,
+          message: 'Firebase Cloud Messaging is not configured in this build.',
+        },
+      });
+      const permManager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge: unconfiguredBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await permManager.start();
+      expect(permManager.getSnapshot()).toMatchObject({
+        registrationState: 'unregistered',
+        remotePushCoverage: 'inactive',
+        lastError: null,
+        tokenError: {
+          reason: 'firebase_not_configured',
+          permanent: true,
+          message: 'Firebase Cloud Messaging is not configured in this build.',
+        },
+      });
+      permManager.dispose();
+
+      // 2. Transient launch-time APNs error -> manual retry refreshes token and succeeds.
+      const refreshSpy = jest.fn(() => ({
+        status: 'ok' as const,
+        info: IOS_TOKEN,
+      }));
+      const transientBridge = createMemoryOutpostPushBridge({
+        initialTokenStatus: {
+          status: 'unavailable',
+          reason: 'apns_registration_failed',
+          permanent: false,
+          message: 'The Internet connection appears to be offline.',
+        },
+        onRefreshPushToken: refreshSpy,
+      });
+      const retryManager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge: transientBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await retryManager.start();
+      expect(retryManager.getSnapshot().tokenError).toEqual({
+        reason: 'apns_registration_failed',
+        permanent: false,
+        message: 'The Internet connection appears to be offline.',
+      });
+
+      await retryManager.registerOrRetry();
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(retryManager.getSnapshot()).toMatchObject({
+        registrationState: 'active',
+        remotePushActive: true,
+        tokenError: null,
+      });
+      retryManager.dispose();
+
+      // 3. Token-arrival event (onPushToken) after apns_token_pending triggers automatic registration.
+      registered = false;
+      (apiClient.POST as jest.Mock).mockClear();
+      const pendingTokenBridge = createMemoryOutpostPushBridge({
+        initialTokenStatus: {
+          status: 'unavailable',
+          reason: 'apns_token_pending',
+          permanent: false,
+          message: 'Waiting for Apple Push Notification service token.',
+        },
+      });
+      const lateTokenManager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge: pendingTokenBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await lateTokenManager.start();
+      expect(lateTokenManager.getSnapshot().tokenError?.reason).toBe('apns_token_pending');
+      expect(lateTokenManager.getSnapshot().remotePushCoverage).toBe('unknown');
+
+      const tokenActive = waitForSnapshot(
+        lateTokenManager,
+        (s) => s.registrationState === 'active',
+      );
+      pendingTokenBridge.emitPushToken(IOS_TOKEN);
+      await tokenActive;
+      expect(apiClient.POST).toHaveBeenCalledTimes(1);
+      expect(lateTokenManager.getSnapshot()).toMatchObject({
+        registrationState: 'active',
+        remotePushActive: true,
+        tokenError: null,
+      });
+      lateTokenManager.dispose();
+    });
+
+    it('never infers removedByUser on SSE push_device delete, skips redundant POST when onPushToken fires for the same pending token, and ignores pre-start token errors before persistence loads (#1328 critic fixes)', async () => {
+      const clock = createFakeClock('2026-12-20T10:00:00Z');
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+
+      // 1. Pre-start onPushTokenError must not overwrite persisted push metadata.
+      let persisted: PersistedPushManagerRecord | null = {
+        deviceId: 'mpd_persisted_1',
+        relayInstanceIdHash: 'aa'.repeat(32),
+        lastRegisteredTokenHash: 'bb'.repeat(32),
+        lastKnownCoverage: 'active',
+        lastConfirmedActiveAt: clock.now(),
+        removedByUser: false,
+        postSignInPermissionPrompted: true,
+      };
+      const persistence: PushManagerPersistence = {
+        read: jest.fn(async () => persisted),
+        write: jest.fn(async (record) => {
+          persisted = record;
+        }),
+      };
+      const earlyErrBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const earlyErrManager = createPushManager({
+        getApiClient: () => null,
+        pushBridge: earlyErrBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        clock,
+      });
+      earlyErrBridge.emitPushTokenError({
+        reason: 'apns_registration_failed',
+        permanent: false,
+        message: 'Early offline error',
+      });
+      expect(persistence.write).not.toHaveBeenCalled();
+      expect(persisted?.deviceId).toBe('mpd_persisted_1');
+      expect(earlyErrManager.getSnapshot().remotePushCoverage).toBe('unknown');
+      earlyErrManager.dispose();
+
+      // 2. SSE push_device delete (e.g. relay invalidated a rotated token) must NOT set removedByUser = true;
+      // subsequent foreground check-in sees rotated token and auto-re-registers cleanly.
+      let serverHasDevice = true;
+      const rotatedBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const postMock = jest.fn(async () => {
+        serverHasDevice = true;
+        return {
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: false,
+            relay_instance_id_hash: 'ee'.repeat(32),
+            device: {
+              id: 'mpd_re_1',
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Maya iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'active',
+              timezone: 'UTC',
+              created_at: clock.nowIso(),
+              current: true,
+            },
+          },
+        };
+      });
+      const sseDeleteApi = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: serverHasDevice
+              ? [
+                  {
+                    id: 'mpd_orig_1',
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: 'active',
+                    timezone: 'UTC',
+                    created_at: clock.nowIso(),
+                  },
+                ]
+              : [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const sseDeleteManager = createPushManager({
+        getApiClient: () => sseDeleteApi,
+        pushBridge: rotatedBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await sseDeleteManager.start();
+      expect(sseDeleteManager.getSnapshot().registrationState).toBe('active');
+
+      // Server deletes row after relay rejects old token & emits SSE push_device.
+      serverHasDevice = false;
+      await sseDeleteManager.onPushDeviceSyncChange();
+      expect(postMock).not.toHaveBeenCalled();
+
+      // Token rotated on device -> next foreground check-in auto-re-registers (not stuck opted-out!).
+      rotatedBridge.setTokenInfo({
+        platform: 'ios',
+        token: 'rotated-apns-token-999',
+        apnsEnvironment: 'production',
+      });
+      await sseDeleteManager.onForegroundResume();
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(sseDeleteManager.getSnapshot().registrationState).toBe('active');
+      sseDeleteManager.dispose();
+
+      // 3. onPushToken fired during an in-flight registration for the same pending token does NOT double-POST.
+      let pendingCalls = 0;
+      const sameTokenBridge = createMemoryOutpostPushBridge({
+        initialTokenStatus: {
+          status: 'unavailable',
+          reason: 'apns_registration_failed',
+          permanent: false,
+          message: 'Offline',
+        },
+        onRefreshPushToken: () => {
+          // Mirrors iOS PushEventRouter resolving the waiter AND emitting onPushToken simultaneously.
+          sameTokenBridge.emitPushToken(IOS_TOKEN);
+          return { status: 'ok', info: IOS_TOKEN };
+        },
+      });
+      let isRegisteredPending = false;
+      const sameTokenApi = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: isRegisteredPending
+              ? [
+                  {
+                    id: 'mpd_same_1',
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: 'pending',
+                    timezone: 'UTC',
+                    created_at: clock.nowIso(),
+                  },
+                ]
+              : [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: jest.fn(async () => {
+          pendingCalls += 1;
+          isRegisteredPending = true;
+          return {
+            response: { ok: true, status: 201 },
+            data: {
+              challenge_pending: true,
+              relay_instance_id_hash: 'ff'.repeat(32),
+              device: {
+                id: 'mpd_same_1',
+                platform: 'ios',
+                app_id: 'com.tumbleweedlabs.outpost',
+                device_label: 'Maya iPhone',
+                enabled: true,
+                os_notifications_enabled: true,
+                registration_state: 'pending',
+                timezone: 'UTC',
+                created_at: clock.nowIso(),
+                current: true,
+              },
+            },
+          };
+        }),
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const sameTokenManager = createPushManager({
+        getApiClient: () => sameTokenApi,
+        pushBridge: sameTokenBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        clock,
+      });
+      await sameTokenManager.start();
+      await sameTokenManager.registerOrRetry();
+      await flushMicrotasks();
+      expect(pendingCalls).toBe(1);
+      sameTokenManager.dispose();
     });
   });
 });

@@ -165,6 +165,86 @@ public struct PushTokenInfo: Equatable, Sendable {
   }
 }
 
+public enum PushTokenUnavailableReason: String, Equatable, Sendable {
+  case apnsEnvironmentUnsupported = "apns_environment_unsupported"
+  case apnsRegistrationFailed = "apns_registration_failed"
+  case apnsTokenPending = "apns_token_pending"
+}
+
+public struct PushTokenFailure: Equatable, Sendable {
+  public let reason: PushTokenUnavailableReason
+  public let permanent: Bool
+  public let message: String
+
+  public init(
+    reason: PushTokenUnavailableReason,
+    permanent: Bool,
+    message: String
+  ) {
+    self.reason = reason
+    self.permanent = permanent
+    self.message = message
+  }
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "status": "unavailable",
+      "reason": reason.rawValue,
+      "permanent": permanent,
+      "message": message,
+    ]
+  }
+}
+
+public enum PushTokenStatus: Equatable, Sendable {
+  case ok(PushTokenInfo)
+  case unavailable(PushTokenFailure)
+
+  public func toDictionary() -> [String: Any] {
+    switch self {
+    case .ok(let info):
+      var dict = info.toDictionary()
+      dict["status"] = "ok"
+      return dict
+    case .unavailable(let failure):
+      return failure.toDictionary()
+    }
+  }
+}
+
+public enum PushAPNsErrorClassifier {
+  /// Distinguishes permanent APNs environment limits (iOS Simulator code 3010 or
+  /// missing `aps-environment` entitlement code 3000) from transient APNs
+  /// registration failures (offline, network timeout, unreachable APNs).
+  public static func classify(_ error: Error) -> PushTokenFailure {
+    let nsError = error as NSError
+    let rawMessage = nsError.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = rawMessage.isEmpty ? "APNs remote notification registration failed." : rawMessage
+    let lowered = message.lowercased()
+
+    let isPermanentCode =
+      nsError.domain == NSCocoaErrorDomain && (nsError.code == 3000 || nsError.code == 3010)
+    let isPermanentDescription =
+      lowered.contains("not supported in the simulator") ||
+      lowered.contains("aps-environment") ||
+      lowered.contains("entitlement")
+
+    if isPermanentCode || isPermanentDescription {
+      return PushTokenFailure(
+        reason: .apnsEnvironmentUnsupported,
+        permanent: true,
+        message: message
+      )
+    }
+
+    return PushTokenFailure(
+      reason: .apnsRegistrationFailed,
+      permanent: false,
+      message: message
+    )
+  }
+}
+
 public struct PushNotificationDetail: Decodable, Equatable, Sendable {
   public let type: String
   public let eventType: String?

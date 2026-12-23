@@ -225,6 +225,7 @@ import {
   createMailCacheInvalidationRegistry,
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
+  createPushDeviceInvalidationRegistry,
   invalidateDefaultQueriesForChange,
   runBackgroundReadPrefetch,
   runDeltaCatchUp,
@@ -2813,6 +2814,9 @@ export function RootProviders({
       const prefsRegistry = createPreferencesInvalidationRegistry((change) => {
         void liveAppearanceSyncRef.current?.sync({ syncChange: change });
       });
+      const pushDeviceRegistry = createPushDeviceInvalidationRegistry((change) => {
+        void livePushManagerRef.current?.onPushDeviceSyncChange(change).catch(() => undefined);
+      });
       const handleNotesOrDriveDelta = (qc: QueryClient, change: SyncChangeItem) => {
         invalidateDefaultQueriesForChange(qc, change);
         liveNotesHydratorRef.current?.queueSyncChanges([change]);
@@ -3041,6 +3045,7 @@ export function RootProviders({
       });
       const syncInvalidationRegistry = composeInvalidationRegistries(
         prefsRegistry,
+        pushDeviceRegistry,
         notesDeltaRegistry,
         localRemindersSyncRegistry,
         mailCacheInvalidation.registry,

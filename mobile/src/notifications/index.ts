@@ -49,6 +49,8 @@ export { registerDefaultLocalReminders } from './register-local-reminders';
 export {
   createDurablePushManagerPersistence,
   createPushManager,
+  PENDING_FALLBACK_POLL_DELAYS_MS,
+  PENDING_TROUBLESHOOTING_HINT_DELAY_MS,
   PUSH_MANAGER_PERSISTENCE_KEY,
   type CreatePushManagerOptions,
   type PersistedPushManagerRecord,

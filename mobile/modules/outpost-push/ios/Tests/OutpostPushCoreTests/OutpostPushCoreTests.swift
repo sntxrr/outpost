@@ -1183,6 +1183,200 @@ final class OutpostPushCoreTests: XCTestCase {
     )
     XCTAssertNil(pendingStore.load())
   }
+
+  func testChallengeVerificationEmitsOnChallengeVerifiedForDirectAndBufferedReplay() throws {
+    let now = Date(timeIntervalSince1970: 1_760_005_000)
+    let instanceHash = PushWireSigning.sha256Hex("rli_live_confirm_1")
+    let keychain = FakeKeychainOperations()
+    let keyStore = PushDeviceKeyStore(operations: keychain, preferSecureEnclave: false)
+    let pendingStore = PushPendingChallengeStore(operations: FakeKeychainOperations())
+    let authStore = makeTestAuthStore(
+      credential: makeValidCredential(expiresAt: now.addingTimeInterval(3600)),
+      now: now
+    )
+    let router = PushEventRouter(apnsEnvironment: .production, clock: { now })
+    let verifiedEvents = ValueBox<[[String: Any]]>([])
+    router.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: { payload in
+        var list = verifiedEvents.get()
+        list.append(payload)
+        verifiedEvents.set(list)
+      },
+      onPushToken: nil,
+      onPushTokenError: nil
+    )
+
+    let core = OutpostPushCore(
+      authStore: authStore,
+      keyStore: keyStore,
+      pendingChallengeStore: pendingStore,
+      notificationCenter: FakeDeliveredNotificationCenter(),
+      httpClient: StubPushHttpClient { _ in
+        PushHttpResponse(statusCode: 200, body: Data(#"{"status":"active"}"#.utf8))
+      },
+      eventRouter: router,
+      clock: { now }
+    )
+
+    // 1. Direct challenge verification emits onChallengeVerified with deviceId + verifiedAt.
+    try core.setPendingChallengeContext(
+      PendingChallengeContext(
+        deviceId: "mpd_ios_direct",
+        instanceIdHash: instanceHash,
+        deviceToken: "aabbcc112233"
+      )
+    )
+    let directOutcome = core.handleSilentRemoteNotification(userInfo: [
+      "op": "challenge",
+      "challenge_nonce": "nonce-direct-001",
+      "instance_id_hash": instanceHash,
+    ])
+    XCTAssertEqual(directOutcome, .challenge(.verified))
+    XCTAssertEqual(verifiedEvents.get().count, 1)
+    XCTAssertEqual(verifiedEvents.get().first?["deviceId"] as? String, "mpd_ios_direct")
+    XCTAssertEqual(
+      verifiedEvents.get().first?["verifiedAt"] as? String,
+      OutpostAuthStoreCore.formatISO8601(now)
+    )
+
+    // 2. Early challenge buffered before setPendingChallengeContext emits onChallengeVerified on replay.
+    let earlyOutcome = core.handleSilentRemoteNotification(userInfo: [
+      "op": "challenge",
+      "challenge_nonce": "nonce-early-002",
+      "instance_id_hash": instanceHash,
+    ])
+    XCTAssertEqual(earlyOutcome, .challenge(.bufferedAwaitingPendingContext))
+    XCTAssertEqual(verifiedEvents.get().count, 1)
+
+    try core.setPendingChallengeContext(
+      PendingChallengeContext(
+        deviceId: "mpd_ios_early",
+        instanceIdHash: instanceHash,
+        deviceToken: "aabbcc112233"
+      )
+    )
+    XCTAssertEqual(core.replayBufferedChallengeIfMatched(), .verified)
+    XCTAssertEqual(verifiedEvents.get().count, 2)
+    XCTAssertEqual(verifiedEvents.get().last?["deviceId"] as? String, "mpd_ios_early")
+  }
+
+  func testEventRouterEmitsPushTokenClassifiesPermanentVsTransientApnsErrorsAndRecoversOnManualRetry() {
+    let now = Date(timeIntervalSince1970: 1_760_006_000)
+    let router = PushEventRouter(apnsEnvironment: .development, clock: { now })
+    let tokenEvents = ValueBox<[[String: Any]]>([])
+    let errorEvents = ValueBox<[[String: Any]]>([])
+    router.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: nil,
+      onPushToken: { payload in
+        var list = tokenEvents.get()
+        list.append(payload)
+        tokenEvents.set(list)
+      },
+      onPushTokenError: { payload in
+        var list = errorEvents.get()
+        list.append(payload)
+        errorEvents.set(list)
+      }
+    )
+
+    // Initial state before APNs callback -> pending (non-permanent).
+    let initialStatus = router.getPushTokenStatus()
+    guard case .unavailable(let pendingFailure) = initialStatus else {
+      return XCTFail("Expected .unavailable before APNs callback, got \(initialStatus)")
+    }
+    XCTAssertEqual(pendingFailure.reason, .apnsTokenPending)
+    XCTAssertFalse(pendingFailure.permanent)
+
+    // Permanent environment limits: Simulator (3010) and missing entitlement (3000).
+    let simulatorError = NSError(
+      domain: NSCocoaErrorDomain,
+      code: 3010,
+      userInfo: [NSLocalizedDescriptionKey: "remote notifications are not supported in the simulator"]
+    )
+    router.recordApnsRegistrationError(simulatorError)
+    guard case .unavailable(let simFailure) = router.getPushTokenStatus() else {
+      return XCTFail("Expected permanent simulator failure")
+    }
+    XCTAssertEqual(simFailure.reason, .apnsEnvironmentUnsupported)
+    XCTAssertTrue(simFailure.permanent)
+    XCTAssertEqual(errorEvents.get().count, 1)
+    XCTAssertEqual(errorEvents.get().last?["reason"] as? String, "apns_environment_unsupported")
+    XCTAssertEqual(errorEvents.get().last?["permanent"] as? Bool, true)
+
+    let entitlementError = NSError(
+      domain: NSCocoaErrorDomain,
+      code: 3000,
+      userInfo: [NSLocalizedDescriptionKey: "no valid 'aps-environment' entitlement string found for application"]
+    )
+    let classifiedEntitlement = PushAPNsErrorClassifier.classify(entitlementError)
+    XCTAssertEqual(classifiedEntitlement.reason, .apnsEnvironmentUnsupported)
+    XCTAssertTrue(classifiedEntitlement.permanent)
+
+    // Transient APNs error (e.g. launch-time offline failure).
+    let transientRouter = PushEventRouter(apnsEnvironment: .production, clock: { now })
+    let transientTokens = ValueBox<[[String: Any]]>([])
+    transientRouter.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: nil,
+      onPushToken: { payload in
+        var list = transientTokens.get()
+        list.append(payload)
+        transientTokens.set(list)
+      },
+      onPushTokenError: nil
+    )
+
+    let offlineError = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorNotConnectedToInternet,
+      userInfo: [NSLocalizedDescriptionKey: "The Internet connection appears to be offline."]
+    )
+    transientRouter.recordApnsRegistrationError(offlineError)
+    guard case .unavailable(let transientFailure) = transientRouter.getPushTokenStatus() else {
+      return XCTFail("Expected transient APNs failure")
+    }
+    XCTAssertEqual(transientFailure.reason, .apnsRegistrationFailed)
+    XCTAssertFalse(transientFailure.permanent)
+    XCTAssertTrue(transientFailure.message.contains("offline"))
+
+    // Manual retry re-invokes registerForRemoteNotifications() and recovers when APNs delivers a token.
+    let retryExpectation = expectation(description: "manual APNs retry resolves with token")
+    let triggerCount = AtomicCounter()
+    let retryResult = ValueBox<PushTokenStatus?>(nil)
+    transientRouter.requestApnsTokenRegistration(
+      timeoutSeconds: 2,
+      triggerRegistration: {
+        triggerCount.increment()
+        // Simulate asynchronous APNs callback delivering the device token after retry.
+        DispatchQueue.global().async {
+          transientRouter.updateApnsToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        }
+      },
+      completion: { status in
+        retryResult.set(status)
+        retryExpectation.fulfill()
+      }
+    )
+    wait(for: [retryExpectation], timeout: 2)
+    XCTAssertEqual(triggerCount.value(), 1)
+    XCTAssertEqual(
+      retryResult.get(),
+      .ok(PushTokenInfo(platform: .ios, token: "deadbeef", apnsEnvironment: .production))
+    )
+    XCTAssertEqual(
+      transientRouter.getPushTokenStatus(),
+      .ok(PushTokenInfo(platform: .ios, token: "deadbeef", apnsEnvironment: .production))
+    )
+    XCTAssertEqual(transientTokens.get().count, 1)
+    XCTAssertEqual(transientTokens.get().first?["token"] as? String, "deadbeef")
+    XCTAssertEqual(transientTokens.get().first?["platform"] as? String, "ios")
+    XCTAssertEqual(transientTokens.get().first?["apnsEnvironment"] as? String, "production")
+  }
 }
 
 // MARK: - Test helpers

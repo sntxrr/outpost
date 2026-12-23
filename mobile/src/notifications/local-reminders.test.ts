@@ -128,6 +128,9 @@ function createFakePushManager(initial: Partial<PushManagerState> = {}) {
     lastCheckInAt: null,
     lastSweepAt: null,
     lastError: null,
+    tokenError: null,
+    pendingSinceMs: null,
+    pendingManualRetry: false,
     ...initial,
   };
 
@@ -146,6 +149,7 @@ function createFakePushManager(initial: Partial<PushManagerState> = {}) {
     onReconnect: async () => state,
     registerOrRetry: async () => state,
     refreshStatus: async () => state,
+    onPushDeviceSyncChange: async () => state,
     requestOsPermission: async () => state.osPermission,
     setDeviceEnabled: async (enabled) => {
       emit({ deviceEnabled: enabled });
@@ -1889,6 +1893,67 @@ describe('local-reminders controller (#1183)', () => {
       expect(harness.notifications.cancelCalls).toHaveLength(1);
       const id = harness.notifications.getScheduledLocalIds()[0]!;
       expect(harness.notifications.getScheduledRequest(id)?.title).toBe('Final Title');
+    } finally {
+      harness.controller.dispose();
+      harness.queryClient.clear();
+    }
+  });
+
+  it('ignores settings/push_device SSE events so push registration churn does not trigger unrelated local-reminder refreshes (#1328)', async () => {
+    const harness = createTestHarness({
+      nowIso: '2026-12-21T08:00:00Z',
+      onApiGet: async (path) => {
+        if (path === '/api/v1/me/preferences') {
+          return {
+            response: { ok: true, status: 200 },
+            data: {
+              calendar_desktop_notifications: true,
+              tasks_desktop_notifications: true,
+              mail_followup_desktop_notifications: true,
+            },
+          };
+        }
+        return { response: { ok: true, status: 200 }, data: { items: [], events: [], tasks: [] } };
+      },
+    });
+
+    try {
+      seedPreferences(harness.queryClient);
+      await harness.controller.refresh({ reason: 'launch' });
+      // Drain any microtask-coalesced refresh triggered by seedPreferences.
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      const callsAfterLaunch = harness.apiGetCalls.length;
+
+      harness.emitSyncChanges([
+        {
+          seq: 201,
+          pillar: 'settings',
+          resource_type: 'push_device',
+          resource_id: 'mpd_live_1',
+          op: 'upsert',
+        },
+      ]);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(harness.apiGetCalls.length).toBe(callsAfterLaunch);
+
+      // Contrast: real settings/preferences changes still trigger a local-reminders refresh.
+      harness.emitSyncChanges([
+        {
+          seq: 202,
+          pillar: 'settings',
+          resource_type: 'preferences',
+          resource_id: 'prefs',
+          op: 'upsert',
+        },
+      ]);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(harness.apiGetCalls.length).toBeGreaterThan(callsAfterLaunch);
     } finally {
       harness.controller.dispose();
       harness.queryClient.clear();

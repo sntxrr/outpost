@@ -30,9 +30,61 @@ enum class MessageHandlingOutcome {
   DISMISSED,
   SWEPT,
   CHALLENGE_VERIFIED,
+  CHALLENGE_BUFFERED_AWAITING_CONTEXT,
   CHALLENGE_REJECTED_MISMATCH,
   CHALLENGE_FAILED,
   IGNORED
+}
+
+data class BufferedPushChallenge(
+  val challengeNonce: String,
+  val instanceIdHash: String,
+  val receivedAtMs: Long
+)
+
+/**
+ * Thread-safe in-memory buffer for early silent `op: "challenge"` pushes that
+ * arrive via FCM before the `POST /api/v1/push/mobile/devices` HTTP response
+ * reaches JS and persists `PendingChallengeContext` (matching iOS
+ * `PushChallengeHandler`'s 5-minute TTL).
+ */
+class OutpostPushChallengeBuffer {
+  private val lock = Any()
+  private var buffered: BufferedPushChallenge? = null
+
+  fun store(challenge: BufferedPushChallenge) {
+    synchronized(lock) {
+      buffered = challenge
+    }
+  }
+
+  fun storeIfEmpty(challenge: BufferedPushChallenge) {
+    synchronized(lock) {
+      if (buffered == null) {
+        buffered = challenge
+      }
+    }
+  }
+
+  fun takeValid(
+    nowMs: Long,
+    ttlMs: Long = OutpostPushExtras.BUFFERED_CHALLENGE_TTL_MS
+  ): BufferedPushChallenge? {
+    synchronized(lock) {
+      val current = buffered ?: return null
+      buffered = null
+      if (nowMs < current.receivedAtMs || (nowMs - current.receivedAtMs) > ttlMs) {
+        return null
+      }
+      return current
+    }
+  }
+
+  fun clear() {
+    synchronized(lock) {
+      buffered = null
+    }
+  }
 }
 
 /**
@@ -53,7 +105,8 @@ class OutpostPushMessageProcessor(
   private val cachedTokenInspectTimeoutMs: Long = OutpostPushExtras.CACHED_TOKEN_INSPECT_TIMEOUT_MS,
   private val silentOpTimeoutMs: Long = OutpostPushExtras.SERVICE_SILENT_OP_TIMEOUT_MS,
   private val clock: () -> Long = { System.currentTimeMillis() },
-  private val timezoneProvider: () -> String = { TimeZone.getDefault().id }
+  private val timezoneProvider: () -> String = { TimeZone.getDefault().id },
+  private val challengeBuffer: OutpostPushChallengeBuffer = OutpostPushChallengeBuffer()
 ) {
 
   suspend fun handleMessage(data: Map<String, String>): MessageHandlingOutcome {
@@ -271,12 +324,58 @@ class OutpostPushMessageProcessor(
     val challengeNonce = data["challenge_nonce"]?.trim()?.takeIf { it.isNotEmpty() }
       ?: return MessageHandlingOutcome.IGNORED
     val incomingInstanceHash = data["instance_id_hash"]?.trim()?.lowercase(Locale.US)
-      ?.takeIf { it.isNotEmpty() }
+      ?.takeIf { OutpostPushExtras.isValidSha256Hex(it) }
       ?: return MessageHandlingOutcome.IGNORED
 
     val pending = stateStorage.readPendingChallengeContext()
-      ?: return MessageHandlingOutcome.CHALLENGE_REJECTED_MISMATCH
+    if (pending == null) {
+      challengeBuffer.store(
+        BufferedPushChallenge(
+          challengeNonce = challengeNonce,
+          instanceIdHash = incomingInstanceHash,
+          receivedAtMs = clock()
+        )
+      )
+      // Re-check after buffering to close the narrow window where JS wrote
+      // PendingChallengeContext and ran replay between reading null and storing.
+      if (stateStorage.readPendingChallengeContext() != null) {
+        return replayBufferedChallengeIfMatched()
+          ?: MessageHandlingOutcome.CHALLENGE_BUFFERED_AWAITING_CONTEXT
+      }
+      return MessageHandlingOutcome.CHALLENGE_BUFFERED_AWAITING_CONTEXT
+    }
 
+    return verifyChallenge(challengeNonce, incomingInstanceHash, pending)
+  }
+
+  /**
+   * Checks whether an early silent FCM challenge arrived before
+   * `setPendingChallengeContext` ran. If present, unexpired, and matching
+   * `pending.instanceIdHash`, signs and verifies it immediately.
+   */
+  suspend fun replayBufferedChallengeIfMatched(): MessageHandlingOutcome? {
+    val pending = stateStorage.readPendingChallengeContext() ?: return null
+    val candidate = challengeBuffer.takeValid(clock()) ?: return null
+
+    val expectedBytes = pending.instanceIdHash.trim().lowercase(Locale.US).toByteArray(Charsets.UTF_8)
+    val incomingBytes = candidate.instanceIdHash.toByteArray(Charsets.UTF_8)
+    if (!MessageDigest.isEqual(expectedBytes, incomingBytes)) {
+      challengeBuffer.storeIfEmpty(candidate)
+      return MessageHandlingOutcome.CHALLENGE_REJECTED_MISMATCH
+    }
+
+    val outcome = verifyChallenge(candidate.challengeNonce, candidate.instanceIdHash, pending)
+    if (outcome != MessageHandlingOutcome.CHALLENGE_VERIFIED) {
+      challengeBuffer.storeIfEmpty(candidate)
+    }
+    return outcome
+  }
+
+  private suspend fun verifyChallenge(
+    challengeNonce: String,
+    incomingInstanceHash: String,
+    pending: PendingChallengeContext
+  ): MessageHandlingOutcome {
     val expectedBytes = pending.instanceIdHash.trim().lowercase(Locale.US).toByteArray(Charsets.UTF_8)
     val incomingBytes = incomingInstanceHash.toByteArray(Charsets.UTF_8)
     if (!MessageDigest.isEqual(expectedBytes, incomingBytes)) {
@@ -325,6 +424,13 @@ class OutpostPushMessageProcessor(
 
         if (response.statusCode in 200..299) {
           stateStorage.writePendingChallengeContext(null)
+          challengeBuffer.clear()
+          eventSink.emitChallengeVerified(
+            ChallengeVerifiedEvent(
+              deviceId = pending.deviceId,
+              verifiedAt = OutpostPushExtras.formatIso8601Utc(clock())
+            )
+          )
           return@withTimeoutOrNull MessageHandlingOutcome.CHALLENGE_VERIFIED
         }
 

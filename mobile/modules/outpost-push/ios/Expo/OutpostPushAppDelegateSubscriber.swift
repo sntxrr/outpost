@@ -74,6 +74,13 @@ public final class OutpostPushAppDelegateSubscriber: ExpoAppDelegateSubscriber, 
 
   public func application(
     _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    core.eventRouter.recordApnsRegistrationError(error)
+  }
+
+  public func application(
+    _ application: UIApplication,
     didReceiveRemoteNotification userInfo: [AnyHashable: Any],
     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
   ) {
