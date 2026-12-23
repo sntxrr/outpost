@@ -2,9 +2,14 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -14,9 +19,10 @@ import (
 )
 
 // Unified OAuth family teardown scope:
-//   - Covers all credential-ending paths for mobile and non-MCP ("api") OAuth
-//     families: POST /api/v1/oauth/revoke, POST /api/v1/auth/logout, remote
-//     device sign-out (RevokeOAuthFamily), password change with
+//   - Covers all credential-ending paths for mobile, Drive, and non-MCP ("api")
+//     OAuth families: POST /api/v1/oauth/revoke, POST /api/v1/auth/logout, remote
+//     device sign-out (RevokeOAuthFamily / RevokeDevice), bulk sign-out of other
+//     devices (SignOutOtherDevices), password change with
 //     revoke_other_sessions=true, password/TOTP reset link redemption, offline
 //     break-glass CLI recovery, Admin suspension, Admin User deletion (invoked
 //     explicitly before q.DeleteAccount), auth-code replay, refresh-token reuse,
@@ -26,8 +32,9 @@ import (
 //     MCP-specific teardown (DeleteUserMCPOAuthFamilies + MCP audit/disconnect).
 //   - Daily expiry pruning (PruneExpiredAuthState -> DeleteExpiredOAuthFamilies)
 //     silently removes expired desktop and MCP families (no audit or Push Relay
-//     hook) and never touches outpost-mobile offline_access families because
-//     mobile families store NULL idle/absolute expiry timestamps.
+//     hook) and never touches long-lived device (outpost-mobile, outpost-drive)
+//     offline_access families because they store NULL idle/absolute expiry
+//     timestamps.
 
 const (
 	// AuditActionOAuthFamilyRevoked is written whenever an OAuth token family is
@@ -40,7 +47,7 @@ const (
 
 // OAuthTeardownReason identifies why an OAuth token family was torn down.
 // Values are non-secret machine codes written into audit metadata and passed
-// to post-commit teardown hooks.
+// to post-commit teardown hooks and SSE auth.revoked events.
 type OAuthTeardownReason string
 
 const (
@@ -57,7 +64,78 @@ const (
 	OAuthTeardownReasonCodeReplayed            OAuthTeardownReason = "auth_code_replayed"
 	OAuthTeardownReasonRefreshReused           OAuthTeardownReason = "refresh_token_reused"
 	OAuthTeardownReasonSessionRevoked          OAuthTeardownReason = "session_revoked"
+	OAuthTeardownReasonBulkDevicesRevoked      OAuthTeardownReason = "bulk_devices_revoked"
 )
+
+// DriveRevocationAction specifies the client-side teardown disposition returned
+// to revoked Outpost Drive clients (ADR-0039).
+type DriveRevocationAction string
+
+const (
+	DriveRevocationActionWipe DriveRevocationAction = "wipe"
+	DriveRevocationActionLock DriveRevocationAction = "lock"
+)
+
+// DriveRevocationPolicy defines how an OAuthTeardownReason maps to an Outpost
+// Drive revocation notice and whether the device remains visible as "locked" in
+// GET /api/v1/me/devices for up to 90 days.
+type DriveRevocationPolicy struct {
+	Action DriveRevocationAction
+	Listed bool
+}
+
+// DriveRevocationPolicyForReason exhaustively maps every OAuthTeardownReason to
+// its Outpost Drive revocation policy (ADR-0039). Returns ok=false for unknown
+// reasons so unmapped teardown paths fail closed.
+func DriveRevocationPolicyForReason(reason OAuthTeardownReason) (DriveRevocationPolicy, bool) {
+	switch reason {
+	case OAuthTeardownReasonDeviceRevoked,
+		OAuthTeardownReasonUserSuspended,
+		OAuthTeardownReasonUserDeleted:
+		return DriveRevocationPolicy{Action: DriveRevocationActionWipe, Listed: false}, true
+
+	case OAuthTeardownReasonPasswordChanged,
+		OAuthTeardownReasonPasswordReset,
+		OAuthTeardownReasonTOTPReset,
+		OAuthTeardownReasonBreakGlassPasswordReset,
+		OAuthTeardownReasonBreakGlassTOTPDisable,
+		OAuthTeardownReasonRefreshReused,
+		OAuthTeardownReasonCodeReplayed,
+		OAuthTeardownReasonSessionRevoked,
+		OAuthTeardownReasonBulkDevicesRevoked:
+		return DriveRevocationPolicy{Action: DriveRevocationActionLock, Listed: true}, true
+
+	case OAuthTeardownReasonRevoke,
+		OAuthTeardownReasonLogout:
+		// Self-initiated sign-out is handled interactively on the client before
+		// revoking; keep unlisted so ordinary sign-outs never leave ghost rows.
+		return DriveRevocationPolicy{Action: DriveRevocationActionLock, Listed: false}, true
+
+	default:
+		return DriveRevocationPolicy{}, false
+	}
+}
+
+// OAuthGrantRevokedError wraps ErrOAuthGrant when an outpost-drive refresh
+// grant fails against a dead refresh token with a recorded revocation action.
+type OAuthGrantRevokedError struct {
+	Action DriveRevocationAction
+}
+
+func (e *OAuthGrantRevokedError) Error() string {
+	return fmt.Sprintf("%s (revocation_action=%s)", ErrOAuthGrant.Error(), e.Action)
+}
+
+func (e *OAuthGrantRevokedError) Unwrap() error {
+	return ErrOAuthGrant
+}
+
+func hashDriveRevocationLookup(revokedRefreshTokenHash string) string {
+	h := sha256.New()
+	h.Write([]byte("oauth.drive_revocation"))
+	h.Write([]byte(revokedRefreshTokenHash))
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // RevokedOAuthFamily carries non-secret identifiers for one OAuth token family
 // removed by unified teardown. It never holds raw tokens, pairing codes,
@@ -102,17 +180,22 @@ type oauthFamilyTeardownRow struct {
 	ClientID       string
 	UserID         string
 	Purpose        string
+	DeviceName     string
 	DevicePlatform string
+	AppVersion     string
+	LastSeenAt     sql.NullString
+	CreatedAt      string
 }
 
 type oauthTeardownParams struct {
-	WorkspaceID string
-	ActorType   string
-	ActorID     string
-	Reason      OAuthTeardownReason
-	ClientIP    string
-	NowStr      string
-	TxHook      func(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
+	WorkspaceID           string
+	ActorType             string
+	ActorID               string
+	Reason                OAuthTeardownReason
+	ClientIP              string
+	NowStr                string
+	ExtraDriveRefreshHash string
+	TxHook                func(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
 }
 
 func oauthTeardownAuditAction(reason OAuthTeardownReason) string {
@@ -149,7 +232,134 @@ func isValidOAuthFamilyID(raw string) bool {
 	return err == nil && u.String() == uuidStr && u.Version() == 7
 }
 
-func teardownOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, rows []oauthFamilyTeardownRow, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+func collectDriveRefreshHashesByFamily(ctx context.Context, q *sqlcgen.Queries, familyID string) (map[string][]string, error) {
+	rows, err := q.ListDriveRefreshTokenHashesByFamily(ctx, familyID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, 1)
+	for _, r := range rows {
+		out[r.FamilyID] = append(out[r.FamilyID], r.TokenHash)
+	}
+	return out, nil
+}
+
+func collectDriveRefreshHashesByUser(ctx context.Context, q *sqlcgen.Queries, userID string) (map[string][]string, error) {
+	rows, err := q.ListDriveRefreshTokenHashesByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, r := range rows {
+		out[r.FamilyID] = append(out[r.FamilyID], r.TokenHash)
+	}
+	return out, nil
+}
+
+func collectDriveRefreshHashesBySession(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string) (map[string][]string, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	rows, err := q.ListDriveRefreshTokenHashesBySession(ctx, sqlcgen.ListDriveRefreshTokenHashesBySessionParams{
+		UserID:    userID,
+		SessionID: nullStr(sessionID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, r := range rows {
+		out[r.FamilyID] = append(out[r.FamilyID], r.TokenHash)
+	}
+	return out, nil
+}
+
+func upgradeUserLockedDriveRevocationsToWipeTx(ctx context.Context, q *sqlcgen.Queries, userID string, now time.Time, nowStr string) error {
+	cutoff := db.FormatTime(now.UTC().Add(-driveRevocationRetention))
+	familyIDs, err := q.UpgradeAllUserLockedDriveRevocationsToWipe(ctx, sqlcgen.UpgradeAllUserLockedDriveRevocationsToWipeParams{
+		Now:    nowStr,
+		UserID: userID,
+		Cutoff: cutoff,
+	})
+	if err != nil {
+		return err
+	}
+	for _, fid := range familyIDs {
+		if err := q.TouchDriveRevocationTokensByFamily(ctx, sqlcgen.TouchDriveRevocationTokensByFamilyParams{
+			Now:      nowStr,
+			FamilyID: fid,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordDriveRevocationTx(ctx context.Context, q *sqlcgen.Queries, r oauthFamilyTeardownRow, refreshHashes []string, params oauthTeardownParams) error {
+	if r.ClientID != ClientIDDrive {
+		return nil
+	}
+	policy, ok := DriveRevocationPolicyForReason(params.Reason)
+	if !ok {
+		return fmt.Errorf("auth: unmapped OAuthTeardownReason %q for Drive revocation", params.Reason)
+	}
+	if params.ExtraDriveRefreshHash != "" && !slices.Contains(refreshHashes, params.ExtraDriveRefreshHash) {
+		refreshHashes = append(slices.Clone(refreshHashes), params.ExtraDriveRefreshHash)
+	}
+	if len(refreshHashes) == 0 {
+		return nil
+	}
+	primaryLookup := hashDriveRevocationLookup(refreshHashes[0])
+	listed := int64(0)
+	var deviceName, appVersion string
+	if policy.Listed {
+		listed = 1
+		deviceName = SanitizeOAuthDeviceName(r.DeviceName)
+		appVersion = SanitizeOAuthAppVersion(r.AppVersion)
+	}
+	lastSeen := r.CreatedAt
+	if r.LastSeenAt.Valid && r.LastSeenAt.String != "" {
+		lastSeen = r.LastSeenAt.String
+	}
+	if lastSeen == "" {
+		lastSeen = params.NowStr
+	}
+	if err := q.InsertOAuthDriveRevocation(ctx, sqlcgen.InsertOAuthDriveRevocationParams{
+		FamilyID:        r.ID,
+		UserID:          r.UserID,
+		TokenLookupHash: primaryLookup,
+		Action:          string(policy.Action),
+		Listed:          listed,
+		DeviceName:      deviceName,
+		DevicePlatform:  SanitizeOAuthDevicePlatform(r.DevicePlatform),
+		AppVersion:      appVersion,
+		LastSeenAt:      lastSeen,
+		CreatedAt:       params.NowStr,
+	}); err != nil {
+		return err
+	}
+	for _, tokenHash := range refreshHashes {
+		if err := q.InsertOAuthDriveRevocationToken(ctx, sqlcgen.InsertOAuthDriveRevocationTokenParams{
+			TokenLookupHash: hashDriveRevocationLookup(tokenHash),
+			FamilyID:        r.ID,
+			CreatedAt:       params.NowStr,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func teardownOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, rows []oauthFamilyTeardownRow, driveRefreshHashes map[string][]string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
@@ -157,6 +367,9 @@ func teardownOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, rows []oau
 	revoked := make([]RevokedOAuthFamily, 0, len(rows))
 	var apiRevoked []RevokedOAuthFamily
 	for _, r := range rows {
+		if err := recordDriveRevocationTx(ctx, q, r, driveRefreshHashes[r.ID], params); err != nil {
+			return nil, err
+		}
 		platform := SanitizeOAuthDevicePlatform(r.DevicePlatform)
 		fam := RevokedOAuthFamily{
 			FamilyID:       r.ID,
@@ -204,6 +417,10 @@ func teardownOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, familyID
 	if familyID == "" {
 		return nil, nil
 	}
+	driveHashes, err := collectDriveRefreshHashesByFamily(ctx, q, familyID)
+	if err != nil {
+		return nil, err
+	}
 	row, err := q.DeleteOAuthFamilyReturning(ctx, familyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -216,11 +433,19 @@ func teardownOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, familyID
 		ClientID:       row.ClientID,
 		UserID:         row.UserID,
 		Purpose:        row.Purpose,
+		DeviceName:     row.DeviceName,
 		DevicePlatform: row.DevicePlatform,
-	}}, params)
+		AppVersion:     row.AppVersion,
+		LastSeenAt:     row.LastSeenAt,
+		CreatedAt:      row.CreatedAt,
+	}}, driveHashes, params)
 }
 
 func teardownUserAPIOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesByFamily(ctx, q, familyID)
+	if err != nil {
+		return nil, err
+	}
 	row, err := q.DeleteUserAPIOAuthFamilyReturning(ctx, sqlcgen.DeleteUserAPIOAuthFamilyReturningParams{
 		ID:     familyID,
 		UserID: userID,
@@ -236,12 +461,20 @@ func teardownUserAPIOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, u
 		ClientID:       row.ClientID,
 		UserID:         row.UserID,
 		Purpose:        row.Purpose,
+		DeviceName:     row.DeviceName,
 		DevicePlatform: row.DevicePlatform,
-	}}, params)
+		AppVersion:     row.AppVersion,
+		LastSeenAt:     row.LastSeenAt,
+		CreatedAt:      row.CreatedAt,
+	}}, driveHashes, params)
 }
 
-func teardownUserMobileOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
-	row, err := q.DeleteUserMobileOAuthFamilyReturning(ctx, sqlcgen.DeleteUserMobileOAuthFamilyReturningParams{
+func teardownUserLongLivedOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesByFamily(ctx, q, familyID)
+	if err != nil {
+		return nil, err
+	}
+	row, err := q.DeleteUserLongLivedOAuthFamilyReturning(ctx, sqlcgen.DeleteUserLongLivedOAuthFamilyReturningParams{
 		ID:     familyID,
 		UserID: userID,
 	})
@@ -256,11 +489,19 @@ func teardownUserMobileOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries
 		ClientID:       row.ClientID,
 		UserID:         row.UserID,
 		Purpose:        row.Purpose,
+		DeviceName:     row.DeviceName,
 		DevicePlatform: row.DevicePlatform,
-	}}, params)
+		AppVersion:     row.AppVersion,
+		LastSeenAt:     row.LastSeenAt,
+		CreatedAt:      row.CreatedAt,
+	}}, driveHashes, params)
 }
 
 func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesBySession(ctx, q, userID, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{
 		SessionID: nullStr(sessionID),
 		UserID:    userID,
@@ -274,12 +515,20 @@ func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, use
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
+			DeviceName:     r.DeviceName,
 			DevicePlatform: r.DevicePlatform,
+			AppVersion:     r.AppVersion,
+			LastSeenAt:     r.LastSeenAt,
+			CreatedAt:      r.CreatedAt,
 		}
-	}), params)
+	}), driveHashes, params)
 }
 
 func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID, keepSessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesByUser(ctx, q, userID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteOtherOAuthFamiliesForUser(ctx, sqlcgen.DeleteOtherOAuthFamiliesForUserParams{
 		UserID:    userID,
 		SessionID: keepSessionID,
@@ -293,12 +542,47 @@ func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Quer
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
+			DeviceName:     r.DeviceName,
 			DevicePlatform: r.DevicePlatform,
+			AppVersion:     r.AppVersion,
+			LastSeenAt:     r.LastSeenAt,
+			CreatedAt:      r.CreatedAt,
 		}
-	}), params)
+	}), driveHashes, params)
+}
+
+func teardownOtherAPIOAuthFamiliesExceptFamilyTx(ctx context.Context, q *sqlcgen.Queries, userID, keepFamilyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesByUser(ctx, q, userID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.DeleteOtherAPIOAuthFamiliesExceptFamily(ctx, sqlcgen.DeleteOtherAPIOAuthFamiliesExceptFamilyParams{
+		UserID:       userID,
+		KeepFamilyID: keepFamilyID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return teardownOAuthFamiliesTx(ctx, q, mapTeardownRows(rows, func(r sqlcgen.DeleteOtherAPIOAuthFamiliesExceptFamilyRow) oauthFamilyTeardownRow {
+		return oauthFamilyTeardownRow{
+			ID:             r.ID,
+			ClientID:       r.ClientID,
+			UserID:         r.UserID,
+			Purpose:        r.Purpose,
+			DeviceName:     r.DeviceName,
+			DevicePlatform: r.DevicePlatform,
+			AppVersion:     r.AppVersion,
+			LastSeenAt:     r.LastSeenAt,
+			CreatedAt:      r.CreatedAt,
+		}
+	}), driveHashes, params)
 }
 
 func teardownAllAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	driveHashes, err := collectDriveRefreshHashesByUser(ctx, q, userID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteAPIOAuthFamiliesForUser(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -309,9 +593,13 @@ func teardownAllAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Querie
 			ClientID:       r.ClientID,
 			UserID:         r.UserID,
 			Purpose:        r.Purpose,
+			DeviceName:     r.DeviceName,
 			DevicePlatform: r.DevicePlatform,
+			AppVersion:     r.AppVersion,
+			LastSeenAt:     r.LastSeenAt,
+			CreatedAt:      r.CreatedAt,
 		}
-	}), params)
+	}), driveHashes, params)
 }
 
 func (s *Service) pushRelayHook() OAuthPushRelayHook {
@@ -345,7 +633,7 @@ func (s *Service) finishOAuthFamilyTeardown(revoked []RevokedOAuthFamily) {
 	}
 	hook := s.pushRelayHook()
 	for _, fam := range revoked {
-		s.disconnectCredential(fam.FamilyID)
+		s.disconnectCredential(fam.FamilyID, fam.Reason)
 		if hook != nil && fam.Purpose == "api" {
 			hook.OnOAuthFamilyRevoked(fam)
 		}
@@ -355,13 +643,14 @@ func (s *Service) finishOAuthFamilyTeardown(revoked []RevokedOAuthFamily) {
 // RevokeOAuthFamily revokes any non-MCP ("api") OAuth token family belonging to
 // userID through unified teardown. HTTP remote sign-out on
 // DELETE /api/v1/me/devices/{id} routes through RevokeDevice, which scopes
-// oaf_* IDs strictly to outpost-mobile families (matching GET /api/v1/me/devices).
-// Unknown, malformed, MCP, or cross-User family IDs return ErrNotFound.
+// oaf_* IDs strictly to long-lived device families (outpost-mobile and
+// outpost-drive, matching GET /api/v1/me/devices). Unknown, malformed, MCP, or
+// cross-User family IDs return ErrNotFound.
 func (s *Service) RevokeOAuthFamily(ctx context.Context, userID, workspaceID, familyID, clientIP string) error {
 	return s.revokeOAuthFamily(ctx, nil, false, userID, workspaceID, familyID, clientIP)
 }
 
-func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, mobileOnly bool, userID, workspaceID, familyID, clientIP string) error {
+func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, longLivedOnly bool, userID, workspaceID, familyID, clientIP string) error {
 	if !isValidOAuthFamilyID(familyID) {
 		return ErrNotFound
 	}
@@ -383,8 +672,8 @@ func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, m
 			TxHook:      s.pushRelayTxHook(),
 		}
 		var terr error
-		if mobileOnly {
-			revoked, terr = teardownUserMobileOAuthFamilyByIDTx(ctx, q, userID, familyID, params)
+		if longLivedOnly {
+			revoked, terr = teardownUserLongLivedOAuthFamilyByIDTx(ctx, q, userID, familyID, params)
 		} else {
 			revoked, terr = teardownUserAPIOAuthFamilyByIDTx(ctx, q, userID, familyID, params)
 		}

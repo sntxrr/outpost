@@ -92,6 +92,8 @@ func TestDriveRouteAllowlistDenyByDefault(t *testing.T) {
 		{http.MethodPost, "/api/v1/shares/{id}/password/reveal"},
 		{http.MethodGet, "/api/v1/me/devices"},
 		{http.MethodDelete, "/api/v1/me/devices/{id}"},
+		{http.MethodPost, "/api/v1/me/devices/sign-out-others"},
+		{http.MethodPost, "/api/v1/me/devices/{id}/wipe"},
 		{http.MethodPost, "/api/v1/auth/logout"},
 		{http.MethodGet, "/api/v1/me"},
 		{http.MethodGet, "/api/v1/me/preferences"},

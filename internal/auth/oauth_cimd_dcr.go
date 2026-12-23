@@ -666,7 +666,7 @@ func (s *Service) SubmitOAuthConsent(ctx context.Context, p *authctx.Principal, 
 				return err
 			}
 			var meta OAuthDeviceMetadata
-			if approval.ClientID == ClientIDMobile {
+			if IsLongLivedDeviceClient(approval.ClientID) {
 				meta = sanitizeOAuthDeviceMetadata(OAuthDeviceMetadata{
 					DeviceName:     approval.DeviceName,
 					DevicePlatform: approval.DevicePlatform,

@@ -341,7 +341,7 @@ func TestSSEAuthExpiredAndStalledConsumerAndTargetedDisconnect(t *testing.T) {
 	defer respTokB.Body.Close()
 
 	waitUntil(t, func() bool { return hub.WorkspaceConnections("ws_1") == 2 }, "2 active connections")
-	hub.DisconnectToken("tok_tokA")
+	hub.DisconnectToken("tok_tokA", "session_revoked")
 	waitUntil(t, func() bool { return hub.WorkspaceConnections("ws_1") == 1 }, "tokA disconnected while tokB stays")
 
 	rTokA := bufio.NewReader(respTokA.Body)
@@ -353,8 +353,8 @@ func TestSSEAuthExpiredAndStalledConsumerAndTargetedDisconnect(t *testing.T) {
 		t.Fatalf("tokA terminal event = %q, want %q", revFrame.Event, sse.EventAuthRevoked)
 	}
 	var revPayload sse.AuthRevokedEvent
-	if err := json.Unmarshal([]byte(revFrame.Data), &revPayload); err != nil || revPayload.Reason != "token_revoked" {
-		t.Fatalf("tokA auth.revoked payload = (%+v, %v), want reason=token_revoked", revPayload, err)
+	if err := json.Unmarshal([]byte(revFrame.Data), &revPayload); err != nil || revPayload.Reason != "session_revoked" {
+		t.Fatalf("tokA auth.revoked payload = (%+v, %v), want reason=session_revoked", revPayload, err)
 	}
 	if _, err := readNextFrame(t, rTokA); err != io.EOF {
 		t.Fatalf("expected EOF after auth.revoked on tokA, got %v", err)
@@ -758,8 +758,8 @@ func TestSSEDisconnectOAuthFamilyEmitsAuthRevokedWhileShutdownClosesQuietly(t *t
 		t.Fatalf("WorkspaceConnections = %d, want 2", got)
 	}
 
-	// Revoking family A synchronously unregisters A, emits auth.revoked, and closes only A.
-	hub.DisconnectToken("oaf_mobile_a")
+	// Revoking family A synchronously unregisters A, emits auth.revoked with the real reason, and closes only A.
+	hub.DisconnectToken("oaf_mobile_a", "device_revoked")
 	if got := hub.WorkspaceConnections("ws_1"); got != 1 {
 		t.Fatalf("WorkspaceConnections after DisconnectToken = %d, want 1", got)
 	}
@@ -770,8 +770,8 @@ func TestSSEDisconnectOAuthFamilyEmitsAuthRevokedWhileShutdownClosesQuietly(t *t
 		t.Fatalf("family A frame = (%+v, %v), want event=%q", fA, err, sse.EventAuthRevoked)
 	}
 	var payload sse.AuthRevokedEvent
-	if err := json.Unmarshal([]byte(fA.Data), &payload); err != nil || payload.Reason != "token_revoked" {
-		t.Fatalf("family A payload = (%+v, %v), want reason=token_revoked", payload, err)
+	if err := json.Unmarshal([]byte(fA.Data), &payload); err != nil || payload.Reason != "device_revoked" {
+		t.Fatalf("family A payload = (%+v, %v), want reason=device_revoked", payload, err)
 	}
 	if _, err := readNextFrame(t, rA); err != io.EOF {
 		t.Fatalf("family A expected EOF after auth.revoked, got %v", err)
@@ -816,7 +816,7 @@ func TestSSEDisconnectTokenDuringReplayAbortsReplayAndEmitsAuthRevoked(t *testin
 		t.Fatal("replay did not start")
 	}
 
-	hub.DisconnectToken("oaf_replay_revoke")
+	hub.DisconnectToken("oaf_replay_revoke", "password_changed")
 
 	raw, err := io.ReadAll(res.Body)
 	if err != nil {
@@ -826,7 +826,7 @@ func TestSSEDisconnectTokenDuringReplayAbortsReplayAndEmitsAuthRevoked(t *testin
 	if strings.Contains(body, "itm_replay") {
 		t.Fatalf("revoked stream leaked replayed item: %q", body)
 	}
-	want := "event: " + sse.EventAuthRevoked + "\ndata: {\"reason\":\"token_revoked\"}\n\n"
+	want := "event: " + sse.EventAuthRevoked + "\ndata: {\"reason\":\"password_changed\"}\n\n"
 	if body != want {
 		t.Fatalf("body = %q, want %q", body, want)
 	}

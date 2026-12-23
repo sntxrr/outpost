@@ -24,6 +24,7 @@ func registerAuthProtocolOperations(api huma.API) {
 			"error_description":            {Type: "string"},
 			"min_mobile_protocol_revision": {Type: "integer"},
 			"min_drive_protocol_revision":  {Type: "integer"},
+			"revocation_action":            {Type: "string", Enum: []any{"wipe", "lock"}, Description: "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record."},
 		},
 	}
 	oauthError := &huma.Response{Description: "OAuth protocol error", Content: map[string]*huma.MediaType{
@@ -76,7 +77,7 @@ func registerAuthProtocolOperations(api huma.API) {
 	maxAttemptIDLen := 128
 	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties["attempt_id"] = &huma.Schema{
 		Type:        "string",
-		Description: "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window.",
+		Description: "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile and outpost-drive refresh_token grants to bind the 72-hour retry window.",
 		MaxLength:   &maxAttemptIDLen,
 	}
 	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties[ParamMobileProtocolRevision] = &huma.Schema{
