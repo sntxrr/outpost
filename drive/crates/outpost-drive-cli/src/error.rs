@@ -114,7 +114,7 @@ impl CliError {
     /// Maps this error to a predictable process exit code.
     pub fn exit_code_u8(&self) -> u8 {
         match self {
-            Self::InvalidArgument(_) | Self::Config(_) => exit_codes::INVALID_USAGE,
+            Self::InvalidArgument(_) => exit_codes::INVALID_USAGE,
             Self::DaemonUnreachable { .. } => exit_codes::DAEMON_UNREACHABLE,
             Self::BlockedByGuard(_) => exit_codes::BLOCKED_BY_GUARD,
             Self::NotSignedIn(_) => exit_codes::AUTH_REQUIRED,
@@ -143,7 +143,8 @@ impl CliError {
                 "protocol_too_old" | "protocol_incompatible" => exit_codes::PROTOCOL_INCOMPATIBLE,
                 _ => exit_codes::GENERAL_ERROR,
             },
-            Self::AlreadyRunning { .. }
+            Self::Config(_)
+            | Self::AlreadyRunning { .. }
             | Self::UiLaunchFailed(_)
             | Self::Io { .. }
             | Self::Fuse(_)

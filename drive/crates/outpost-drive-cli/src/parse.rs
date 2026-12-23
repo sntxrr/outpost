@@ -287,20 +287,55 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Converts a potentially relative filesystem path into an absolute, lexically
+/// normalized path anchored to the caller's current working directory.
+pub fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(normalize_lexical_path(path));
+    }
+    let cwd = std::env::current_dir().map_err(|source| CliError::Io { path: None, source })?;
+    Ok(normalize_lexical_path(&cwd.join(path)))
+}
+
 /// Resolves a CLI path argument against `cwd` and `mountpoint`:
-/// - Absolute paths are lexically normalized and passed through.
-/// - Relative paths invoked from inside `mountpoint` resolve relative to `cwd`.
+/// - Absolute paths are lexically normalized and mapped across symlinked mountpoints.
+/// - Relative paths invoked from inside `mountpoint` (including through a symlinked `$HOME`)
+///   resolve relative to `cwd` under `mountpoint`.
 /// - Relative paths invoked from outside `mountpoint` are treated as Drive-relative paths.
 pub fn resolve_cli_drive_path(raw: &Path, cwd: Option<&Path>, mountpoint: &Path) -> String {
     let norm_mp = normalize_lexical_path(mountpoint);
+    let canon_mp = std::fs::canonicalize(&norm_mp).ok();
+
     if raw.is_absolute() {
-        return normalize_lexical_path(raw).display().to_string();
+        let norm_raw = normalize_lexical_path(raw);
+        if norm_raw.starts_with(&norm_mp) {
+            return norm_raw.display().to_string();
+        }
+        if let Some(ref cmp) = canon_mp {
+            if let Ok(rel) = norm_raw.strip_prefix(cmp) {
+                return norm_mp.join(rel).display().to_string();
+            }
+            if let Ok(canon_raw) = std::fs::canonicalize(&norm_raw) {
+                if let Ok(rel) = canon_raw.strip_prefix(cmp) {
+                    return norm_mp.join(rel).display().to_string();
+                }
+            }
+        }
+        return norm_raw.display().to_string();
     }
+
     if let Some(dir) = cwd {
         let norm_cwd = normalize_lexical_path(dir);
         if norm_cwd.starts_with(&norm_mp) {
             let joined = normalize_lexical_path(&norm_cwd.join(raw));
             return joined.display().to_string();
+        }
+        if let Some(ref cmp) = canon_mp {
+            let canon_cwd = std::fs::canonicalize(&norm_cwd).unwrap_or_else(|_| norm_cwd.clone());
+            if let Ok(rel_cwd) = canon_cwd.strip_prefix(cmp) {
+                let joined = normalize_lexical_path(&norm_mp.join(rel_cwd).join(raw));
+                return joined.display().to_string();
+            }
         }
     }
     normalize_lexical_path(raw).display().to_string()

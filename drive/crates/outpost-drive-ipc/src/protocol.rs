@@ -436,6 +436,20 @@ impl IpcEventKind {
             Self::ResyncRequired,
         ]
     }
+
+    /// Canonical snake_case event kind identifier matching serde wire encoding.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StatusChanged => "status_changed",
+            Self::ItemStatusChanged => "item_status_changed",
+            Self::ConflictsChanged => "conflicts_changed",
+            Self::TrayModeChanged => "tray_mode_changed",
+            Self::Revocation => "revocation",
+            Self::UpdateChanged => "update_changed",
+            Self::OpenUiRequested => "open_ui_requested",
+            Self::ResyncRequired => "resync_required",
+        }
+    }
 }
 
 /// Parameters for `subscribe`.
@@ -495,7 +509,9 @@ pub struct ListSharesResult {
 }
 
 /// Parameters for `create_share`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Custom `Debug` implementation redacts `password` so secrets never leak in logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateShareParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -507,6 +523,18 @@ pub struct CreateShareParams {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for CreateShareParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateShareParams")
+            .field("path", &self.path)
+            .field("item_id", &self.item_id)
+            .field("label", &self.label)
+            .field("expires_at", &self.expires_at)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Result of `create_share`.
@@ -711,6 +739,7 @@ pub enum IpcRequest {
     FreeUpSpace(FreeUpSpaceParams),
     MountControl(MountControlParams),
     Logout(LogoutParams),
+    ReloadAccount,
 }
 
 /// Top-level NDJSON request envelope sent from client to daemon.

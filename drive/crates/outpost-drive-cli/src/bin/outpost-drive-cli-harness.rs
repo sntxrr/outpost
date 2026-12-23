@@ -830,6 +830,7 @@ mod linux_cli_harness {
                 .expect("watch paused line");
             let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
             if frame["sync"]["paused"] == true {
+                assert_eq!(frame["event"], "status_changed");
                 assert_eq!(frame["sync"]["state"], "paused");
                 break;
             }
@@ -1159,7 +1160,7 @@ mod linux_cli_harness {
         assert!(opened_lines.contains(open_mine["path"].as_str().unwrap()));
         assert!(opened_lines.contains(open_server["path"].as_str().unwrap()));
 
-        // Single resolve (`--keep-mine`)
+        // Single resolve (`--keep-mine`), single resolve (`--keep-server`), then bulk resolve (`--all --keep-both`)!
         let res_one = env
             .run_cli_json(
                 &bin,
@@ -1172,6 +1173,23 @@ mod linux_cli_harness {
 
         let remaining = env.run_cli_json(&bin, &["conflicts", "list"], None).await;
         assert_eq!(remaining["conflicts"].as_array().unwrap().len(), 2);
+        let second_conflict_id = remaining["conflicts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let res_server = env
+            .run_cli_json(
+                &bin,
+                &["conflicts", "resolve", &second_conflict_id, "--keep-server"],
+                None,
+            )
+            .await;
+        assert_eq!(res_server["resolved_count"], 1);
+        assert!(res_server["failed"].as_array().unwrap().is_empty());
+
+        let remaining_one = env.run_cli_json(&bin, &["conflicts", "list"], None).await;
+        assert_eq!(remaining_one["conflicts"].as_array().unwrap().len(), 1);
 
         // Bulk resolve (`--all --keep-both`)
         let res_all = env
@@ -1181,16 +1199,40 @@ mod linux_cli_harness {
                 None,
             )
             .await;
-        assert_eq!(res_all["resolved_count"], 2);
+        assert_eq!(res_all["resolved_count"], 1);
         assert!(res_all["failed"].as_array().unwrap().is_empty());
 
         let after_bulk = env.run_cli_json(&bin, &["conflicts", "list"], None).await;
         assert_eq!(after_bulk["conflicts"].as_array().unwrap().len(), 0);
 
+        // Verify login refuses to overwrite an active signed-in account without logout (Finding #2).
+        let (relogin_code, _, relogin_err) = env
+            .run_cli_raw(
+                &bin,
+                &[
+                    "--json",
+                    "login",
+                    "--server",
+                    &server.base_url,
+                    "--ca-cert",
+                    &server.ca_cert_path.display().to_string(),
+                    "--no-browser",
+                    "--allow-file-keystore",
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(
+            relogin_code,
+            i32::from(exit_codes::BLOCKED_BY_GUARD),
+            "login while signed in must refuse with exit code 4; stderr={relogin_err}"
+        );
+
         // ------------------------------------------------------------------
-        // 6. `logout` unsaved-work guard + `--export-unsaved <dir>` + unmount + token revoke
+        // 6. `logout` unsaved-work guard + export-dir validation + default `--export-unsaved`
+        //    + unmount + token revoke
         // ------------------------------------------------------------------
-        println!("==> [03-cli] 6/7 Testing logout pending-changes guard, --export-unsaved, unmount & token revocation");
+        println!("==> [03-cli] 6/8 Testing logout pending-changes guard, export validation, --export-unsaved, unmount & token revocation");
         let _ = env.run_cli_json(&bin, &["sync", "pause"], None).await;
         fs::write(
             env.mountpoint.join("Notes/unsaved-flight-draft.md"),
@@ -1217,30 +1259,48 @@ mod linux_cli_harness {
         );
         assert!(is_mounted_in_mountinfo(&env.mountpoint));
 
-        // `logout --export-unsaved <dir>` exports copies, unmounts, revokes token, and wipes!
-        let backup_dir = env._tmp.path().join("unsaved-backup");
-        let logout_export = env
-            .run_cli_json(
+        // `--export-unsaved` pointing inside the mountpoint MUST be rejected (Finding #5)!
+        let bad_backup = env.mountpoint.join("inside-mount-backup");
+        let (bad_exp_code, _, _) = env
+            .run_cli_raw(
                 &bin,
                 &[
+                    "--json",
                     "logout",
                     "--export-unsaved",
-                    &backup_dir.display().to_string(),
+                    &bad_backup.display().to_string(),
                 ],
                 None,
             )
             .await;
+        assert_eq!(bad_exp_code, i32::from(exit_codes::INVALID_USAGE));
+        assert!(is_mounted_in_mountinfo(&env.mountpoint));
+
+        // Bare `logout --export-unsaved` defaults to ~/Outpost Drive (Unsaved Backup),
+        // unmounts, exports, revokes token, wipes, and reports discarded == 0!
+        let default_backup_dir = env.home.join("Outpost Drive (Unsaved Backup)");
+        let logout_export = env
+            .run_cli_json(&bin, &["logout", "--export-unsaved"], None)
+            .await;
         assert_eq!(logout_export["signed_out"], true);
         assert_eq!(logout_export["unmounted"], true);
         assert_eq!(logout_export["token_revoked"], true);
+        assert_eq!(logout_export["discarded_pending_changes"], 0);
+        assert_eq!(logout_export["discarded_conflicts"], 0);
         assert!(logout_export["exported_files"].as_u64().unwrap() >= 1);
 
-        let exported_draft = fs::read(backup_dir.join("Notes/unsaved-flight-draft.md"))
-            .expect("exported unsaved draft exists in backup dir");
+        let exported_draft = fs::read(default_backup_dir.join("Notes/unsaved-flight-draft.md"))
+            .expect("exported unsaved draft exists in ~/Outpost Drive (Unsaved Backup)");
         assert_eq!(
             exported_draft,
             b"important offline draft saved on airplane\n"
         );
+        let draft_mode = fs::metadata(default_backup_dir.join("Notes/unsaved-flight-draft.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(draft_mode, 0o600);
 
         wait_for_unmount_in_mountinfo(&env.mountpoint, Duration::from_secs(10));
 
@@ -1261,13 +1321,40 @@ mod linux_cli_harness {
         assert_eq!(st_signed_out["account"]["signed_in"], false);
         assert_eq!(st_signed_out["sync"]["state"], "signed_out");
 
-        // Stop daemon cleanly.
+        // Verify `status --watch --json` exits 3 (DAEMON_UNREACHABLE) when daemon shuts down!
+        let mut watch_disc = env
+            .base_cmd(&bin)
+            .args(["status", "--watch", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn status --watch for disconnect test");
+        let mut wd_lines = BufReader::new(watch_disc.stdout.take().unwrap()).lines();
+        let _init = tokio::time::timeout(Duration::from_secs(10), wd_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
         stop_daemon(&mut daemon).await;
 
+        let wd_status = tokio::time::timeout(Duration::from_secs(10), watch_disc.wait())
+            .await
+            .expect("watch disconnect exit timeout")
+            .unwrap();
+        assert_eq!(
+            wd_status.code(),
+            Some(i32::from(exit_codes::DAEMON_UNREACHABLE)),
+            "status --watch must exit 3 when daemon disconnects"
+        );
+
         // ------------------------------------------------------------------
-        // 7. `logout --discard` path (login -> daemon -> pause -> unsaved edit -> --discard)
+        // 7. `logout --discard` path + offline logout without daemon
         // ------------------------------------------------------------------
-        println!("==> [03-cli] 7/7 Testing logout --discard path");
+        println!(
+            "==> [03-cli] 7/8 Testing logout --discard path and offline logout without daemon"
+        );
         let env2 = CliEnv::new("discard");
         let login2 = env2
             .run_live_cli_login(&bin, &server, "CLI Discard Laptop")
@@ -1301,7 +1388,111 @@ mod linux_cli_harness {
         wait_for_unmount_in_mountinfo(&env2.mountpoint, Duration::from_secs(10));
         stop_daemon(&mut daemon2).await;
 
-        println!("==> [03-cli] ALL 7 live CLI verb scenarios PASSED!");
+        // Offline logout (daemon NOT running): login -> immediately logout with --passphrase-stdin.
+        let login_off = env2
+            .run_live_cli_login(&bin, &server, "CLI Offline Logout Laptop")
+            .await;
+        assert_eq!(login_off["signed_in"], true);
+        let offline_logout = env2
+            .run_cli_json(
+                &bin,
+                &["logout", "--passphrase-stdin"],
+                Some(&format!("{TEST_PASSPHRASE}\n")),
+            )
+            .await;
+        assert_eq!(offline_logout["signed_out"], true);
+        assert_eq!(offline_logout["token_revoked"], true);
+
+        // ------------------------------------------------------------------
+        // 8. Locked-account logout through daemon & cross-user login protection
+        // ------------------------------------------------------------------
+        println!(
+            "==> [03-cli] 8/8 Testing locked-account daemon logout and cross-user login guard"
+        );
+        let env3 = CliEnv::new("locked");
+        let login3 = env3
+            .run_live_cli_login(&bin, &server, "CLI Locked Laptop")
+            .await;
+        assert_eq!(login3["signed_in"], true);
+
+        // Seed a locked durable state with one unsaved Pending Change and start daemon.
+        {
+            let roots3 = outpost_drive_core::storage::StorageRoots::from_xdg_dirs(
+                &env3.xdg_cache,
+                &env3.xdg_data,
+            );
+            let key3 = outpost_drive_core::config::AccountKey::new(
+                InstanceUrl::parse(&server.base_url).unwrap(),
+                &server.user_id,
+            )
+            .unwrap();
+            let st3 = outpost_drive_core::storage::AccountStorage::open(&roots3, &key3).unwrap();
+            let staged = st3.paths().staged_file_path("locked_pch.bin").unwrap();
+            fs::write(&staged, b"locked unsaved draft").unwrap();
+            st3.upsert_pending_change(&outpost_drive_core::storage::PendingChangeRecord {
+                id: "locked_pch".to_string(),
+                op: "edit".to_string(),
+                payload_path: Some("staged/locked_pch.bin".to_string()),
+                local_path: Some("Notes/locked-draft.md".to_string()),
+                state: "queued".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            st3.mark_locked(Some("password_changed")).unwrap();
+        }
+
+        // Another user attempting to sign in without matching `--user-id` MUST be blocked
+        // from unlocking User A's locked unsaved work (Findings #1 & #2)!
+        let (cross_user_code, _, _) = env3
+            .run_cli_raw(
+                &bin,
+                &[
+                    "--json",
+                    "login",
+                    "--server",
+                    &server.base_url,
+                    "--ca-cert",
+                    &server.ca_cert_path.display().to_string(),
+                    "--no-browser",
+                    "--allow-file-keystore",
+                    "--user-id",
+                    "usr_other_user",
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(cross_user_code, i32::from(exit_codes::BLOCKED_BY_GUARD));
+
+        // Start daemon on the locked account and verify `logout --export-unsaved` works
+        // cleanly through the running daemon (Finding #10)!
+        let mut daemon3 = env3.spawn_daemon(&bin, &updates_url);
+        env3.wait_notify_ready(Duration::from_secs(15)).await;
+
+        let locked_st = env3.run_cli_json(&bin, &["status"], None).await;
+        assert_eq!(locked_st["account"]["locked"], true);
+        assert_eq!(locked_st["mounted"], false);
+
+        let locked_backup = env3._tmp.path().join("locked-backup");
+        let locked_logout = env3
+            .run_cli_json(
+                &bin,
+                &[
+                    "logout",
+                    "--export-unsaved",
+                    &locked_backup.display().to_string(),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(locked_logout["signed_out"], true);
+        assert_eq!(locked_logout["exported_files"], 1);
+        assert_eq!(
+            fs::read(locked_backup.join("Notes/locked-draft.md")).unwrap(),
+            b"locked unsaved draft"
+        );
+        stop_daemon(&mut daemon3).await;
+
+        println!("==> [03-cli] ALL 8 live CLI verb scenarios PASSED!");
     }
 
     async fn stop_daemon(daemon: &mut Child) {

@@ -527,7 +527,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     };
 
     match cli.command {
-        Command::Login(args) => run_login(args, &config_path, cli.json).await,
+        Command::Login(args) => run_login(args, &config_path, &socket_path, cli.json).await,
         Command::Logout(args) => run_logout(args, &config_path, &socket_path, cli.json).await,
         Command::Status(args) => run_status(args, &config_path, &socket_path, cli.json).await,
         Command::Offline(args) => run_offline(args, &socket_path, cli.json).await,

@@ -52,7 +52,7 @@ pub fn read_secret(prompt_label: &str, force_stdin: bool) -> Result<Zeroizing<St
         .map_err(|source| CliError::Io { path: None, source })?;
 
     #[cfg(unix)]
-    let _echo_guard = TerminalEchoGuard::disable(&stdin);
+    let _echo_guard = TerminalEchoGuard::disable(&stdin)?;
 
     let secret = read_secret_line_from_reader(stdin.lock());
     let _ = writeln!(stderr);
@@ -62,37 +62,38 @@ pub fn read_secret(prompt_label: &str, force_stdin: bool) -> Result<Zeroizing<St
 #[cfg(unix)]
 struct TerminalEchoGuard<'a> {
     fd: &'a io::Stdin,
-    original: Option<rustix::termios::Termios>,
+    original: rustix::termios::Termios,
 }
 
 #[cfg(unix)]
 impl<'a> TerminalEchoGuard<'a> {
-    fn disable(stdin: &'a io::Stdin) -> Self {
+    fn disable(stdin: &'a io::Stdin) -> Result<Self> {
         use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
-        if let Ok(orig) = tcgetattr(stdin) {
-            let mut no_echo = orig.clone();
-            no_echo.local_modes.remove(LocalModes::ECHO);
-            if tcsetattr(stdin, OptionalActions::Now, &no_echo).is_ok() {
-                return Self {
-                    fd: stdin,
-                    original: Some(orig),
-                };
-            }
-        }
-        Self {
+        let orig = tcgetattr(stdin).map_err(|err| CliError::Io {
+            path: None,
+            source: io::Error::from_raw_os_error(err.raw_os_error()),
+        })?;
+        let mut no_echo = orig.clone();
+        no_echo.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(stdin, OptionalActions::Now, &no_echo).map_err(|err| CliError::Io {
+            path: None,
+            source: io::Error::from_raw_os_error(err.raw_os_error()),
+        })?;
+        Ok(Self {
             fd: stdin,
-            original: None,
-        }
+            original: orig,
+        })
     }
 }
 
 #[cfg(unix)]
 impl Drop for TerminalEchoGuard<'_> {
     fn drop(&mut self) {
-        if let Some(ref orig) = self.original {
-            let _ =
-                rustix::termios::tcsetattr(self.fd, rustix::termios::OptionalActions::Now, orig);
-        }
+        let _ = rustix::termios::tcsetattr(
+            self.fd,
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
     }
 }
 
