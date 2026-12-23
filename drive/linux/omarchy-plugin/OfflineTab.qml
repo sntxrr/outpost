@@ -23,8 +23,18 @@ Column {
   readonly property bool hasActiveInput: addPathField.activeFocus
   readonly property var cache: service && service.status ? service.status.cache : Model.defaultStatus().cache
   readonly property var items: service ? service.offlineItems : []
+  readonly property int totalItems: service ? Number(service.offlineTotalCount || 0) : 0
 
   signal pickFolderRequested()
+
+  Connections {
+    target: root.service
+    function onOfflineMarked(markedPath) {
+      if (addPathField.text === markedPath) {
+        addPathField.text = ""
+      }
+    }
+  }
 
   spacing: Style.space(10)
 
@@ -134,6 +144,7 @@ Column {
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("offline.freeAutoCache")
         bordered: true
         enabled: !!(root.service && !root.service.busy && root.cache.autoCacheBytes > 0)
@@ -141,10 +152,11 @@ Column {
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
-        onClicked: if (root.service) root.service.freeUpSpace(null)
+        onClicked: if (root.service) root.service.freeAutoCache()
       }
 
       Button {
+        focusable: true
         text: root.strings.t("offline.addFolder")
         bordered: true
         enabled: !!(root.service && !root.service.busy && root.service.daemonReachable)
@@ -168,25 +180,24 @@ Column {
         foreground: root.foreground
         accent: root.accentColor
         onAccepted: {
-          if (text.trim() !== "" && root.service) {
-            root.service.markOffline(text.trim())
-            text = ""
+          if (Model.isSafeNonEmptyPath(text) && root.service) {
+            root.service.markOffline(text)
           }
         }
       }
 
       Button {
+        focusable: true
         text: root.strings.t("offline.addButton")
         bordered: true
-        enabled: !!(root.service && !root.service.busy && addPathField.text.trim() !== "")
+        enabled: !!(root.service && !root.service.busy && Model.isSafeNonEmptyPath(addPathField.text))
         foreground: root.foreground
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
         onClicked: {
-          if (root.service && addPathField.text.trim() !== "") {
-            root.service.markOffline(addPathField.text.trim())
-            addPathField.text = ""
+          if (root.service && Model.isSafeNonEmptyPath(addPathField.text)) {
+            root.service.markOffline(addPathField.text)
           }
         }
       }
@@ -261,6 +272,7 @@ Column {
           }
 
           Button {
+            focusable: true
             text: root.strings.t("offline.freeItem")
             tooltipText: offlineCard.modelData.freeBlockedReason === "conflict"
               ? root.strings.t("offline.freeBlockedConflict")
@@ -273,10 +285,23 @@ Column {
             accent: root.accentColor
             fontFamily: root.fontFamily
             fontSize: Style.font.caption
-            onClicked: if (root.service) root.service.freeUpSpace(offlineCard.modelData.path)
+            onClicked: if (root.service) root.service.freeItem(offlineCard.modelData.path)
           }
         }
       }
+    }
+
+    PlainText {
+      visible: root.totalItems > root.items.length
+      width: parent.width
+      text: Model.formatTemplate(root.strings.t("list.truncated"), [
+        Commons.I18n.formatNumber(root.items.length),
+        Commons.I18n.formatNumber(root.totalItems)
+      ])
+      color: root.dimColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignHCenter
     }
   }
 }

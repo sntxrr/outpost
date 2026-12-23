@@ -93,12 +93,10 @@ Column {
     }
   }
 
-  // Error banner (sync error or action error)
+  // Daemon sync error banner (action errors render globally in Panel.qml)
   BorderSurface {
     id: errorBanner
-    readonly property string errMsg: root.service && root.service.lastError
-      ? root.service.lastError
-      : (root.st && root.st.sync.lastError ? root.st.sync.lastError : "")
+    readonly property string errMsg: root.st && root.st.sync.lastError ? root.st.sync.lastError : ""
     visible: errMsg !== ""
     width: parent.width
     implicitHeight: errText.implicitHeight + Style.space(14)
@@ -171,6 +169,7 @@ Column {
       }
 
       Button {
+        focusable: true
         visible: !!(root.st && root.st.compatibility.actionUrl)
         text: root.strings.t("action.openRelease")
         bordered: true
@@ -226,6 +225,7 @@ Column {
       }
 
       Button {
+        focusable: true
         visible: !!(root.st && root.st.update.releaseUrl)
         text: root.strings.t("action.openRelease")
         bordered: true
@@ -296,6 +296,7 @@ Column {
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("action.openFolio")
         bordered: true
         enabled: !!(root.st && root.st.mountpoint)
@@ -308,6 +309,7 @@ Column {
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("action.syncNow")
         bordered: true
         enabled: !!(root.service && !root.service.busy && root.st && !root.st.sync.paused)
@@ -394,6 +396,7 @@ Column {
         horizontalAlignment: Text.AlignRight
       }
       Button {
+        focusable: true
         visible: !!(root.st && root.st.sync.conflictsCount > 0)
         text: root.strings.t("tab.conflicts")
         bordered: true

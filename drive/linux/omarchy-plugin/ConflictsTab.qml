@@ -22,10 +22,19 @@ Column {
   property string fontFamily: Style.font.family
 
   readonly property var conflicts: service ? service.conflicts : []
+  readonly property int totalConflicts: service ? Number(service.conflictsTotalCount || 0) : 0
+  property string pendingBulkChoice: ""
+
+  function bulkLabelFor(choice) {
+    if (choice === "keep_mine") return root.strings.t("conflicts.keepAllMine")
+    if (choice === "keep_server") return root.strings.t("conflicts.keepAllServer")
+    if (choice === "keep_both") return root.strings.t("conflicts.keepAllBoth")
+    return ""
+  }
 
   spacing: Style.space(10)
 
-  // Bulk resolution actions
+  // Bulk resolution actions (two-step confirmation prevents accidental mass overwrites)
   Column {
     visible: root.conflicts.length > 0
     width: parent.width
@@ -38,11 +47,13 @@ Column {
     }
 
     RowLayout {
+      visible: root.pendingBulkChoice === ""
       width: parent.width
       spacing: Style.space(6)
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("conflicts.keepAllMine")
         bordered: true
         enabled: !!(root.service && !root.service.busy)
@@ -50,11 +61,12 @@ Column {
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
-        onClicked: if (root.service) root.service.resolveAllConflicts("keep_mine")
+        onClicked: root.pendingBulkChoice = "keep_mine"
       }
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("conflicts.keepAllServer")
         bordered: true
         enabled: !!(root.service && !root.service.busy)
@@ -62,11 +74,12 @@ Column {
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
-        onClicked: if (root.service) root.service.resolveAllConflicts("keep_server")
+        onClicked: root.pendingBulkChoice = "keep_server"
       }
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("conflicts.keepAllBoth")
         bordered: true
         enabled: !!(root.service && !root.service.busy)
@@ -74,7 +87,42 @@ Column {
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
-        onClicked: if (root.service) root.service.resolveAllConflicts("keep_both")
+        onClicked: root.pendingBulkChoice = "keep_both"
+      }
+    }
+
+    RowLayout {
+      visible: root.pendingBulkChoice !== ""
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        Layout.fillWidth: true
+        focusable: true
+        text: Model.formatTemplate(root.strings.t("conflicts.confirmBulk"), [root.bulkLabelFor(root.pendingBulkChoice)])
+        bordered: true
+        active: true
+        enabled: !!(root.service && !root.service.busy)
+        foreground: root.urgentColor
+        accent: root.urgentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: {
+          var choice = root.pendingBulkChoice
+          root.pendingBulkChoice = ""
+          if (root.service && choice) root.service.resolveAllConflicts(choice)
+        }
+      }
+
+      Button {
+        focusable: true
+        text: root.strings.t("conflicts.cancelAction")
+        bordered: true
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: root.pendingBulkChoice = ""
       }
     }
   }
@@ -195,6 +243,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.openMine")
               bordered: true
               enabled: conflictCard.modelData.canOpenMine
@@ -207,6 +256,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.openServer")
               bordered: true
               enabled: conflictCard.modelData.canOpenServer
@@ -219,6 +269,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.showInFolio")
               bordered: true
               enabled: conflictCard.modelData.parentDir !== ""
@@ -237,6 +288,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.keepMine")
               bordered: true
               enabled: !!(root.service && !root.service.busy)
@@ -249,6 +301,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.keepServer")
               bordered: true
               enabled: !!(root.service && !root.service.busy)
@@ -261,6 +314,7 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
               text: root.strings.t("conflicts.keepBoth")
               bordered: true
               enabled: !!(root.service && !root.service.busy)
@@ -273,6 +327,19 @@ Column {
           }
         }
       }
+    }
+
+    PlainText {
+      visible: root.totalConflicts > root.conflicts.length
+      width: parent.width
+      text: Model.formatTemplate(root.strings.t("list.truncated"), [
+        Commons.I18n.formatNumber(root.conflicts.length),
+        Commons.I18n.formatNumber(root.totalConflicts)
+      ])
+      color: root.dimColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignHCenter
     }
   }
 }

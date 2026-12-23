@@ -260,14 +260,14 @@ def test_every_qml_text_uses_plain_text_and_style_duration_and_valid_i18n() -> N
                     f"{rel}:{line_no}: Animation duration must use Style.duration(...), got {expr!r}"
                 )
 
-        # 4. Every `strings.t("...")` and `strings.tn("...", ...)` key must exist in i18n/en.json.
-        for tm in re.finditer(r'\bstrings\.t\(\s*"([^"]+)"', src):
+        # 4. Every `strings.t("...")` / `i18nStrings.t("...")` and `.tn(...)` key must exist in i18n/en.json.
+        for tm in re.finditer(r'\b(?:strings|i18nStrings)\.t\(\s*"([^"]+)"', src):
             key = tm.group(1)
             assert key in catalog, f"{rel}: missing i18n/en.json key {key!r}"
             assert isinstance(catalog[key], str) and catalog[key], (
                 f"i18n/en.json key {key!r} must be a non-empty string"
             )
-        for tnm in re.finditer(r'\bstrings\.tn\(\s*"([^"]+)"', src):
+        for tnm in re.finditer(r'\b(?:strings|i18nStrings)\.tn\(\s*"([^"]+)"', src):
             key = tnm.group(1)
             assert key in catalog, f"{rel}: missing plural i18n/en.json key {key!r}"
             entry = catalog[key]

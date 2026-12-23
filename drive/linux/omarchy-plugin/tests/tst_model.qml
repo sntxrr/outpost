@@ -14,6 +14,10 @@ TestCase {
     verify(clean.indexOf("\n") === -1, "must collapse newlines")
     verify(clean.indexOf("evil") !== -1, "preserves human-readable words")
 
+    // Bidi control characters are also stripped
+    var bidi = "safe\u202eevil.exe"
+    compare(Model.neutralizeMarkup(bidi), "safeevil.exe")
+
     // Normal filenames pass through intact
     compare(Model.neutralizeMarkup("Q4 Budget (2026) - Draft.xlsx"), "Q4 Budget (2026) - Draft.xlsx")
 
@@ -97,15 +101,26 @@ TestCase {
     compare(Model.buildOpenUiArgv("conflicts"), ["outpost-drive", "open-ui", "--tab", "conflicts"])
     compare(Model.buildOpenUiArgv("bogus"), ["outpost-drive", "open-ui", "--tab", "status"])
 
-    // Folio and xdg-open require safe absolute paths
+    // Folio requires safe absolute paths and preserves trailing spaces in folder names
     compare(Model.buildFolioOpenArgv("/home/alice/Outpost Drive/Notes"), ["folio", "/home/alice/Outpost Drive/Notes"])
+    compare(Model.buildFolioOpenArgv("/home/alice/Outpost Drive/Trip "), ["folio", "/home/alice/Outpost Drive/Trip "])
     compare(Model.buildFolioOpenArgv("--evil"), [])
     compare(Model.buildFolioOpenArgv("relative/path"), [])
-    compare(Model.buildXdgOpenArgv("/tmp/<b>file</b>.txt"), ["xdg-open", "/tmp/<b>file</b>.txt"])
-    compare(Model.buildXdgOpenArgv("/tmp/bad\x00path"), [])
 
     // wl-copy uses -- before payload
     compare(Model.buildWlCopyArgv("-n https://example.com/s/1"), ["wl-copy", "--", "-n https://example.com/s/1"])
+
+    // Single-pass template formatting never corrupts $& or %2 inside filenames
+    var trickyConflict = {
+      id: "cnf_tricky",
+      localPath: "100%2 done a$&b.md",
+      localAbsPath: "/home/alice/Outpost Drive/100%2 done a$&b.md",
+      serverDeviceName: "Laptop",
+      serverSource: "drive"
+    }
+    var trickyNotif = Model.buildConflictNotificationArgv(trickyConflict, 1, "/home/alice/Outpost Drive", null)
+    var trickyBody = trickyNotif[trickyNotif.indexOf("--body-text") + 1]
+    compare(trickyBody, "100%2 done a$&b.md changed on Laptop via drive while you had local edits.")
 
     // Conflict notification argv neutralizes markup-shaped filename & device name
     var conflict = {
@@ -329,7 +344,29 @@ TestCase {
     compare(Model.buildCliResolveConflictArgv("", true, "keep_server"), [
       "outpost-drive", "--json", "conflicts", "resolve", "--all", "--keep-server"
     ])
-    compare(Model.buildCliFreeUpSpaceArgv(""), ["outpost-drive", "--json", "free-up-space"])
-    compare(Model.buildCliFreeUpSpaceArgv("-dash.txt"), ["outpost-drive", "--json", "free-up-space", "--", "-dash.txt"])
+    compare(Model.buildCliFreeAutoCacheArgv(), ["outpost-drive", "--json", "free-up-space"])
+    compare(Model.buildCliFreeItemArgv("-dash.txt"), ["outpost-drive", "--json", "free-up-space", "--", "-dash.txt"])
+    compare(Model.buildCliFreeItemArgv("/home/alice/Outpost Drive/Trip "), ["outpost-drive", "--json", "free-up-space", "--", "/home/alice/Outpost Drive/Trip "])
+    compare(Model.buildCliFreeItemArgv(""), [])
+    compare(Model.buildCliFreeItemArgv("   "), [])
+
+    // Resolve summary distinguishes full success, partial failure, and total failure
+    var totalFail = Model.summarizeResolveResult({ resolved_count: 0, failed: ["cnf_1: locked"] })
+    compare(totalFail.totalFailure, true)
+    compare(totalFail.allSucceeded, false)
+    compare(totalFail.resolvedCount, 0)
+    compare(totalFail.failedCount, 1)
+
+    var partial = Model.summarizeResolveResult({ resolved_count: 2, failed: ["cnf_3: conflict"] })
+    compare(partial.partialFailure, true)
+    compare(partial.resolvedCount, 2)
+    compare(partial.failedCount, 1)
+
+    var okRes = Model.summarizeResolveResult({ resolved_count: 3, failed: [] })
+    compare(okRes.allSucceeded, true)
+    compare(okRes.resolvedCount, 3)
+
+    // Subscribe list includes item_status_changed
+    verify(Model.SUBSCRIBE_EVENTS.indexOf("item_status_changed") !== -1)
   }
 }

@@ -13,6 +13,7 @@ Item {
   id: root
 
   property bool panelOpen: false
+  property bool notifyOnConflicts: true
   property bool connected: false
   property bool daemonReachable: false
   property bool leaseActive: false
@@ -21,17 +22,25 @@ Item {
 
   property var status: Model.defaultStatus()
   property var offlineItems: []
+  property int offlineTotalCount: 0
   property var conflicts: []
+  property int conflictsTotalCount: 0
   property var shares: []
+  property int sharesTotalCount: 0
   property string actionNotice: ""
+  property string actionError: ""
   property string lastError: ""
 
   readonly property var barState: Model.computeBarState(status, daemonReachable)
 
-  property var _actionQueue: []
   property var _activeAction: null
+  property bool _actionExitHandled: false
+  property bool _statusExitHandled: false
+  property bool _copyExitHandled: false
 
   signal openPanelRequested(string tab)
+  signal offlineMarked(string path)
+  signal shareCreated()
 
   Commons.Translations {
     id: strings
@@ -43,8 +52,14 @@ Item {
     if (actionNotice !== "") noticeTimer.restart()
   }
 
-  function _setError(msg) {
-    lastError = Model.boundedString(msg, 320)
+  function _setActionError(msg) {
+    actionError = Model.boundedString(msg, 320)
+    lastError = actionError
+  }
+
+  function clearActionError() {
+    actionError = ""
+    lastError = ""
   }
 
   function _parseJsonSafe(raw) {
@@ -57,31 +72,61 @@ Item {
     }
   }
 
+  function _applyResolveSummary(data) {
+    var summary = Model.summarizeResolveResult(data)
+    if (summary.allSucceeded) {
+      clearActionError()
+      _setNotice(
+        Model.formatTemplate(
+          strings.tn("feedback.conflictResolved", summary.resolvedCount),
+          [Commons.I18n.formatNumber(summary.resolvedCount)]
+        )
+      )
+    } else if (summary.partialFailure) {
+      _setActionError(
+        Model.formatTemplate(
+          strings.t("conflicts.resolvePartialError"),
+          [
+            Commons.I18n.formatNumber(summary.resolvedCount),
+            Commons.I18n.formatNumber(summary.failedCount),
+            summary.failedDetail
+          ]
+        )
+      )
+    } else if (summary.totalFailure) {
+      _setActionError(
+        Model.formatTemplate(
+          strings.t("conflicts.resolveFailedError"),
+          [
+            Commons.I18n.formatNumber(summary.failedCount),
+            summary.failedDetail
+          ]
+        )
+      )
+    }
+  }
+
   function refreshStatus() {
     if (statusProc.running) return
-    statusStdout.text = ""
-    statusStderr.text = ""
+    _statusExitHandled = false
     statusProc.command = Model.buildCliStatusArgv()
     statusProc.running = true
   }
 
   function refreshOffline() {
     if (offlineProc.running) return
-    offlineStdout.text = ""
     offlineProc.command = Model.buildCliOfflineListArgv()
     offlineProc.running = true
   }
 
   function refreshConflicts() {
     if (conflictsProc.running) return
-    conflictsStdout.text = ""
     conflictsProc.command = Model.buildCliConflictsListArgv()
     conflictsProc.running = true
   }
 
   function refreshShares() {
     if (sharesProc.running) return
-    sharesStdout.text = ""
     sharesProc.command = Model.buildCliSharesListArgv()
     sharesProc.running = true
   }
@@ -95,15 +140,16 @@ Item {
 
   function _runAction(argv, stdinLine, onDone) {
     if (!Array.isArray(argv) || argv.length === 0) return false
-    if (actionProc.running) return false
-    _activeAction = { onDone: onDone, stdinLine: stdinLine || "" }
+    if (actionProc.running || busy) return false
+    clearActionError()
+    _activeAction = { onDone: onDone }
+    _actionExitHandled = false
     busy = true
-    actionStdout.text = ""
-    actionStderr.text = ""
-    actionProc.stdinEnabled = (stdinLine !== undefined && stdinLine !== null && String(stdinLine) !== "")
+    var hasStdin = (stdinLine !== undefined && stdinLine !== null && String(stdinLine) !== "")
+    actionProc.stdinEnabled = hasStdin
     actionProc.command = argv
     actionProc.running = true
-    if (actionProc.stdinEnabled) {
+    if (hasStdin && actionProc.running) {
       actionProc.write(String(stdinLine) + "\n")
       actionProc.stdinEnabled = false
     }
@@ -114,11 +160,10 @@ Item {
     var action = status.sync.paused ? "resume" : "pause"
     _runAction(Model.buildCliSyncArgv(action), "", function(ok, _data, errText) {
       if (ok) {
-        root.lastError = ""
         root._setNotice(action === "pause" ? strings.t("feedback.paused") : strings.t("feedback.resumed"))
         root.refreshStatus()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
@@ -126,40 +171,56 @@ Item {
   function syncNow() {
     _runAction(Model.buildCliSyncArgv("now"), "", function(ok, _data, errText) {
       if (ok) {
-        root.lastError = ""
         root._setNotice(strings.t("feedback.syncTriggered"))
         root.refreshAll()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
 
   function markOffline(path) {
-    var argv = Model.buildCliMarkOfflineArgv(path)
-    _runAction(argv, "", function(ok, _data, errText) {
+    var p = typeof path === "string" ? path : ""
+    var argv = Model.buildCliMarkOfflineArgv(p)
+    return _runAction(argv, "", function(ok, _data, errText) {
       if (ok) {
-        root.lastError = ""
         root._setNotice(strings.t("feedback.markedOffline"))
+        root.offlineMarked(p)
         root.refreshStatus()
         root.refreshOffline()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
 
-  function freeUpSpace(path) {
-    var argv = Model.buildCliFreeUpSpaceArgv(path)
-    _runAction(argv, "", function(ok, data, errText) {
+  function freeAutoCache() {
+    _runAction(Model.buildCliFreeAutoCacheArgv(), "", function(ok, data, errText) {
       if (ok) {
-        root.lastError = ""
         var freed = data ? Number(data.freed_bytes || 0) : 0
-        root._setNotice(strings.t("feedback.freedSpace").arg(Model.formatBytes(freed, Commons.I18n.formatNumber)))
+        root._setNotice(
+          Model.formatTemplate(strings.t("feedback.freedSpace"), [Model.formatBytes(freed, Commons.I18n.formatNumber)])
+        )
         root.refreshStatus()
         root.refreshOffline()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
+      }
+    })
+  }
+
+  function freeItem(path) {
+    var argv = Model.buildCliFreeItemArgv(path)
+    _runAction(argv, "", function(ok, data, errText) {
+      if (ok) {
+        var freed = data ? Number(data.freed_bytes || 0) : 0
+        root._setNotice(
+          Model.formatTemplate(strings.t("feedback.freedSpace"), [Model.formatBytes(freed, Commons.I18n.formatNumber)])
+        )
+        root.refreshStatus()
+        root.refreshOffline()
+      } else {
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
@@ -170,28 +231,21 @@ Item {
   }
 
   function openInFolio(absPath) {
-    var target = absPath && String(absPath).trim() !== "" ? String(absPath).trim() : status.mountpoint
+    var target = (typeof absPath === "string" && Model.isSafeAbsPath(absPath)) ? absPath : status.mountpoint
     var argv = Model.buildFolioOpenArgv(target)
-    if (argv.length > 0) Quickshell.execDetached(argv)
-  }
-
-  function openPathExternal(absPath) {
-    var argv = Model.buildXdgOpenArgv(absPath)
     if (argv.length > 0) Quickshell.execDetached(argv)
   }
 
   function resolveConflict(conflictId, choice) {
     var argv = Model.buildCliResolveConflictArgv(conflictId, false, choice)
     _runAction(argv, "", function(ok, data, errText) {
-      if (ok) {
-        root.lastError = ""
-        var count = data ? Math.max(1, Number(data.resolved_count || 1)) : 1
-        root._setNotice(strings.tn("feedback.conflictResolved", count).arg(Commons.I18n.formatNumber(count)))
+      if (ok || (data && typeof data === "object")) {
+        root._applyResolveSummary(data)
         root.refreshStatus()
         root.refreshConflicts()
         root.refreshOffline()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
@@ -199,15 +253,13 @@ Item {
   function resolveAllConflicts(choice) {
     var argv = Model.buildCliResolveConflictArgv("", true, choice)
     _runAction(argv, "", function(ok, data, errText) {
-      if (ok) {
-        root.lastError = ""
-        var count = data ? Math.max(1, Number(data.resolved_count || 1)) : 1
-        root._setNotice(strings.tn("feedback.conflictResolved", count).arg(Commons.I18n.formatNumber(count)))
+      if (ok || (data && typeof data === "object")) {
+        root._applyResolveSummary(data)
         root.refreshStatus()
         root.refreshConflicts()
         root.refreshOffline()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
@@ -215,24 +267,23 @@ Item {
   function createShare(path, label, expiresRaw, password) {
     var parsedExp = Model.parseShareExpiresToIso(expiresRaw)
     if (!parsedExp.ok) {
-      _setError(parsedExp.error)
+      _setActionError(parsedExp.error)
       return false
     }
     var pw = String(password || "")
     var argv = Model.buildCliCreateShareArgv(path, label, parsedExp.iso || "", pw !== "")
     return _runAction(argv, pw, function(ok, data, errText) {
       if (ok) {
-        root.lastError = ""
+        root.shareCreated()
         var url = data && data.copyable_url ? Model.safeHttpsUrl(data.copyable_url) : ""
         if (url !== "") {
-          root.copyText(url)
-          root._setNotice(strings.t("feedback.shareCreated"))
+          root.copyText(url, true)
         } else {
           root._setNotice(strings.t("feedback.shareCreatedNoCopy"))
         }
         root.refreshShares()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
@@ -241,21 +292,22 @@ Item {
     var argv = Model.buildCliRevokeShareArgv(shareId)
     _runAction(argv, "", function(ok, _data, errText) {
       if (ok) {
-        root.lastError = ""
         root._setNotice(strings.t("feedback.shareRevoked"))
         root.refreshShares()
       } else {
-        root._setError(errText || strings.t("hero.state.error"))
+        root._setActionError(errText || strings.t("hero.state.error"))
       }
     })
   }
 
-  function copyText(text) {
+  function copyText(text, fromShareCreate) {
     var argv = Model.buildWlCopyArgv(text)
-    if (argv.length > 0) {
-      Quickshell.execDetached(argv)
-      _setNotice(strings.t("feedback.copiedToClipboard"))
-    }
+    if (argv.length === 0) return
+    if (copyProc.running) return
+    copyProc._fromShareCreate = fromShareCreate === true
+    root._copyExitHandled = false
+    copyProc.command = argv
+    copyProc.running = true
   }
 
   function openExternalReleaseUrl(url) {
@@ -270,18 +322,25 @@ Item {
     stdout: StdioCollector { id: statusStdout; waitForEnd: true }
     stderr: StdioCollector { id: statusStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      root._statusExitHandled = true
       if (exitCode === 0) {
         var parsed = root._parseJsonSafe(statusStdout.text)
         if (parsed) {
           root.status = Model.reduceDaemonStatus(parsed)
           root.daemonReachable = Number(parsed.daemon_pid || 0) > 0
           root.connected = root.daemonReachable
-          root.lastError = ""
           return
         }
       }
       root.daemonReachable = false
       root.connected = false
+    }
+    onRunningChanged: {
+      if (!running && !root._statusExitHandled) {
+        root._statusExitHandled = true
+        root.daemonReachable = false
+        root.connected = false
+      }
     }
   }
 
@@ -293,7 +352,10 @@ Item {
     onExited: function(exitCode) {
       if (exitCode === 0) {
         var parsed = root._parseJsonSafe(offlineStdout.text)
-        if (parsed) root.offlineItems = Model.reduceOfflineList(parsed)
+        if (parsed) {
+          root.offlineTotalCount = Array.isArray(parsed.items) ? parsed.items.length : 0
+          root.offlineItems = Model.reduceOfflineList(parsed)
+        }
       }
     }
   }
@@ -306,7 +368,10 @@ Item {
     onExited: function(exitCode) {
       if (exitCode === 0) {
         var parsed = root._parseJsonSafe(conflictsStdout.text)
-        if (parsed) root.conflicts = Model.reduceConflictList(parsed, root.status.mountpoint)
+        if (parsed) {
+          root.conflictsTotalCount = Array.isArray(parsed.conflicts) ? parsed.conflicts.length : 0
+          root.conflicts = Model.reduceConflictList(parsed, root.status.mountpoint)
+        }
       }
     }
   }
@@ -319,7 +384,10 @@ Item {
     onExited: function(exitCode) {
       if (exitCode === 0) {
         var parsed = root._parseJsonSafe(sharesStdout.text)
-        if (parsed) root.shares = Model.reduceShareList(parsed)
+        if (parsed) {
+          root.sharesTotalCount = Array.isArray(parsed.shares) ? parsed.shares.length : 0
+          root.shares = Model.reduceShareList(parsed)
+        }
       }
     }
   }
@@ -331,13 +399,49 @@ Item {
     stdout: StdioCollector { id: actionStdout; waitForEnd: true }
     stderr: StdioCollector { id: actionStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      root._actionExitHandled = true
       root.busy = false
       var act = root._activeAction
       root._activeAction = null
       if (act && typeof act.onDone === "function") {
-        var data = exitCode === 0 ? root._parseJsonSafe(actionStdout.text) : null
+        var data = root._parseJsonSafe(actionStdout.text)
         var errText = String(actionStderr.text || actionStdout.text || "").trim()
         act.onDone(exitCode === 0, data, errText)
+      }
+    }
+    onRunningChanged: {
+      // Quickshell emits runningChanged(false) without exited when binary cannot start.
+      if (!running && !root._actionExitHandled) {
+        root._actionExitHandled = true
+        root.busy = false
+        var act = root._activeAction
+        root._activeAction = null
+        if (act && typeof act.onDone === "function") {
+          act.onDone(false, null, strings.t("error.cliUnavailable"))
+        }
+      }
+    }
+  }
+
+  Process {
+    id: copyProc
+    property bool _fromShareCreate: false
+    running: false
+    command: []
+    onExited: function(exitCode) {
+      root._copyExitHandled = true
+      if (exitCode === 0) {
+        root._setNotice(_fromShareCreate ? strings.t("feedback.shareCreated") : strings.t("feedback.copiedToClipboard"))
+      } else {
+        if (_fromShareCreate) root._setNotice(strings.t("feedback.shareCreatedNoCopy"))
+        root._setActionError(strings.t("error.copyFailed"))
+      }
+    }
+    onRunningChanged: {
+      if (!running && !root._copyExitHandled) {
+        root._copyExitHandled = true
+        if (_fromShareCreate) root._setNotice(strings.t("feedback.shareCreatedNoCopy"))
+        root._setActionError(strings.t("error.copyFailed"))
       }
     }
   }

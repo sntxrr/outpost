@@ -21,6 +21,7 @@ var VALID_TABS = {
 
 var SUBSCRIBE_EVENTS = [
   "status_changed",
+  "item_status_changed",
   "conflicts_changed",
   "revocation",
   "update_changed",
@@ -35,13 +36,27 @@ function boundedString(value, maxLen) {
   return text.length > limit ? text.slice(0, limit) : text
 }
 
-// Neutralizes HTML/rich-text markup and control characters for Omarchy-owned
-// tooltip, notification, or AutoText sinks. Replaces ASCII '<' and '>' with
-// guillemets so Qt::mightBeRichText() always evaluates false and no <img src>
-// or HTML tag can be parsed, while keeping filenames readable.
+// Single-pass template formatter for "%1", "%2", ... placeholders.
+// Uses a replacement callback so "$" sequences (e.g. "$&", "$1") and literal
+// "%2" inside user-supplied filenames can never corrupt substituted text.
+function formatTemplate(template, args) {
+  var src = String(template || "")
+  var values = Array.isArray(args) ? args : []
+  return src.replace(/%([1-9])/g, function(match, digit) {
+    var idx = parseInt(digit, 10) - 1
+    if (idx < 0 || idx >= values.length) return match
+    return String(values[idx] === undefined || values[idx] === null ? "" : values[idx])
+  })
+}
+
+// Neutralizes angle-bracket markup, Unicode bidirectional override/isolate
+// controls, and ASCII control characters for Omarchy-owned tooltip or
+// notification sinks. All plugin-owned Text elements additionally enforce
+// Text.PlainText.
 function neutralizeMarkup(raw, maxLen) {
   var text = boundedString(raw, maxLen || MAX_TEXT_LEN)
   text = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
+  text = text.replace(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/g, "")
   text = text.replace(/[\r\n\t]+/g, " ")
   text = text.replace(/</g, "\u2039").replace(/>/g, "\u203a")
   text = text.replace(/\s{2,}/g, " ").trim()
@@ -83,11 +98,26 @@ function isSafeAbsPath(raw) {
   return true
 }
 
+function isSafeNonEmptyPath(raw) {
+  if (typeof raw !== "string") return false
+  if (raw.length === 0 || raw.length > MAX_URL_LEN) return false
+  if (/^\s+$/.test(raw)) return false
+  if (/[\x00-\x1f\x7f]/.test(raw)) return false
+  return true
+}
+
 function isSafeNonEmptyToken(raw) {
   if (typeof raw !== "string") return false
   if (raw.length === 0 || raw.length > 512) return false
   if (/[\x00-\x1f\x7f]/.test(raw)) return false
   return true
+}
+
+// Strips only trailing line endings from picker stdout while preserving valid
+// leading/trailing spaces in filenames and directory names.
+function stripTrailingNewlines(raw) {
+  if (typeof raw !== "string") return ""
+  return raw.replace(/[\r\n]+$/, "")
 }
 
 function normalizeTab(raw) {
@@ -107,9 +137,9 @@ function parentDirOf(absPath, fallbackDir) {
 }
 
 function resolveSocketPath(envSocket, xdgRuntimeDir, uidFallback) {
-  var explicit = String(envSocket || "").trim()
+  var explicit = stripTrailingNewlines(String(envSocket || ""))
   if (isSafeAbsPath(explicit)) return explicit
-  var runtime = String(xdgRuntimeDir || "").trim().replace(/\/+$/, "")
+  var runtime = stripTrailingNewlines(String(xdgRuntimeDir || "")).replace(/\/+$/, "")
   if (isSafeAbsPath(runtime)) return runtime + "/outpost-drive/ipc.sock"
   var uid = String(uidFallback || "").trim()
   if (/^[0-9]+$/.test(uid)) return "/run/user/" + uid + "/outpost-drive/ipc.sock"
@@ -210,11 +240,6 @@ function buildFolioOpenArgv(absPath) {
   return ["folio", absPath]
 }
 
-function buildXdgOpenArgv(absPath) {
-  if (!isSafeAbsPath(absPath)) return []
-  return ["xdg-open", absPath]
-}
-
 function buildWlCopyArgv(text) {
   var value = String(text || "")
   if (!value || value.length > MAX_URL_LEN || value.indexOf("\x00") !== -1) return []
@@ -266,7 +291,7 @@ function buildConflictNotificationArgv(conflict, totalCount, mountpoint, labels)
   var count = Math.max(1, Number(totalCount || 1))
   var headlineRaw = count === 1
     ? (l.headlineOne || "Outpost Drive Sync Conflict")
-    : String(l.headlineOther || "Outpost Drive — %1 Sync Conflicts").replace("%1", String(count))
+    : formatTemplate(l.headlineOther || "Outpost Drive — %1 Sync Conflicts", [String(count)])
   var safeHeadline = neutralizeMarkup(headlineRaw, 160)
   if (!safeHeadline || safeHeadline.charAt(0) === "-") {
     safeHeadline = "Outpost Drive Sync Conflict"
@@ -280,11 +305,8 @@ function buildConflictNotificationArgv(conflict, totalCount, mountpoint, labels)
   var safeAttr = neutralizeMarkup(attr, 120)
 
   var bodyRaw = safeAttr
-    ? String(l.bodyWithDevice || "%1 changed on %2 while you had local edits.")
-        .replace("%1", safePath)
-        .replace("%2", safeAttr)
-    : String(l.bodyNoDevice || "%1 changed on the server while you had local edits.")
-        .replace("%1", safePath)
+    ? formatTemplate(l.bodyWithDevice || "%1 changed on %2 while you had local edits.", [safePath, safeAttr])
+    : formatTemplate(l.bodyNoDevice || "%1 changed on the server while you had local edits.", [safePath])
   var safeBody = neutralizeMarkup(bodyRaw, 320)
 
   var resolveLabel = neutralizeMarkup(l.actionResolve || "Resolve Conflict", 64) || "Resolve Conflict"
@@ -319,17 +341,18 @@ function buildCliOfflineListArgv() {
 }
 
 function buildCliMarkOfflineArgv(path) {
-  var p = String(path || "").trim()
-  if (!isSafeNonEmptyToken(p)) return []
+  var p = typeof path === "string" ? path : ""
+  if (!isSafeNonEmptyPath(p)) return []
   return ["outpost-drive", "--json", "offline", "--", p]
 }
 
-function buildCliFreeUpSpaceArgv(path) {
-  if (path === undefined || path === null || String(path).trim() === "") {
-    return ["outpost-drive", "--json", "free-up-space"]
-  }
-  var p = String(path).trim()
-  if (!isSafeNonEmptyToken(p)) return []
+function buildCliFreeAutoCacheArgv() {
+  return ["outpost-drive", "--json", "free-up-space"]
+}
+
+function buildCliFreeItemArgv(path) {
+  var p = typeof path === "string" ? path : ""
+  if (!isSafeNonEmptyPath(p)) return []
   return ["outpost-drive", "--json", "free-up-space", "--", p]
 }
 
@@ -355,8 +378,8 @@ function buildCliSharesListArgv() {
 }
 
 function buildCliCreateShareArgv(path, label, expiresIso, usePasswordStdin) {
-  var p = String(path || "").trim()
-  if (!isSafeNonEmptyToken(p)) return []
+  var p = typeof path === "string" ? path : ""
+  if (!isSafeNonEmptyPath(p)) return []
   var argv = ["outpost-drive", "--json", "share", "create"]
   var lbl = String(label || "").trim()
   if (lbl && isSafeNonEmptyToken(lbl)) {
@@ -411,6 +434,26 @@ function parseShareExpiresToIso(raw, nowMs) {
     }
   }
   return { ok: false, iso: null, error: "Use a duration like 24h or 7d, or a UTC timestamp" }
+}
+
+// Summarizes ResolveConflictResult accurately without hiding partial or total failures.
+function summarizeResolveResult(raw) {
+  var resolvedCount = raw && typeof raw === "object" ? Math.max(0, Number(raw.resolved_count || 0)) : 0
+  var failedList = []
+  if (raw && Array.isArray(raw.failed)) {
+    for (var i = 0; i < Math.min(raw.failed.length, 20); i++) {
+      var entry = boundedString(raw.failed[i], 180).trim()
+      if (entry) failedList.push(entry)
+    }
+  }
+  return {
+    resolvedCount: resolvedCount,
+    failedCount: failedList.length,
+    failedDetail: failedList.slice(0, 3).join("; "),
+    allSucceeded: resolvedCount > 0 && failedList.length === 0,
+    partialFailure: resolvedCount > 0 && failedList.length > 0,
+    totalFailure: resolvedCount === 0 && failedList.length > 0
+  }
 }
 
 // ------------------------------------------------------------ State Reducers
@@ -574,9 +617,10 @@ function reduceOfflineList(raw) {
     var blockedReason = syncState === "conflict"
       ? "conflict"
       : (syncState === "pending_changes" || syncState === "uploading" ? "pending" : "")
+    var itemPath = boundedString(it.path, MAX_URL_LEN)
     out.push({
       itemId: boundedString(it.item_id, 128),
-      path: boundedString(it.path, MAX_URL_LEN),
+      path: itemPath,
       relPath: boundedString(it.rel_path || it.path, MAX_TEXT_LEN),
       kind: boundedString(it.kind || "file", 16),
       recursive: it.recursive === true,
@@ -584,7 +628,7 @@ function reduceOfflineList(raw) {
       displayLabel: boundedString(it.display_label || "Available Offline", 64),
       sizeBytes: Math.max(0, Number(it.size_bytes || 0)),
       markedAt: Number(it.marked_at || 0),
-      canFree: blockedReason === "",
+      canFree: blockedReason === "" && isSafeNonEmptyPath(itemPath),
       freeBlockedReason: blockedReason
     })
   }
@@ -794,12 +838,16 @@ if (typeof module !== "undefined") {
     PLUGIN_ID: PLUGIN_ID,
     IPC_PROTOCOL_VERSION: IPC_PROTOCOL_VERSION,
     DEFAULT_LEASE_TTL_SECS: DEFAULT_LEASE_TTL_SECS,
+    MAX_LIST_ITEMS: MAX_LIST_ITEMS,
     SUBSCRIBE_EVENTS: SUBSCRIBE_EVENTS,
     boundedString: boundedString,
+    formatTemplate: formatTemplate,
     neutralizeMarkup: neutralizeMarkup,
     safeHttpsUrl: safeHttpsUrl,
     isSafeAbsPath: isSafeAbsPath,
+    isSafeNonEmptyPath: isSafeNonEmptyPath,
     isSafeNonEmptyToken: isSafeNonEmptyToken,
+    stripTrailingNewlines: stripTrailingNewlines,
     normalizeTab: normalizeTab,
     parentDirOf: parentDirOf,
     resolveSocketPath: resolveSocketPath,
@@ -810,7 +858,6 @@ if (typeof module !== "undefined") {
     buildOpenUiArgv: buildOpenUiArgv,
     buildConflictOpenArgv: buildConflictOpenArgv,
     buildFolioOpenArgv: buildFolioOpenArgv,
-    buildXdgOpenArgv: buildXdgOpenArgv,
     buildWlCopyArgv: buildWlCopyArgv,
     buildFolderPickerArgv: buildFolderPickerArgv,
     buildFilePickerArgv: buildFilePickerArgv,
@@ -819,7 +866,8 @@ if (typeof module !== "undefined") {
     buildCliStatusArgv: buildCliStatusArgv,
     buildCliOfflineListArgv: buildCliOfflineListArgv,
     buildCliMarkOfflineArgv: buildCliMarkOfflineArgv,
-    buildCliFreeUpSpaceArgv: buildCliFreeUpSpaceArgv,
+    buildCliFreeAutoCacheArgv: buildCliFreeAutoCacheArgv,
+    buildCliFreeItemArgv: buildCliFreeItemArgv,
     buildCliConflictsListArgv: buildCliConflictsListArgv,
     buildCliResolveConflictArgv: buildCliResolveConflictArgv,
     buildCliSharesListArgv: buildCliSharesListArgv,
@@ -827,6 +875,7 @@ if (typeof module !== "undefined") {
     buildCliRevokeShareArgv: buildCliRevokeShareArgv,
     buildCliSyncArgv: buildCliSyncArgv,
     parseShareExpiresToIso: parseShareExpiresToIso,
+    summarizeResolveResult: summarizeResolveResult,
     defaultStatus: defaultStatus,
     reduceDaemonStatus: reduceDaemonStatus,
     reduceOfflineList: reduceOfflineList,

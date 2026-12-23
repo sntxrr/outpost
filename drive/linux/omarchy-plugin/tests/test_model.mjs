@@ -14,6 +14,7 @@ const Model = require("../Model.js")
   assert.equal(clean.includes("\n"), false)
   assert.equal(clean.includes("evil"), true)
   assert.equal(Model.neutralizeMarkup("Notes/2026 Plan.md"), "Notes/2026 Plan.md")
+  assert.equal(Model.neutralizeMarkup("safe\u202eevil.exe"), "safeevil.exe")
 }
 
 // 2. URL safety
@@ -74,6 +75,38 @@ const Model = require("../Model.js")
   assert.ok(notif.includes("Resolve Conflict"))
   assert.ok(notif.includes("Show in Folio"))
   assert.ok(notif.includes("/home/alice/Outpost Drive/Docs"))
+
+  // Single-pass template substitution preserves $& and %2 in filenames
+  const tricky = Model.buildConflictNotificationArgv(
+    {
+      id: "cnf_2",
+      localPath: "100%2 done a$&b.md",
+      localAbsPath: "/home/alice/Outpost Drive/100%2 done a$&b.md",
+      serverDeviceName: "Laptop",
+      serverSource: "drive"
+    },
+    1,
+    "/home/alice/Outpost Drive",
+    null
+  )
+  assert.equal(
+    tricky[tricky.indexOf("--body-text") + 1],
+    "100%2 done a$&b.md changed on Laptop via drive while you had local edits."
+  )
+
+  // Paths with trailing spaces survive intact; blank per-item Free Up Space is rejected
+  assert.deepEqual(
+    Model.buildCliFreeItemArgv("/home/alice/Outpost Drive/Trip "),
+    ["outpost-drive", "--json", "free-up-space", "--", "/home/alice/Outpost Drive/Trip "]
+  )
+  assert.deepEqual(Model.buildCliFreeItemArgv(""), [])
+  assert.deepEqual(Model.buildCliFreeAutoCacheArgv(), ["outpost-drive", "--json", "free-up-space"])
+  assert.equal(Model.stripTrailingNewlines("/home/alice/Outpost Drive/Trip \n"), "/home/alice/Outpost Drive/Trip ")
+
+  // Resolve summary distinguishes failure vs success
+  const failSum = Model.summarizeResolveResult({ resolved_count: 0, failed: ["cnf_1: locked"] })
+  assert.equal(failSum.totalFailure, true)
+  assert.equal(failSum.allSucceeded, false)
 }
 
 // 4. IPC builders & parsers

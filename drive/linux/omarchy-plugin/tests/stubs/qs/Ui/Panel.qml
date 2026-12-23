@@ -13,5 +13,8 @@ Item {
   function close(): void { opened = false }
   function toggle(): void { opened = !opened }
   function switchPanel(direction: int): bool { return false }
-  function setting(name: string, fallback: var): var { return fallback }
+  function setting(name: string, fallback: var): var {
+    var value = settings ? settings[name] : undefined
+    return value === undefined || value === null ? fallback : value
+  }
 }

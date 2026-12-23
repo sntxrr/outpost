@@ -21,27 +21,34 @@ Column {
 
   readonly property bool hasActiveInput: pathField.activeFocus || labelField.activeFocus || expiresField.activeFocus || passwordField.activeFocus
   readonly property var shares: service ? service.shares : []
+  readonly property int totalShares: service ? Number(service.sharesTotalCount || 0) : 0
+  property string pendingRevokeId: ""
 
   signal pickFileRequested()
   signal pickFolderRequested()
 
-  function setPickedPath(pickedPath) {
-    if (pickedPath && String(pickedPath).trim() !== "") {
-      pathField.text = String(pickedPath).trim()
-    }
-  }
-
-  function submitCreate() {
-    if (!root.service || root.service.busy) return
-    var p = pathField.text.trim()
-    if (!p) return
-    var ok = root.service.createShare(p, labelField.text.trim(), expiresField.text.trim(), passwordField.text)
-    if (ok) {
+  Connections {
+    target: root.service
+    function onShareCreated() {
       pathField.text = ""
       labelField.text = ""
       expiresField.text = ""
       passwordField.text = ""
     }
+  }
+
+  function setPickedPath(pickedPath) {
+    var clean = Model.stripTrailingNewlines(String(pickedPath || ""))
+    if (Model.isSafeNonEmptyPath(clean)) {
+      pathField.text = clean
+    }
+  }
+
+  function submitCreate() {
+    if (!root.service || root.service.busy) return
+    var p = pathField.text
+    if (!Model.isSafeNonEmptyPath(p)) return
+    root.service.createShare(p, labelField.text.trim(), expiresField.text.trim(), passwordField.text)
   }
 
   spacing: Style.space(10)
@@ -72,6 +79,7 @@ Column {
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("shares.pickFile")
         bordered: true
         enabled: !!(root.service && !root.service.busy)
@@ -84,6 +92,7 @@ Column {
 
       Button {
         Layout.fillWidth: true
+        focusable: true
         text: root.strings.t("shares.pickFolder")
         bordered: true
         enabled: !!(root.service && !root.service.busy)
@@ -118,6 +127,7 @@ Column {
       }
 
       Button {
+        focusable: true
         text: "24h"
         bordered: true
         selected: expiresField.text.trim() === "24h"
@@ -129,6 +139,7 @@ Column {
       }
 
       Button {
+        focusable: true
         text: "7d"
         bordered: true
         selected: expiresField.text.trim() === "7d"
@@ -140,6 +151,7 @@ Column {
       }
 
       Button {
+        focusable: true
         text: "30d"
         bordered: true
         selected: expiresField.text.trim() === "30d"
@@ -163,9 +175,10 @@ Column {
 
     Button {
       width: parent.width
+      focusable: true
       text: root.strings.t("shares.createButton")
       bordered: true
-      enabled: !!(root.service && !root.service.busy && pathField.text.trim() !== "")
+      enabled: !!(root.service && !root.service.busy && Model.isSafeNonEmptyPath(pathField.text))
       foreground: root.foreground
       accent: root.accentColor
       fontFamily: root.fontFamily
@@ -264,6 +277,8 @@ Column {
 
             Button {
               Layout.fillWidth: true
+              focusable: true
+              visible: root.pendingRevokeId !== shareCard.modelData.id
               text: root.strings.t("shares.copyUrl")
               bordered: true
               enabled: shareCard.modelData.canCopy
@@ -271,11 +286,13 @@ Column {
               accent: root.accentColor
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
-              onClicked: if (root.service && shareCard.modelData.safeUrl) root.service.copyText(shareCard.modelData.safeUrl)
+              onClicked: if (root.service && shareCard.modelData.safeUrl) root.service.copyText(shareCard.modelData.safeUrl, false)
             }
 
             Button {
               Layout.fillWidth: true
+              focusable: true
+              visible: root.pendingRevokeId !== shareCard.modelData.id
               text: root.strings.t("shares.revoke")
               bordered: true
               enabled: !!(root.service && !root.service.busy)
@@ -283,11 +300,55 @@ Column {
               accent: root.urgentColor
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
-              onClicked: if (root.service) root.service.revokeShare(shareCard.modelData.id)
+              onClicked: root.pendingRevokeId = shareCard.modelData.id
+            }
+
+            Button {
+              Layout.fillWidth: true
+              focusable: true
+              visible: root.pendingRevokeId === shareCard.modelData.id
+              active: true
+              text: root.strings.t("shares.confirmRevoke")
+              bordered: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.urgentColor
+              accent: root.urgentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: {
+                var idToRevoke = shareCard.modelData.id
+                root.pendingRevokeId = ""
+                if (root.service) root.service.revokeShare(idToRevoke)
+              }
+            }
+
+            Button {
+              focusable: true
+              visible: root.pendingRevokeId === shareCard.modelData.id
+              text: root.strings.t("shares.cancelRevoke")
+              bordered: true
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.pendingRevokeId = ""
             }
           }
         }
       }
+    }
+
+    PlainText {
+      visible: root.totalShares > root.shares.length
+      width: parent.width
+      text: Model.formatTemplate(root.strings.t("list.truncated"), [
+        Commons.I18n.formatNumber(root.shares.length),
+        Commons.I18n.formatNumber(root.totalShares)
+      ])
+      color: root.dimColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignHCenter
     }
   }
 }

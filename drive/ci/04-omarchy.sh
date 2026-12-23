@@ -52,8 +52,9 @@ elif [[ -x /usr/lib/qt6/bin/qmltestrunner ]]; then
 fi
 
 if [[ -n $qmltestrunner_bin ]]; then
-    echo "    -> Running Qt6 QML V4 test suite ($qmltestrunner_bin)"
-    QT_QPA_PLATFORM=offscreen "$qmltestrunner_bin" -input "$plugin_dir/tests/tst_model.qml"
+    echo "    -> Running Qt6 QML V4 Model.js & component test suites ($qmltestrunner_bin)"
+    QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1 "$qmltestrunner_bin" -import "$stubs_dir" -import "$plugin_dir" -input "$plugin_dir/tests/tst_model.qml"
+    QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1 "$qmltestrunner_bin" -import "$stubs_dir" -import "$plugin_dir" -input "$plugin_dir/tests/tst_components.qml"
     js_tests_ran=1
 fi
 
@@ -94,4 +95,6 @@ if command -v omarchy >/dev/null 2>&1; then
         echo "==> Running omarchy agent look plugin visual check"
         omarchy agent look plugin "$plugin_dir"
     fi
+else
+    echo "==> Skipping native omarchy plugin validate (omarchy CLI not installed on this host; schema & baseline validated by pytest above)"
 fi

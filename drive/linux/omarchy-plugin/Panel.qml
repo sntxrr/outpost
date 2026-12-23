@@ -21,6 +21,8 @@ Panel {
   property string _pickerPurpose: ""
   property string _pickerTool: "zenity"
   property bool _pickerRunning: false
+  property bool _pickerExitHandled: false
+  property string _localError: ""
 
   // Shared singleton service under Omarchy's built-in bar; null under a
   // service-less third-party replacement bar or `omarchy agent look plugin`.
@@ -41,6 +43,9 @@ Panel {
   readonly property var activeService: root.sharedService ? root.sharedService : fallbackLoader.item
   readonly property var barState: activeService ? activeService.barState : Model.computeBarState(null, false)
   readonly property var statusData: activeService ? activeService.status : Model.defaultStatus()
+  readonly property string activeError: _localError !== ""
+    ? _localError
+    : (activeService && activeService.actionError ? activeService.actionError : "")
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.popups.text
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
@@ -54,40 +59,57 @@ Panel {
     var key = barState.key
     var raw = ""
     if (key === "conflicts") {
-      raw = strings.tn("tooltip.conflicts", barState.conflictCount)
-        .arg(Commons.I18n.formatNumber(barState.conflictCount))
-    } else if (key === "syncing") raw = strings.t("tooltip.syncing")
-    else if (key === "paused") raw = strings.t("tooltip.paused")
-    else if (key === "offline") raw = strings.t("tooltip.offline")
-    else if (key === "locked") raw = strings.t("tooltip.locked")
-    else if (key === "signedOut") raw = strings.t("tooltip.signedOut")
-    else if (key === "stopped") raw = strings.t("tooltip.stopped")
-    else if (key === "error") raw = strings.t("tooltip.error")
-    else raw = strings.t("tooltip.synced")
+      raw = Model.formatTemplate(
+        i18nStrings.tn("tooltip.conflicts", barState.conflictCount),
+        [Commons.I18n.formatNumber(barState.conflictCount)]
+      )
+    } else if (key === "syncing") raw = i18nStrings.t("tooltip.syncing")
+    else if (key === "paused") raw = i18nStrings.t("tooltip.paused")
+    else if (key === "offline") raw = i18nStrings.t("tooltip.offline")
+    else if (key === "locked") raw = i18nStrings.t("tooltip.locked")
+    else if (key === "signedOut") raw = i18nStrings.t("tooltip.signedOut")
+    else if (key === "stopped") raw = i18nStrings.t("tooltip.stopped")
+    else if (key === "error") raw = i18nStrings.t("tooltip.error")
+    else raw = i18nStrings.t("tooltip.synced")
     return Model.neutralizeMarkup(raw, 200)
   }
 
   readonly property string heroMeta: {
     var key = barState.key
     if (key === "conflicts") {
-      return strings.tn("status.conflictCount", barState.conflictCount)
-        .arg(Commons.I18n.formatNumber(barState.conflictCount))
+      return Model.formatTemplate(
+        i18nStrings.tn("status.conflictCount", barState.conflictCount),
+        [Commons.I18n.formatNumber(barState.conflictCount)]
+      )
     }
-    if (key === "syncing") return strings.t("hero.state.syncing")
-    if (key === "paused") return strings.t("hero.state.paused")
-    if (key === "offline") return strings.t("hero.state.offline")
-    if (key === "locked") return strings.t("hero.state.locked")
-    if (key === "signedOut") return strings.t("hero.state.signedOut")
-    if (key === "stopped") return strings.t("hero.state.stopped")
-    if (key === "error") return strings.t("hero.state.error")
-    return strings.t("hero.state.idle")
+    if (key === "syncing") return i18nStrings.t("hero.state.syncing")
+    if (key === "paused") return i18nStrings.t("hero.state.paused")
+    if (key === "offline") return i18nStrings.t("hero.state.offline")
+    if (key === "locked") return i18nStrings.t("hero.state.locked")
+    if (key === "signedOut") return i18nStrings.t("hero.state.signedOut")
+    if (key === "stopped") return i18nStrings.t("hero.state.stopped")
+    if (key === "error") return i18nStrings.t("hero.state.error")
+    return i18nStrings.t("hero.state.idle")
   }
 
   readonly property var tabOrder: ["status", "offline", "conflicts", "shares"]
 
   Commons.Translations {
-    id: strings
+    id: i18nStrings
     directory: Qt.resolvedUrl("i18n")
+  }
+
+  function _syncServiceSettings() {
+    if (root.sharedService) {
+      root.sharedService.notifyOnConflicts = root.setting("notifyOnConflicts", true) === true
+    }
+  }
+
+  function dismissActiveError() {
+    _localError = ""
+    if (root.activeService && typeof root.activeService.clearActionError === "function") {
+      root.activeService.clearActionError()
+    }
   }
 
   function openAtTab(tab) {
@@ -105,6 +127,7 @@ Panel {
 
   function launchPicker(purpose) {
     if (_pickerRunning) return
+    _localError = ""
     _pickerPurpose = purpose
     _pickerTool = "zenity"
     _startPickerProcess("zenity")
@@ -113,21 +136,35 @@ Panel {
   function _startPickerProcess(tool) {
     var startDir = (statusData && statusData.mountpoint) ? statusData.mountpoint : "/"
     var isFile = _pickerPurpose === "share_file"
-    var title = isFile ? strings.t("shares.pickFile") : strings.t("offline.addFolder")
+    var title = isFile ? i18nStrings.t("shares.pickFile") : i18nStrings.t("offline.addFolder")
     var argv = isFile
       ? Model.buildFilePickerArgv(tool, startDir, title)
       : Model.buildFolderPickerArgv(tool, startDir, title)
     if (argv.length === 0) return
     _pickerTool = tool
+    _pickerExitHandled = false
     _pickerRunning = true
-    pickerStdout.text = ""
-    pickerStderr.text = ""
     pickerProc.command = argv
     pickerProc.running = true
   }
 
+  function _handlePickerStartFailure() {
+    if (_pickerTool === "zenity") {
+      _pickerRunning = false
+      _startPickerProcess("kdialog")
+      return
+    }
+    _pickerRunning = false
+    _pickerPurpose = ""
+    _localError = i18nStrings.t("error.pickerUnavailable")
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+
+  Component.onCompleted: _syncServiceSettings()
+  onSettingsChanged: _syncServiceSettings()
+  onSharedServiceChanged: _syncServiceSettings()
 
   onOpenedChanged: {
     if (opened) {
@@ -141,7 +178,9 @@ Panel {
   Connections {
     target: root.activeService
     function onOpenPanelRequested(tab) {
-      root.openAtTab(tab)
+      // Only the single leading ShellIpc panel instance responds across monitors,
+      // matching omarchy-shell's routing and preventing multi-monitor bounce.
+      if (ipcHandler.enabled) root.openAtTab(tab)
     }
   }
 
@@ -149,6 +188,7 @@ Panel {
   // (`omarchy-shell com.tumbleweedlabs.outpost-drive open <tab>`) as well as
   // standard Omarchy show/hide/toggle/refresh/status IPC routes.
   ShellIpc {
+    id: ipcHandler
     target: root.ipcTarget
     function open(tab: string): string {
       root.openAtTab(tab)
@@ -178,15 +218,16 @@ Panel {
     stdout: StdioCollector { id: pickerStdout; waitForEnd: true }
     stderr: StdioCollector { id: pickerStderr; waitForEnd: true }
     onExited: function(exitCode) {
-      var picked = String(pickerStdout.text || "").trim()
-      // If zenity is unavailable (127 or missing binary error), retry once with kdialog.
+      root._pickerExitHandled = true
+      var picked = Model.stripTrailingNewlines(String(pickerStdout.text || ""))
+      // Exit code 1 is user cancel in zenity; other non-zero codes retry kdialog.
       if (exitCode !== 0 && picked === "" && root._pickerTool === "zenity" && exitCode !== 1) {
         root._pickerRunning = false
         root._startPickerProcess("kdialog")
         return
       }
       root._pickerRunning = false
-      if (exitCode === 0 && picked !== "") {
+      if (exitCode === 0 && Model.isSafeNonEmptyPath(picked)) {
         if (root._pickerPurpose === "offline_folder") {
           if (root.activeService) root.activeService.markOffline(picked)
         } else if (root._pickerPurpose === "share_file" || root._pickerPurpose === "share_folder") {
@@ -194,8 +235,17 @@ Panel {
             panel.loadedContent.sharesTab.setPickedPath(picked)
           }
         }
+      } else if (exitCode !== 0 && exitCode !== 1 && root._pickerTool === "kdialog") {
+        root._localError = i18nStrings.t("error.pickerUnavailable")
       }
       root._pickerPurpose = ""
+    }
+    onRunningChanged: {
+      // Quickshell emits runningChanged(false) without exited when a binary is missing.
+      if (!running && !root._pickerExitHandled && root._pickerRunning) {
+        root._pickerExitHandled = true
+        root._handlePickerStartFailure()
+      }
     }
   }
 
@@ -283,7 +333,7 @@ Panel {
         PanelHero {
           id: hero
           width: parent.width
-          title: strings.t("plugin.title")
+          title: i18nStrings.t("plugin.title")
           meta: root.heroMeta
           foreground: root.foreground
           fontFamily: root.fontFamily
@@ -309,7 +359,7 @@ Panel {
               PanelToolTip {
                 visible: pauseSwitch.containsMouse
                 text: Model.neutralizeMarkup(
-                  root.statusData.sync.paused ? strings.t("hero.resumeHint") : strings.t("hero.pauseHint"),
+                  root.statusData.sync.paused ? i18nStrings.t("hero.resumeHint") : i18nStrings.t("hero.pauseHint"),
                   120
                 )
                 fontFamily: hero.fontFamily
@@ -325,7 +375,8 @@ Panel {
 
           Button {
             Layout.fillWidth: true
-            text: strings.t("tab.status")
+            focusable: true
+            text: i18nStrings.t("tab.status")
             selected: root.activeTab === "status"
             bordered: true
             foreground: root.foreground
@@ -337,9 +388,10 @@ Panel {
 
           Button {
             Layout.fillWidth: true
+            focusable: true
             text: root.statusData.cache.offlineItemsCount > 0
-              ? strings.t("tab.offline") + " (" + Commons.I18n.formatNumber(root.statusData.cache.offlineItemsCount) + ")"
-              : strings.t("tab.offline")
+              ? i18nStrings.t("tab.offline") + " (" + Commons.I18n.formatNumber(root.statusData.cache.offlineItemsCount) + ")"
+              : i18nStrings.t("tab.offline")
             selected: root.activeTab === "offline"
             bordered: true
             foreground: root.foreground
@@ -351,9 +403,10 @@ Panel {
 
           Button {
             Layout.fillWidth: true
+            focusable: true
             text: root.statusData.sync.conflictsCount > 0
-              ? strings.t("tab.conflicts") + " (" + Commons.I18n.formatNumber(root.statusData.sync.conflictsCount) + ")"
-              : strings.t("tab.conflicts")
+              ? i18nStrings.t("tab.conflicts") + " (" + Commons.I18n.formatNumber(root.statusData.sync.conflictsCount) + ")"
+              : i18nStrings.t("tab.conflicts")
             selected: root.activeTab === "conflicts"
             active: root.statusData.sync.conflictsCount > 0
             bordered: true
@@ -366,7 +419,8 @@ Panel {
 
           Button {
             Layout.fillWidth: true
-            text: strings.t("tab.shares")
+            focusable: true
+            text: i18nStrings.t("tab.shares")
             selected: root.activeTab === "shares"
             bordered: true
             foreground: root.foreground
@@ -374,6 +428,45 @@ Panel {
             fontFamily: root.fontFamily
             fontSize: Style.font.caption
             onClicked: root.activeTab = "shares"
+          }
+        }
+
+        // Global action error banner visible on every tab (never wiped by background status refreshes)
+        BorderSurface {
+          visible: root.activeError !== ""
+          width: parent.width
+          implicitHeight: globalErrRow.implicitHeight + Style.space(12)
+          color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.14)
+          borderSpec: Border.controlSpec("normal", root.urgent, root.urgent)
+          radius: Style.cornerRadius
+
+          RowLayout {
+            id: globalErrRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(6)
+            spacing: Style.space(6)
+
+            PlainText {
+              Layout.fillWidth: true
+              text: root.activeError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Button {
+              focusable: true
+              text: i18nStrings.t("action.dismiss")
+              bordered: true
+              foreground: root.urgent
+              accent: root.urgent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.dismissActiveError()
+            }
           }
         }
 
@@ -431,7 +524,7 @@ Panel {
               visible: root.activeTab === "status"
               width: parent.width
               service: root.activeService
-              strings: strings
+              strings: i18nStrings
               foreground: root.foreground
               dimColor: root.dim
               urgentColor: root.urgent
@@ -446,7 +539,7 @@ Panel {
               visible: root.activeTab === "offline"
               width: parent.width
               service: root.activeService
-              strings: strings
+              strings: i18nStrings
               foreground: root.foreground
               dimColor: root.dim
               urgentColor: root.urgent
@@ -461,7 +554,7 @@ Panel {
               visible: root.activeTab === "conflicts"
               width: parent.width
               service: root.activeService
-              strings: strings
+              strings: i18nStrings
               foreground: root.foreground
               dimColor: root.dim
               urgentColor: root.urgent
@@ -475,7 +568,7 @@ Panel {
               visible: root.activeTab === "shares"
               width: parent.width
               service: root.activeService
-              strings: strings
+              strings: i18nStrings
               foreground: root.foreground
               dimColor: root.dim
               urgentColor: root.urgent
