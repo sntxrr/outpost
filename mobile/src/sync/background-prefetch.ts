@@ -132,6 +132,14 @@ export interface RunBackgroundReadPrefetchOptions {
     ctx: PrefetchPillarContext,
   ) => Promise<PrefetchPillarOutcome | void>;
   /**
+   * Notes background prefetch (folder tree, Notes list page 1, tags, `Scratchpad`,
+   * and offline Markdown bodies up to the 500 MiB least-recently-opened cap),
+   * running even when Notes was never visited (#1331).
+   */
+  readonly prefetchNotes?: (
+    ctx: PrefetchPillarContext,
+  ) => Promise<PrefetchPillarOutcome | void>;
+  /**
    * All-account Mail background prefetch (folders, counts, newest Inbox, and
    * up to 1-year JSON + `load_remote=false` safe HTML in `cache.db`), running
    * even when the Mail tab was never visited in this session (#1322).
@@ -281,6 +289,7 @@ export async function runBackgroundReadPrefetch(
   await runPillarPrefetch('contacts', options.prefetchContacts);
   await runPillarPrefetch('tasks', options.prefetchTasks);
   await runPillarPrefetch('drive', options.prefetchDrive);
+  await runPillarPrefetch('notes', options.prefetchNotes);
 
   if (!signal?.aborted && !stoppedOnDiskFull && options.refreshScratchpad) {
     try {

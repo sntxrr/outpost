@@ -289,6 +289,10 @@ describe('runBackgroundReadPrefetch', () => {
           order.push('drive');
           return { stoppedOnDiskFull: false };
         },
+        prefetchNotes: async () => {
+          order.push('notes');
+          return { stoppedOnDiskFull: false };
+        },
         refreshScratchpad: async () => {
           order.push('scratchpad');
         },
@@ -298,11 +302,18 @@ describe('runBackgroundReadPrefetch', () => {
         },
       });
 
-      expect(order).toEqual(['calendar', 'contacts', 'tasks', 'drive', 'scratchpad', 'mail']);
+      expect(order).toEqual(['calendar', 'contacts', 'tasks', 'drive', 'notes', 'scratchpad', 'mail']);
       expect(legacyFetcher).not.toHaveBeenCalled();
       expect(okRes.stoppedOnDiskFull).toBe(false);
       expect(okRes.failedKeys).toEqual([]);
-      expect(okRes.refreshedKeys).toEqual([['calendar'], ['contacts'], ['tasks'], ['drive'], ['mail']]);
+      expect(okRes.refreshedKeys).toEqual([
+        ['calendar'],
+        ['contacts'],
+        ['tasks'],
+        ['drive'],
+        ['notes'],
+        ['mail'],
+      ]);
 
       // Disk-full triggered during Calendar immediately halts Contacts, Tasks, Drive, Scratchpad, and Mail.
       const contactsSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));

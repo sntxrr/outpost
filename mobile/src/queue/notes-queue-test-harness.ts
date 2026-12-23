@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { AuthSessionState } from '../core/contracts';
+import type { CacheStore } from '../storage/cache-db';
 import { openDurableDatabase, type DurableStore } from '../storage/durable-db';
 import {
   createDurableNotesStagingStore,
@@ -31,6 +32,7 @@ export type FetchHandler = (url: string, method: string) => Response | Promise<R
 
 export interface NotesQueueHarnessOptions {
   readonly capabilities?: readonly string[];
+  readonly cacheStore?: CacheStore | null;
 }
 
 export interface NotesQueueHarness {
@@ -83,6 +85,7 @@ export async function createNotesQueueHarness(
   registerNoteReplayRules(registry, {
     stagingStore: notesStagingStore,
     durableStore,
+    ...(options.cacheStore !== undefined ? { cacheStore: options.cacheStore } : {}),
     ...(options.capabilities !== undefined ? { getCapabilities: () => options.capabilities } : {}),
   });
 

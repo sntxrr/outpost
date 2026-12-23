@@ -111,21 +111,46 @@ export function ScratchpadView({
   const [conflictDismissed, setConflictDismissed] = useState(false);
   const [working, setWorking] = useState(false);
 
-  // The editor reloads only when the text changed somewhere else (Workbench, Reload latest).
-  const [source, setSource] = useState({ content: snapshot.content, revision: 1 });
+  // The editor reloads only when the text changed somewhere else (Workbench, Reload latest,
+  // background adopt/merge). Keep a pure-state map from editor `revision` -> session `revision`
+  // so debounced edits emitted before an external update carry their exact `sourceRevision`.
+  const [source, setSource] = useState<{
+    readonly content: string;
+    readonly revision: number;
+    readonly sessionRevisions: Readonly<Record<number, number>>;
+  }>(() => ({
+    content: snapshot.content,
+    revision: 1,
+    sessionRevisions: { 1: snapshot.revision },
+  }));
   const [lastLocal, setLastLocal] = useState(snapshot.content);
-  if (snapshot.content !== lastLocal) {
-    setLastLocal(snapshot.content);
-    setSource({ content: snapshot.content, revision: source.revision + 1 });
+  const [lastSessionRevision, setLastSessionRevision] = useState(snapshot.revision);
+  if (snapshot.content !== lastLocal || snapshot.revision !== lastSessionRevision) {
+    const contentChanged = snapshot.content !== lastLocal;
+    const nextRev = contentChanged ? source.revision + 1 : source.revision;
+    if (contentChanged) {
+      setLastLocal(snapshot.content);
+    }
+    if (snapshot.revision !== lastSessionRevision) {
+      setLastSessionRevision(snapshot.revision);
+    }
+    setSource({
+      content: contentChanged ? snapshot.content : source.content,
+      revision: nextRev,
+      sessionRevisions: { ...source.sessionRevisions, [nextRev]: snapshot.revision },
+    });
   }
   if (!snapshot.conflict && conflictDismissed) setConflictDismissed(false);
 
+  const sessionRevisions = source.sessionRevisions;
   const handleChange = useCallback(
-    (markdown: string) => {
+    (markdown: string, sourceRevision?: number) => {
       setLastLocal(markdown);
-      session?.setContent(markdown);
+      const mappedRevision =
+        sourceRevision !== undefined ? sessionRevisions[sourceRevision] : undefined;
+      session?.setContent(markdown, mappedRevision);
     },
-    [session],
+    [session, sessionRevisions],
   );
 
   // `[[wikilink]]` and `@` Item Link lookups, matching Notes (without file Attach).

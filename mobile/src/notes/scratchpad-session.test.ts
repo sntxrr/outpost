@@ -11,6 +11,7 @@ import {
   problem,
   type NotesQueueHarness,
 } from '../queue/notes-queue-test-harness';
+import type { SyncEngineEvent, SyncEngineEventListener, SyncEngineListener, SyncEngineSnapshot } from '../sync';
 import { openCacheDatabase } from '../storage/cache-db';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import {
@@ -482,24 +483,274 @@ describe('ScratchpadSession', () => {
       await harness.cleanup();
     }
   });
+
+  it('opens instantaneously from cache.db even when online, 3-way merges non-overlapping early edits, and writes live saves straight through to cache.db (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-scratchpad-instant-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const harness = await createNotesQueueHarness({ cacheStore });
+    const server = installServer(harness, 'Top\nMiddle\nBottom (laptop)');
+    server.etag = '"s2"';
+    const timers = manualTimers();
+    const cache = createCacheScratchpadOfflineCache(cacheStore);
+    await cache.write({ content: 'Top\nMiddle\nBottom', etag: '"s1"' });
+
+    let releaseLoad: (() => void) | undefined;
+    const loadGate = new Promise<void>((resolve) => {
+      releaseLoad = resolve;
+    });
+    const session = createScratchpadSession({
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      cache,
+      timers,
+      transport: {
+        load: async () => {
+          await loadGate;
+          return server.transport.load();
+        },
+      },
+    });
+    try {
+      // Opens immediately from cache.db without waiting on the gated server read.
+      await session.load();
+      expect(session.getSnapshot()).toMatchObject({
+        loadState: 'ready',
+        content: 'Top\nMiddle\nBottom',
+        status: 'saved',
+      });
+
+      // User edits Top line BEFORE background reconciliation returns.
+      session.setContent('Top (phone)\nMiddle\nBottom');
+      expect(session.getSnapshot().status).toBe('dirty');
+
+      // Release server read -> silently 3-way merges without conflict and saves merged content.
+      releaseLoad?.();
+      await until(session, (s) => s.content === 'Top (phone)\nMiddle\nBottom (laptop)');
+      expect(session.getSnapshot().conflict).toBeNull();
+
+      timers.fire();
+      await until(session, (s) => s.status === 'syncing' || s.status === 'saved');
+      await harness.engine.flush();
+      await until(session, (s) => s.status === 'saved');
+      expect(server.content).toBe('Top (phone)\nMiddle\nBottom (laptop)');
+
+      // Confirmed save wrote straight through to cache.db.
+      const cachedAfter = await cache.read();
+      expect(cachedAfter).toMatchObject({
+        content: 'Top (phone)\nMiddle\nBottom (laptop)',
+        etag: '"s3"',
+      });
+    } finally {
+      releaseLoad?.();
+      session.dispose();
+      await harness.cleanup();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('opens the conflict compare view on online cache-open reconciliation when both sides edited the same line (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-scratchpad-conflict-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const harness = await createNotesQueueHarness({ cacheStore });
+    const server = installServer(harness, 'Top (laptop)\nBottom');
+    server.etag = '"s2"';
+    const timers = manualTimers();
+    const cache = createCacheScratchpadOfflineCache(cacheStore);
+    await cache.write({ content: 'Top\nBottom', etag: '"s1"' });
+
+    let releaseLoad: (() => void) | undefined;
+    const loadGate = new Promise<void>((resolve) => {
+      releaseLoad = resolve;
+    });
+    const session = createScratchpadSession({
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      cache,
+      timers,
+      transport: {
+        load: async () => {
+          await loadGate;
+          return server.transport.load();
+        },
+      },
+    });
+    try {
+      await session.load();
+      expect(session.getSnapshot().content).toBe('Top\nBottom');
+
+      session.setContent('Top (phone)\nBottom');
+      releaseLoad?.();
+
+      const conflicted = await until(session, (s) => s.conflict !== null);
+      expect(conflicted.status).toBe('conflict');
+      expect(conflicted.conflict).toMatchObject({
+        serverContent: 'Top (laptop)\nBottom',
+        localContent: 'Top (phone)\nBottom',
+        serverEtag: '"s2"',
+      });
+    } finally {
+      releaseLoad?.();
+      session.dispose();
+      await harness.cleanup();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('updates open Scratchpad text immediately when a queued offline save 3-way merges on replay (#1331)', async () => {
+    const { harness, server, session } = await setup('Top\nMiddle\nBottom');
+    try {
+      await session.load();
+      server.online = false;
+      session.setContent('Top (phone)\nMiddle\nBottom');
+      await session.flush();
+      await harness.engine.flush();
+      expect(session.getSnapshot().status).toBe('syncing');
+
+      // Another device edited Bottom while phone was offline.
+      server.content = 'Top\nMiddle\nBottom (laptop)';
+      server.etag = '"s2"';
+      server.online = true;
+
+      await harness.engine.flush({ ignoreBackoff: true });
+      await until(session, (s) => s.status === 'saved');
+      expect(server.content).toBe('Top (phone)\nMiddle\nBottom (laptop)');
+      expect(session.getSnapshot().content).toBe('Top (phone)\nMiddle\nBottom (laptop)');
+      expect(session.getSnapshot().conflict).toBeNull();
+    } finally {
+      session.dispose();
+      await harness.cleanup();
+    }
+  });
+
+  it('3-way merges a late pre-adopt debounced keystroke in Scratchpad and runs queued follow-up refresh + throwOnError (H2, L1, L2)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-scratchpad-pre-adopt-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const harness = await createNotesQueueHarness({ cacheStore });
+    const server = installServer(harness, 'Top\nMiddle\nBottom (laptop)');
+    server.etag = '"s2"';
+    const timers = manualTimers();
+    const cache = createCacheScratchpadOfflineCache(cacheStore);
+    await cache.write({ content: 'Top\nMiddle\nBottom', etag: '"s1"' });
+
+    let releaseFirstLoad: (() => void) | undefined;
+    let loadCalls = 0;
+    const firstLoadGate = new Promise<void>((resolve) => {
+      releaseFirstLoad = resolve;
+    });
+    const session = createScratchpadSession({
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      cache,
+      timers,
+      transport: {
+        load: async () => {
+          loadCalls += 1;
+          if (loadCalls === 1) await firstLoadGate;
+          return server.transport.load();
+        },
+      },
+    });
+    try {
+      await session.load();
+      const preAdoptRev = session.getSnapshot().revision;
+      expect(session.getSnapshot().content).toBe('Top\nMiddle\nBottom');
+
+      // A second refresh arrives mid-read (L2): it must queue a follow-up read.
+      const secondRefresh = session.refresh();
+      releaseFirstLoad?.();
+      await secondRefresh;
+      expect(loadCalls).toBe(2);
+      expect(session.getSnapshot().content).toBe('Top\nMiddle\nBottom (laptop)');
+      expect(session.getSnapshot().revision).toBeGreaterThan(preAdoptRev);
+
+      // Now a late debounced keystroke arrives tagged with `preAdoptRev` (H2):
+      // it must 3-way merge with the adopted remote lines instead of overwriting them!
+      session.setContent('Top (phone)\nMiddle\nBottom', preAdoptRev);
+      expect(session.getSnapshot().content).toBe('Top (phone)\nMiddle\nBottom (laptop)');
+      timers.fire();
+      await harness.engine.flush();
+      await until(session, (s) => s.status === 'saved');
+      expect(server.content).toBe('Top (phone)\nMiddle\nBottom (laptop)');
+
+      // `refresh({ throwOnError: true })` propagates network failure (L1).
+      server.online = false;
+      await expect(session.refresh({ throwOnError: true })).rejects.toThrow(/Network/);
+    } finally {
+      releaseFirstLoad?.();
+      session.dispose();
+      await harness.cleanup();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('useScratchpadSession', () => {
-  it('gives Notes and Workbench the same live Scratchpad', async () => {
+  it('gives Notes and Workbench the same live Scratchpad and refreshes on SSE scratchpad changes', async () => {
     const harness = await createNotesQueueHarness();
     const server = installServer(harness, 'Shared text');
+    const stateListeners = new Set<SyncEngineListener>();
+    const eventListeners = new Set<SyncEngineEventListener>();
+    const syncEngine = {
+      getSnapshot: (): SyncEngineSnapshot => ({
+        cursor: '1',
+        sseState: 'connected',
+        lastSyncAt: null,
+        reachability: { status: 'online', lastReachableAt: null, reason: null },
+        retryAttempt: 0,
+        lastError: null,
+      }),
+      subscribe: (listener: SyncEngineListener) => {
+        stateListeners.add(listener);
+        return () => stateListeners.delete(listener);
+      },
+      subscribeEvents: (listener: SyncEngineEventListener) => {
+        eventListeners.add(listener);
+        return () => eventListeners.delete(listener);
+      },
+    };
     const apiClient = {
       GET: async () => ({
         response: new Response(null, { status: 200 }),
-        data: { content: 'Shared text', etag: '"s1"' },
+        data: { content: server.content, etag: server.etag },
       }),
     } as unknown as OutpostApiClient;
-    const options = { apiClient, engine: harness.engine, stagingStore: harness.notesStagingStore };
+    const options = {
+      apiClient,
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      syncEngine,
+    };
     try {
       const notes = await renderHook(() => useScratchpadSession(options));
       const workbench = await renderHook(() => useScratchpadSession(options));
       await waitFor(() => expect(notes.result.current.snapshot.loadState).toBe('ready'));
       expect(workbench.result.current.session).toBe(notes.result.current.session);
+
+      // Remote device updates Scratchpad and emits SSE item.changed -> refreshes live!
+      server.content = 'Updated on laptop';
+      server.etag = '"s2"';
+      await act(async () => {
+        const ev: SyncEngineEvent = {
+          event: 'item.changed',
+          data: JSON.stringify({ pillar: 'notes', resource_type: 'scratchpad', resource_id: 'scratchpad', op: 'upsert' }),
+          payload: { pillar: 'notes', resource_type: 'scratchpad', resource_id: 'scratchpad', op: 'upsert' },
+        };
+        for (const listener of eventListeners) listener(ev);
+      });
+      await waitFor(() => expect(notes.result.current.snapshot.content).toBe('Updated on laptop'));
+      expect(workbench.result.current.snapshot.content).toBe('Updated on laptop');
 
       await act(async () => {
         notes.result.current.session!.setContent('Typed in Notes');

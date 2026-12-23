@@ -517,7 +517,10 @@ export interface NoteSearchHit {
 }
 
 export interface UpsertNotesOfflineTextOptions {
-  /** Optional byte ceiling; when provided, evicts oldest-modified notes past `maxBytes`. */
+  /**
+   * Optional byte ceiling; when provided, evicts never-opened notes oldest-modified
+   * first, then least-recently-opened notes (`last_opened_ms ASC`) past `maxBytes`.
+   */
   readonly maxBytes?: number;
   readonly now?: string;
 }
@@ -3670,7 +3673,8 @@ async function evictOfflineNotesToBudgetTx(
 /**
  * Upserts full Markdown notes into `notes_offline_text` (and `notes_search_fts`
  * via SQLite triggers), optionally enforcing the `maxBytes` ceiling by evicting
- * oldest-modified bodies in the same transaction.
+ * never-opened notes oldest-modified first, then least-recently-opened notes in
+ * the same transaction.
  */
 export async function upsertNotesOfflineText(
   cache: CacheStore,

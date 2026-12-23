@@ -34,6 +34,7 @@ import {
   type NotesMutationContext,
 } from './notes-mutations';
 import {
+  NOTES_FOLDERS_SNAPSHOT_KEY,
   NOTES_QUERY_KEYS,
   NotesRequestError,
   fetchNoteFolderTree,
@@ -59,8 +60,6 @@ export interface NoteOverlayPaneProps {
   /** Overrides "Show in Drive" navigation (tests). */
   readonly navigateToHref?: (href: DriveFolderHref) => void;
 }
-
-const FOLDERS_SNAPSHOT_KEY = 'notes.folders.snapshot';
 
 function findPinnedInNotesQueryCache(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -205,7 +204,7 @@ export function NoteOverlayPane({
       }
       if (cacheStore) {
         const snap = await cacheStore
-          .getValue<{ readonly items?: readonly NoteFolder[] | null }>(FOLDERS_SNAPSHOT_KEY)
+          .getValue<{ readonly items?: readonly NoteFolder[] | null }>(NOTES_FOLDERS_SNAPSHOT_KEY)
           .catch(() => null);
         return snap?.items ?? [];
       }
