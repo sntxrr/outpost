@@ -35,11 +35,16 @@ pub const DRIVE_RELEASE_TAG_PREFIX: &str = "drive-v";
 
 /// Default GitHub Releases API endpoint for Outpost Drive update checks.
 ///
-/// Uses `/releases?per_page=100` rather than `/releases/latest` because
-/// `tumbleweedlabs/outpost` is a monorepo where server (`v*`) and mobile
-/// (`mobile-v*`) releases publish independently of Drive (`drive-v*`) releases.
+/// Uses `/releases?per_page=30` (paginating via `Link: rel="next"` when needed)
+/// rather than `/releases/latest` because `tumbleweedlabs/outpost` is a monorepo
+/// where server (`v*`) and mobile (`mobile-v*`) releases publish independently
+/// of Drive (`drive-v*`) releases.
 pub const DEFAULT_GITHUB_RELEASES_URL: &str =
-    "https://api.github.com/repos/tumbleweedlabs/outpost/releases?per_page=100";
+    "https://api.github.com/repos/tumbleweedlabs/outpost/releases?per_page=30";
+
+/// General GitHub Releases page used as fallback `action_url` when a compatibility
+/// banner needs an update link without a newer discovered release tag.
+pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/tumbleweedlabs/outpost/releases";
 
 /// Canonical base URL for Outpost Drive release tag pages on GitHub.
 pub const GITHUB_RELEASE_TAG_BASE_URL: &str =
@@ -58,7 +63,8 @@ const ZERO_TELEMETRY_USER_AGENT: &str = "OutpostDrive";
 
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_GITHUB_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GITHUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GITHUB_RELEASE_PAGES: usize = 5;
 const MIN_RATE_LIMIT_BACKOFF_SECS: i64 = 60;
 const DEFAULT_RATE_LIMIT_BACKOFF_SECS: i64 = 3_600;
 const MAX_RATE_LIMIT_BACKOFF_SECS: i64 = 86_400;
@@ -286,7 +292,13 @@ pub struct UpdateCheckState {
     #[serde(default)]
     pub last_checked_at_unix: Option<i64>,
     #[serde(default)]
+    pub last_attempt_at_unix: Option<i64>,
+    #[serde(default)]
     pub etag: Option<String>,
+    #[serde(default)]
+    pub checked_url: Option<String>,
+    #[serde(default)]
+    pub checked_include_prereleases: Option<bool>,
     #[serde(default)]
     pub latest_version: Option<String>,
     #[serde(default)]
@@ -579,8 +591,15 @@ enum GitHubReleasesPayload {
 pub struct UpdateChecker {
     http: Client,
     config: UpdateCheckerConfig,
+    base_url: Url,
     clock: Arc<dyn UpdateClock>,
     store: Arc<dyn UpdateStateStore>,
+    /// Serializes concurrent in-process `check_if_due` calls so duplicate requests
+    /// are never sent simultaneously.
+    check_lock: tokio::sync::Mutex<()>,
+    /// In-memory state fallback so unwritable cache directories never cause
+    /// repeated unthrottled requests.
+    fallback_state: Mutex<Option<UpdateCheckState>>,
 }
 
 impl UpdateChecker {
@@ -619,8 +638,11 @@ impl UpdateChecker {
         Ok(Self {
             http,
             config,
+            base_url: parsed_url,
             clock,
             store,
+            check_lock: tokio::sync::Mutex::new(()),
+            fallback_state: Mutex::new(None),
         })
     }
 
@@ -629,11 +651,41 @@ impl UpdateChecker {
         &self.config
     }
 
+    fn load_state(&self) -> UpdateCheckState {
+        let fallback = self.fallback_state.lock().ok().and_then(|g| g.clone());
+        match self.store.load() {
+            Ok(disk) => match fallback {
+                Some(mem) if state_recency(&mem) > state_recency(&disk) => mem,
+                _ => disk,
+            },
+            Err(_) => fallback.unwrap_or_default(),
+        }
+    }
+
+    fn persist_state(&self, state: &UpdateCheckState) {
+        if let Ok(mut guard) = self.fallback_state.lock() {
+            *guard = Some(state.clone());
+        }
+        let _ = self.store.save(state);
+    }
+
+    fn config_matches_state(&self, state: &UpdateCheckState) -> bool {
+        let url_ok = state
+            .checked_url
+            .as_deref()
+            .is_none_or(|u| u == self.config.releases_url);
+        let pre_ok = state
+            .checked_include_prereleases
+            .is_none_or(|p| p == self.config.include_prereleases);
+        url_ok && pre_ok
+    }
+
     /// Reads the current cached [`UpdateStatus`] without performing any network request.
     pub fn current_status(&self, ctx: &UpdateCheckContext<'_>) -> UpdateStatus {
         let gate = evaluate_update_check_gate(ctx);
-        let state = self.store.load().unwrap_or_default();
-        self.build_status(ctx, gate, &state, None)
+        let state = self.load_state();
+        let now = self.clock.now_unix_secs();
+        self.build_status(ctx, gate, &state, now)
     }
 
     /// Runs the passive once-daily GitHub Releases check if permitted by both local
@@ -644,134 +696,201 @@ impl UpdateChecker {
     /// / malformed responses gracefully without returning a fatal error.
     pub async fn check_if_due(&self, ctx: &UpdateCheckContext<'_>) -> UpdateStatus {
         let gate = evaluate_update_check_gate(ctx);
-        let mut state = self.store.load().unwrap_or_default();
-
         if gate != UpdateCheckGate::Allowed {
-            return self.build_status(ctx, gate, &state, None);
+            let state = self.load_state();
+            let now = self.clock.now_unix_secs();
+            return self.build_status(ctx, gate, &state, now);
         }
 
+        let _guard = self.check_lock.lock().await;
+        let mut state = self.load_state();
         let now = self.clock.now_unix_secs();
 
-        if let Some(until) = state.rate_limited_until_unix {
-            if now < until {
-                return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::RateLimited));
-            }
-        }
-
-        if let Some(last) = state.last_checked_at_unix {
-            if now.abs_diff(last) < self.config.check_interval_secs {
-                return self.build_status(ctx, gate, &state, None);
-            }
-        }
-
-        let mut req = self.http.get(&self.config.releases_url);
-        if let Some(etag) = state
-            .etag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Ok(val) = HeaderValue::from_str(etag) {
-                req = req.header(IF_NONE_MATCH, val);
-            }
-        }
-
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                state.last_error = Some(format!("update check unavailable: {err}"));
-                let _ = self.store.save(&state);
-                return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::CheckFailed));
-            }
-        };
-
-        let status = resp.status();
-        if status == StatusCode::NOT_MODIFIED {
-            state.last_checked_at_unix = Some(now);
+        // If the configured releases URL or prerelease policy changed, invalidate the
+        // cached ETag and cadence timestamp so the new target is checked cleanly.
+        if !self.config_matches_state(&state) {
+            state.etag = None;
+            state.last_checked_at_unix = None;
+            state.last_attempt_at_unix = None;
             state.rate_limited_until_unix = None;
-            state.last_error = None;
-            let _ = self.store.save(&state);
-            return self.build_status(ctx, gate, &state, None);
         }
 
-        if is_github_rate_limited(&resp) {
-            let until = compute_rate_limit_until(now, resp.headers());
-            state.rate_limited_until_unix = Some(until);
-            state.last_error = Some(format!(
-                "GitHub Releases API rate limit reached (HTTP {})",
-                status.as_u16()
-            ));
-            let _ = self.store.save(&state);
-            return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::RateLimited));
+        // Respect active rate-limit backoff (bounded against backwards clock jumps).
+        if active_rate_limit_until(now, state.rate_limited_until_unix).is_some() {
+            return self.build_status(ctx, gate, &state, now);
         }
 
-        if !status.is_success() {
-            state.last_error = Some(format!(
-                "GitHub Releases API returned HTTP {}",
-                status.as_u16()
-            ));
-            let _ = self.store.save(&state);
-            return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::CheckFailed));
-        }
-
-        let response_etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let body = match read_bounded_body(resp, MAX_GITHUB_RESPONSE_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(msg) => {
-                state.last_error = Some(msg);
-                let _ = self.store.save(&state);
-                return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::CheckFailed));
+        // Enforce strict once-daily cadence across BOTH successful checks and failed
+        // attempts so transient server/network/parse errors never spam GitHub.
+        if let Some(last) = latest_attempt_timestamp(&state) {
+            if now.abs_diff(last) < self.config.check_interval_secs {
+                return self.build_status(ctx, gate, &state, now);
             }
-        };
+        }
 
-        let payload: GitHubReleasesPayload = match serde_json::from_slice(&body) {
-            Ok(p) => p,
-            Err(err) => {
-                state.last_error = Some(format!("invalid GitHub Releases JSON: {err}"));
-                let _ = self.store.save(&state);
-                return self.build_status(ctx, gate, &state, Some(UpdateStatusKind::CheckFailed));
+        let mut next_url: Option<Url> = Some(self.base_url.clone());
+        let mut page_one_etag: Option<String> = None;
+        let mut best_release: Option<(DriveVersion, String, String, Option<String>)> = None;
+
+        for page_idx in 0..MAX_GITHUB_RELEASE_PAGES {
+            let Some(page_url) = next_url.take() else {
+                break;
+            };
+
+            let mut req = self.http.get(page_url.clone());
+            if page_idx == 0 {
+                if let Some(etag) = state
+                    .etag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(val) = HeaderValue::from_str(etag) {
+                        req = req.header(IF_NONE_MATCH, val);
+                    }
+                }
             }
-        };
 
-        let releases = match payload {
-            GitHubReleasesPayload::List(list) => list,
-            GitHubReleasesPayload::Single(one) => vec![*one],
-        };
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    state.last_attempt_at_unix = Some(now);
+                    state.checked_url = Some(self.config.releases_url.clone());
+                    state.checked_include_prereleases = Some(self.config.include_prereleases);
+                    state.rate_limited_until_unix = None;
+                    state.last_error = Some(format!("update check unavailable: {err}"));
+                    self.persist_state(&state);
+                    return self.build_status(ctx, gate, &state, now);
+                }
+            };
 
-        let best = select_latest_drive_release(&releases, self.config.include_prereleases);
+            let status = resp.status();
+            if page_idx == 0 && status == StatusCode::NOT_MODIFIED {
+                state.last_checked_at_unix = Some(now);
+                state.last_attempt_at_unix = Some(now);
+                state.checked_url = Some(self.config.releases_url.clone());
+                state.checked_include_prereleases = Some(self.config.include_prereleases);
+                state.rate_limited_until_unix = None;
+                state.last_error = None;
+                self.persist_state(&state);
+                return self.build_status(ctx, gate, &state, now);
+            }
+
+            if is_github_rate_limited(&resp) {
+                let until = compute_rate_limit_until(now, resp.headers());
+                state.rate_limited_until_unix = Some(until);
+                state.checked_url = Some(self.config.releases_url.clone());
+                state.checked_include_prereleases = Some(self.config.include_prereleases);
+                state.last_error = Some(format!(
+                    "GitHub Releases API rate limit reached (HTTP {})",
+                    status.as_u16()
+                ));
+                self.persist_state(&state);
+                return self.build_status(ctx, gate, &state, now);
+            }
+
+            if !status.is_success() {
+                state.last_attempt_at_unix = Some(now);
+                state.checked_url = Some(self.config.releases_url.clone());
+                state.checked_include_prereleases = Some(self.config.include_prereleases);
+                state.rate_limited_until_unix = None;
+                state.last_error = Some(format!(
+                    "GitHub Releases API returned HTTP {}",
+                    status.as_u16()
+                ));
+                self.persist_state(&state);
+                return self.build_status(ctx, gate, &state, now);
+            }
+
+            if page_idx == 0 {
+                page_one_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            let link_next = parse_next_link_url(resp.headers(), &self.base_url);
+
+            let body = match read_bounded_body(resp, MAX_GITHUB_RESPONSE_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(msg) => {
+                    state.last_attempt_at_unix = Some(now);
+                    state.checked_url = Some(self.config.releases_url.clone());
+                    state.checked_include_prereleases = Some(self.config.include_prereleases);
+                    state.rate_limited_until_unix = None;
+                    state.last_error = Some(msg);
+                    self.persist_state(&state);
+                    return self.build_status(ctx, gate, &state, now);
+                }
+            };
+
+            let payload: GitHubReleasesPayload = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.last_attempt_at_unix = Some(now);
+                    state.checked_url = Some(self.config.releases_url.clone());
+                    state.checked_include_prereleases = Some(self.config.include_prereleases);
+                    state.rate_limited_until_unix = None;
+                    state.last_error = Some(format!("invalid GitHub Releases JSON: {err}"));
+                    self.persist_state(&state);
+                    return self.build_status(ctx, gate, &state, now);
+                }
+            };
+
+            let releases = match payload {
+                GitHubReleasesPayload::List(list) => list,
+                GitHubReleasesPayload::Single(one) => vec![*one],
+            };
+
+            if let Some((ver, rel)) =
+                select_latest_drive_release(&releases, self.config.include_prereleases)
+            {
+                let tag = ver.release_tag();
+                let release_url = sanitize_release_html_url(rel.html_url.as_deref(), &tag);
+                let published_at = rel
+                    .published_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match &best_release {
+                    Some((best_ver, _, _, _)) if &ver <= best_ver => {}
+                    _ => best_release = Some((ver, tag, release_url, published_at)),
+                }
+                // GitHub lists releases newest-first; once a page contains a valid
+                // `drive-v*` release we don't need to fetch older pages.
+                break;
+            }
+
+            if releases.is_empty() {
+                break;
+            }
+            next_url = link_next;
+        }
+
         state.last_checked_at_unix = Some(now);
-        state.etag = response_etag;
+        state.last_attempt_at_unix = Some(now);
+        state.checked_url = Some(self.config.releases_url.clone());
+        state.checked_include_prereleases = Some(self.config.include_prereleases);
+        state.etag = page_one_etag;
         state.rate_limited_until_unix = None;
         state.last_error = None;
 
-        if let Some((ver, rel)) = best {
-            let tag = ver.release_tag();
-            let release_url = sanitize_release_html_url(rel.html_url.as_deref(), &tag);
+        if let Some((ver, tag, release_url, published_at)) = best_release {
             state.latest_version = Some(ver.to_string());
             state.release_tag = Some(tag);
             state.release_url = Some(release_url);
-            state.published_at = rel
-                .published_at
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        } else {
-            state.latest_version = None;
-            state.release_tag = None;
-            state.release_url = None;
-            state.published_at = None;
+            state.published_at = published_at;
         }
+        // If no `drive-v*` release appeared on the scanned pages (for example,
+        // many newer server/mobile releases pushed Drive releases past the scan
+        // window), preserve any previously cached `latest_version` instead of
+        // falsely clearing a known update.
 
-        let _ = self.store.save(&state);
-        self.build_status(ctx, gate, &state, None)
+        self.persist_state(&state);
+        self.build_status(ctx, gate, &state, now)
     }
 
     fn build_status(
@@ -779,7 +898,7 @@ impl UpdateChecker {
         ctx: &UpdateCheckContext<'_>,
         gate: UpdateCheckGate,
         state: &UpdateCheckState,
-        override_kind: Option<UpdateStatusKind>,
+        now: i64,
     ) -> UpdateStatus {
         let allowed_by_instance = if ctx.signed_in {
             ctx.capabilities
@@ -792,16 +911,16 @@ impl UpdateChecker {
 
         // When disabled by user or Instance, or signed out / capabilities unknown,
         // suppress passive GitHub update banners cleanly.
-        if gate != UpdateCheckGate::Allowed {
-            let kind = match gate {
-                UpdateCheckGate::DisabledByUser => UpdateStatusKind::DisabledByUser,
-                UpdateCheckGate::SkippedSignedOut => UpdateStatusKind::SkippedSignedOut,
-                UpdateCheckGate::SkippedCapabilitiesUnknown => {
-                    UpdateStatusKind::SkippedCapabilitiesUnknown
-                }
-                UpdateCheckGate::DisabledByInstance => UpdateStatusKind::DisabledByInstance,
-                UpdateCheckGate::Allowed => unreachable!(),
-            };
+        let suppressed_kind = match gate {
+            UpdateCheckGate::Allowed => None,
+            UpdateCheckGate::DisabledByUser => Some(UpdateStatusKind::DisabledByUser),
+            UpdateCheckGate::SkippedSignedOut => Some(UpdateStatusKind::SkippedSignedOut),
+            UpdateCheckGate::SkippedCapabilitiesUnknown => {
+                Some(UpdateStatusKind::SkippedCapabilitiesUnknown)
+            }
+            UpdateCheckGate::DisabledByInstance => Some(UpdateStatusKind::DisabledByInstance),
+        };
+        if let Some(kind) = suppressed_kind {
             return UpdateStatus {
                 state: kind,
                 current_version,
@@ -826,30 +945,33 @@ impl UpdateChecker {
         let has_newer = latest_parsed
             .as_ref()
             .is_some_and(|latest| latest > &self.config.current_version);
+        let active_rl = active_rate_limit_until(now, state.rate_limited_until_unix);
 
-        let kind = match override_kind {
-            Some(k) => k,
-            None => {
-                if state.last_checked_at_unix.is_none() {
-                    UpdateStatusKind::NotCheckedYet
-                } else if has_newer {
-                    UpdateStatusKind::UpdateAvailable
-                } else {
-                    UpdateStatusKind::UpToDate
-                }
-            }
+        // Preserve any previously discovered newer version even if a subsequent
+        // daily refresh hits a transient failure or rate limit; surface the error
+        // alongside in `last_error` so `current_status()` and `check_if_due()`
+        // always agree.
+        let kind = if has_newer {
+            UpdateStatusKind::UpdateAvailable
+        } else if active_rl.is_some() {
+            UpdateStatusKind::RateLimited
+        } else if state.last_error.is_some()
+            && state
+                .last_attempt_at_unix
+                .is_some_and(|a| state.last_checked_at_unix.is_none_or(|c| a >= c))
+        {
+            UpdateStatusKind::CheckFailed
+        } else if state.last_checked_at_unix.is_none() {
+            UpdateStatusKind::NotCheckedYet
+        } else {
+            UpdateStatusKind::UpToDate
         };
 
-        let next_check_after_unix = match kind {
-            UpdateStatusKind::RateLimited => state.rate_limited_until_unix,
-            UpdateStatusKind::UpToDate | UpdateStatusKind::UpdateAvailable => {
-                state.last_checked_at_unix.map(|last| {
-                    last.saturating_add(
-                        i64::try_from(self.config.check_interval_secs).unwrap_or(i64::MAX),
-                    )
-                })
-            }
-            _ => None,
+        let interval_i64 = i64::try_from(self.config.check_interval_secs).unwrap_or(i64::MAX);
+        let next_check_after_unix = if let Some(until) = active_rl {
+            Some(until)
+        } else {
+            latest_attempt_timestamp(state).map(|last| last.saturating_add(interval_i64))
         };
 
         let (notice_headline, notice_detail) = if kind == UpdateStatusKind::UpdateAvailable {
@@ -880,6 +1002,73 @@ impl UpdateChecker {
             last_error: state.last_error.clone(),
         }
     }
+}
+
+fn state_recency(state: &UpdateCheckState) -> i64 {
+    state
+        .last_attempt_at_unix
+        .into_iter()
+        .chain(state.last_checked_at_unix)
+        .chain(state.rate_limited_until_unix)
+        .max()
+        .unwrap_or(i64::MIN)
+}
+
+fn latest_attempt_timestamp(state: &UpdateCheckState) -> Option<i64> {
+    match (state.last_checked_at_unix, state.last_attempt_at_unix) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Returns `Some(until)` only when `until` is in the future and within the maximum
+/// backoff window (preventing a backwards clock correction from stalling checks).
+fn active_rate_limit_until(now: i64, until: Option<i64>) -> Option<i64> {
+    let u = until?;
+    if now < u && u.saturating_sub(now) <= MAX_RATE_LIMIT_BACKOFF_SECS {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+/// Extracts a safe same-origin `rel="next"` pagination URL from an RFC 8288 `Link` header.
+fn parse_next_link_url(headers: &HeaderMap, base: &Url) -> Option<Url> {
+    for val in headers.get_all("link") {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut segments = part.split(';');
+            let Some(url_part) = segments.next().map(str::trim) else {
+                continue;
+            };
+            let is_next = segments.any(|param| {
+                let trimmed = param.trim();
+                trimmed.eq_ignore_ascii_case("rel=\"next\"")
+                    || trimmed.eq_ignore_ascii_case("rel=next")
+            });
+            if !is_next {
+                continue;
+            }
+            let Some(inner) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+                continue;
+            };
+            let Ok(candidate) = validate_releases_url(inner) else {
+                continue;
+            };
+            // Restrict pagination strictly to the same origin (scheme, host, port).
+            if candidate.scheme() == base.scheme()
+                && candidate.host_str() == base.host_str()
+                && candidate.port_or_known_default() == base.port_or_known_default()
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn validate_releases_url(raw: &str) -> Result<Url> {
@@ -947,10 +1136,12 @@ fn sanitize_release_html_url(raw: Option<&str>, tag: &str) -> String {
     let Ok(parsed) = Url::parse(candidate) else {
         return fallback;
     };
+    let path_lower = parsed.path().to_ascii_lowercase();
     if parsed.scheme() == "https"
         && parsed.host_str() == Some("github.com")
         && parsed.username().is_empty()
         && parsed.password().is_none()
+        && path_lower.starts_with("/tumbleweedlabs/outpost/")
     {
         candidate.to_string()
     } else {
@@ -1211,8 +1402,13 @@ impl CompatibilityStatus {
                     "Outpost Drive protocol revision is no longer supported.".to_string()
                 }
             });
+        let sep = if base_msg.ends_with(['.', '!', '?']) {
+            " "
+        } else {
+            ". "
+        };
         let detail = format!(
-            "{base_msg} Sync is paused; your local files and Pending Changes are untouched."
+            "{base_msg}{sep}Sync is paused; your local files and Pending Changes are untouched."
         );
         Self {
             state: CompatibilityState::ClientTooOld,
@@ -1295,7 +1491,20 @@ impl UpdateAndCompatibilityStatus {
     /// Combines server compatibility state and passive update check state into a
     /// prioritized notice banner suitable for CLI, Omarchy, and Tauri UI rendering.
     pub fn from_parts(compatibility: CompatibilityStatus, update: UpdateStatus) -> Self {
-        let release_url = update.release_url.clone();
+        // Only point at a specific release tag URL when that release is actually
+        // newer than the installed binary; otherwise fall back to the general
+        // GitHub Releases page so update banners never link to the installed version
+        // or omit an action link when passive checks are disabled.
+        let newer_release_url = if update.state == UpdateStatusKind::UpdateAvailable {
+            update.release_url.clone()
+        } else {
+            None
+        };
+        let update_action_url = Some(
+            newer_release_url
+                .clone()
+                .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string()),
+        );
 
         let (severity, banner_headline, banner_detail, action_url) = match compatibility.state {
             CompatibilityState::ClientTooOld => (
@@ -1305,7 +1514,7 @@ impl UpdateAndCompatibilityStatus {
                     .clone()
                     .or_else(|| Some("Update Outpost Drive".to_string())),
                 compatibility.detail.clone(),
-                release_url,
+                update_action_url,
             ),
             CompatibilityState::ServerTooOld => (
                 NoticeSeverity::Blocking,
@@ -1323,7 +1532,7 @@ impl UpdateAndCompatibilityStatus {
                     .clone()
                     .or_else(|| Some("Update Outpost Drive".to_string())),
                 compatibility.detail.clone(),
-                release_url,
+                update_action_url,
             ),
             CompatibilityState::Compatible | CompatibilityState::Unknown => {
                 if update.state == UpdateStatusKind::UpdateAvailable {
@@ -1334,7 +1543,7 @@ impl UpdateAndCompatibilityStatus {
                             .clone()
                             .or_else(|| Some("Update Outpost Drive".to_string())),
                         update.notice_detail.clone(),
-                        release_url,
+                        newer_release_url,
                     )
                 } else if let Some(first_missing) = compatibility.missing_capabilities.first() {
                     (
@@ -1880,6 +2089,322 @@ mod tests {
         assert_eq!(offline.state, UpdateStatusKind::CheckFailed);
         assert!(offline.last_error.is_some());
         assert_eq!(offline.last_checked_at_unix, None);
+        assert_eq!(offline.next_check_after_unix, Some(1_800_086_400));
+    }
+
+    #[tokio::test]
+    async fn failed_checks_strictly_obey_daily_cadence_and_unwritable_store_fallback() {
+        let caps = caps_with_external_lookups(true);
+        let cfg = UpdatesConfig::default();
+        let ctx = UpdateCheckContext {
+            signed_in: true,
+            capabilities: Some(&caps),
+            local_config: &cfg,
+        };
+
+        for (status_line, body) in [
+            ("500 Internal Server Error", String::new()),
+            ("404 Not Found", String::new()),
+            ("301 Moved Permanently", String::new()),
+            ("200 OK", "{not valid json".to_string()),
+        ] {
+            let server = spawn_mock_github_server(vec![(status_line, vec![], body)]).await;
+            let clock = FakeClock::new(1_800_000_000);
+            let checker = UpdateChecker::new(
+                UpdateCheckerConfig {
+                    releases_url: format!("http://{}/releases", server.addr),
+                    current_version: DriveVersion::parse_app_version("0.1.0").unwrap(),
+                    ..Default::default()
+                },
+                clock.clone() as Arc<dyn UpdateClock>,
+                Arc::new(InMemoryUpdateStateStore::default()),
+            )
+            .unwrap();
+
+            let first = checker.check_if_due(&ctx).await;
+            assert_eq!(first.state, UpdateStatusKind::CheckFailed);
+            assert_eq!(first.next_check_after_unix, Some(1_800_086_400));
+            assert_eq!(
+                checker.current_status(&ctx).state,
+                UpdateStatusKind::CheckFailed
+            );
+
+            // Repeat calls within 24 hours must make ZERO extra HTTP requests.
+            for _ in 0..4 {
+                let again = checker.check_if_due(&ctx).await;
+                assert_eq!(again.state, UpdateStatusKind::CheckFailed);
+                assert_eq!(again.next_check_after_unix, Some(1_800_086_400));
+            }
+            assert_eq!(
+                server.hit_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "status {status_line} must not retry within 24h"
+            );
+        }
+
+        // Unwritable state store falls back to in-memory throttling.
+        struct FailingStore;
+        impl UpdateStateStore for FailingStore {
+            fn load(&self) -> Result<UpdateCheckState> {
+                Err(DriveError::StorageDb("read-only".to_string()))
+            }
+            fn save(&self, _state: &UpdateCheckState) -> Result<()> {
+                Err(DriveError::StorageDb("read-only".to_string()))
+            }
+        }
+        let server =
+            spawn_mock_github_server(vec![("500 Internal Server Error", vec![], String::new())])
+                .await;
+        let checker = UpdateChecker::new(
+            UpdateCheckerConfig {
+                releases_url: format!("http://{}/releases", server.addr),
+                current_version: DriveVersion::parse_app_version("0.1.0").unwrap(),
+                ..Default::default()
+            },
+            FakeClock::new(1_800_000_000),
+            Arc::new(FailingStore),
+        )
+        .unwrap();
+        let _ = checker.check_if_due(&ctx).await;
+        let _ = checker.check_if_due(&ctx).await;
+        assert_eq!(
+            server.hit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn known_update_stays_visible_across_subsequent_failures_rate_limits_and_pagination() {
+        let page1_only_server = serde_json::json!([
+            { "tag_name": "v1.6.0", "draft": false, "prerelease": false },
+            { "tag_name": "mobile-v1.2.0", "draft": false, "prerelease": false }
+        ])
+        .to_string();
+        let page2_drive = serde_json::json!([
+            {
+                "tag_name": "drive-v0.3.0",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/other-org/evil/releases/tag/drive-v0.3.0"
+            }
+        ])
+        .to_string();
+
+        // Spawn listener manually so page 1's Link header can point to the listener's own address.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let p1 = page1_only_server.clone();
+        let p2 = page2_drive;
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let responses = vec![
+                // Day 1 page 1 -> Link: rel="next" to page 2
+                (
+                    "200 OK",
+                    vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("ETag".to_string(), "\"page1-etag\"".to_string()),
+                        (
+                            "Link".to_string(),
+                            format!("<http://{addr}/releases?page=2>; rel=\"next\""),
+                        ),
+                    ],
+                    p1.clone(),
+                ),
+                // Day 1 page 2 -> drive-v0.3.0
+                (
+                    "200 OK",
+                    vec![("Content-Type".to_string(), "application/json".to_string())],
+                    p2,
+                ),
+                // Day 2 -> transient 500
+                ("500 Internal Server Error", vec![], String::new()),
+                // Day 3 -> rate limit 403
+                (
+                    "403 Forbidden",
+                    vec![
+                        ("X-RateLimit-Remaining".to_string(), "0".to_string()),
+                        ("X-RateLimit-Reset".to_string(), "1800176400".to_string()),
+                    ],
+                    String::new(),
+                ),
+                // Day 4 -> 200 OK with only non-Drive releases (no Link next)
+                (
+                    "200 OK",
+                    vec![("Content-Type".to_string(), "application/json".to_string())],
+                    p1,
+                ),
+            ];
+            for (status, hdrs, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in hdrs {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let clock = FakeClock::new(1_800_000_000);
+        let store = Arc::new(InMemoryUpdateStateStore::default());
+        let checker = Arc::new(
+            UpdateChecker::new(
+                UpdateCheckerConfig {
+                    releases_url: format!("http://{addr}/releases"),
+                    current_version: DriveVersion::parse_app_version("0.1.0").unwrap(),
+                    ..Default::default()
+                },
+                clock.clone() as Arc<dyn UpdateClock>,
+                Arc::clone(&store) as Arc<dyn UpdateStateStore>,
+            )
+            .unwrap(),
+        );
+
+        let caps = caps_with_external_lookups(true);
+        let cfg = UpdatesConfig::default();
+        let ctx = UpdateCheckContext {
+            signed_in: true,
+            capabilities: Some(&caps),
+            local_config: &cfg,
+        };
+
+        // Day 1: concurrent callers serialize and paginate page 1 -> page 2, finding drive-v0.3.0
+        // and sanitizing the cross-repo GitHub URL back to tumbleweedlabs/outpost.
+        let (day1_a, day1_b) = tokio::join!(checker.check_if_due(&ctx), checker.check_if_due(&ctx));
+        assert_eq!(day1_a.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(day1_b.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(day1_a.latest_version.as_deref(), Some("0.3.0"));
+        assert_eq!(
+            day1_a.release_url.as_deref(),
+            Some("https://github.com/tumbleweedlabs/outpost/releases/tag/drive-v0.3.0")
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Day 2: 500 error preserves UpdateAvailable AND headline, while exposing last_error.
+        clock.advance(86_400);
+        let day2 = checker.check_if_due(&ctx).await;
+        assert_eq!(day2.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(
+            day2.notice_headline.as_deref(),
+            Some("Update Outpost Drive")
+        );
+        assert!(day2.last_error.is_some());
+        assert_eq!(checker.current_status(&ctx), day2);
+
+        // Day 3: 403 rate limit preserves UpdateAvailable AND headline, with next_check_after_unix.
+        clock.advance(86_400);
+        let day3 = checker.check_if_due(&ctx).await;
+        assert_eq!(day3.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(
+            day3.notice_headline.as_deref(),
+            Some("Update Outpost Drive")
+        );
+        assert_eq!(day3.next_check_after_unix, Some(1_800_176_400));
+        assert_eq!(checker.current_status(&ctx), day3);
+
+        // Day 4: 200 OK with only non-Drive releases preserves previously known drive-v0.3.0.
+        clock.advance(86_400);
+        let day4 = checker.check_if_due(&ctx).await;
+        assert_eq!(day4.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(day4.latest_version.as_deref(), Some("0.3.0"));
+        assert_eq!(day4.last_error, None);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn config_change_invalidates_etag_and_backwards_clock_caps_rate_limit() {
+        let server = spawn_mock_github_server(vec![
+            (
+                "200 OK",
+                vec![
+                    ("Content-Type", "application/json"),
+                    ("ETag", "\"etag-stable\""),
+                ],
+                serde_json::json!([
+                    { "tag_name": "drive-v0.2.0-rc.1", "draft": false, "prerelease": true }
+                ])
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                vec![("Content-Type", "application/json")],
+                serde_json::json!([
+                    { "tag_name": "drive-v0.2.0-rc.1", "draft": false, "prerelease": true }
+                ])
+                .to_string(),
+            ),
+        ])
+        .await;
+
+        let store = Arc::new(InMemoryUpdateStateStore::new(UpdateCheckState {
+            // Simulate a far-future rate_limited_until_unix left over from a bad RTC clock.
+            rate_limited_until_unix: Some(1_900_000_000),
+            ..Default::default()
+        }));
+        let clock = FakeClock::new(1_800_000_000);
+        let caps = caps_with_external_lookups(true);
+        let cfg = UpdatesConfig::default();
+        let ctx = UpdateCheckContext {
+            signed_in: true,
+            capabilities: Some(&caps),
+            local_config: &cfg,
+        };
+
+        let stable_checker = UpdateChecker::new(
+            UpdateCheckerConfig {
+                releases_url: format!("http://{}/releases", server.addr),
+                current_version: DriveVersion::parse_app_version("0.1.0").unwrap(),
+                include_prereleases: false,
+                ..Default::default()
+            },
+            clock.clone() as Arc<dyn UpdateClock>,
+            Arc::clone(&store) as Arc<dyn UpdateStateStore>,
+        )
+        .unwrap();
+
+        // Far-future rate_limited_until_unix is ignored rather than blocking for years.
+        let s1 = stable_checker.check_if_due(&ctx).await;
+        assert_eq!(s1.state, UpdateStatusKind::UpToDate);
+        assert_eq!(
+            server.hit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Switching include_prereleases to true invalidates ETag + cadence and re-fetches.
+        let pre_checker = UpdateChecker::new(
+            UpdateCheckerConfig {
+                releases_url: format!("http://{}/releases", server.addr),
+                current_version: DriveVersion::parse_app_version("0.1.0").unwrap(),
+                include_prereleases: true,
+                ..Default::default()
+            },
+            clock.clone() as Arc<dyn UpdateClock>,
+            store as Arc<dyn UpdateStateStore>,
+        )
+        .unwrap();
+        let s2 = pre_checker.check_if_due(&ctx).await;
+        assert_eq!(s2.state, UpdateStatusKind::UpdateAvailable);
+        assert_eq!(s2.latest_version.as_deref(), Some("0.2.0-rc.1"));
+        assert_eq!(
+            server.hit_count.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let req2 = server.captured_requests.lock().unwrap()[1].to_ascii_lowercase();
+        assert!(!req2.contains("if-none-match:"));
     }
 
     #[test]
@@ -1892,7 +2417,10 @@ mod tests {
 
         let saved = UpdateCheckState {
             last_checked_at_unix: Some(1_800_000_000),
+            last_attempt_at_unix: Some(1_800_000_000),
             etag: Some("\"etag-1\"".to_string()),
+            checked_url: Some(DEFAULT_GITHUB_RELEASES_URL.to_string()),
+            checked_include_prereleases: Some(false),
             latest_version: Some("0.2.0".to_string()),
             release_tag: Some("drive-v0.2.0".to_string()),
             release_url: Some(
@@ -2002,7 +2530,7 @@ mod tests {
         assert!(compat_426.sync_paused);
         assert_eq!(compat_426.min_drive_protocol_revision, Some(3));
         let combined_426 =
-            UpdateAndCompatibilityStatus::from_parts(compat_426, update_available.clone());
+            UpdateAndCompatibilityStatus::from_parts(compat_426.clone(), update_available.clone());
         assert_eq!(combined_426.severity, NoticeSeverity::Blocking);
         assert_eq!(
             combined_426.banner_headline.as_deref(),
@@ -2012,7 +2540,58 @@ mod tests {
             .banner_detail
             .as_deref()
             .unwrap()
-            .contains("Pending Changes are untouched"));
+            .contains("please update Outpost Drive. Sync is paused; your local files and Pending Changes are untouched."));
+
+        // 3b. 426 with checks disabled falls back to general GitHub Releases page (never None).
+        let disabled_update = UpdateStatus {
+            state: UpdateStatusKind::DisabledByUser,
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            release_tag: None,
+            release_url: None,
+            published_at: None,
+            last_checked_at_unix: None,
+            next_check_after_unix: None,
+            check_enabled_locally: false,
+            allowed_by_instance: Some(true),
+            notice_headline: None,
+            notice_detail: None,
+            last_error: None,
+        };
+        let combined_426_disabled =
+            UpdateAndCompatibilityStatus::from_parts(compat_426, disabled_update);
+        assert_eq!(
+            combined_426_disabled.action_url.as_deref(),
+            Some(GITHUB_RELEASES_PAGE_URL)
+        );
+
+        // 3c. UpToDate + UpdateRecommended never links to the already-installed tag.
+        let up_to_date_same_tag = UpdateStatus {
+            state: UpdateStatusKind::UpToDate,
+            current_version: "0.1.0".to_string(),
+            latest_version: Some("0.1.0".to_string()),
+            release_tag: Some("drive-v0.1.0".to_string()),
+            release_url: Some(
+                "https://github.com/tumbleweedlabs/outpost/releases/tag/drive-v0.1.0".to_string(),
+            ),
+            published_at: None,
+            last_checked_at_unix: Some(1_800_000_000),
+            next_check_after_unix: Some(1_800_086_400),
+            check_enabled_locally: true,
+            allowed_by_instance: Some(true),
+            notice_headline: None,
+            notice_detail: None,
+            last_error: None,
+        };
+        let compat_warn_2 =
+            CompatibilityStatus::from_meta(&make_meta(3, 1, 2, vec!["drive_oauth"]), 1);
+        assert_eq!(compat_warn_2.state, CompatibilityState::UpdateRecommended);
+        let combined_warn_same =
+            UpdateAndCompatibilityStatus::from_parts(compat_warn_2, up_to_date_same_tag);
+        assert_eq!(
+            combined_warn_same.action_url.as_deref(),
+            Some(GITHUB_RELEASES_PAGE_URL)
+        );
 
         // 4. ServerTooOld -> Blocking banner with "Needs Outpost server 1.1.0 or later"
         let compat_server_old = CompatibilityStatus::from_meta(&make_meta(0, 0, 0, vec![]), 1);

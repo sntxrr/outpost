@@ -42,9 +42,10 @@ impl ShareLinkStatus {
         matches!(self, Self::Active)
     }
 
-    /// Returns `true` when this `Share Link` is neither expired nor revoked.
+    /// Returns `true` when this `Share Link` is known to be unexpired and unrevoked.
+    /// Unknown future statuses fail closed (`false`).
     pub fn is_current(&self) -> bool {
-        !matches!(self, Self::Expired | Self::Revoked)
+        matches!(self, Self::Active | Self::Paused | Self::TargetMissing)
     }
 }
 
@@ -68,7 +69,9 @@ impl ShareLinkLifecycle {
 }
 
 /// Owner-facing representation of a Drive `Share Link` returned by `/api/v1/shares`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Custom `Debug` redacts `url` because it contains the bearer Share Link token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareLink {
     pub id: String,
     pub item_id: String,
@@ -105,6 +108,33 @@ pub struct ShareLink {
     pub revoked_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl fmt::Debug for ShareLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareLink")
+            .field("id", &self.id)
+            .field("item_id", &self.item_id)
+            .field("item_name", &self.item_name)
+            .field("item_kind", &self.item_kind)
+            .field("item_path", &self.item_path)
+            .field("label", &self.label)
+            .field("permission", &self.permission)
+            .field("status", &self.status)
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
+            .field("can_copy", &self.can_copy)
+            .field("password_protected", &self.password_protected)
+            .field("can_reveal_password", &self.can_reveal_password)
+            .field("view_count", &self.view_count)
+            .field("download_count", &self.download_count)
+            .field("last_accessed_at", &self.last_accessed_at)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("revoked_reason", &self.revoked_reason)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 impl ShareLink {
@@ -328,15 +358,16 @@ impl ShareLinksClient {
                 serde_json::Value::String(password.expose_secret().to_string()),
             );
         }
-        if let Some(expires_at) = request
-            .expires_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(raw_expires_at) = request.expires_at.as_deref() {
+            let trimmed = raw_expires_at.trim();
+            if trimmed.is_empty() {
+                return Err(DriveError::InvalidConfig(
+                    "Share Link expires_at must not be blank".to_string(),
+                ));
+            }
             payload.insert(
                 "expires_at".to_string(),
-                serde_json::Value::String(expires_at.to_string()),
+                serde_json::Value::String(trimmed.to_string()),
             );
         }
 
@@ -510,15 +541,16 @@ impl ShareLinksClient {
                 serde_json::Value::String(label.to_string()),
             );
         }
-        if let Some(expires_at) = request
-            .expires_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(raw_expires_at) = request.expires_at.as_deref() {
+            let trimmed = raw_expires_at.trim();
+            if trimmed.is_empty() {
+                return Err(DriveError::InvalidConfig(
+                    "Share Link expires_at must not be blank".to_string(),
+                ));
+            }
             payload.insert(
                 "expires_at".to_string(),
-                serde_json::Value::String(expires_at.to_string()),
+                serde_json::Value::String(trimmed.to_string()),
             );
         }
         if request.clear_expiration {
@@ -604,8 +636,8 @@ async fn ensure_share_status(
         }) if code == "sharing_paused" => Err(DriveError::SharingPaused { message }),
         Err(DriveError::ApiError {
             status: 404,
-            ref code,
-            ..
+            code,
+            message,
         }) if code == "not_found" => match ctx {
             ShareErrorContext::Share(id) => Err(DriveError::ShareLinkNotFound {
                 share_id: id.to_string(),
@@ -613,8 +645,10 @@ async fn ensure_share_status(
             ShareErrorContext::Item(id) => Err(DriveError::ItemNotFound {
                 item_id: id.to_string(),
             }),
-            ShareErrorContext::None => Err(DriveError::ShareLinkNotFound {
-                share_id: String::new(),
+            ShareErrorContext::None => Err(DriveError::ApiError {
+                status: 404,
+                code,
+                message,
             }),
         },
         Err(other) => Err(other),
@@ -629,6 +663,41 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
     async fn spawn_scripted_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (
@@ -642,9 +711,7 @@ mod tests {
             let mut captured = Vec::new();
             for (status_line, body) in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap();
-                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                captured.push(read_full_http_request(&mut stream).await);
                 let resp = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -948,8 +1015,57 @@ mod tests {
         uncopyable.can_copy = false;
         assert_eq!(uncopyable.copyable_url(&instance), None);
 
-        let mut unsafe_url = base;
+        let mut unsafe_url = base.clone();
         unsafe_url.url = Some("javascript:alert(1)".to_string());
         assert_eq!(unsafe_url.copyable_url(&instance), None);
+
+        let mut unknown_status = base.clone();
+        unknown_status.status = ShareLinkStatus::Unknown;
+        assert_eq!(unknown_status.copyable_url(&instance), None);
+
+        // Debug output on ShareLink and ShareLinksPage must redact token-bearing URLs.
+        let mut token_link = base;
+        token_link.url = Some("https://cloud.example.test/s/secretTokenValue999999".to_string());
+        let debug_link = format!("{token_link:?}");
+        assert!(!debug_link.contains("secretTokenValue999999"));
+        assert!(debug_link.contains("[REDACTED]"));
+
+        let page = ShareLinksPage {
+            items: vec![token_link],
+            next_cursor: None,
+            has_more: false,
+        };
+        let debug_page = format!("{page:?}");
+        assert!(!debug_page.contains("secretTokenValue999999"));
+        assert!(debug_page.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn blank_expires_at_is_rejected_on_create_and_update() {
+        let url = InstanceUrl::parse("https://cloud.example.test").unwrap();
+        let shares =
+            ShareLinksClient::new(DriveHttpClient::new(DriveClientConfig::new(url)).unwrap());
+
+        let create_err = shares
+            .create_share_link(
+                "tok",
+                &CreateShareLinkRequest::new("itm_01").with_expires_at("   "),
+            )
+            .await
+            .expect_err("blank expires_at must fail validation");
+        assert!(matches!(create_err, DriveError::InvalidConfig(_)));
+
+        let update_err = shares
+            .update_share_link(
+                "tok",
+                "shr_01",
+                &UpdateShareLinkRequest {
+                    expires_at: Some("".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("blank expires_at on update must fail validation");
+        assert!(matches!(update_err, DriveError::InvalidConfig(_)));
     }
 }
