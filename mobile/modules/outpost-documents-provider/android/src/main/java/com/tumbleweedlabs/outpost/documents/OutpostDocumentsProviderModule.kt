@@ -85,5 +85,35 @@ class OutpostDocumentsProviderModule : Module() {
         }
       }
     }
+
+    AsyncFunction("listHeldTrashShareHolds") { promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(service().listHeldTrashShareHolds().map { it.toMap() })
+        } catch (t: Throwable) {
+          promise.reject("DOCUMENTS_LIST_TRASH_HOLDS_FAILED", t.message ?: "Failed to list held Trash items", t)
+        }
+      }
+    }
+
+    AsyncFunction("confirmPendingTrashShareHold") { mutationId: String, promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(service().confirmPendingTrashShareHold(mutationId))
+        } catch (t: Throwable) {
+          promise.reject("DOCUMENTS_CONFIRM_TRASH_HOLD_FAILED", t.message ?: "Failed to confirm held Trash item", t)
+        }
+      }
+    }
+
+    AsyncFunction("cancelPendingTrashShareHold") { mutationId: String, promise: Promise ->
+      executor.execute {
+        try {
+          promise.resolve(service().cancelPendingTrashShareHold(mutationId))
+        } catch (t: Throwable) {
+          promise.reject("DOCUMENTS_CANCEL_TRASH_HOLD_FAILED", t.message ?: "Failed to cancel held Trash item", t)
+        }
+      }
+    }
   }
 }
