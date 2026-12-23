@@ -1232,9 +1232,10 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       });
 
       expect(onDelete).toHaveBeenCalledTimes(1);
-      // Height constraint released back to auto after restore
+      // Height constraint cleared via concrete `null` (YGValueUndefined) after restore
       const restoredStyle = StyleSheet.flatten(screen.getByTestId('restore-row').props.style);
-      expect(restoredStyle.height).toBeUndefined();
+      expect(restoredStyle.height).toBeNull();
+      expect(restoredStyle.opacity).toBe(1);
 
       // Row can be swiped and removed again after restoration
       await simulatePan('restore-pan', {
@@ -1291,7 +1292,8 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
         const styleAfterInterrupt = StyleSheet.flatten(
           screen.getByTestId('interrupted-row').props.style,
         );
-        expect(styleAfterInterrupt.height).toBeUndefined();
+        expect(styleAfterInterrupt.height).toBeNull();
+        expect(styleAfterInterrupt.opacity).toBe(1);
 
         await interruptedView.unmount();
       } finally {
@@ -1339,7 +1341,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       expect(onPin).toHaveBeenCalledTimes(1);
       expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
       expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Light);
-      expect(StyleSheet.flatten(screen.getByTestId('inplace-row').props.style).height).toBeUndefined();
+      expect(StyleSheet.flatten(screen.getByTestId('inplace-row').props.style).height).toBeNull();
       expect(withSpringMock).toHaveBeenCalledWith(
         0,
         expect.objectContaining({
@@ -1460,7 +1462,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
         });
         expect(
           StyleSheet.flatten(screen.getByTestId('collapse-interrupt-row').props.style).height,
-        ).toBeUndefined();
+        ).toBeNull();
 
         await view.unmount();
       } finally {
@@ -1503,10 +1505,10 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       });
 
       expect(onReject).toHaveBeenCalledTimes(1);
-      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).height).toBeUndefined();
-      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).opacity).toBeUndefined();
+      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).height).toBeNull();
+      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).opacity).toBe(1);
 
-      // Re-lifting after a cancelled removal must keep overflow: 'visible' (collapse style detached)
+      // Re-lifting after a cancelled removal must keep overflow: 'visible' and concrete cleared height
       await rejectedView.rerender(
         <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SwipeableRow
@@ -1529,7 +1531,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
         </ThemeProvider>,
       );
       const liftedAfterCancel = StyleSheet.flatten(screen.getByTestId('reject-row').props.style);
-      expect(liftedAfterCancel.height).toBeUndefined();
+      expect(liftedAfterCancel.height).toBeNull();
       expect(liftedAfterCancel.overflow).toBe('visible');
       await rejectedView.unmount();
     });
@@ -1575,13 +1577,13 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       expect(onDelete).toHaveBeenCalledTimes(1);
       expect(StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height).toBe(0);
 
-      // 2. Imperative restore() brings the mounted row back to auto height and re-enables swipe
+      // 2. Imperative restore() brings the mounted row back to intrinsic height and re-enables swipe
       await act(async () => {
         rowRef.current?.restore();
       });
       expect(
         StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
-      ).toBeUndefined();
+      ).toBeNull();
 
       await simulatePan('recoverable-pan', {
         beginX: 340,
@@ -1595,7 +1597,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       await view.rerender(renderRow('item-2'));
       expect(
         StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
-      ).toBeUndefined();
+      ).toBeNull();
 
       await simulatePan('recoverable-pan', {
         beginX: 340,
@@ -1603,6 +1605,225 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
         end: { translationX: -270, velocityX: -600 },
       });
       expect(onDelete).toHaveBeenCalledTimes(3);
+
+      await view.unmount();
+    });
+  });
+
+  describe('Android Fabric view-tree stability (#1309)', () => {
+    it('enforces unconditional collapsable={false} wrappers and keeps the tray sibling unconditionally mounted before GestureDetector without inserting/removing siblings', async () => {
+      const onDelete = jest.fn();
+      const view = await render(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="fabric-row"
+            trayTestID="fabric-tray"
+            foregroundTestID="fabric-fg"
+            panTestID="fabric-pan"
+            leftActions={makeThreeLeftActions(onDelete)}
+          >
+            <Text>Fabric Stable Row</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+
+      // 1. Resting state: container, tray, and foreground ALL exist with collapsable={false}
+      const containerClosed = screen.getByTestId('fabric-row');
+      const trayClosed = screen.getByTestId('fabric-tray');
+      const fgClosed = screen.getByTestId('fabric-fg');
+      expect(containerClosed.props.collapsable).toBe(false);
+      expect(trayClosed.props.collapsable).toBe(false);
+      expect(fgClosed.props.collapsable).toBe(false);
+      expect(trayClosed.props.pointerEvents).toBe('none');
+      expect(screen.queryByTestId('action-delete')).toBeNull();
+
+      // Container keeps stable 2-child structure [tray, foreground] when closed
+      const closedChildren = React.Children.toArray(containerClosed.props.children);
+      expect(closedChildren).toHaveLength(2);
+
+      // 2. Open left tray -> same 2-child structure, collapsable={false} preserved, actions mount inside tray
+      await fireEvent(containerClosed, 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+      await simulatePan('fabric-pan', {
+        updates: [{ translationX: -140, velocityX: -280 }],
+        end: { translationX: -140, velocityX: -280 },
+      });
+
+      const containerOpen = screen.getByTestId('fabric-row');
+      const trayOpen = screen.getByTestId('fabric-tray');
+      const fgOpen = screen.getByTestId('fabric-fg');
+      expect(containerOpen.props.collapsable).toBe(false);
+      expect(trayOpen.props.collapsable).toBe(false);
+      expect(fgOpen.props.collapsable).toBe(false);
+      expect(trayOpen.props.pointerEvents).toBe('auto');
+      expect(screen.getByTestId('action-delete')).toBeTruthy();
+      expect(React.Children.toArray(containerOpen.props.children)).toHaveLength(2);
+
+      // 3. Close back to resting -> tray remains mounted with pointerEvents="none", actions unmount inside it
+      await simulatePan('fabric-pan', {
+        updates: [{ translationX: 120, velocityX: 240 }],
+        end: { translationX: 120, velocityX: 240 },
+      });
+      expect(screen.getByTestId('fabric-tray').props.pointerEvents).toBe('none');
+      expect(screen.queryByTestId('action-delete')).toBeNull();
+      expect(React.Children.toArray(screen.getByTestId('fabric-row').props.children)).toHaveLength(2);
+
+      await view.unmount();
+    });
+
+    it('never writes height:"auto" or undefined during removing exit/collapse/restore, clears collapsed height with concrete null/1, and clears outer-edge tray width when action count drops', async () => {
+      const observedHeights: unknown[] = [];
+      const observedOpacities: unknown[] = [];
+      const useAnimatedStyleSpy = jest.spyOn(Reanimated, 'useAnimatedStyle');
+      const origImpl = useAnimatedStyleSpy.getMockImplementation();
+      useAnimatedStyleSpy.mockImplementation(((updater: () => Record<string, unknown>) => {
+        const result = (
+          origImpl ? origImpl(updater as never) : updater()
+        ) as unknown as Record<string, unknown>;
+        if (result && 'height' in result) {
+          observedHeights.push(result.height);
+          observedOpacities.push(result.opacity);
+        }
+        return result;
+      }) as unknown as typeof Reanimated.useAnimatedStyle);
+
+      const onDelete = jest.fn();
+      const renderRow = (resetKey: string, extraAction = false) => (
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="fabric-collapse-row"
+            trayTestID="fabric-collapse-tray"
+            panTestID="fabric-collapse-pan"
+            resetKey={resetKey}
+            fullSwipeLeftTarget="outer-edge"
+            leftActions={[
+              ...(extraAction
+                ? [
+                    {
+                      key: 'snooze',
+                      label: 'Snooze',
+                      tone: 'warn' as const,
+                      icon: () => <Text>Snz</Text>,
+                      onPress: jest.fn(),
+                    },
+                  ]
+                : []),
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onDelete,
+              },
+            ]}
+          >
+            <Text>No Auto Height Row</Text>
+          </SwipeableRow>
+        </ThemeProvider>
+      );
+
+      try {
+        const view = await render(renderRow('item-a:0', true));
+        await fireEvent(screen.getByTestId('fabric-collapse-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 72 } },
+        });
+
+        // Two outer-edge left actions -> tray width is a concrete number (0 at rest)
+        expect(
+          typeof StyleSheet.flatten(screen.getByTestId('fabric-collapse-tray').props.style).width,
+        ).toBe('number');
+
+        // Dropping to one left action transitions out of outer-edge mode and emits concrete
+        // `width: null` so Fabric clears the previous numeric width instead of leaving it stuck at 0
+        await view.rerender(renderRow('item-a:0', false));
+        expect(
+          StyleSheet.flatten(screen.getByTestId('fabric-collapse-tray').props.style).width,
+        ).toBeNull();
+
+        await simulatePan('fabric-collapse-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -620 }],
+          end: { translationX: -270, velocityX: -620 },
+        });
+        expect(onDelete).toHaveBeenCalledTimes(1);
+        expect(
+          StyleSheet.flatten(screen.getByTestId('fabric-collapse-row').props.style).height,
+        ).toBe(0);
+
+        await view.rerender(renderRow('item-a:1', false));
+        const restoredStyle = StyleSheet.flatten(
+          screen.getByTestId('fabric-collapse-row').props.style,
+        );
+        expect(restoredStyle.height).toBeNull();
+        expect(restoredStyle.opacity).toBe(1);
+
+        // Must never emit string `'auto'` or JS `undefined` (dropped by JSIDynamic) in animated styles
+        expect(observedHeights).not.toContain('auto');
+        expect(observedHeights).not.toContain(undefined);
+        expect(observedOpacities).not.toContain(undefined);
+
+        await view.unmount();
+      } finally {
+        useAnimatedStyleSpy.mockRestore();
+      }
+    });
+
+    it('does not recreate Gesture.Pan() mid-settle when openSide transitions between null, left, and right', async () => {
+      function ControlledSwipeHarness() {
+        const [openSide, setOpenSide] = React.useState<'left' | 'right' | null>(null);
+        return (
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="stable-pan-row"
+              panTestID="stable-pan-gesture"
+              openSide={openSide}
+              onOpenSideChange={setOpenSide}
+              leftActions={makeThreeLeftActions()}
+              rightActions={[
+                {
+                  key: 'read',
+                  label: 'Read',
+                  tone: 'accent',
+                  icon: () => <Text>R</Text>,
+                  onPress: jest.fn(),
+                },
+              ]}
+            >
+              <Text>Stable Pan Row</Text>
+            </SwipeableRow>
+          </ThemeProvider>
+        );
+      }
+
+      const view = await render(<ControlledSwipeHarness />);
+      await fireEvent(screen.getByTestId('stable-pan-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      const initialPan = getMockPanGesture('stable-pan-gesture');
+
+      // Swipe open left -> openSide transitions null -> 'left'
+      await simulatePan('stable-pan-gesture', {
+        updates: [{ translationX: -140, velocityX: -300 }],
+        end: { translationX: -140, velocityX: -300 },
+      });
+      expect(getMockPanGesture('stable-pan-gesture')).toBe(initialPan);
+
+      // Swipe closed -> openSide transitions 'left' -> null
+      await simulatePan('stable-pan-gesture', {
+        updates: [{ translationX: 140, velocityX: 300 }],
+        end: { translationX: 140, velocityX: 300 },
+      });
+      expect(getMockPanGesture('stable-pan-gesture')).toBe(initialPan);
+
+      // Swipe open right -> openSide transitions null -> 'right'
+      await simulatePan('stable-pan-gesture', {
+        updates: [{ translationX: 70, velocityX: 280 }],
+        end: { translationX: 70, velocityX: 280 },
+      });
+      expect(getMockPanGesture('stable-pan-gesture')).toBe(initialPan);
 
       await view.unmount();
     });

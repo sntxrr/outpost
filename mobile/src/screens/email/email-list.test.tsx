@@ -46,6 +46,7 @@ import {
   setShowMailAvatars,
 } from './mail-preferences';
 
+import * as mailQueries from './mail-queries';
 import {
   buildOwnMailAddressSet,
   buildSenderPhotoTargetsForMailItems,
@@ -3398,13 +3399,13 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
           .height,
       ).toBe(0);
 
-      // Bumping resetKey (e.g. after Undo) uncollapses the row back to resting height
+      // Bumping resetKey (e.g. after Undo) uncollapses the row back to concrete cleared height
       const onFailArchive = jest.fn(async () => false);
       await view.rerender(renderInboxRow('thr_collapse_1:1', onFailArchive));
       expect(
         StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
           .height,
-      ).toBeUndefined();
+      ).toBeNull();
 
       // Returning `false` on failure restores the row instead of leaving height at 0
       await fireEvent.press(screen.getByTestId('email-swipe-action-thr_collapse_1-archive'));
@@ -3415,7 +3416,7 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
         expect(
           StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
             .height,
-        ).toBeUndefined();
+        ).toBeNull();
       });
 
       // 2. All Mail Archive -> stays in-place (never collapses row height to 0)
@@ -3455,7 +3456,7 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
       expect(
         StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
           .height,
-      ).toBeUndefined();
+      ).toBeNull();
     } finally {
       await view.unmount();
     }
@@ -3561,6 +3562,382 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
     } finally {
       await view.unmount();
       qc.clear();
+    }
+  });
+});
+
+describe('Android Fabric view-tree stability in EmailListPane & EmailScreen (#1309)', () => {
+  it('creates a distinct keyed RefreshControl per remounted list branch and omits empty ListHeaderComponent until a banner is active', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const apiClient = createMockMailApiClient({ grouping: true });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <EmailScreen apiClient={apiClient} queryClient={queryClient} />
+            </AppShell>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-section-list')).toBeTruthy();
+        expect(
+          screen.getByTestId('email-list-container-chronological:folder:mfl_inbox_1'),
+        ).toBeTruthy();
+      });
+
+      const inboxList = screen.getByTestId('email-section-list');
+      // No empty <View /> ListHeaderComponent when neither Waiting-to-send nor reconnect banner is shown
+      expect(inboxList.props.ListHeaderComponent).toBeUndefined();
+      // SectionList must provide a CellRendererComponent to protect section cells from view flattening
+      expect(inboxList.props.CellRendererComponent).toBeDefined();
+      // Container wrapper disables view flattening
+      expect(
+        screen.getByTestId('email-list-container-chronological:folder:mfl_inbox_1').props
+          .collapsable,
+      ).toBe(false);
+
+      const inboxRefreshControl = inboxList.props.refreshControl as React.ReactElement;
+      expect(inboxRefreshControl).toBeTruthy();
+      expect(inboxRefreshControl.key).toContain('chronological:folder:mfl_inbox_1');
+
+      // Switch to Drafts (FlatList branch) -> distinct RefreshControl instance & key
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-unified-drafts')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-unified-drafts'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drafts-list')).toBeTruthy();
+      });
+
+      const draftsList = screen.getByTestId('email-drafts-list');
+      const draftsRefreshControl = draftsList.props.refreshControl as React.ReactElement;
+      expect(draftsRefreshControl).toBeTruthy();
+      expect(draftsRefreshControl).not.toBe(inboxRefreshControl);
+      expect(draftsRefreshControl.key).not.toBe(inboxRefreshControl.key);
+      expect(draftsList.props.ListHeaderComponent).toBeUndefined();
+
+      // Switch to All Inboxes (SectionList branch) -> distinct RefreshControl instance & key again
+      await fireEvent.press(screen.getByTestId('nav-tab-email'));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('email-list-container-chronological:unified:all_inboxes'),
+        ).toBeTruthy();
+      });
+
+      const allInboxesRefreshControl = screen.getByTestId('email-section-list').props
+        .refreshControl as React.ReactElement;
+      expect(allInboxesRefreshControl).toBeTruthy();
+      expect(allInboxesRefreshControl).not.toBe(inboxRefreshControl);
+      expect(allInboxesRefreshControl).not.toBe(draftsRefreshControl);
+      expect(allInboxesRefreshControl.key).toContain('chronological:unified:all_inboxes');
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('keeps ListHeaderComponent collapsable={false} when a banner is active and drops it cleanly when banners clear', async () => {
+    const item = normalizeConversationSummary(
+      makeConversation({ id: 'thr_hdr_1', latest_message_id: 'msg_hdr_1' }),
+    );
+    const baseProps = {
+      selection: { kind: 'unified', id: 'all_inboxes' } as const,
+      items: [item],
+      accounts: [],
+      folders: [],
+      views: [],
+      selectedItemId: null,
+      selectedIds: new Set<string>(),
+      rowDensity: 'comfortable' as const,
+      showAvatars: true,
+      swipeLeftConfig: 'archive' as const,
+      swipeRightConfig: 'toggle_read' as const,
+      isOffline: false,
+      isLoading: false,
+      hasMore: false,
+      onSelectItem: jest.fn(),
+      onToggleCheck: jest.fn(),
+      onLongPressItem: jest.fn(),
+      onClearSelection: jest.fn(),
+      onSelectAll: jest.fn(),
+      onExecuteSwipeAction: jest.fn(),
+      onBulkAction: jest.fn(),
+      now: new Date('2026-12-19T18:00:00Z'),
+    };
+
+    const view = await render(
+      <ThemeProvider initialMode="light">
+        <EmailListPane {...baseProps} waitingToSendItems={[]} />
+      </ThemeProvider>,
+    );
+
+    try {
+      expect(screen.getByTestId('email-section-list').props.ListHeaderComponent).toBeUndefined();
+
+      await view.rerender(
+        <ThemeProvider initialMode="light">
+          <EmailListPane
+            {...baseProps}
+            waitingToSendItems={[
+              {
+                recordId: 'pc_1',
+                itemKey: 'mail:send:pc_1',
+                action: MAIL_PENDING_ACTIONS.DRAFT_SEND,
+                subject: 'Queued note',
+                recipientsLabel: 'alex@example.com',
+                createdAt: '2026-12-19T17:50:00Z',
+                isExpired24h: false,
+                requiresForegroundCalendarConfirm: false,
+                status: 'pending',
+                lastError: null,
+                lastErrorCode: null,
+                localDraftId: null,
+                serverDraftId: null,
+                deliverAt: null,
+              },
+            ]}
+          />
+        </ThemeProvider>,
+      );
+
+      const headerEl = screen.getByTestId('email-section-list').props
+        .ListHeaderComponent as React.ReactElement<{ collapsable?: boolean }>;
+      expect(headerEl).toBeTruthy();
+      expect(headerEl.props.collapsable).toBe(false);
+      expect(screen.getByTestId('email-waiting-to-send-banner')).toBeTruthy();
+
+      // Clearing banners drops ListHeaderComponent back to undefined (never empty View)
+      await view.rerender(
+        <ThemeProvider initialMode="light">
+          <EmailListPane {...baseProps} waitingToSendItems={[]} />
+        </ThemeProvider>,
+      );
+      expect(screen.getByTestId('email-section-list').props.ListHeaderComponent).toBeUndefined();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('prevents SectionList section-collapse corruption when the last row of a section is optimistically removed and restored via Undo', async () => {
+    const now = new Date('2026-12-19T18:00:00Z');
+    const todayItem = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_sec_today',
+        latest_message_id: 'msg_sec_today',
+        subject: 'Only Today Email',
+        sort_at: '2026-12-19T15:00:00Z',
+      }),
+    );
+    const yesterdayItem = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_sec_yest',
+        latest_message_id: 'msg_sec_yest',
+        subject: 'Yesterday Email',
+        sort_at: '2026-12-18T15:00:00Z',
+      }),
+    );
+
+    const onSelectItem = jest.fn();
+    function SectionRemovalHarness({ items }: { readonly items: readonly EmailListItem[] }) {
+      return (
+        <ThemeProvider initialMode="light">
+          <EmailListPane
+            selection={{ kind: 'unified', id: 'all_inboxes' }}
+            items={items}
+            accounts={[]}
+            folders={[]}
+            views={[]}
+            selectedItemId={null}
+            selectedIds={new Set()}
+            rowDensity="comfortable"
+            showAvatars
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            isOffline={false}
+            isLoading={false}
+            hasMore={false}
+            onSelectItem={onSelectItem}
+            onToggleCheck={jest.fn()}
+            onLongPressItem={jest.fn()}
+            onClearSelection={jest.fn()}
+            onSelectAll={jest.fn()}
+            onExecuteSwipeAction={jest.fn()}
+            onBulkAction={jest.fn()}
+            now={now}
+            timeZone="UTC"
+          />
+        </ThemeProvider>
+      );
+    }
+
+    const view = await render(<SectionRemovalHarness items={[todayItem, yesterdayItem]} />);
+
+    try {
+      // Collapse Today section
+      expect(screen.getByTestId('email-section-header-today').props.collapsable).toBe(false);
+      await fireEvent.press(screen.getByTestId('email-section-header-today'));
+      expect(screen.queryByTestId('email-row-thr_sec_today')).toBeNull();
+      expect(screen.getByTestId('email-row-thr_sec_yest')).toBeTruthy();
+
+      // Optimistically remove the last item in Today -> Today section vanishes, Yesterday stays interactive
+      await view.rerender(<SectionRemovalHarness items={[yesterdayItem]} />);
+      expect(screen.queryByTestId('email-section-header-today')).toBeNull();
+      expect(screen.getByTestId('email-section-header-yesterday')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('email-row-thr_sec_yest'));
+      expect(onSelectItem).toHaveBeenCalledWith(yesterdayItem);
+
+      // Restore Today item (e.g. Undo or new arrival) -> Today reappears expanded (stale collapse pruned)
+      await view.rerender(<SectionRemovalHarness items={[todayItem, yesterdayItem]} />);
+      expect(screen.getByTestId('email-section-header-today')).toBeTruthy();
+      expect(screen.getByTestId('email-row-thr_sec_today')).toBeTruthy();
+
+      // Collapsing the only remaining section and emptying the settled list also prunes stale collapse
+      await view.rerender(<SectionRemovalHarness items={[todayItem]} />);
+      await fireEvent.press(screen.getByTestId('email-section-header-today'));
+      expect(screen.queryByTestId('email-row-thr_sec_today')).toBeNull();
+      await view.rerender(<SectionRemovalHarness items={[]} />);
+      expect(screen.getByTestId('email-empty-state')).toBeTruthy();
+      await view.rerender(<SectionRemovalHarness items={[todayItem]} />);
+      expect(screen.getByTestId('email-row-thr_sec_today')).toBeTruthy();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('reduces row prop churn: swiping one row open does not churn listExtraData for unchanged selection objects or re-render unaffected sibling rows', async () => {
+    const now = new Date('2026-12-19T18:00:00Z');
+    const itemA = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_churn_a',
+        latest_message_id: 'msg_churn_a',
+        subject: 'Alpha Message',
+        sort_at: '2026-12-19T15:00:00Z',
+      }),
+    );
+    const itemB = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_churn_b',
+        latest_message_id: 'msg_churn_b',
+        subject: 'Beta Message',
+        from: { name: 'Sam Rivera', address: 'sam@example.com' },
+        participants: [{ name: 'Sam Rivera', address: 'sam@example.com' }],
+        sort_at: '2026-12-19T14:00:00Z',
+      }),
+    );
+
+    const emptySelectedIds = new Set<string>();
+    const stableHandlers = {
+      onSelectItem: jest.fn(),
+      onToggleCheck: jest.fn(),
+      onLongPressItem: jest.fn(),
+      onClearSelection: jest.fn(),
+      onSelectAll: jest.fn(),
+      onExecuteSwipeAction: jest.fn(),
+      onBulkAction: jest.fn(),
+    };
+
+    const timestampSpy = jest.spyOn(mailQueries, 'formatEmailTimestamp');
+
+    const view = await render(
+      <ThemeProvider initialMode="light">
+        <EmailListPane
+          selection={{ kind: 'unified', id: 'all_inboxes' }}
+          items={[itemA, itemB]}
+          accounts={[]}
+          folders={[]}
+          views={[]}
+          selectedItemId={null}
+          selectedIds={emptySelectedIds}
+          rowDensity="comfortable"
+          showAvatars
+          swipeLeftConfig="archive"
+          swipeRightConfig="toggle_read"
+          isOffline={false}
+          isLoading={false}
+          hasMore={false}
+          {...stableHandlers}
+          now={now}
+          timeZone="UTC"
+        />
+      </ThemeProvider>,
+    );
+
+    try {
+      const initialExtraData = screen.getByTestId('email-section-list').props.extraData;
+      const panBBefore = getMockPanGesture('email-swipe-pan-thr_churn_b');
+
+      // Re-render with a freshly-allocated but equal `selection` object and same `accounts`
+      timestampSpy.mockClear();
+      await view.rerender(
+        <ThemeProvider initialMode="light">
+          <EmailListPane
+            selection={{ kind: 'unified', id: 'all_inboxes' }}
+            items={[itemA, itemB]}
+            accounts={[]}
+            folders={[]}
+            views={[]}
+            selectedItemId={null}
+            selectedIds={emptySelectedIds}
+            rowDensity="comfortable"
+            showAvatars
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            isOffline={false}
+            isLoading={false}
+            hasMore={false}
+            {...stableHandlers}
+            now={now}
+            timeZone="UTC"
+          />
+        </ThemeProvider>,
+      );
+
+      // Selection object identity churn must not mutate listExtraData or re-render either row
+      expect(screen.getByTestId('email-section-list').props.extraData).toBe(initialExtraData);
+      expect(timestampSpy).not.toHaveBeenCalled();
+
+      // Swipe row A open -> row A re-renders, while unaffected sibling row B skips re-rendering
+      // completely (0 calls to EmailRow's render body for itemB) and keeps its Gesture.Pan intact
+      await fireEvent(screen.getByTestId('email-swipe-container-thr_churn_a'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+      timestampSpy.mockClear();
+      await simulateRowPan('email-swipe-pan-thr_churn_a', {
+        beginX: 320,
+        translationX: -140,
+        velocityX: -280,
+      });
+
+      expect(screen.getByTestId('email-swipe-action-thr_churn_a-archive')).toBeTruthy();
+      expect(getMockPanGesture('email-swipe-pan-thr_churn_b')).toBe(panBBefore);
+      const renderedTimestamps = timestampSpy.mock.calls.map(([iso]) => iso);
+      expect(renderedTimestamps).toContain(itemA.sortAt);
+      expect(renderedTimestamps).not.toContain(itemB.sortAt);
+    } finally {
+      timestampSpy.mockRestore();
+      await view.unmount();
     }
   });
 });

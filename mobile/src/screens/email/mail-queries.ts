@@ -121,6 +121,7 @@ export interface EmailListSection {
   readonly kind: 'pinned' | 'date';
   readonly data: readonly EmailListItem[];
   readonly totalCount: number;
+  readonly isCollapsed?: boolean;
 }
 
 export type MailTriageActionKind =
@@ -604,21 +605,25 @@ export function groupEmailListItems(
   const collapsed = options.collapsedKeys;
   const sections: EmailListSection[] = [];
   if (pinnedRows.length > 0) {
+    const isPinnedCollapsed = Boolean(collapsed?.has('pinned'));
     sections.push({
       key: 'pinned',
       label: 'Pinned',
       kind: 'pinned',
-      data: collapsed?.has('pinned') ? [] : pinnedRows,
+      data: isPinnedCollapsed ? [] : pinnedRows,
       totalCount: pinnedRows.length,
+      isCollapsed: isPinnedCollapsed,
     });
   }
   for (const [key, entry] of buckets.entries()) {
+    const isBucketCollapsed = Boolean(collapsed?.has(key));
     sections.push({
       key,
       label: entry.label,
       kind: 'date',
-      data: collapsed?.has(key) ? [] : entry.rows,
+      data: isBucketCollapsed ? [] : entry.rows,
       totalCount: entry.rows.length,
+      isCollapsed: isBucketCollapsed,
     });
   }
   return sections;

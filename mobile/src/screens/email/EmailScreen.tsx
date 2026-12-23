@@ -123,15 +123,29 @@ import {
   serializeMailSelection,
   undoKindForMailAction,
   type EmailListItem,
+  type MailAccountResource,
   type MailBadgeMode,
   type MailDraftsViewItem,
+  type MailFolderResource,
+  type MailFollowUpResource,
   type MailListPageResult,
   type MailListSort,
+  type MailOutboxResource,
   type MailSelection,
   type MailTriageActionKind,
+  type MailViewResource,
   type ResolvedSwipeAction,
   type WaitingToSendItemSummary,
 } from './mail-queries';
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_OPTIMISTIC_PATCHES: Readonly<Record<string, OptimisticRowPatch>> = {};
+const EMPTY_ACCOUNTS: readonly MailAccountResource[] = [];
+const EMPTY_FOLDERS: readonly MailFolderResource[] = [];
+const EMPTY_VIEWS: readonly MailViewResource[] = [];
+const EMPTY_DRAFTS_VIEW_ITEMS: readonly MailDraftsViewItem[] = [];
+const EMPTY_OUTBOX_ITEMS: readonly MailOutboxResource[] = [];
+const EMPTY_FOLLOW_UP_ITEMS: readonly MailFollowUpResource[] = [];
 
 const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
@@ -574,16 +588,31 @@ function EmailScreenInner({
     },
   });
 
-  const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
-  const folders = useMemo(() => foldersQuery.data ?? [], [foldersQuery.data]);
-  const views = useMemo(() => viewsQuery.data ?? [], [viewsQuery.data]);
+  const accounts = accountsQuery.data ?? EMPTY_ACCOUNTS;
+  const folders = foldersQuery.data ?? EMPTY_FOLDERS;
+  const views = viewsQuery.data ?? EMPTY_VIEWS;
 
-  const activeSelection = useMemo<MailSelection>(() => {
+  const rawSelection = useMemo<MailSelection>(() => {
     if (pickedSelection) {
       return pickedSelection;
     }
     return defaultMailSelection(accounts, folders, syncedPrefs.startupAccountId);
   }, [accounts, folders, pickedSelection, syncedPrefs.startupAccountId]);
+
+  // Stabilize selection identity by primitive kind/id so background account/folder refetches
+  // do not churn downstream memoized props when the selected mailbox has not changed.
+  const rawSelectionKind = rawSelection.kind;
+  const rawSelectionId = 'id' in rawSelection ? rawSelection.id : null;
+  const activeSelection = useMemo<MailSelection>(() => {
+    if (
+      rawSelectionKind === 'unified' ||
+      rawSelectionKind === 'folder' ||
+      rawSelectionKind === 'mail_view'
+    ) {
+      return { kind: rawSelectionKind, id: rawSelectionId } as MailSelection;
+    }
+    return { kind: rawSelectionKind };
+  }, [rawSelectionId, rawSelectionKind]);
 
   const selectionKey = useMemo(
     () => serializeMailSelection(activeSelection),
@@ -641,19 +670,21 @@ function EmailScreenInner({
   const scopeKey = `${selectionKey}:${syncedPrefs.conversationGrouping}`;
 
   const selectedIds = useMemo<ReadonlySet<string>>(
-    () => (scopedSelectedIds.scopeKey === scopeKey ? scopedSelectedIds.ids : new Set()),
+    () => (scopedSelectedIds.scopeKey === scopeKey ? scopedSelectedIds.ids : EMPTY_STRING_SET),
     [scopeKey, scopedSelectedIds],
   );
   const optimisticRemovedIds = useMemo<ReadonlySet<string>>(
     () =>
       scopedOptimisticRemoved.scopeKey === scopeKey
         ? scopedOptimisticRemoved.ids
-        : new Set(),
+        : EMPTY_STRING_SET,
     [scopeKey, scopedOptimisticRemoved],
   );
   const optimisticPatches = useMemo<Readonly<Record<string, OptimisticRowPatch>>>(
     () =>
-      scopedOptimisticPatches.scopeKey === scopeKey ? scopedOptimisticPatches.patches : {},
+      scopedOptimisticPatches.scopeKey === scopeKey
+        ? scopedOptimisticPatches.patches
+        : EMPTY_OPTIMISTIC_PATCHES,
     [scopeKey, scopedOptimisticPatches],
   );
 
@@ -721,9 +752,46 @@ function EmailScreenInner({
     return out;
   }, [listQuery.data?.pages, optimisticPatches, optimisticRemovedIds]);
 
-  const ownMailAddresses = useMemo(
-    () => buildOwnMailAddressSet(accounts, [mobileRuntime?.userProfile?.email]),
+  // Prune optimistically removed IDs once a server refetch confirms they are absent
+  // from the loaded query pages so a later move-back to this mailbox is never hidden.
+  const [prevListPages, setPrevListPages] = useState(listQuery.data?.pages);
+  if (prevListPages !== listQuery.data?.pages) {
+    setPrevListPages(listQuery.data?.pages);
+    if (optimisticRemovedIds.size > 0 && listQuery.data?.pages) {
+      const serverIds = new Set<string>();
+      for (const page of listQuery.data.pages) {
+        for (const row of page.items) {
+          serverIds.add(row.id);
+        }
+      }
+      let changed = false;
+      const retained = new Set<string>();
+      for (const id of optimisticRemovedIds) {
+        if (serverIds.has(id)) {
+          retained.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        setScopedOptimisticRemoved({
+          scopeKey,
+          ids: retained.size > 0 ? retained : EMPTY_STRING_SET,
+        });
+      }
+    }
+  }
+
+  const ownMailAddressesKey = useMemo(
+    () =>
+      [...buildOwnMailAddressSet(accounts, [mobileRuntime?.userProfile?.email])]
+        .sort()
+        .join('\0'),
     [accounts, mobileRuntime?.userProfile?.email],
+  );
+  const ownMailAddresses = useMemo<ReadonlySet<string>>(
+    () => (ownMailAddressesKey ? new Set(ownMailAddressesKey.split('\0')) : EMPTY_STRING_SET),
+    [ownMailAddressesKey],
   );
 
   const senderPhotoBatchKey = useMemo(
@@ -803,7 +871,7 @@ function EmailScreenInner({
     await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
   }, [queryClient]);
 
-  const { refreshControl } = usePullToRefresh({
+  const { refreshing, onRefresh } = usePullToRefresh({
     testID: 'email-refresh-control',
     onRefresh: handleRefreshMail,
   });
@@ -1701,6 +1769,206 @@ function EmailScreenInner({
     />
   );
 
+  const {
+    hasNextPage: listHasNextPage,
+    isFetchingNextPage: listIsFetchingNextPage,
+    fetchNextPage: fetchNextListPage,
+  } = listQuery;
+
+  const handleLoadMore = useCallback(() => {
+    if (listHasNextPage && !listIsFetchingNextPage) {
+      void fetchNextListPage();
+    }
+  }, [fetchNextListPage, listHasNextPage, listIsFetchingNextPage]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(EMPTY_STRING_SET);
+  }, [setSelectedIds]);
+
+  const handleSelectAll = useCallback(() => {
+    setSelectedIds(new Set(visibleItems.map((i) => i.id)));
+  }, [setSelectedIds, visibleItems]);
+
+  const handleOpenDraft = useCallback((draftId: string, accountId: string) => {
+    openComposer({ mode: 'draft', draftId, accountId, source: 'draft' });
+  }, []);
+
+  const handleOpenFollowUp = useCallback((followUp: MailFollowUpResource) => {
+    if (followUp.thread_id) {
+      setSelectedItemId(followUp.thread_id);
+      setExplicitDetailTarget({
+        id: followUp.thread_id,
+        mode: 'grouped',
+        threadId: followUp.thread_id,
+        messageId: followUp.sent_message_id || undefined,
+      });
+      setDetailOpen(true);
+    } else if (followUp.sent_message_id) {
+      setSelectedItemId(followUp.sent_message_id);
+      setExplicitDetailTarget({
+        id: followUp.sent_message_id,
+        mode: 'flat',
+        messageId: followUp.sent_message_id,
+      });
+      setDetailOpen(true);
+    } else {
+      showToast({ message: 'Sent message is still syncing to your account.' });
+    }
+  }, []);
+
+  const handleOpenScheduled = useCallback(
+    (outboxItem: MailOutboxResource) => {
+      if (outboxItem.calendar) {
+        showToast({ message: 'Calendar invitation sends cannot be edited as drafts.' });
+        return;
+      }
+      if (isOffline || !apiClient) {
+        showToast({
+          message: 'Connect to edit or cancel scheduled messages.',
+          tone: 'error',
+        });
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/outbox/{id}/undo', {
+          params: { path: { id: outboxItem.id } },
+        })
+        .then((res) => {
+          if (res.response.ok && res.data?.id) {
+            void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            openComposer({
+              mode: 'draft',
+              draftId: res.data.id,
+              accountId: res.data.account_id,
+              source: 'draft',
+            });
+          } else {
+            showToast({
+              message: 'This scheduled message can no longer be edited.',
+              tone: 'error',
+            });
+          }
+        })
+        .catch(() => {
+          showToast({
+            message: 'Could not reopen scheduled message.',
+            tone: 'error',
+          });
+        });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleOpenOutbox = useCallback(
+    (outboxItem: MailOutboxResource) => {
+      if (outboxItem.calendar) {
+        showToast({ message: 'Calendar invitation is waiting in Outbox.' });
+        return;
+      }
+      if (isOffline || !apiClient) {
+        showToast({
+          message: 'Connect to inspect or cancel server Outbox messages.',
+          tone: 'error',
+        });
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/outbox/{id}/undo', {
+          params: { path: { id: outboxItem.id } },
+        })
+        .then((res) => {
+          if (res.response.ok && res.data?.id) {
+            void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            openComposer({
+              mode: 'draft',
+              draftId: res.data.id,
+              accountId: res.data.account_id,
+              source: 'draft',
+            });
+          } else {
+            showToast({
+              message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
+              tone: outboxItem.last_error ? 'error' : 'neutral',
+            });
+          }
+        })
+        .catch(() => {
+          showToast({
+            message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
+            tone: 'error',
+          });
+        });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleSingleReply = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'reply'),
+    [handleSingleCompose],
+  );
+  const handleSingleReplyAll = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'reply_all'),
+    [handleSingleCompose],
+  );
+  const handleSingleForward = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'forward'),
+    [handleSingleCompose],
+  );
+  const handleSingleAddToCalendarPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSingleAddToCalendar(item);
+    },
+    [handleSingleAddToCalendar],
+  );
+  const handleSingleToggleVipPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSingleToggleVip(item);
+    },
+    [handleSingleToggleVip],
+  );
+  const handleSinglePrintPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSinglePrint(item);
+    },
+    [handleSinglePrint],
+  );
+  const handleOpenWaitingToSend = useCallback(
+    () => handleSelectMailbox({ kind: 'waiting_to_send' }),
+    [handleSelectMailbox],
+  );
+  const handleCompleteFollowUp = useCallback(
+    (followUpId: string) => {
+      if (!apiClient) {
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/follow-ups/{id}/done', {
+          params: { path: { id: followUpId } },
+        })
+        .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+    },
+    [apiClient, queryClient],
+  );
+  const handleCancelFollowUp = useCallback(
+    (followUpId: string) => {
+      if (!apiClient) {
+        return;
+      }
+      void apiClient
+        .DELETE('/api/v1/mail/follow-ups/{id}', {
+          params: { path: { id: followUpId } },
+        })
+        .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+    },
+    [apiClient, queryClient],
+  );
+  const handleOpenWebReconnect = useCallback(
+    (url: string) => {
+      void handleOpenExternalUrl(url);
+    },
+    [handleOpenExternalUrl],
+  );
+
   const listPane = (
     <EmailListPane
       selection={activeSelection}
@@ -1708,11 +1976,11 @@ function EmailScreenInner({
       accounts={accounts}
       folders={folders}
       views={views}
-      draftsViewItems={draftsViewQuery.data?.items ?? []}
-      scheduledItems={scheduledQuery.data?.items ?? []}
-      serverOutboxItems={outboxQuery.data ?? []}
-      followUpsDue={followUpsQuery.data?.due ?? []}
-      followUpsWaiting={followUpsQuery.data?.waiting ?? []}
+      draftsViewItems={draftsViewQuery.data?.items ?? EMPTY_DRAFTS_VIEW_ITEMS}
+      scheduledItems={scheduledQuery.data?.items ?? EMPTY_OUTBOX_ITEMS}
+      serverOutboxItems={outboxQuery.data ?? EMPTY_OUTBOX_ITEMS}
+      followUpsDue={followUpsQuery.data?.due ?? EMPTY_FOLLOW_UP_ITEMS}
+      followUpsWaiting={followUpsQuery.data?.waiting ?? EMPTY_FOLLOW_UP_ITEMS}
       waitingToSendItems={waitingToSendItems}
       senderPhotos={safeSenderPhotos}
       ownAddresses={ownMailAddresses}
@@ -1730,164 +1998,43 @@ function EmailScreenInner({
       hasMore={Boolean(listQuery.hasNextPage)}
       rowResetVersions={rowResetVersions}
       vipEmails={vipEmails}
-      refreshControl={refreshControl}
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      refreshControlTestID="email-refresh-control"
       now={now}
       weekStart={
         prefsQuery.data?.calendar_week_start === 'monday' ? 'monday' : 'sunday'
       }
       timeZone={prefsQuery.data?.calendar_timezone || undefined}
-      onLoadMore={() => {
-        if (listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
-          void listQuery.fetchNextPage();
-        }
-      }}
+      onLoadMore={handleLoadMore}
       onSelectItem={handleSelectItem}
       onToggleCheck={handleToggleCheck}
       onLongPressItem={handleLongPressItem}
-      onClearSelection={() => setSelectedIds(new Set())}
-      onSelectAll={() => setSelectedIds(new Set(visibleItems.map((i) => i.id)))}
-      onOpenDraft={(draftId, accountId) =>
-        openComposer({ mode: 'draft', draftId, accountId, source: 'draft' })
-      }
-      onDiscardDraftItem={(draftItem) => handleDiscardDraftItem(draftItem)}
-      onOpenFollowUp={(followUp) => {
-        if (followUp.thread_id) {
-          setSelectedItemId(followUp.thread_id);
-          setExplicitDetailTarget({
-            id: followUp.thread_id,
-            mode: 'grouped',
-            threadId: followUp.thread_id,
-            messageId: followUp.sent_message_id || undefined,
-          });
-          setDetailOpen(true);
-        } else if (followUp.sent_message_id) {
-          setSelectedItemId(followUp.sent_message_id);
-          setExplicitDetailTarget({
-            id: followUp.sent_message_id,
-            mode: 'flat',
-            messageId: followUp.sent_message_id,
-          });
-          setDetailOpen(true);
-        } else {
-          showToast({ message: 'Sent message is still syncing to your account.' });
-        }
-      }}
-      onOpenScheduled={(outboxItem) => {
-        if (outboxItem.calendar) {
-          showToast({ message: 'Calendar invitation sends cannot be edited as drafts.' });
-          return;
-        }
-        if (isOffline || !apiClient) {
-          showToast({
-            message: 'Connect to edit or cancel scheduled messages.',
-            tone: 'error',
-          });
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/outbox/{id}/undo', {
-            params: { path: { id: outboxItem.id } },
-          })
-          .then((res) => {
-            if (res.response.ok && res.data?.id) {
-              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-              openComposer({
-                mode: 'draft',
-                draftId: res.data.id,
-                accountId: res.data.account_id,
-                source: 'draft',
-              });
-            } else {
-              showToast({
-                message: 'This scheduled message can no longer be edited.',
-                tone: 'error',
-              });
-            }
-          })
-          .catch(() => {
-            showToast({
-              message: 'Could not reopen scheduled message.',
-              tone: 'error',
-            });
-          });
-      }}
-      onOpenOutbox={(outboxItem) => {
-        if (outboxItem.calendar) {
-          showToast({ message: 'Calendar invitation is waiting in Outbox.' });
-          return;
-        }
-        if (isOffline || !apiClient) {
-          showToast({
-            message: 'Connect to inspect or cancel server Outbox messages.',
-            tone: 'error',
-          });
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/outbox/{id}/undo', {
-            params: { path: { id: outboxItem.id } },
-          })
-          .then((res) => {
-            if (res.response.ok && res.data?.id) {
-              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-              openComposer({
-                mode: 'draft',
-                draftId: res.data.id,
-                accountId: res.data.account_id,
-                source: 'draft',
-              });
-            } else {
-              showToast({
-                message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
-                tone: outboxItem.last_error ? 'error' : 'neutral',
-              });
-            }
-          })
-          .catch(() => {
-            showToast({
-              message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
-              tone: 'error',
-            });
-          });
-      }}
+      onClearSelection={handleClearSelection}
+      onSelectAll={handleSelectAll}
+      onOpenDraft={handleOpenDraft}
+      onDiscardDraftItem={handleDiscardDraftItem}
+      onOpenFollowUp={handleOpenFollowUp}
+      onOpenScheduled={handleOpenScheduled}
+      onOpenOutbox={handleOpenOutbox}
       onExecuteSwipeAction={handleExecuteSwipeAction}
       onBulkAction={handleBulkAction}
-      onSingleReply={(item) => handleSingleCompose(item, 'reply')}
-      onSingleReplyAll={(item) => handleSingleCompose(item, 'reply_all')}
-      onSingleForward={(item) => handleSingleCompose(item, 'forward')}
+      onSingleReply={handleSingleReply}
+      onSingleReplyAll={handleSingleReplyAll}
+      onSingleForward={handleSingleForward}
       onSingleAddToTasks={handleSingleAddToTasks}
-      onSingleAddToCalendar={(item) => void handleSingleAddToCalendar(item)}
-      onSingleToggleVip={(item) => void handleSingleToggleVip(item)}
-      onSinglePrint={(item) => void handleSinglePrint(item)}
+      onSingleAddToCalendar={handleSingleAddToCalendarPress}
+      onSingleToggleVip={handleSingleToggleVipPress}
+      onSinglePrint={handleSinglePrintPress}
       onApplyViewOverride={handleApplyViewOverride}
-      onOpenWaitingToSend={() => handleSelectMailbox({ kind: 'waiting_to_send' })}
+      onOpenWaitingToSend={handleOpenWaitingToSend}
       onCancelWaitingToSend={handleCancelWaitingToSend}
       onEditWaitingToSend={handleEditWaitingToSend}
       onConfirmExpiredWaitingToSend={handleConfirmExpiredWaitingToSend}
       onConfirmCalendarWaitingToSend={handleConfirmCalendarWaitingToSend}
-      onCompleteFollowUp={(followUpId) => {
-        if (!apiClient) {
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/follow-ups/{id}/done', {
-            params: { path: { id: followUpId } },
-          })
-          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
-      }}
-      onCancelFollowUp={(followUpId) => {
-        if (!apiClient) {
-          return;
-        }
-        void apiClient
-          .DELETE('/api/v1/mail/follow-ups/{id}', {
-            params: { path: { id: followUpId } },
-          })
-          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
-      }}
-      onOpenWebReconnect={(url) => {
-        void handleOpenExternalUrl(url);
-      }}
+      onCompleteFollowUp={handleCompleteFollowUp}
+      onCancelFollowUp={handleCancelFollowUp}
+      onOpenWebReconnect={handleOpenWebReconnect}
     />
   );
 

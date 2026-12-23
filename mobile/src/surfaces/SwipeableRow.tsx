@@ -5,6 +5,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,6 +32,7 @@ import { scheduleOnRN } from 'react-native-worklets';
 
 import { useTheme } from '../theme';
 import {
+  SWIPE_ACTIVE_OFFSET_X,
   SWIPE_DEFAULT_ACTION_WIDTH,
   SWIPE_DEFAULT_ROW_WIDTH,
   SWIPE_FAIL_OFFSET_Y,
@@ -41,7 +43,6 @@ import {
   computeRemovingExitTarget,
   computeSwipeDragStep,
   isTouchInLeftBezel,
-  resolvePanActiveOffsetX,
   resolvePanHitSlop,
   resolveSwipeActionKind,
   resolveSwipeRelease,
@@ -329,10 +330,9 @@ export const SwipeableRow = memo(
     readonly side: SwipeSide;
     readonly action: SwipeableRowAction;
   } | null>(null);
-  // Attaches `containerAnimatedStyle` only while a removing exit/collapse or restore is active
-  // so detaching it on `'idle'` clears native Fabric `height`/`opacity` overrides back to auto.
+  // Tracks whether a removing collapse/restore is in flight so `dragLifted` stays clipped
+  // while collapsing; `containerAnimatedStyle` itself stays unconditionally attached.
   const [collapsePhase, setCollapsePhase] = useState<'idle' | 'active' | 'collapsed'>('idle');
-  const collapseStyleAttached = collapsePhase !== 'idle';
 
   const translateX = useSharedValue(restingOffset);
   const startOffsetSV = useSharedValue(restingOffset);
@@ -348,6 +348,17 @@ export const SwipeableRow = memo(
   const removingSeqSV = useSharedValue(0);
   const activeRemovalTokenSV = useSharedValue(0);
   const mountedSV = useSharedValue(true);
+  const gestureConfigSV = useSharedValue({
+    restingOffset,
+    leftTrayWidth,
+    rightTrayWidth,
+    canFullSwipeLeft,
+    canFullSwipeRight,
+    leftPrimaryKind,
+    rightPrimaryKind,
+    reduceMotionMode,
+    leftBezelExclusion,
+  });
 
   // Track the last resting state already animated by a gesture or local action so controlled
   // re-renders do not clobber an in-flight velocity-carrying spring.
@@ -356,6 +367,7 @@ export const SwipeableRow = memo(
   const mountedRef = useRef(true);
   const removingTokenRef = useRef<number | null>(null);
   const pendingRemovalActionRef = useRef<SwipeableRowAction | null>(null);
+  const reduceMotionModeRef = useRef<ReduceMotion>(reduceMotionMode);
 
   const leftPrimaryRef = useRef<SwipeableRowAction | null>(leftPrimary);
   const rightPrimaryRef = useRef<SwipeableRowAction | null>(rightPrimary);
@@ -363,6 +375,32 @@ export const SwipeableRow = memo(
   leftPrimaryRef.current = leftPrimary;
   rightPrimaryRef.current = rightPrimary;
   onOpenSideChangeRef.current = onOpenSideChange;
+  reduceMotionModeRef.current = reduceMotionMode;
+
+  useLayoutEffect(() => {
+    gestureConfigSV.value = {
+      restingOffset,
+      leftTrayWidth,
+      rightTrayWidth,
+      canFullSwipeLeft,
+      canFullSwipeRight,
+      leftPrimaryKind,
+      rightPrimaryKind,
+      reduceMotionMode,
+      leftBezelExclusion,
+    };
+  }, [
+    canFullSwipeLeft,
+    canFullSwipeRight,
+    gestureConfigSV,
+    leftBezelExclusion,
+    leftPrimaryKind,
+    leftTrayWidth,
+    reduceMotionMode,
+    restingOffset,
+    rightPrimaryKind,
+    rightTrayWidth,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -427,13 +465,14 @@ export const SwipeableRow = memo(
 
     const wasCollapsing = collapseActiveSV.value;
     const measuredHeight = rowHeightSV.value;
+    const currentReduceMotionMode = reduceMotionModeRef.current;
     if (wasCollapsing && measuredHeight > 0) {
       setCollapsePhase('active');
       collapseHeightSV.value = withSpring(
         measuredHeight,
         {
           ...SWIPE_REMOVE_COLLAPSE_SPRING_CONFIG,
-          reduceMotion: reduceMotionMode,
+          reduceMotion: currentReduceMotionMode,
         },
         () => {
           'worklet';
@@ -447,6 +486,7 @@ export const SwipeableRow = memo(
       );
     } else {
       collapseActiveSV.value = false;
+      collapseHeightSV.value = 0;
       setCollapsePhase('idle');
     }
 
@@ -455,7 +495,7 @@ export const SwipeableRow = memo(
       {
         ...SWIPE_SPRING_CONFIG,
         velocity: 0,
-        reduceMotion: reduceMotionMode,
+        reduceMotion: currentReduceMotionMode,
       },
       (finished) => {
         'worklet';
@@ -476,7 +516,6 @@ export const SwipeableRow = memo(
     isControlled,
     isDraggingSV,
     mountedSV,
-    reduceMotionMode,
     removingSV,
     rowHeightSV,
     translateX,
@@ -555,6 +594,7 @@ export const SwipeableRow = memo(
         activeRemovalTokenSV.value = 0;
         removingSV.value = false;
         collapseActiveSV.value = false;
+        collapseHeightSV.value = 0;
         setCollapsePhase('idle');
         setRemovingDisplay(null);
         cancelAnimation(translateX);
@@ -564,7 +604,7 @@ export const SwipeableRow = memo(
           {
             ...SWIPE_SPRING_CONFIG,
             velocity: 0,
-            reduceMotion: reduceMotionMode,
+            reduceMotion: reduceMotionModeRef.current,
           },
           (finished) => {
             'worklet';
@@ -609,7 +649,6 @@ export const SwipeableRow = memo(
       handleActiveSideChange,
       isControlled,
       isDraggingSV,
-      reduceMotionMode,
       removingSV,
       translateX,
     ],
@@ -755,6 +794,7 @@ export const SwipeableRow = memo(
     pendingRemovalActionRef.current = null;
     removingSV.value = false;
     collapseActiveSV.value = false;
+    collapseHeightSV.value = 0;
     isDraggingSV.value = false;
     armedSideSV.value = 0;
     gestureBlockedSV.value = false;
@@ -860,9 +900,13 @@ export const SwipeableRow = memo(
   const resolvedPanTestID = panTestID ?? (testID ? `${testID}-pan` : undefined);
 
   const panGesture = useMemo(() => {
+    // Symmetric horizontal activation offsets are deliberate so `Gesture.Pan()` never
+    // recreates mid-settle when `openSide` changes (including on single-sided rows).
+    // `failOffsetY` preserves vertical scrolling and `hitSlop` preserves left-bezel gestures,
+    // while `computeSwipeDragStep` clamps drags toward an empty side to 0.
     const pan = Gesture.Pan()
       .enabled(gestureEnabled)
-      .activeOffsetX(resolvePanActiveOffsetX(hasLeftActions, hasRightActions, effectiveOpenSide))
+      .activeOffsetX([-SWIPE_ACTIVE_OFFSET_X, SWIPE_ACTIVE_OFFSET_X])
       .failOffsetY([-SWIPE_FAIL_OFFSET_Y, SWIPE_FAIL_OFFSET_Y]);
 
     const hitSlop = resolvePanHitSlop(leftBezelExclusion);
@@ -893,8 +937,9 @@ export const SwipeableRow = memo(
           gestureBlockedSV.value = true;
           return;
         }
+        const cfg = gestureConfigSV.value;
         gestureBlockedSV.value =
-          Math.abs(translateX.value) < 1 && isTouchInLeftBezel(event.x, leftBezelExclusion);
+          Math.abs(translateX.value) < 1 && isTouchInLeftBezel(event.x, cfg.leftBezelExclusion);
       })
       .onStart(() => {
         'worklet';
@@ -910,15 +955,16 @@ export const SwipeableRow = memo(
         if (gestureBlockedSV.value || !isDraggingSV.value || removingSV.value) {
           return;
         }
+        const cfg = gestureConfigSV.value;
         const step = computeSwipeDragStep({
           startOffset: startOffsetSV.value,
           translationX: event.translationX,
           velocityX: event.velocityX,
-          leftTrayWidth,
-          rightTrayWidth,
+          leftTrayWidth: cfg.leftTrayWidth,
+          rightTrayWidth: cfg.rightTrayWidth,
           rowWidth: rowWidthSV.value,
-          canFullSwipeLeft,
-          canFullSwipeRight,
+          canFullSwipeLeft: cfg.canFullSwipeLeft,
+          canFullSwipeRight: cfg.canFullSwipeRight,
         });
 
         translateX.value = step.visualOffset;
@@ -948,16 +994,18 @@ export const SwipeableRow = memo(
           scheduleOnRN(handleArmedSideChange, null);
         }
 
+        const cfg = gestureConfigSV.value;
+
         // Cancelled gestures (incoming call, Notification Center, app backgrounded,
         // competing gesture takeover) arrive with `success === false`: never commit,
         // spring cleanly back to the resting position.
         if (!success) {
-          const fallback = restingOffset;
+          const fallback = cfg.restingOffset;
           translateX.value = withSpring(
             fallback,
             {
               ...SWIPE_SPRING_CONFIG,
-              reduceMotion: reduceMotionMode,
+              reduceMotion: cfg.reduceMotionMode,
             },
             (finished) => {
               'worklet';
@@ -974,13 +1022,13 @@ export const SwipeableRow = memo(
           startOffset: startOffsetSV.value,
           translationX: event.translationX,
           velocityX: event.velocityX,
-          leftTrayWidth,
-          rightTrayWidth,
+          leftTrayWidth: cfg.leftTrayWidth,
+          rightTrayWidth: cfg.rightTrayWidth,
           rowWidth: rowWidthSV.value,
-          canFullSwipeLeft,
-          canFullSwipeRight,
-          leftPrimaryKind,
-          rightPrimaryKind,
+          canFullSwipeLeft: cfg.canFullSwipeLeft,
+          canFullSwipeRight: cfg.canFullSwipeRight,
+          leftPrimaryKind: cfg.leftPrimaryKind,
+          rightPrimaryKind: cfg.rightPrimaryKind,
         });
 
         const target = release.targetOffset;
@@ -1005,7 +1053,7 @@ export const SwipeableRow = memo(
               nextToken,
               release.targetOffset,
               release.exitVelocity,
-              reduceMotionMode,
+              cfg.reduceMotionMode,
               handleRemovalComplete,
               handleRemovalInterrupted,
             );
@@ -1018,7 +1066,7 @@ export const SwipeableRow = memo(
             {
               ...SWIPE_SPRING_CONFIG,
               velocity: 0,
-              reduceMotion: reduceMotionMode,
+              reduceMotion: cfg.reduceMotionMode,
             },
             (finished) => {
               'worklet';
@@ -1035,7 +1083,7 @@ export const SwipeableRow = memo(
         const springConfig = {
           ...SWIPE_SPRING_CONFIG,
           velocity: release.exitVelocity,
-          reduceMotion: reduceMotionMode,
+          reduceMotion: cfg.reduceMotionMode,
         };
 
         if (release.nextOpenSide !== null) {
@@ -1067,12 +1115,13 @@ export const SwipeableRow = memo(
           armedSideSV.value = 0;
           scheduleOnRN(handleArmedSideChange, null);
         }
-        const fallback = restingOffset;
+        const cfg = gestureConfigSV.value;
+        const fallback = cfg.restingOffset;
         translateX.value = withSpring(
           fallback,
           {
             ...SWIPE_SPRING_CONFIG,
-            reduceMotion: reduceMotionMode,
+            reduceMotion: cfg.reduceMotionMode,
           },
           (finished) => {
             'worklet';
@@ -1090,12 +1139,10 @@ export const SwipeableRow = memo(
     activeSideSV,
     armedSideSV,
     blocksExternalGesture,
-    canFullSwipeLeft,
-    canFullSwipeRight,
     collapseActiveSV,
     collapseHeightSV,
-    effectiveOpenSide,
     gestureBlockedSV,
+    gestureConfigSV,
     gestureEnabled,
     handleActiveSideChange,
     handleArmedSideChange,
@@ -1104,20 +1151,12 @@ export const SwipeableRow = memo(
     handleRemovalInterrupted,
     handleRemovingStartFromGesture,
     handleSettleOpenSide,
-    hasLeftActions,
-    hasRightActions,
     isDraggingSV,
     leftBezelExclusion,
-    leftPrimaryKind,
-    leftTrayWidth,
     mountedSV,
-    reduceMotionMode,
     removingSV,
     removingSeqSV,
     resolvedPanTestID,
-    restingOffset,
-    rightPrimaryKind,
-    rightTrayWidth,
     rowHeightSV,
     rowWidthSV,
     simultaneousWithExternalGesture,
@@ -1125,10 +1164,15 @@ export const SwipeableRow = memo(
     translateX,
   ]);
 
+  // Keep `containerAnimatedStyle` unconditionally attached and return concrete `height: null`
+  // and `opacity: 1` when idle. Unlike `undefined` (which RN's `JSIDynamic.cpp` skips when
+  // converting to `folly::dynamic`, leaving stale `height: 0` / `opacity: 0` in Reanimated's
+  // `UpdatesRegistry`), `null` serializes to `nullptr`, which Fabric's `convertRawProp` /
+  // `YogaStylableProps` treats as "prop removed -> YGValueUndefined" without ever emitting `'auto'`.
   const containerAnimatedStyle = useAnimatedStyle(() => {
     if (!collapseActiveSV.value) {
       return {
-        height: 'auto' as const,
+        height: null as unknown as undefined,
         opacity: 1,
       };
     }
@@ -1146,14 +1190,24 @@ export const SwipeableRow = memo(
 
   // Keep the tray hidden on the UI thread whenever the row rests at 0 or shifts to the
   // opposite side, preventing any wrong-side color flash during settle transitions.
+  // Always return a concrete `width` (`number` in outer-edge mode, `null` otherwise) so
+  // transitioning a mounted row out of outer-edge mode clears any stale width in `UpdatesRegistry`.
   const trayAnimatedStyle = useAnimatedStyle(() => {
     const x = translateX.value;
     const side = activeSideSV.value;
     const onMatchingSide = (side === -1 && x < -0.5) || (side === 1 && x > 0.5);
+    if (leftOuterEdgeLayout) {
+      const hugReveal = side === -1 && !removingSV.value;
+      return {
+        opacity: onMatchingSide ? 1 : 0,
+        width: hugReveal ? Math.max(0, -x) : rowWidthSV.value,
+      };
+    }
     return {
       opacity: onMatchingSide ? 1 : 0,
+      width: null as unknown as undefined,
     };
-  });
+  }, [leftOuterEdgeLayout]);
 
   const resolveActionColors = useCallback(
     (action: SwipeableRowAction) => {
@@ -1186,12 +1240,6 @@ export const SwipeableRow = memo(
     [colors.accent, colors.accentFg, colors.bgSubtle, colors.statusErr, colors.statusWarn, colors.textPrimary],
   );
 
-  // In outer-edge mode the left tray hugs the revealed area exactly, so the outer primary
-  // action (flex-grown) stretches to fill any over-drag instead of the inner action.
-  const leftTrayRevealStyle = useAnimatedStyle(() => ({
-    width: Math.max(0, -translateX.value),
-  }));
-
   const displayedSide = removingDisplay?.side ?? activeSide;
   const visibleActions = displayedSide === 'left' ? leftActions : rightActions;
   const useOuterEdgeTray =
@@ -1214,35 +1262,41 @@ export const SwipeableRow = memo(
         ? rightActions[rightActions.length - 1]
         : undefined);
   const backdropFillColor = edgeFillAction ? resolveActionColors(edgeFillAction).bg : undefined;
+  const trayVisible =
+    displayedSide !== null && (fullBleedFill !== null || visibleActions.length > 0);
 
   return (
     <Animated.View
       testID={testID}
+      collapsable={false}
       onLayout={handleLayout}
       style={[
         styles.container,
         containerStyle,
-        dragLifted && !collapseStyleAttached ? styles.containerLifted : null,
-        collapseStyleAttached ? containerAnimatedStyle : null,
+        dragLifted && collapsePhase === 'idle' ? styles.containerLifted : null,
+        containerAnimatedStyle,
       ]}
     >
-      {displayedSide !== null && (fullBleedFill !== null || visibleActions.length > 0) ? (
-        <Animated.View
-          testID={trayTestID}
-          style={[
-            styles.trayBackdrop,
-            displayedSide === 'left' ? styles.trayRightAligned : styles.trayLeftAligned,
-            useOuterEdgeTray ? [styles.trayOuterEdge, leftTrayRevealStyle] : null,
-            backdropFillColor ? { backgroundColor: backdropFillColor } : null,
-            trayAnimatedStyle,
-          ]}
-        >
-          {fullBleedFill !== null ? (
+      <Animated.View
+        testID={trayTestID}
+        collapsable={false}
+        pointerEvents={trayVisible ? 'auto' : 'none'}
+        style={[
+          styles.trayBackdrop,
+          displayedSide === 'left' ? styles.trayRightAligned : styles.trayLeftAligned,
+          useOuterEdgeTray ? styles.trayOuterEdge : null,
+          trayVisible && backdropFillColor ? { backgroundColor: backdropFillColor } : null,
+          trayAnimatedStyle,
+        ]}
+      >
+        {trayVisible ? (
+          fullBleedFill !== null ? (
             (() => {
               const palette = resolveActionColors(fullBleedFill.action);
               return (
                 <View
                   testID={fullBleedFill.action.commitTestID}
+                  collapsable={false}
                   style={[
                     styles.trayCommitFill,
                     fullBleedFill.side === 'left' ? styles.trayCommitRight : styles.trayCommitLeft,
@@ -1299,13 +1353,14 @@ export const SwipeableRow = memo(
                 </Pressable>
               );
             })
-          )}
-        </Animated.View>
-      ) : null}
+          )
+        ) : null}
+      </Animated.View>
 
       <GestureDetector gesture={panGesture}>
         <Animated.View
           testID={foregroundTestID}
+          collapsable={false}
           style={[styles.foreground, foregroundStyle, foregroundAnimatedStyle]}
         >
           {children}

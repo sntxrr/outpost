@@ -16,11 +16,12 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Pressable,
+  RefreshControl,
   SectionList,
   StyleSheet,
   Text,
@@ -29,6 +30,7 @@ import {
   type RefreshControlProps,
   type SectionListData,
   type SectionListRenderItemInfo,
+  type ViewProps,
 } from 'react-native';
 
 import {
@@ -113,6 +115,11 @@ export interface EmailListPaneProps {
   readonly rowResetVersions?: Readonly<Record<string, number>>;
   /** Normalized Mail VIP sender email set for single-select bulk bar parity. */
   readonly vipEmails?: ReadonlySet<string>;
+  /** Pull-to-refresh state & handler; instantiates a fresh keyed `<RefreshControl>` per list branch. */
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void | Promise<void>;
+  readonly refreshControlTestID?: string;
+  /** Legacy pre-built RefreshControl element (cloned with a per-branch key to avoid Fabric reparenting). */
   readonly refreshControl?: React.ReactElement;
   readonly now?: Date;
   readonly weekStart?: MailWeekStart;
@@ -167,7 +174,45 @@ type FollowUpSection = {
   readonly data: readonly MailFollowUpResource[];
 };
 
-function SwipeableDraftRow({
+const EMPTY_COLLAPSED_SECTIONS: ReadonlySet<string> = new Set();
+
+const extractEmailItemKey = (item: EmailListItem): string => item.id;
+const extractWaitingToSendKey = (item: WaitingToSendItemSummary): string => item.recordId;
+const extractOutboxKey = (item: MailOutboxResource): string => item.id;
+const extractFollowUpKey = (item: MailFollowUpResource): string => item.id;
+const extractDraftKey = (item: MailDraftsViewItem): string => `${item.kind}:${item.id}`;
+
+type FabricSafeCellRendererProps<T> = ViewProps & {
+  readonly cellKey?: string;
+  readonly index?: number;
+  readonly item?: T;
+  readonly children?: React.ReactNode;
+};
+
+/**
+ * Unconditional `collapsable={false}` cell wrapper for `SectionList`/`FlatList` so
+ * Android Fabric never view-flattens row, section header, or empty section footer cells
+ * during optimistic removal or section collapse/expand transitions.
+ */
+const FabricSafeCellRenderer = memo(function FabricSafeCellRenderer<T>({
+  children,
+  style,
+  onLayout,
+  onFocusCapture,
+}: FabricSafeCellRendererProps<T>) {
+  return (
+    <View
+      collapsable={false}
+      style={style}
+      onLayout={onLayout}
+      onFocusCapture={onFocusCapture}
+    >
+      {children}
+    </View>
+  );
+}) as <T>(props: FabricSafeCellRendererProps<T>) => React.ReactElement;
+
+const SwipeableDraftRow = memo(function SwipeableDraftRow({
   item,
   color,
   showAccountColorBar,
@@ -224,6 +269,11 @@ function SwipeableDraftRow({
     ];
   }, [isOffline, item.id, item.kind, onDiscard]);
 
+  const foregroundStyle = useMemo(
+    () => ({ backgroundColor: colors.bgCanvas }),
+    [colors.bgCanvas],
+  );
+
   return (
     <SwipeableRow
       testID={`email-draft-swipe-container-${item.id}`}
@@ -236,7 +286,7 @@ function SwipeableDraftRow({
       onOpenSideChange={handleOpenSideChange}
       enabled={Boolean(onDiscard)}
       resetKey={resetKey ?? rowKey}
-      foregroundStyle={{ backgroundColor: colors.bgCanvas }}
+      foregroundStyle={foregroundStyle}
     >
       <Pressable
         testID={`email-draft-row-${item.id}`}
@@ -280,7 +330,7 @@ function SwipeableDraftRow({
       </Pressable>
     </SwipeableRow>
   );
-}
+});
 
 /**
  * Virtualized Email list pane built strictly on `SectionList` and `FlatList`:
@@ -321,6 +371,9 @@ export function EmailListPane({
   hasMore,
   rowResetVersions,
   vipEmails,
+  refreshing,
+  onRefresh,
+  refreshControlTestID,
   refreshControl,
   now,
   weekStart,
@@ -359,10 +412,14 @@ export function EmailListPane({
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
   const isDark = colorScheme === 'dark';
 
-  const [collapsedSections, setCollapsedSections] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [openSwipe, setOpenSwipe] = useState<{
+  const selectionKey = useMemo(() => serializeMailSelection(selection), [selection]);
+
+  const [scopedCollapsedSections, setScopedCollapsedSections] = useState<{
+    readonly scopeKey: string;
+    readonly keys: ReadonlySet<string>;
+  }>(() => ({ scopeKey: '', keys: EMPTY_COLLAPSED_SECTIONS }));
+  const [scopedOpenSwipe, setScopedOpenSwipe] = useState<{
+    readonly scopeKey: string;
     readonly rowId: string;
     readonly side: 'left' | 'right';
   } | null>(null);
@@ -377,6 +434,21 @@ export function EmailListPane({
     | null
   >(null);
   const [viewsModalOpen, setViewsModalOpen] = useState(false);
+
+  const openSwipe = useMemo(() => {
+    if (!scopedOpenSwipe || scopedOpenSwipe.scopeKey !== selectionKey) {
+      return null;
+    }
+    return scopedOpenSwipe;
+  }, [scopedOpenSwipe, selectionKey]);
+
+  const rawCollapsedSections = useMemo(
+    () =>
+      scopedCollapsedSections.scopeKey === selectionKey
+        ? scopedCollapsedSections.keys
+        : EMPTY_COLLAPSED_SECTIONS,
+    [scopedCollapsedSections, selectionKey],
+  );
 
   const folderRole = useMemo(
     () => resolveFolderRole(selection, folders),
@@ -427,19 +499,65 @@ export function EmailListPane({
     [selection, folderRole],
   );
 
-  const sections = useMemo<readonly EmailListSection[]>(
+  const uncollapsedSections = useMemo<readonly EmailListSection[]>(
     () =>
       groupChronologically
         ? groupEmailListItems(items, {
             pinnedFirst,
             now,
-            collapsedKeys: collapsedSections,
             weekStart,
             timeZone,
           })
         : [],
-    [collapsedSections, groupChronologically, items, now, pinnedFirst, timeZone, weekStart],
+    [groupChronologically, items, now, pinnedFirst, timeZone, weekStart],
   );
+
+  // Prune stale collapsed section keys whenever optimistic or remote removal empties a
+  // section completely (including when a settled non-loading list becomes empty) so Undo
+  // or newly arriving mail in that bucket reappears expanded.
+  const activeCollapsedSections = useMemo<ReadonlySet<string>>(() => {
+    if (rawCollapsedSections.size === 0 || !groupChronologically) {
+      return EMPTY_COLLAPSED_SECTIONS;
+    }
+    if (isLoading && items.length === 0) {
+      return rawCollapsedSections;
+    }
+    const presentKeys = new Set(uncollapsedSections.map((s) => s.key));
+    let pruned: Set<string> | null = null;
+    for (const key of rawCollapsedSections) {
+      if (!presentKeys.has(key)) {
+        if (!pruned) {
+          pruned = new Set(rawCollapsedSections);
+        }
+        pruned.delete(key);
+      }
+    }
+    return pruned ?? rawCollapsedSections;
+  }, [groupChronologically, isLoading, items.length, rawCollapsedSections, uncollapsedSections]);
+
+  if (
+    scopedCollapsedSections.scopeKey === selectionKey &&
+    activeCollapsedSections !== rawCollapsedSections
+  ) {
+    setScopedCollapsedSections({
+      scopeKey: selectionKey,
+      keys: activeCollapsedSections,
+    });
+  }
+
+  const sections = useMemo<readonly EmailListSection[]>(() => {
+    if (!groupChronologically) {
+      return [];
+    }
+    if (activeCollapsedSections.size === 0) {
+      return uncollapsedSections;
+    }
+    return uncollapsedSections.map((section) =>
+      activeCollapsedSections.has(section.key)
+        ? { ...section, data: [], isCollapsed: true }
+        : section,
+    );
+  }, [activeCollapsedSections, groupChronologically, uncollapsedSections]);
 
   const selectedItems = useMemo(
     () => items.filter((item) => selectedIds.has(item.id)),
@@ -470,32 +588,45 @@ export function EmailListPane({
   );
   const snoozePresets = useMemo(() => buildSnoozePresets(now), [now]);
 
-  const toggleSection = useCallback((sectionKey: string) => {
-    setCollapsedSections((prev) => {
-      const next = new Set(prev);
-      if (next.has(sectionKey)) {
-        next.delete(sectionKey);
-      } else {
-        next.add(sectionKey);
-      }
-      return next;
-    });
-  }, []);
+  const toggleSection = useCallback(
+    (sectionKey: string) => {
+      setScopedOpenSwipe((prev) => (prev === null ? prev : null));
+      setScopedCollapsedSections((prev) => {
+        const base =
+          prev.scopeKey === selectionKey ? prev.keys : EMPTY_COLLAPSED_SECTIONS;
+        const next = new Set(base);
+        if (next.has(sectionKey)) {
+          next.delete(sectionKey);
+        } else {
+          next.add(sectionKey);
+        }
+        return { scopeKey: selectionKey, keys: next };
+      });
+    },
+    [selectionKey],
+  );
 
   const handleOpenSwipeChange = useCallback(
     (rowId: string, side: 'left' | 'right' | null) => {
-      setOpenSwipe((prev) => {
+      setScopedOpenSwipe((prev) => {
         if (side === null) {
-          return prev?.rowId === rowId ? null : prev;
+          return prev?.scopeKey === selectionKey && prev.rowId === rowId ? null : prev;
         }
-        return { rowId, side };
+        if (
+          prev?.scopeKey === selectionKey &&
+          prev.rowId === rowId &&
+          prev.side === side
+        ) {
+          return prev;
+        }
+        return { scopeKey: selectionKey, rowId, side };
       });
     },
-    [],
+    [selectionKey],
   );
 
   const handleCloseAllSwipes = useCallback(() => {
-    setOpenSwipe((prev) => (prev === null ? prev : null));
+    setScopedOpenSwipe((prev) => (prev === null ? prev : null));
   }, []);
 
   const handleRowSwipeAction = useCallback(
@@ -537,9 +668,17 @@ export function EmailListPane({
     [onOpenDraft],
   );
 
-  const resolvedOwnAddresses = useMemo(
+  const computedOwnAddresses = useMemo(
     () => ownAddresses ?? buildOwnMailAddressSet(accounts),
     [accounts, ownAddresses],
+  );
+  const ownAddressesKey = useMemo(
+    () => [...computedOwnAddresses].sort().join('\0'),
+    [computedOwnAddresses],
+  );
+  const resolvedOwnAddresses = useMemo<ReadonlySet<string>>(
+    () => (ownAddressesKey ? new Set(ownAddressesKey.split('\0')) : EMPTY_COLLAPSED_SECTIONS),
+    [ownAddressesKey],
   );
 
   const renderStandardRow = useCallback(
@@ -628,10 +767,11 @@ export function EmailListPane({
 
   const renderSectionHeader = useCallback(
     ({ section }: { section: SectionListData<EmailListItem, EmailListSection> }) => {
-      const isCollapsed = collapsedSections.has(section.key);
+      const isCollapsed = Boolean(section.isCollapsed);
       return (
         <Pressable
           testID={`email-section-header-${section.key}`}
+          collapsable={false}
           onPress={() => toggleSection(section.key)}
           accessibilityRole="button"
           accessibilityLabel={`${section.label}, ${section.totalCount} items`}
@@ -675,7 +815,6 @@ export function EmailListPane({
       );
     },
     [
-      collapsedSections,
       colors.accentText,
       colors.bgHover,
       colors.bgSubtle,
@@ -694,110 +833,152 @@ export function EmailListPane({
     [waitingToSendItems],
   );
 
-  const listHeaderBanners = (
-    <View>
-      {waitingToSendItems.length > 0 && selection.kind !== 'waiting_to_send' ? (
-        <Pressable
-          testID="email-waiting-to-send-banner"
-          onPress={onOpenWaitingToSend}
-          accessibilityRole="button"
-          accessibilityLabel={`Waiting to send: ${waitingToSendItems.length} queued on this device`}
-          style={({ pressed }) => [
-            styles.topBanner,
-            {
-              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-            },
-          ]}
-        >
-          <UploadCloud
-            size={15}
-            color={expiredWaitingCount > 0 ? colors.statusWarn : colors.accentText}
-            strokeWidth={2}
-          />
-          <View style={styles.bannerCopy}>
-            <Text
-              numberOfLines={1}
-              style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}
-            >
-              {`Waiting to send · ${waitingToSendItems.length}`}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[typography.micro, { color: colors.textSecondary }]}
-            >
-              {expiredWaitingCount > 0
-                ? `${expiredWaitingCount} waiting >24h — tap to confirm or cancel`
-                : 'Queued locally on this device · Tap to Cancel or Edit'}
-            </Text>
-          </View>
-          <ChevronRight size={15} color={colors.textMuted} strokeWidth={1.8} />
-        </Pressable>
-      ) : null}
+  const hasWaitingBanner =
+    waitingToSendItems.length > 0 && selection.kind !== 'waiting_to_send';
+  const hasErrorBanner = errorAccounts.length > 0;
 
-      {errorAccounts.length > 0 ? (
-        <Pressable
-          testID="email-account-reconnect-banner"
-          disabled={!reconnectUrl || !onOpenWebReconnect}
-          onPress={() => {
-            if (reconnectUrl && onOpenWebReconnect) {
-              onOpenWebReconnect(reconnectUrl);
-            }
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Account sync error. Reconnect on the web."
-          style={[
-            styles.topBanner,
-            {
-              backgroundColor: colors.bgElevated,
-              borderBottomColor: colors.statusErr,
-              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-            },
-          ]}
-        >
-          <AlertTriangle size={15} color={colors.statusErr} strokeWidth={2} />
-          <View style={styles.bannerCopy}>
-            <Text
-              numberOfLines={1}
-              style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}
-            >
-              {errorAccounts.length === 1
-                ? `${errorAccounts[0]!.email} needs attention`
-                : `${errorAccounts.length} Mail Accounts need attention`}
-            </Text>
-            <Text numberOfLines={1} style={[typography.micro, { color: colors.accentText }]}>
-              Reconnect on the web
-            </Text>
-          </View>
-          <ExternalLink size={14} color={colors.accentText} strokeWidth={2} />
-        </Pressable>
-      ) : null}
-    </View>
+  const listHeaderBanners = useMemo(() => {
+    if (!hasWaitingBanner && !hasErrorBanner) {
+      return undefined;
+    }
+    return (
+      <View collapsable={false}>
+        {hasWaitingBanner ? (
+          <Pressable
+            testID="email-waiting-to-send-banner"
+            onPress={onOpenWaitingToSend}
+            accessibilityRole="button"
+            accessibilityLabel={`Waiting to send: ${waitingToSendItems.length} queued on this device`}
+            style={({ pressed }) => [
+              styles.topBanner,
+              {
+                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                borderBottomColor: colors.borderHairline,
+                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              },
+            ]}
+          >
+            <UploadCloud
+              size={15}
+              color={expiredWaitingCount > 0 ? colors.statusWarn : colors.accentText}
+              strokeWidth={2}
+            />
+            <View style={styles.bannerCopy}>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}
+              >
+                {`Waiting to send · ${waitingToSendItems.length}`}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[typography.micro, { color: colors.textSecondary }]}
+              >
+                {expiredWaitingCount > 0
+                  ? `${expiredWaitingCount} waiting >24h — tap to confirm or cancel`
+                  : 'Queued locally on this device · Tap to Cancel or Edit'}
+              </Text>
+            </View>
+            <ChevronRight size={15} color={colors.textMuted} strokeWidth={1.8} />
+          </Pressable>
+        ) : null}
+
+        {hasErrorBanner ? (
+          <Pressable
+            testID="email-account-reconnect-banner"
+            disabled={!reconnectUrl || !onOpenWebReconnect}
+            onPress={() => {
+              if (reconnectUrl && onOpenWebReconnect) {
+                onOpenWebReconnect(reconnectUrl);
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Account sync error. Reconnect on the web."
+            style={[
+              styles.topBanner,
+              {
+                backgroundColor: colors.bgElevated,
+                borderBottomColor: colors.statusErr,
+                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              },
+            ]}
+          >
+            <AlertTriangle size={15} color={colors.statusErr} strokeWidth={2} />
+            <View style={styles.bannerCopy}>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}
+              >
+                {errorAccounts.length === 1
+                  ? `${errorAccounts[0]!.email} needs attention`
+                  : `${errorAccounts.length} Mail Accounts need attention`}
+              </Text>
+              <Text numberOfLines={1} style={[typography.micro, { color: colors.accentText }]}>
+                Reconnect on the web
+              </Text>
+            </View>
+            <ExternalLink size={14} color={colors.accentText} strokeWidth={2} />
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }, [
+    colors.accentText,
+    colors.bgElevated,
+    colors.bgHover,
+    colors.bgSubtle,
+    colors.borderHairline,
+    colors.statusErr,
+    colors.statusWarn,
+    colors.textMuted,
+    colors.textPrimary,
+    colors.textSecondary,
+    errorAccounts,
+    expiredWaitingCount,
+    hasErrorBanner,
+    hasWaitingBanner,
+    onOpenWaitingToSend,
+    onOpenWebReconnect,
+    reconnectUrl,
+    surfaceMetrics.contentPaddingHorizontal,
+    typography.caption,
+    typography.micro,
+    waitingToSendItems.length,
+  ]);
+
+  const listFooter = useMemo(
+    () =>
+      hasMore ? (
+        <View collapsable={false} style={styles.footerLoading}>
+          <ActivityIndicator size="small" color={colors.accent} />
+        </View>
+      ) : (
+        <View collapsable={false} style={styles.footerSpacer} />
+      ),
+    [colors.accent, hasMore],
   );
 
-  const listFooter = hasMore ? (
-    <View style={styles.footerLoading}>
-      <ActivityIndicator size="small" color={colors.accent} />
-    </View>
-  ) : (
-    <View style={styles.footerSpacer} />
-  );
-
-  const renderEmptyState = (title: string, subtitle: string) => (
-    <View testID="email-empty-state" style={[styles.emptyState, { padding: spacing.xxl }]}>
-      <Inbox size={26} color={colors.textMuted} strokeWidth={1.6} />
-      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{title}</Text>
-      <Text
-        style={[
-          typography.secondary,
-          styles.emptySubtitle,
-          { color: colors.textSecondary },
-        ]}
+  const renderEmptyState = useCallback(
+    (title: string, subtitle: string) => (
+      <View
+        testID="email-empty-state"
+        collapsable={false}
+        style={[styles.emptyState, { padding: spacing.xxl }]}
       >
-        {subtitle}
-      </Text>
-    </View>
+        <Inbox size={26} color={colors.textMuted} strokeWidth={1.6} />
+        <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{title}</Text>
+        <Text
+          style={[
+            typography.secondary,
+            styles.emptySubtitle,
+            { color: colors.textSecondary },
+          ]}
+        >
+          {subtitle}
+        </Text>
+      </View>
+    ),
+    [colors.textMuted, colors.textPrimary, colors.textSecondary, spacing.xxl, typography.bodyMedium, typography.secondary],
   );
 
   // Move destination folders scoped to the target account(s).
@@ -823,10 +1004,6 @@ export function EmailListPane({
     );
   }, [folders, isMultiAccountBulkMove, moveModalTarget, selectedItems]);
 
-  const typedRefreshControl = refreshControl as
-    | React.ReactElement<RefreshControlProps>
-    | undefined;
-
   const isDraftsView =
     (selection.kind === 'unified' && selection.id === 'drafts') ||
     (selection.kind === 'folder' && folderRole === 'drafts');
@@ -851,18 +1028,57 @@ export function EmailListPane({
   }, [groupChronologically, isDraftsView, selection.kind]);
 
   const listContainerKey = useMemo(
-    () => `${listBranchKey}:${serializeMailSelection(selection)}`,
-    [listBranchKey, selection],
+    () => `${listBranchKey}:${selectionKey}`,
+    [listBranchKey, selectionKey],
   );
+
+  // Instantiate a distinct keyed `<RefreshControl>` for every remounted list container
+  // branch so Android Fabric never reparents a memoized `AndroidSwipeRefreshLayout`.
+  const typedRefreshControl = useMemo<
+    React.ReactElement<RefreshControlProps> | undefined
+  >(() => {
+    if (onRefresh) {
+      return (
+        <RefreshControl
+          key={`refresh:${listContainerKey}`}
+          testID={refreshControlTestID ?? 'email-refresh-control'}
+          refreshing={Boolean(refreshing)}
+          onRefresh={() => {
+            void onRefresh();
+          }}
+          tintColor={colors.accent}
+          colors={[colors.accent]}
+          progressBackgroundColor={colors.bgElevated}
+        />
+      );
+    }
+    if (refreshControl) {
+      return React.cloneElement(
+        refreshControl as React.ReactElement<RefreshControlProps>,
+        { key: `refresh:${listContainerKey}` },
+      );
+    }
+    return undefined;
+  }, [
+    colors.accent,
+    colors.bgElevated,
+    listContainerKey,
+    onRefresh,
+    refreshControl,
+    refreshControlTestID,
+    refreshing,
+  ]);
 
   // VirtualizedList (SectionList & FlatList) shallow-compares `data`/`sections` and
   // `extraData`, so passing `senderPhotos`, selection, and swipe state via `extraData`
   // guarantees newly added/updated Contact photos backfill immediately across already-mounted rows.
+  // Use primitive `selectionKey` and `ownAddressesKey` and omit `collapsedSections`
+  // (already reflected on `sections`) to eliminate unnecessary extraData churn.
   const listExtraData = useMemo(
     () => ({
-      selection,
+      selectionKey,
       senderPhotos,
-      resolvedOwnAddresses,
+      ownAddressesKey,
       instanceUrl,
       selectedItemId,
       selectedIds,
@@ -874,21 +1090,19 @@ export function EmailListPane({
       isDark,
       swipeLeftConfig,
       swipeRightConfig,
-      collapsedSections,
       rowResetVersions,
     }),
     [
-      collapsedSections,
       instanceUrl,
       isDark,
       isOffline,
       openSwipe,
-      resolvedOwnAddresses,
+      ownAddressesKey,
       rowDensity,
       rowResetVersions,
       selectedIds,
       selectedItemId,
-      selection,
+      selectionKey,
       senderPhotos,
       showAccountColorBar,
       showAvatars,
@@ -907,6 +1121,31 @@ export function EmailListPane({
     [isOffline, openSwipe, rowResetVersions, showAccountColorBar],
   );
 
+  const chronologicalEmptyComponent = useMemo(
+    () =>
+      isLoading ? (
+        <View
+          testID="email-loading-state"
+          collapsable={false}
+          style={styles.loadingState}
+        >
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+            Loading mail…
+          </Text>
+        </View>
+      ) : (
+        renderEmptyState('No messages here', 'Everything in this mailbox is clear.')
+      ),
+    [colors.accent, colors.textSecondary, isLoading, renderEmptyState, typography.secondary],
+  );
+
+  const renderFlatItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<EmailListItem>) =>
+      renderStandardRow(item, index === items.length - 1),
+    [items.length, renderStandardRow],
+  );
+
   const renderActiveList = () => {
     // 1. Local "Waiting to send" (Pending Changes) — visually distinct from server Outbox
     if (selection.kind === 'waiting_to_send') {
@@ -914,11 +1153,13 @@ export function EmailListPane({
         <FlatList
           testID="email-waiting-to-send-list"
           data={waitingToSendItems}
-          keyExtractor={(item) => item.recordId}
+          keyExtractor={extractWaitingToSendKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           refreshControl={typedRefreshControl}
           removeClippedSubviews={false}
           ListHeaderComponent={
             <View
+              collapsable={false}
               style={[
                 styles.specialHeader,
                 {
@@ -1060,7 +1301,8 @@ export function EmailListPane({
         <FlatList
           testID="email-server-outbox-list"
           data={serverOutboxItems}
-          keyExtractor={(item) => item.id}
+          keyExtractor={extractOutboxKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           refreshControl={typedRefreshControl}
           removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
@@ -1119,7 +1361,8 @@ export function EmailListPane({
         <SectionList<MailFollowUpResource, FollowUpSection>
           testID="email-followups-list"
           sections={followUpSections}
-          keyExtractor={(item) => item.id}
+          keyExtractor={extractFollowUpKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           refreshControl={typedRefreshControl}
           removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
@@ -1130,6 +1373,7 @@ export function EmailListPane({
           renderSectionHeader={({ section }) => (
             <View
               testID={`email-followups-section-${section.key}`}
+              collapsable={false}
               style={[
                 styles.sectionHeader,
                 {
@@ -1230,7 +1474,8 @@ export function EmailListPane({
         <FlatList
           testID="email-scheduled-list"
           data={scheduledItems}
-          keyExtractor={(item) => item.id}
+          keyExtractor={extractOutboxKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           refreshControl={typedRefreshControl}
           removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
@@ -1288,7 +1533,8 @@ export function EmailListPane({
           testID="email-drafts-list"
           data={scopedDrafts}
           extraData={draftsExtraData}
-          keyExtractor={(item) => `${item.kind}:${item.id}`}
+          keyExtractor={extractDraftKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           refreshControl={typedRefreshControl}
           onScrollBeginDrag={handleCloseAllSwipes}
           removeClippedSubviews={false}
@@ -1326,7 +1572,8 @@ export function EmailListPane({
           testID="email-section-list"
           sections={sections}
           extraData={listExtraData}
-          keyExtractor={(item) => item.id}
+          keyExtractor={extractEmailItemKey}
+          CellRendererComponent={FabricSafeCellRenderer}
           renderItem={renderChronologicalItem}
           renderSectionHeader={renderSectionHeader}
           stickySectionHeadersEnabled={false}
@@ -1334,18 +1581,7 @@ export function EmailListPane({
           onScrollBeginDrag={handleCloseAllSwipes}
           ListHeaderComponent={listHeaderBanners}
           ListFooterComponent={listFooter}
-          ListEmptyComponent={
-            isLoading ? (
-              <View testID="email-loading-state" style={styles.loadingState}>
-                <ActivityIndicator size="small" color={colors.accent} />
-                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  Loading mail…
-                </Text>
-              </View>
-            ) : (
-              renderEmptyState('No messages here', 'Everything in this mailbox is clear.')
-            )
-          }
+          ListEmptyComponent={chronologicalEmptyComponent}
           onEndReached={hasMore ? onLoadMore : undefined}
           onEndReachedThreshold={0.4}
           removeClippedSubviews={false}
@@ -1362,8 +1598,9 @@ export function EmailListPane({
         testID="email-flat-list"
         data={items}
         extraData={listExtraData}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item, index }) => renderStandardRow(item, index === items.length - 1)}
+        keyExtractor={extractEmailItemKey}
+        CellRendererComponent={FabricSafeCellRenderer}
+        renderItem={renderFlatItem}
         refreshControl={typedRefreshControl}
         onScrollBeginDrag={handleCloseAllSwipes}
         ListHeaderComponent={listHeaderBanners}
@@ -1424,6 +1661,7 @@ export function EmailListPane({
     <View testID="email-list-pane" style={styles.root}>
       <View
         key={listContainerKey}
+        collapsable={false}
         testID={`email-list-container-${listContainerKey}`}
         style={styles.listBody}
       >
