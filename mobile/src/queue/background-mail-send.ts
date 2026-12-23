@@ -1633,6 +1633,7 @@ async function prefetchSavedTextHeadless(options: {
       createBackgroundPrefetchFetchers,
       createCalendarBackgroundPrefetchRunner,
       createContactsBackgroundPrefetchRunner,
+      createDriveBackgroundPrefetchRunner,
       createMailBackgroundPrefetchRunner,
       createTasksBackgroundPrefetchRunner,
     },
@@ -1699,6 +1700,13 @@ async function prefetchSavedTextHeadless(options: {
         apiClient,
         cacheStore,
         queryClient,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchDrive: createDriveBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        capabilities,
         onPersistQueryKey: persistKey,
       }),
       prefetchMail: createMailBackgroundPrefetchRunner({

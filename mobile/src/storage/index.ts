@@ -81,6 +81,7 @@ export {
   pruneCachedMailBefore,
   pruneStaleCachedCalendarEvent,
   reconcileCachedContacts,
+  reconcileCachedDriveTree,
   reconcileCachedMailFolderLinks,
   removeGroupFromCachedContacts,
   replaceCachedCalendarOccurrencesInRange,

@@ -501,7 +501,13 @@ function DriveFolderPickerBody({
   }, [cacheStore, initialFolderId, resolvedMemoryKey, shouldRemember]);
 
   const current = trail.at(-1) ?? null;
-  const children = useDriveFolderChildrenQuery({ apiClient, parentId: current?.id ?? null, showHidden });
+  const children = useDriveFolderChildrenQuery({
+    apiClient,
+    parentId: current?.id ?? null,
+    showHidden,
+    cacheStore,
+    isOffline,
+  });
   const excluded = new Set(excludeIds);
   const folders = (children.data ?? []).filter((folder) => !excluded.has(folder.id));
 
