@@ -883,4 +883,479 @@ describe('OutpostAuthStore', () => {
       capabilities: [],
     });
   });
+
+  it('reuses a fresh in-memory access token across sequential calls and clears on TTL, expiry, and foreground cache invalidation (#1311)', async () => {
+    let clockMs = BASE_TIME_MS;
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({
+        accessToken: 'at_cached_1',
+        accessExpiresAt: new Date(BASE_TIME_MS + 15 * 60 * 1000).toISOString(),
+      }),
+      now: () => clockMs,
+    });
+    let nativeReadCalls = 0;
+    const wrappedBridge = {
+      ...bridge,
+      async readCredentials() {
+        nativeReadCalls += 1;
+        return bridge.readCredentials();
+      },
+    };
+    const store = createAuthStore({
+      bridge: wrappedBridge,
+      now: () => clockMs,
+      accessTokenCacheTtlMs: 30_000,
+    });
+    await store.initialize();
+    nativeReadCalls = 0;
+
+    // First call reads native storage and populates the in-memory access-token cache.
+    expect(await store.getAccessToken()).toBe('at_cached_1');
+    expect(nativeReadCalls).toBe(1);
+
+    // Sequential calls within TTL reuse the cached access token without KeyStore IPC.
+    clockMs += 10_000;
+    expect(await store.getAccessToken()).toBe('at_cached_1');
+    clockMs += 10_000;
+    expect(await store.getAccessToken()).toBe('at_cached_1');
+    expect(nativeReadCalls).toBe(1);
+
+    // Foreground resume clears the cache immediately so extension rotations take effect right away.
+    await bridge.saveCredentials(
+      makeRecord({
+        accessToken: 'at_rotated_by_extension',
+        accessExpiresAt: new Date(BASE_TIME_MS + 15 * 60 * 1000).toISOString(),
+      }),
+    );
+    store.clearAccessTokenCache();
+    expect(await store.getAccessToken()).toBe('at_rotated_by_extension');
+    expect(nativeReadCalls).toBe(2);
+
+    // After the short-lived cache TTL elapses, the cache clears and re-reads native storage.
+    clockMs += 30_000;
+    expect(await store.getAccessToken()).toBe('at_rotated_by_extension');
+    expect(nativeReadCalls).toBe(3);
+
+    // Entering the access-token expiry leeway clears the cache immediately even within TTL.
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_after_expiry_refresh',
+          refresh_token: 'rt_after_expiry_refresh',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const expiringBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({
+        accessToken: 'at_expiring_2',
+        accessExpiresAt: new Date(BASE_TIME_MS + 70_000).toISOString(),
+      }),
+      fetchImpl,
+      now: () => clockMs,
+    });
+    let expiringReads = 0;
+    const wrappedExpiringBridge = {
+      ...expiringBridge,
+      async readCredentials() {
+        expiringReads += 1;
+        return expiringBridge.readCredentials();
+      },
+    };
+    clockMs = BASE_TIME_MS;
+    const expiringStore = createAuthStore({
+      bridge: wrappedExpiringBridge,
+      fetchImpl,
+      now: () => clockMs,
+      accessTokenCacheTtlMs: 30_000,
+    });
+    await expiringStore.initialize();
+    expiringReads = 0;
+
+    expect(await expiringStore.getAccessToken()).toBe('at_expiring_2');
+    expect(expiringReads).toBe(1);
+
+    clockMs = BASE_TIME_MS + 15_000; // within 30s TTL, but 55s left < 60s leeway
+    expect(await expiringStore.getAccessToken()).toBe('at_after_expiry_refresh');
+    expect(expiringReads).toBe(2);
+  });
+
+  it('never caches refreshToken and never reads from or populates cache while pendingAttemptId is non-empty (#1311)', async () => {
+    let clockMs = BASE_TIME_MS;
+    let failRefresh = true;
+    const seenAttemptIds: string[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const params = new URLSearchParams(String(init?.body ?? ''));
+      seenAttemptIds.push(params.get('attempt_id') ?? '');
+      if (failRefresh) {
+        return new Response(JSON.stringify({ error: 'server_error' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_recovered_pending',
+          refresh_token: 'rt_recovered_pending',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({
+        accessToken: 'at_with_pending',
+        accessExpiresAt: new Date(BASE_TIME_MS + 15 * 60 * 1000).toISOString(),
+        pendingAttemptId: 'pending-attempt-99',
+      }),
+      fetchImpl,
+      now: () => clockMs,
+    });
+    let nativeReadCalls = 0;
+    const wrappedBridge = {
+      ...bridge,
+      async readCredentials() {
+        nativeReadCalls += 1;
+        return bridge.readCredentials();
+      },
+    };
+    const store = createAuthStore({
+      bridge: wrappedBridge,
+      fetchImpl,
+      now: () => clockMs,
+      accessTokenCacheTtlMs: 30_000,
+    });
+    await store.initialize();
+    nativeReadCalls = 0;
+
+    // While pendingAttemptId is non-empty, getAccessToken never populates cache and retries refresh.
+    expect(await store.getAccessToken()).toBeNull();
+    expect(await store.getAccessToken()).toBeNull();
+    expect(nativeReadCalls).toBe(2);
+    expect(seenAttemptIds).toEqual(['pending-attempt-99', 'pending-attempt-99']);
+
+    // Once the pending refresh succeeds, subsequent sequential calls populate & hit the cache.
+    failRefresh = false;
+    expect(await store.getAccessToken()).toBe('at_recovered_pending');
+    expect(nativeReadCalls).toBe(3);
+
+    // Next call reads native once to confirm pendingAttemptId is cleared and populates cache.
+    expect(await store.getAccessToken()).toBe('at_recovered_pending');
+    expect(nativeReadCalls).toBe(4);
+    expect(await store.getAccessToken()).toBe('at_recovered_pending');
+    expect(nativeReadCalls).toBe(4);
+
+    // refreshToken is never cached: signOut reads the live stored refreshToken from native storage.
+    const revokeBodies: string[] = [];
+    const revokeFetch: typeof fetch = async (_input, init) => {
+      revokeBodies.push(String(init?.body ?? ''));
+      return new Response(null, { status: 200 });
+    };
+    const signOutBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ refreshToken: 'rt_original', accessToken: 'at_cached' }),
+      fetchImpl: revokeFetch,
+      now: () => clockMs,
+    });
+    const signOutStore = createAuthStore({
+      bridge: signOutBridge,
+      fetchImpl: revokeFetch,
+      now: () => clockMs,
+    });
+    await signOutStore.initialize();
+    expect(await signOutStore.getAccessToken()).toBe('at_cached');
+    // Update stored refreshToken out-of-band; signOut must read fresh refreshToken from native storage.
+    await signOutBridge.saveCredentials(
+      makeRecord({ refreshToken: 'rt_rotated_elsewhere', accessToken: 'at_cached' }),
+    );
+    await signOutStore.signOut();
+    expect(revokeBodies).toEqual(['client_id=outpost-mobile&token=rt_rotated_elsewhere']);
+    // After sign-out, cache is cleared immediately.
+    expect(await signOutStore.getAccessToken()).toBeNull();
+  });
+
+  it('clears the in-memory access-token cache on refresh, wipe, unreadable recovery, and mid-flight invalidation (#1311)', async () => {
+    let clockMs = BASE_TIME_MS;
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ accessToken: 'at_v1' }),
+      now: () => clockMs,
+    });
+    let nativeReadCalls = 0;
+    let gateRead: ReturnType<typeof createDeferred<void>> | null = null;
+    const wrappedBridge = {
+      ...bridge,
+      async readCredentials() {
+        nativeReadCalls += 1;
+        if (gateRead) {
+          await gateRead.promise;
+        }
+        return bridge.readCredentials();
+      },
+    };
+    const wipeEvents: TerminalWipeEvent[] = [];
+    const store = createAuthStore({
+      bridge: wrappedBridge,
+      now: () => clockMs,
+      onTerminalWipe: async (event) => {
+        wipeEvents.push(event);
+      },
+    });
+    await store.initialize();
+    nativeReadCalls = 0;
+
+    // Populate cache.
+    expect(await store.getAccessToken()).toBe('at_v1');
+    expect(nativeReadCalls).toBe(1);
+
+    // Token refresh clears the cache immediately (even when force: false returns the same token).
+    expect((await store.refreshSession({ force: false })).status).toBe('ok');
+    expect(await store.getAccessToken()).toBe('at_v1');
+    expect(nativeReadCalls).toBe(2);
+
+    // clearLocalCredentials (used during device wipe) clears the cache immediately.
+    await store.clearLocalCredentials();
+    expect(await store.getAccessToken()).toBeNull();
+    expect(nativeReadCalls).toBe(3);
+
+    // Re-sign-in and test mid-flight invalidation does not repopulate stale token into cache.
+    await store.setSignedInCredentials(makeRecord({ accessToken: 'at_before_resume' }));
+    nativeReadCalls = 0;
+    gateRead = createDeferred<void>();
+    const inFlight = store.getAccessToken();
+    // Simulate foreground resume clearing cache while readCredentials is in flight.
+    store.clearAccessTokenCache();
+    gateRead.resolve();
+    gateRead = null;
+    await inFlight;
+    // Because cache was invalidated mid-flight, the stale read did NOT populate cache.
+    expect(await store.getAccessToken()).toBe('at_before_resume');
+    expect(nativeReadCalls).toBe(2);
+
+    // Unreadable credential recovery clears cache and triggers wipe.
+    store.clearAccessTokenCache();
+    bridge.simulateUnreadable('Key permanently invalidated', 'key_permanently_invalidated');
+    expect(await store.getAccessToken()).toBeNull();
+    expect(store.state).toEqual({ status: 'signed_out', reason: 'unreadable_credentials' });
+    expect(wipeEvents.at(-1)?.reason).toBe('unreadable_credentials');
+  });
+
+  it('treats transient Android KeyStore/Keymaster unavailability as non-destructive without wiping (#1311)', async () => {
+    const wipeEvents: TerminalWipeEvent[] = [];
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ accessToken: 'at_android_ok' }),
+      now: () => BASE_TIME_MS,
+    });
+    const store = createAuthStore({
+      bridge,
+      now: () => BASE_TIME_MS,
+      onTerminalWipe: async (event) => {
+        wipeEvents.push(event);
+      },
+    });
+    await store.initialize();
+
+    bridge.simulateTemporarilyUnavailable(
+      'Android Keystore provider temporarily unavailable',
+      'keystore_provider_unavailable',
+    );
+    expect(await store.getAccessToken()).toBeNull();
+    expect(store.state.status).toBe('signed_in');
+    expect(wipeEvents).toHaveLength(0);
+    expect(bridge.peekRecord()?.refreshToken).toBe('rt_initial');
+
+    // Recovery after transient KeyStore HAL error succeeds without re-sign-in.
+    bridge.clearTemporarilyUnavailable();
+    expect(await store.getAccessToken()).toBe('at_android_ok');
+    expect(store.state.status).toBe('signed_in');
+    expect(wipeEvents).toHaveLength(0);
+  });
+
+  it('never leaves an old access token cached across concurrent signOut, revocation, re-sign-in, or delayed refresh (#1311)', async () => {
+    let clockMs = BASE_TIME_MS;
+
+    // 1. signOut holding onBeforeClearCredentials open while getAccessToken runs.
+    const beforeClearGate = createDeferred<void>();
+    const signOutBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ accessToken: 'at_old_signout' }),
+      now: () => clockMs,
+    });
+    const signOutStore = createAuthStore({
+      bridge: signOutBridge,
+      now: () => clockMs,
+      onBeforeClearCredentials: async () => {
+        await beforeClearGate.promise;
+      },
+    });
+    await signOutStore.initialize();
+    const pendingSignOut = signOutStore.signOut();
+    // Concurrent getAccessToken during the gap reads the old record before clearCredentials runs.
+    await signOutStore.getAccessToken();
+    beforeClearGate.resolve();
+    await pendingSignOut;
+    expect(await signOutStore.getAccessToken()).toBeNull();
+
+    // 2. handleExternalRevocation holding onBeforeClearCredentials open while getAccessToken runs.
+    const revokeGate = createDeferred<void>();
+    const revokeBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ accessToken: 'at_old_revoked' }),
+      now: () => clockMs,
+    });
+    const revokeStore = createAuthStore({
+      bridge: revokeBridge,
+      now: () => clockMs,
+      onBeforeClearCredentials: async () => {
+        await revokeGate.promise;
+      },
+    });
+    await revokeStore.initialize();
+    const pendingRevoke = revokeStore.handleExternalRevocation('auth_revoked');
+    await revokeStore.getAccessToken();
+    revokeGate.resolve();
+    await pendingRevoke;
+    expect(await revokeStore.getAccessToken()).toBeNull();
+
+    // 3. setSignedInCredentials (Instance A -> Instance B) holding onBeforeSaveCredentials open.
+    const beforeSaveGate = createDeferred<void>();
+    const switchBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({
+        instanceUrl: 'https://instance-a.example.com',
+        accessToken: 'at_instance_a',
+      }),
+      now: () => clockMs,
+    });
+    const switchStore = createAuthStore({
+      bridge: switchBridge,
+      now: () => clockMs,
+      onBeforeSaveCredentials: async () => {
+        await beforeSaveGate.promise;
+      },
+    });
+    await switchStore.initialize();
+    const pendingSwitch = switchStore.setSignedInCredentials(
+      makeRecord({
+        instanceUrl: 'https://instance-b.example.com',
+        familyId: 'oaf_INSTANCE_B',
+        accessToken: 'at_instance_b',
+      }),
+    );
+    // Concurrent getAccessToken during onBeforeSaveCredentials must NOT leave Instance A's token cached.
+    await switchStore.getAccessToken();
+    beforeSaveGate.resolve();
+    await pendingSwitch;
+    expect(await switchStore.getAccessToken()).toBe('at_instance_b');
+
+    // 4. Delayed bridge.refresh where a concurrent getAccessToken wins readCredentials first.
+    const refreshStartGate = createDeferred<void>();
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_rotated_new',
+          refresh_token: 'rt_rotated_new',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const raceBridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord({ accessToken: 'at_pre_rotation' }),
+      fetchImpl,
+      now: () => clockMs,
+    });
+    const delayedRefreshBridge = {
+      ...raceBridge,
+      async refresh(opts?: Parameters<typeof raceBridge.refresh>[0]) {
+        await refreshStartGate.promise;
+        return raceBridge.refresh(opts);
+      },
+    };
+    const raceStore = createAuthStore({
+      bridge: delayedRefreshBridge,
+      fetchImpl,
+      now: () => clockMs,
+    });
+    await raceStore.initialize();
+
+    const pendingRefresh = raceStore.refreshSession({ force: true, staleAccessToken: 'at_pre_rotation' });
+    // Read wins before bridge.refresh takes the native lock -> sees pre-rotation token, must NOT cache it.
+    expect(await raceStore.getAccessToken()).toBe('at_pre_rotation');
+    refreshStartGate.resolve();
+    expect(await pendingRefresh).toMatchObject({ status: 'ok', accessToken: 'at_rotated_new' });
+    // After refresh completes, getAccessToken MUST return the rotated token, never the pre-rotation one.
+    expect(await raceStore.getAccessToken()).toBe('at_rotated_new');
+  });
+
+  it('coalesces concurrent getAccessToken callers arriving mid-refresh into a single refresh (#1311)', async () => {
+    const expiredClockMs = BASE_TIME_MS + 20 * 60 * 1000;
+    const refreshStarted = createDeferred<void>();
+    const releaseRefresh = createDeferred<Response>();
+    let httpCalls = 0;
+
+    const fetchImpl: typeof fetch = async () => {
+      httpCalls += 1;
+      refreshStarted.resolve();
+      return releaseRefresh.promise;
+    };
+
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord(),
+      fetchImpl,
+      now: () => expiredClockMs,
+    });
+    let nativeReadCalls = 0;
+    const wrappedBridge = {
+      ...bridge,
+      async readCredentials() {
+        nativeReadCalls += 1;
+        return bridge.readCredentials();
+      },
+    };
+    const store = createAuthStore({
+      bridge: wrappedBridge,
+      fetchImpl,
+      now: () => expiredClockMs,
+    });
+    await store.initialize();
+    nativeReadCalls = 0;
+
+    const p1 = store.getAccessToken();
+    await refreshStarted.promise;
+
+    // Additional callers arriving mid-refresh share the same in-flight promise.
+    const p2 = store.getAccessToken();
+    const p3 = store.getAccessToken();
+
+    releaseRefresh.resolve(
+      new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_shared_refresh',
+          refresh_token: 'rt_shared_refresh',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const results = await Promise.all([p1, p2, p3]);
+    expect(results).toEqual(['at_shared_refresh', 'at_shared_refresh', 'at_shared_refresh']);
+    expect(nativeReadCalls).toBe(1);
+    expect(httpCalls).toBe(1);
+  });
 });

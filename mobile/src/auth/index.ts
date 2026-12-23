@@ -110,6 +110,7 @@ export {
   type WipeInProgressMarkerStore,
 } from './signout';
 export {
+  DEFAULT_ACCESS_TOKEN_CACHE_TTL_MS,
   UNREADABLE_CREDENTIALS_MESSAGE,
   createAuthStore,
   isUnreadableCredentialsState,

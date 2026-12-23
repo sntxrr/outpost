@@ -644,6 +644,8 @@ export function registerDeviceWipeParticipants(
     'device-wipe:credentials',
     async () => {
       const errors: unknown[] = [];
+      const authStore = getAuthStore?.();
+      authStore?.clearAccessTokenCache?.();
       if (stopEngines) {
         try {
           await stopEngines();
@@ -665,7 +667,6 @@ export function registerDeviceWipeParticipants(
           errors.push(error);
         }
       }
-      const authStore = getAuthStore?.();
       if (authStore) {
         try {
           await authStore.clearLocalCredentials();

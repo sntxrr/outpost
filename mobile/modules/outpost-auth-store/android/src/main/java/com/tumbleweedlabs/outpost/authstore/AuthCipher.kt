@@ -5,8 +5,22 @@ import org.json.JSONObject
 class AuthCipherException(
   val code: String,
   message: String,
-  cause: Throwable? = null
+  cause: Throwable? = null,
+  val isTransient: Boolean = false
 ) : Exception(message, cause)
+
+internal inline fun <reified T : Throwable> Throwable.hasCauseOfType(): Boolean {
+  var current: Throwable? = this
+  var depth = 0
+  while (current != null && depth < 32) {
+    if (current is T) return true
+    val next = current.cause
+    if (next === current) break
+    current = next
+    depth++
+  }
+  return false
+}
 
 data class EncryptedEnvelope(
   val version: Int = CURRENT_VERSION,

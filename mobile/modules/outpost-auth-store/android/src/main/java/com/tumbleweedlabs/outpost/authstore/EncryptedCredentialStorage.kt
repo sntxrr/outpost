@@ -1,10 +1,14 @@
 package com.tumbleweedlabs.outpost.authstore
 
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
+import javax.crypto.AEADBadTagException
 
 interface CredentialStorage {
   fun read(): CredentialReadResult
@@ -78,10 +82,8 @@ class EncryptedCredentialStorage(
 
     val plaintext = try {
       cipher.decrypt(envelope)
-    } catch (e: AuthCipherException) {
-      return CredentialReadResult.Unreadable(e.code, e.message ?: "Unable to decrypt stored credentials")
     } catch (e: Exception) {
-      return CredentialReadResult.Unreadable("decrypt_failed", e.message ?: "Unable to decrypt stored credentials")
+      return classifyDecryptFailure(e)
     }
 
     val record = try {
@@ -96,6 +98,68 @@ class EncryptedCredentialStorage(
     } else {
       CredentialReadResult.Unreadable("malformed_record", "Stored credential record is missing required fields")
     }
+  }
+
+  private fun classifyDecryptFailure(error: Exception): CredentialReadResult {
+    // Permanent key invalidation or AEAD authentication failure (direct or wrapped)
+    // is genuinely unrecoverable and warrants terminal unreadable-credential recovery.
+    if (error.hasCauseOfType<KeyPermanentlyInvalidatedException>()) {
+      val code = if (error is AuthCipherException) error.code else "key_permanently_invalidated"
+      return CredentialReadResult.Unreadable(
+        code,
+        error.message ?: "Android Keystore key was permanently invalidated"
+      )
+    }
+    if (error.hasCauseOfType<AEADBadTagException>()) {
+      val code = if (error is AuthCipherException) error.code else "aead_auth_failed"
+      return CredentialReadResult.Unreadable(
+        code,
+        error.message ?: "Stored credential authentication tag failed"
+      )
+    }
+
+    if (error is AuthCipherException) {
+      if (error.isTransient) {
+        return CredentialReadResult.TemporarilyUnavailable(
+          error.code,
+          error.message ?: "Android Keystore temporarily unavailable"
+        )
+      }
+      if (error.hasCauseOfType<ProviderException>() || error.hasCauseOfType<GeneralSecurityException>()) {
+        return CredentialReadResult.TemporarilyUnavailable(
+          error.code,
+          error.message ?: "Android Keystore temporarily unavailable"
+        )
+      }
+      return CredentialReadResult.Unreadable(
+        error.code,
+        error.message ?: "Unable to decrypt stored credentials"
+      )
+    }
+
+    if (error is ProviderException || error.hasCauseOfType<ProviderException>()) {
+      return CredentialReadResult.TemporarilyUnavailable(
+        "keystore_provider_unavailable",
+        error.message ?: "Android Keystore provider temporarily unavailable"
+      )
+    }
+    if (error is GeneralSecurityException || error.hasCauseOfType<GeneralSecurityException>()) {
+      return CredentialReadResult.TemporarilyUnavailable(
+        "keystore_unavailable",
+        error.message ?: "Android Keystore temporarily unavailable"
+      )
+    }
+    if (error is IOException) {
+      return CredentialReadResult.TemporarilyUnavailable(
+        "io_decrypt_failed",
+        error.message ?: "Unable to access Android Keystore"
+      )
+    }
+
+    return CredentialReadResult.Unreadable(
+      "decrypt_failed",
+      error.message ?: "Unable to decrypt stored credentials"
+    )
   }
 
   override fun save(record: AuthCredentialRecord) {

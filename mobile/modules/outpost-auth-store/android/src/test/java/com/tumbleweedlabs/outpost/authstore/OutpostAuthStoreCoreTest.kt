@@ -1,5 +1,6 @@
 package com.tumbleweedlabs.outpost.authstore
 
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,13 +11,17 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.security.GeneralSecurityException
+import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -931,5 +936,249 @@ class OutpostAuthStoreCoreTest {
       File(outsideDir, "ext.bin").writeBytes(byteArrayOf(9))
       store.copyFile("${outsideBase}/ext.bin", "${nbBase}/outpost-transfers/ext.bin")
     }
+  }
+
+  @Test
+  fun encryptedCredentialStorageClassifiesTransientKeyStoreErrorsAsTemporarilyUnavailableAndPermanentErrorsAsUnreadable() {
+    val realCipher = JvmAesGcmAuthCipher()
+    var nextDecryptFailure: Throwable? = null
+    val faultCipher = object : AuthCipher {
+      override fun encrypt(plaintext: ByteArray): EncryptedEnvelope = realCipher.encrypt(plaintext)
+      override fun decrypt(envelope: EncryptedEnvelope): ByteArray {
+        nextDecryptFailure?.let { throw it }
+        return realCipher.decrypt(envelope)
+      }
+    }
+
+    val storage = EncryptedCredentialStorage(tempDir, faultCipher)
+    val record = makeRecord()
+    storage.save(record)
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = StubAuthHttpClient { error("unexpected network call") },
+      clock = { baseTimeMs }
+    )
+
+    // 1. Transient KeyStore/Keymaster errors -> TemporarilyUnavailable (never terminal wipe).
+    for (transientError in listOf(
+      KeyStoreException("AndroidKeyStore HAL temporarily busy"),
+      UnrecoverableKeyException("Failed to obtain information about key"),
+      ProviderException("Keystore operation failed", RuntimeException("Keymaster error -1000")),
+      GeneralSecurityException("Transient Keymaster IPC failure")
+    )) {
+      nextDecryptFailure = transientError
+      val read = storage.read()
+      assertTrue(
+        "Expected TemporarilyUnavailable for ${transientError.javaClass.simpleName}, got $read",
+        read is CredentialReadResult.TemporarilyUnavailable
+      )
+      val refresh = store.refresh()
+      assertTrue(
+        "Expected TransientError from refresh for ${transientError.javaClass.simpleName}, got $refresh",
+        refresh is RefreshResult.TransientError
+      )
+    }
+
+    // Credentials remain intact on disk and decrypt cleanly once the transient error clears.
+    nextDecryptFailure = null
+    assertEquals(CredentialReadResult.Ok(record), storage.read())
+
+    // 2. Permanent key invalidation or AEAD tag failures (direct or wrapped) -> Unreadable.
+    for (permanentError in listOf(
+      KeyPermanentlyInvalidatedException("Key invalidated"),
+      ProviderException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated")),
+      GeneralSecurityException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated")),
+      AEADBadTagException("GCM tag mismatch"),
+      ProviderException("Keystore decrypt failed", AEADBadTagException("GCM tag mismatch")),
+      GeneralSecurityException("Decrypt failed", AEADBadTagException("GCM tag mismatch"))
+    )) {
+      nextDecryptFailure = permanentError
+      val read = storage.read()
+      assertTrue(
+        "Expected Unreadable for ${permanentError.javaClass.simpleName}, got $read",
+        read is CredentialReadResult.Unreadable
+      )
+      val refresh = store.refresh()
+      assertTrue(
+        "Expected TerminalRejected from refresh for ${permanentError.javaClass.simpleName}, got $refresh",
+        refresh is RefreshResult.TerminalRejected &&
+          refresh.reason == TerminalRejectionReason.UNREADABLE_CREDENTIALS
+      )
+    }
+  }
+
+  @Test
+  fun androidKeyStoreAuthCipherCachesSecretKeyHandleAndRecoversFromTransientKeyStoreErrors() {
+    val random = SecureRandom()
+    var backingKey: SecretKey? = JvmAesGcmAuthCipher.generateKey()
+    val keyLoadCalls = AtomicInteger(0)
+    val keyGenCalls = AtomicInteger(0)
+    var nextLoadFailure: Throwable? = null
+    var nextDecryptFailure: Throwable? = null
+
+    fun createCipher(): AndroidKeyStoreAuthCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = {
+        keyLoadCalls.incrementAndGet()
+        nextLoadFailure?.let { throw it }
+        backingKey
+      },
+      keyGenerator = {
+        keyGenCalls.incrementAndGet()
+        JvmAesGcmAuthCipher.generateKey().also { backingKey = it }
+      },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        nextDecryptFailure?.let { throw it }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+
+    val cipher = createCipher()
+    val storage = EncryptedCredentialStorage(tempDir, cipher)
+    val record = makeRecord()
+    storage.save(record)
+    assertEquals(1, keyLoadCalls.get())
+    assertEquals(0, keyGenCalls.get())
+
+    // Sequential reads reuse the cached SecretKey handle without redundant KeyStore HAL loads.
+    repeat(5) {
+      assertEquals(CredentialReadResult.Ok(record), storage.read())
+    }
+    assertEquals(1, keyLoadCalls.get())
+
+    // Fresh cipher instance reading an existing encrypted file loads the key once and caches it.
+    keyLoadCalls.set(0)
+    val coldCipher = createCipher()
+    val coldStorage = EncryptedCredentialStorage(tempDir, coldCipher)
+    repeat(5) {
+      assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    }
+    assertEquals(1, keyLoadCalls.get())
+
+    // Transient ProviderException during decrypt returns TemporarilyUnavailable and clears
+    // the cached SecretKey handle so the next read reloads cleanly and succeeds.
+    nextDecryptFailure = ProviderException("Keymaster HAL binder died")
+    val transientRead = coldStorage.read()
+    assertTrue("Expected TemporarilyUnavailable, got $transientRead", transientRead is CredentialReadResult.TemporarilyUnavailable)
+    assertEquals("keystore_provider_unavailable", (transientRead as CredentialReadResult.TemporarilyUnavailable).code)
+
+    nextDecryptFailure = null
+    assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    assertEquals(2, keyLoadCalls.get())
+
+    // Subsequent reads reuse the reloaded cached handle again.
+    assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    assertEquals(2, keyLoadCalls.get())
+
+    // Transient GeneralSecurityException during key load returns TemporarilyUnavailable.
+    val failingLoadCipher = createCipher()
+    val failingLoadStorage = EncryptedCredentialStorage(tempDir, failingLoadCipher)
+    nextLoadFailure = KeyStoreException("Keystore service temporarily unavailable")
+    val loadErr = failingLoadStorage.read()
+    assertTrue("Expected TemporarilyUnavailable on key load failure, got $loadErr", loadErr is CredentialReadResult.TemporarilyUnavailable)
+    nextLoadFailure = null
+    assertEquals(CredentialReadResult.Ok(record), failingLoadStorage.read())
+
+    // Permanent KeyPermanentlyInvalidatedException during decrypt clears cached handle and returns Unreadable.
+    nextDecryptFailure = KeyPermanentlyInvalidatedException("Key invalidated")
+    val invalidatedRead = coldStorage.read()
+    assertTrue("Expected Unreadable on KeyPermanentlyInvalidatedException, got $invalidatedRead", invalidatedRead is CredentialReadResult.Unreadable)
+    assertEquals("key_permanently_invalidated", (invalidatedRead as CredentialReadResult.Unreadable).code)
+    nextDecryptFailure = null
+
+    // Real AES-GCM ciphertext tampering triggers AEADBadTagException -> Unreadable.
+    val credFile = File(tempDir, EncryptedCredentialStorage.DEFAULT_FILENAME)
+    val tampered = credFile.readText().replace("\"ct\":\"", "\"ct\":\"AAAA")
+    credFile.writeText(tampered)
+    val tamperedRead = coldStorage.read()
+    assertTrue("Expected Unreadable on AEAD tag failure, got $tamperedRead", tamperedRead is CredentialReadResult.Unreadable)
+    assertEquals("aead_auth_failed", (tamperedRead as CredentialReadResult.Unreadable).code)
+
+    // Android 11 transient null from KeyStore.getKey(): retrying once on a fresh KeyStore
+    // recovers cleanly without wiping, while a genuinely missing key still reports Unreadable.
+    storage.save(record)
+    var returnNullOnce = true
+    val retryLoadCalls = AtomicInteger(0)
+    val flakyNullCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = {
+        retryLoadCalls.incrementAndGet()
+        if (returnNullOnce) {
+          returnNullOnce = false
+          null
+        } else {
+          backingKey
+        }
+      },
+      keyGenerator = { JvmAesGcmAuthCipher.generateKey().also { backingKey = it } },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+    val flakyNullStorage = EncryptedCredentialStorage(tempDir, flakyNullCipher)
+    assertEquals(CredentialReadResult.Ok(record), flakyNullStorage.read())
+    assertEquals(2, retryLoadCalls.get())
+    // Reloaded key is cached for subsequent reads.
+    assertEquals(CredentialReadResult.Ok(record), flakyNullStorage.read())
+    assertEquals(2, retryLoadCalls.get())
+
+    // Wrapped KeyPermanentlyInvalidatedException during encrypt regenerates key and succeeds.
+    var throwWrappedInvalidatedOnce = true
+    val regenCalls = AtomicInteger(0)
+    val wrappedEncryptCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = { backingKey },
+      keyGenerator = {
+        regenCalls.incrementAndGet()
+        JvmAesGcmAuthCipher.generateKey().also { backingKey = it }
+      },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        if (throwWrappedInvalidatedOnce) {
+          throwWrappedInvalidatedOnce = false
+          throw ProviderException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated"))
+        }
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+    val wrappedEncryptStorage = EncryptedCredentialStorage(tempDir, wrappedEncryptCipher)
+    wrappedEncryptStorage.save(record)
+    assertEquals(1, regenCalls.get())
+    assertEquals(CredentialReadResult.Ok(record), wrappedEncryptStorage.read())
   }
 }
