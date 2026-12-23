@@ -56,7 +56,11 @@ public final class OutpostBackgroundRefreshModule: Module {
         queue: nil
       ) { [weak self] notification in
         let trigger = notification.userInfo?["trigger"] as? String ?? "unknown"
-        self?.sendEvent(onTasksExpiredEventName, ["trigger": trigger])
+        var body: [String: Any] = ["trigger": trigger]
+        if let reference = notification.userInfo?["reference"] as? String, !reference.isEmpty {
+          body["reference"] = reference
+        }
+        self?.sendEvent(onTasksExpiredEventName, body)
       }
     }
 

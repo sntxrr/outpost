@@ -93,6 +93,221 @@ private final class OnceTokenCompletion: @unchecked Sendable {
   }
 }
 
+/// Payload extracted from a visible new-mail `op: "notify"` APNs wake
+/// (`"content-available": 1`) to hand off to the headless JS background mail
+/// sync runner (`ADR-0026`, `ADR-0036`).
+public struct PushNewMailWakeRequest: Equatable, Sendable {
+  public static let taskTrigger = "push_new_mail"
+
+  public let reference: String
+  public let collapseId: String?
+  public let eventType: String
+
+  public init(
+    reference: String,
+    collapseId: String? = nil,
+    eventType: String = PushEventType.mail.rawValue
+  ) {
+    self.reference = reference
+    self.collapseId = collapseId
+    self.eventType = eventType
+  }
+
+  public func toTaskUserInfo(platform: String = "ios") -> [AnyHashable: Any] {
+    var info: [AnyHashable: Any] = [
+      "trigger": Self.taskTrigger,
+      "platform": platform,
+      "reference": reference,
+      "eventType": eventType,
+    ]
+    if let collapseId, !collapseId.isEmpty {
+      info["collapseId"] = collapseId
+    }
+    return info
+  }
+}
+
+/// Result returned from a native iOS new-mail background sync wake, mirroring
+/// `UIBackgroundFetchResult` raw values without importing UIKit in `OutpostPushCore`.
+public enum PushNewMailWakeFetchResult: Int, Equatable, Sendable {
+  case newData = 0
+  case noData = 1
+  case failed = 2
+}
+
+/// Serial FIFO queue ensuring at most ONE `EXTaskService.runTasks` call for
+/// new-mail wakes runs at a time on iOS. `EXTaskService` reports task completion
+/// to every outstanding request for the same task name, so overlapping calls
+/// would finish the second wake's completion handler early when the first ends.
+public final class PushNewMailWakeQueue: @unchecked Sendable {
+  public typealias ExecuteWake = @Sendable (
+    PushNewMailWakeRequest,
+    @escaping @Sendable (PushNewMailWakeFetchResult) -> Void
+  ) -> Void
+  public typealias ExpireWake = @Sendable (PushNewMailWakeRequest) -> Void
+
+  private final class Entry: @unchecked Sendable {
+    let id = UUID()
+    let request: PushNewMailWakeRequest
+    let onExpire: ExpireWake
+    let completion: @Sendable (PushNewMailWakeFetchResult) -> Void
+    var deadlineItem: DispatchWorkItem?
+    var finished = false
+
+    init(
+      request: PushNewMailWakeRequest,
+      onExpire: @escaping ExpireWake,
+      completion: @escaping @Sendable (PushNewMailWakeFetchResult) -> Void
+    ) {
+      self.request = request
+      self.onExpire = onExpire
+      self.completion = completion
+    }
+  }
+
+  private let lock = NSLock()
+  private let queue: DispatchQueue
+  private let execute: ExecuteWake
+  private var active: Entry?
+  private var pending: [Entry] = []
+
+  public init(
+    queue: DispatchQueue = DispatchQueue(
+      label: "com.tumbleweedlabs.outpost.push.new-mail-wake-queue",
+      qos: .userInitiated
+    ),
+    execute: @escaping ExecuteWake
+  ) {
+    self.queue = queue
+    self.execute = execute
+  }
+
+  public func enqueue(
+    request: PushNewMailWakeRequest,
+    budgetSeconds: TimeInterval,
+    onExpire: @escaping ExpireWake = { _ in },
+    completion: @escaping @Sendable (PushNewMailWakeFetchResult) -> Void
+  ) {
+    let entry = Entry(request: request, onExpire: onExpire, completion: completion)
+    let deadlineItem = DispatchWorkItem { [weak self, weak entry] in
+      guard let self, let entry else { return }
+      self.handleTimeout(entryId: entry.id)
+    }
+    entry.deadlineItem = deadlineItem
+
+    let shouldStartNow: Bool
+    lock.lock()
+    if active == nil {
+      active = entry
+      shouldStartNow = true
+    } else {
+      pending.append(entry)
+      shouldStartNow = false
+    }
+    lock.unlock()
+
+    let clampedBudget = max(0.01, budgetSeconds)
+    queue.asyncAfter(deadline: .now() + clampedBudget, execute: deadlineItem)
+
+    if shouldStartNow {
+      start(entry)
+    }
+  }
+
+  private func start(_ entry: Entry) {
+    execute(entry.request) { [weak self] result in
+      self?.handleExecutionComplete(entryId: entry.id, result: result)
+    }
+  }
+
+  private func handleExecutionComplete(entryId: UUID, result: PushNewMailWakeFetchResult) {
+    let completedEntry: Entry?
+    let nextEntry: Entry?
+
+    lock.lock()
+    if let current = active, current.id == entryId, !current.finished {
+      current.finished = true
+      current.deadlineItem?.cancel()
+      current.deadlineItem = nil
+      completedEntry = current
+      active = nil
+      nextEntry = dequeueNextLocked()
+    } else {
+      completedEntry = nil
+      nextEntry = nil
+    }
+    lock.unlock()
+
+    completedEntry?.completion(result)
+    if let nextEntry {
+      start(nextEntry)
+    }
+  }
+
+  private func handleTimeout(entryId: UUID) {
+    let expiredActive: Entry?
+    let expiredPending: Entry?
+    let nextEntry: Entry?
+
+    lock.lock()
+    if let current = active, current.id == entryId, !current.finished {
+      current.finished = true
+      current.deadlineItem = nil
+      expiredActive = current
+      expiredPending = nil
+      active = nil
+      nextEntry = dequeueNextLocked()
+    } else if let idx = pending.firstIndex(where: { $0.id == entryId }) {
+      let removed = pending.remove(at: idx)
+      if !removed.finished {
+        removed.finished = true
+        removed.deadlineItem = nil
+        expiredPending = removed
+      } else {
+        expiredPending = nil
+      }
+      expiredActive = nil
+      nextEntry = nil
+    } else {
+      expiredActive = nil
+      expiredPending = nil
+      nextEntry = nil
+    }
+    lock.unlock()
+
+    if let expiredActive {
+      expiredActive.onExpire(expiredActive.request)
+      expiredActive.completion(.failed)
+    }
+    if let expiredPending {
+      expiredPending.onExpire(expiredPending.request)
+      expiredPending.completion(.failed)
+    }
+    if let nextEntry {
+      start(nextEntry)
+    }
+  }
+
+  private func dequeueNextLocked() -> Entry? {
+    while !pending.isEmpty {
+      let candidate = pending.removeFirst()
+      if !candidate.finished {
+        active = candidate
+        return candidate
+      }
+    }
+    return nil
+  }
+}
+
+/// Top-level routing decision for `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
+public enum PushRemoteNotificationRoute: Equatable, Sendable {
+  case silentChallenge
+  case silentSweep
+  case newMailSyncWake(PushNewMailWakeRequest)
+  case ignored
+}
+
 /// Thread-safe coordinator between `OutpostPushAppDelegateSubscriber` (APNs token,
 /// registration errors, foreground suppression, cold-launch & warm notification
 /// taps) and `OutpostPushModule` (Expo JS bridge).
@@ -325,6 +540,56 @@ public final class PushEventRouter: @unchecked Sendable {
       return nil
     }
     return op
+  }
+
+  /// Extracts a headless JS background mail sync wake request strictly for
+  /// visible new-mail `op: "notify"` APNs payloads carrying a valid `prf_...`
+  /// `reference`. Distinct from `ADR-0026`'s 20-minute `sweep` cooldown and
+  /// never triggered for follow-up, calendar, or task reminders.
+  public static func newMailWakeRequest(from userInfo: [AnyHashable: Any]) -> PushNewMailWakeRequest? {
+    guard let op = (userInfo["op"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          op == "notify" else {
+      return nil
+    }
+    let rawEventType =
+      ((userInfo["event_type"] as? String) ?? (userInfo["eventType"] as? String))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    guard rawEventType == PushEventType.mail.rawValue else {
+      return nil
+    }
+    guard let reference = (userInfo["reference"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          PushReferenceValidator.isValidReference(reference) else {
+      return nil
+    }
+    let rawCollapseId =
+      ((userInfo["collapse_id"] as? String) ?? (userInfo["collapseId"] as? String))?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let collapseId = (rawCollapseId?.isEmpty == false) ? rawCollapseId : nil
+    return PushNewMailWakeRequest(
+      reference: reference,
+      collapseId: collapseId,
+      eventType: PushEventType.mail.rawValue
+    )
+  }
+
+  public static func routeRemoteNotification(
+    from userInfo: [AnyHashable: Any]
+  ) -> PushRemoteNotificationRoute {
+    if let silentOp = silentOperation(from: userInfo) {
+      switch silentOp {
+      case "challenge":
+        return .silentChallenge
+      case "sweep":
+        return .silentSweep
+      default:
+        break
+      }
+    }
+    if let wake = newMailWakeRequest(from: userInfo) {
+      return .newMailSyncWake(wake)
+    }
+    return .ignored
   }
 
   /// Identifies remote Outpost zero-content push alerts (hydrated or fallback)

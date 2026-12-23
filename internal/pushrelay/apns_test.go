@@ -313,6 +313,13 @@ func TestAPNsClientNotifySweepChallengeAndJWTRotation(t *testing.T) {
 		if mc, _ := aps["mutable-content"].(json.Number); mc.String() != "1" {
 			t.Fatalf("aps.mutable-content = %v, want 1", aps["mutable-content"])
 		}
+		if et == wire.EventTypeMail {
+			if ca, _ := aps["content-available"].(json.Number); ca.String() != "1" {
+				t.Fatalf("new-mail aps.content-available = %v, want 1", aps["content-available"])
+			}
+		} else if _, hasCA := aps["content-available"]; hasCA {
+			t.Fatalf("%s notify must not set aps.content-available, got %v", et, aps["content-available"])
+		}
 		if badge != nil {
 			if b, _ := aps["badge"].(json.Number); b.String() != "7" {
 				t.Fatalf("aps.badge = %v, want 7", aps["badge"])

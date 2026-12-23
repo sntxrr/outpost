@@ -159,6 +159,7 @@ import {
   createPendingChangesRegistry,
   createWaitingMailReminderController,
   defineBackgroundMailSendTask,
+  markLiveStorageOpening,
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
   registerContactsReplayRules,
@@ -171,6 +172,7 @@ import {
   setActiveBackgroundMailSendProvider,
   setActiveBackgroundRefreshProvider,
   unregisterBackgroundMailSendTask,
+  waitForHeadlessStorageIdle,
   type BackgroundMailSendTaskAdapter,
   type PendingChangesEngine,
   type PendingChangesRegistry,
@@ -2717,15 +2719,25 @@ export function RootProviders({
       }
 
       bootStage = 'open_storage';
-      const storage = await openMobileStorage({
-        roots,
-        scope: {
-          instanceUrl: signedInInstanceUrl,
-          userId: signedInUserId,
-        },
-        driver: sqliteDriver,
-        filesystem,
-      });
+      const releaseLiveStorageOpening = markLiveStorageOpening();
+      let storage: MobileStorage;
+      try {
+        await waitForHeadlessStorageIdle();
+        if (cancelled) {
+          return;
+        }
+        storage = await openMobileStorage({
+          roots,
+          scope: {
+            instanceUrl: signedInInstanceUrl,
+            userId: signedInUserId,
+          },
+          driver: sqliteDriver,
+          filesystem,
+        });
+      } finally {
+        releaseLiveStorageOpening();
+      }
 
       if (cancelled) {
         await storage.close().catch(() => undefined);
@@ -3422,6 +3434,38 @@ export function RootProviders({
             backgroundGate.end();
             liveAuthStore.setDefaultLockTimeout?.(null);
           },
+          runPushNewMailWake: async ({ signal, wake, isForeground }) => {
+            const apiClient = wiredApiClientRef.current;
+            if (!apiClient || isForeground()) {
+              return 'success';
+            }
+            const { runPushNewMailPrefetch } = await import('../sync/mail-background-prefetch');
+            const outcome = await runPushNewMailPrefetch({
+              reference: wake.reference,
+              apiClient,
+              cacheStore: storage.cache,
+              queryClient,
+              instanceUrl: signedInInstanceUrl,
+              getAccessToken: () => engineAuthSession.getAccessToken(),
+              fetchImpl,
+              protocolRevision,
+              signal,
+              isForeground,
+              onAppTooOld: (details) => {
+                liveAuthStore.markAppTooOld(details);
+              },
+            });
+            if (
+              outcome.status === 'completed' ||
+              outcome.status === 'deferred_foreground' ||
+              outcome.status === 'not_found' ||
+              outcome.status === 'app_too_old' ||
+              outcome.status === 'disk_full'
+            ) {
+              return 'success';
+            }
+            return 'failed';
+          },
           steps: {
             delta_catch_up: async ({ signal, authSession }) => {
               const result = await runDeltaCatchUp({
@@ -4056,6 +4100,8 @@ export function RootProviders({
       pushBridge,
       localTapSource,
       getApiClient: () => wiredApiClientRef.current,
+      queryClient,
+      getCacheStore: () => liveStorageRef.current?.cache,
       isOffline: () => reachabilityTracker?.getState().status === 'offline',
       isReady: () =>
         liveReadyRef.current &&
@@ -4111,7 +4157,7 @@ export function RootProviders({
       }
       tapRouter.dispose();
     };
-  }, [isLiveMode, pushBridge, reachabilityTracker, terminalWipe]);
+  }, [isLiveMode, pushBridge, queryClient, reachabilityTracker, terminalWipe]);
 
   // Flush any queued cold-launch notification tap as soon as boot, auth, storage,
   // and API client are ready; clear any queued tap when signed out.

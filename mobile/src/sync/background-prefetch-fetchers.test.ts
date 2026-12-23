@@ -87,6 +87,7 @@ import {
   MOBILE_MAIL_PREFETCH_MAX_DAYS,
   resolveMobileMailPrefetchCutoffMs,
   resolveMobileMailPrefetchWindowDays,
+  runPushNewMailPrefetch,
 } from './mail-background-prefetch';
 import {
   reconcileTasksCacheForSyncChanges,
@@ -3034,6 +3035,363 @@ describe('Drive full-tree background prefetch & delta sync (#1327)', () => {
       inactiveReg.dispose();
     } finally {
       queryClient.clear();
+      await store.close();
+    }
+  });
+});
+
+describe('runPushNewMailPrefetch (#1333)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-push-mail-wake-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('resolves opaque reference, syncs Inbox list, and caches target message JSON, conversation JSON, and safe load_remote=false HTML without remote proxy URLs', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const persistedKeys: (readonly unknown[])[] = [];
+    const seenRequests: { readonly route: string; readonly params?: unknown }[] = [];
+
+    const apiClient = {
+      GET: jest.fn(async (route: string, opts?: { params?: Record<string, unknown> }) => {
+        seenRequests.push({ route, params: opts?.params });
+        if (route === '/api/v1/push/notifications/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              type: 'mail',
+              event_type: 'mail',
+              id: 'msg_push_1',
+              reference: 'prf_newmail_001',
+              collapse_id: 'op_newmail_001',
+              target_kind: 'mail_message',
+              target_id: 'msg_push_1',
+              title: 'Alice Chen',
+              body: 'Updated itinerary',
+              url: '/mail?message=msg_push_1',
+              tag: 'outpost-mail-msg_push_1',
+              resolved: false,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/folders') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [
+                {
+                  id: 'fld_inbox',
+                  account_id: 'acc_1',
+                  role: 'inbox',
+                  display_name: 'Inbox',
+                  selectable: true,
+                  unread_count: 1,
+                  total_count: 1,
+                },
+              ],
+            },
+          };
+        }
+        if (route === '/api/v1/mail/conversations') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [
+                {
+                  id: 'thr_push_1',
+                  account_id: 'acc_1',
+                  latest_message_id: 'msg_push_1',
+                  subject: 'Updated itinerary',
+                  snippet: 'Flight leaves at 9am',
+                  latest_at: '2026-12-23T10:15:00Z',
+                  sort_at: '2026-12-23T10:15:00Z',
+                  is_read: false,
+                  is_flagged: false,
+                  is_pinned: false,
+                  has_attachments: false,
+                  message_count: 1,
+                  unread_count: 1,
+                },
+              ],
+              has_more: false,
+              next_cursor: null,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/messages/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'msg_push_1',
+              thread_id: 'thr_push_1',
+              account_id: 'acc_1',
+              folder_id: 'fld_inbox',
+              subject: 'Updated itinerary',
+              text_body: 'Flight leaves at 9am',
+              received_at: '2026-12-23T10:15:00Z',
+              is_read: false,
+              is_flagged: false,
+              has_html: true,
+              etag: 'etag_msg_1',
+            },
+          };
+        }
+        if (route === '/api/v1/mail/messages/{id}/html') {
+          const loadRemote = (opts?.params as { query?: { load_remote?: boolean } })?.query?.load_remote;
+          expect(loadRemote).toBe(false);
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'msg_push_1',
+              html: '<!DOCTYPE html><html><head></head><body><p>Flight leaves at <strong>9am</strong>.</p></body></html>',
+              content_security_policy: "default-src 'none'; img-src data:; script-src 'none'",
+              remote_content_blocked: true,
+              blocked_remote_count: 1,
+              inline_images: [],
+              remote_images_loaded: false,
+              remote_image_count: 1,
+              sender_address: 'alice@example.com',
+              sender_always_loads: false,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/conversations/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'thr_push_1',
+              account_id: 'acc_1',
+              subject: 'Updated itinerary',
+              messages: [
+                {
+                  id: 'msg_push_1',
+                  thread_id: 'thr_push_1',
+                  account_id: 'acc_1',
+                  folder_id: 'fld_inbox',
+                  subject: 'Updated itinerary',
+                  snippet: 'Flight leaves at 9am',
+                  received_at: '2026-12-23T10:15:00Z',
+                  is_read: false,
+                  is_flagged: false,
+                  has_html: true,
+                },
+              ],
+            },
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      const result = await runPushNewMailPrefetch({
+        reference: 'prf_newmail_001',
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        instanceUrl: 'https://mail.example.test',
+        onPersistQueryKey: async (key) => {
+          persistedKeys.push(key);
+        },
+      });
+
+      expect(result.status).toBe('completed');
+      expect(result.resolvedMessageId).toBe('msg_push_1');
+      expect(result.resolvedThreadId).toBe('thr_push_1');
+      expect(result.inboxSynced).toBe(true);
+      expect(result.messagesCached).toBeGreaterThanOrEqual(1);
+      expect(result.conversationsCached).toBeGreaterThanOrEqual(1);
+      expect(result.safeHtmlCached).toBe(1);
+      expect(result.skippedUnsafeHtmlCount).toBe(0);
+
+      // Verify reference resolution endpoint was called first.
+      expect(seenRequests[0]).toEqual({
+        route: '/api/v1/push/notifications/{id}',
+        params: { path: { id: 'prf_newmail_001' }, query: { type: 'mail' } },
+      });
+
+      // Verify cache.db holds the Inbox list conversation, full message JSON, conversation JSON, and safe HTML.
+      const cachedMsg = await getCachedMailMessage(store, 'msg_push_1');
+      expect(cachedMsg?.detail).toMatchObject({ id: 'msg_push_1', text_body: 'Flight leaves at 9am' });
+      const cachedConv = await getCachedMailConversation(store, 'thr_push_1');
+      expect(cachedConv?.detail).toMatchObject({ id: 'thr_push_1', subject: 'Updated itinerary' });
+      const cachedHtml = await getCachedMailSafeHtml(store, 'msg_push_1');
+      expect(cachedHtml).not.toBeNull();
+      expect(cachedHtml?.remoteImagesLoaded).toBe(false);
+      expect(cachedHtml?.html).toContain('Flight leaves at');
+
+      // Verify QueryClient + compact launch snapshots were updated.
+      expect(queryClient.getQueryData(MAIL_QUERY_KEYS.message('msg_push_1'))).toMatchObject({
+        id: 'msg_push_1',
+      });
+      expect(queryClient.getQueryData(MAIL_QUERY_KEYS.conversation('thr_push_1'))).toMatchObject({
+        id: 'thr_push_1',
+      });
+      expect(persistedKeys).toContainEqual(
+        MAIL_QUERY_KEYS.list(DEFAULT_INBOX_SELECTION_KEY, true, 'default'),
+      );
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('never persists unsafe HTML carrying signed remote-image proxy URLs (ADR-0034) and defers when foreground becomes active', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache-unsafe.db'),
+      driver: createNodeSqliteDriver(),
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/push/notifications/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              type: 'mail',
+              event_type: 'mail',
+              id: 'msg_proxy_1',
+              target_kind: 'mail_message',
+              target_id: 'msg_proxy_1',
+              url: '/mail?message=msg_proxy_1',
+              resolved: false,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/folders') {
+          return { response: new Response(null, { status: 200 }), data: { items: [] } };
+        }
+        if (route === '/api/v1/mail/conversations') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { items: [], has_more: false, next_cursor: null },
+          };
+        }
+        if (route === '/api/v1/mail/messages/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'msg_proxy_1',
+              thread_id: 'thr_proxy_1',
+              account_id: 'acc_1',
+              folder_id: 'fld_inbox',
+              subject: 'Allowed sender newsletter',
+              received_at: '2026-12-23T10:20:00Z',
+              is_read: false,
+              is_flagged: false,
+              has_html: true,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/messages/{id}/html') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'msg_proxy_1',
+              html: '<!DOCTYPE html><html><body><img src="/api/v1/mail/remote-image?sig=signed-url-never-cache"/></body></html>',
+              content_security_policy: "default-src 'none'; img-src data: 'self'; script-src 'none'",
+              remote_content_blocked: false,
+              blocked_remote_count: 0,
+              inline_images: [],
+              remote_images_loaded: true,
+              remote_image_count: 1,
+              sender_address: 'news@example.com',
+              sender_always_loads: true,
+            },
+          };
+        }
+        if (route === '/api/v1/mail/conversations/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { id: 'thr_proxy_1', account_id: 'acc_1', subject: 'Allowed sender newsletter', messages: [] },
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      const unsafeResult = await runPushNewMailPrefetch({
+        reference: 'prf_unsafe_html',
+        apiClient,
+        cacheStore: store,
+        instanceUrl: 'https://mail.example.test',
+      });
+      expect(unsafeResult.status).toBe('completed');
+      expect(unsafeResult.safeHtmlCached).toBe(0);
+      expect(unsafeResult.skippedUnsafeHtmlCount).toBe(1);
+      expect(await getCachedMailSafeHtml(store, 'msg_proxy_1')).toBeNull();
+
+      // Immediate foreground deferral skips all network/DB calls.
+      const fgApi = { GET: jest.fn() } as unknown as OutpostApiClient;
+      const fgResult = await runPushNewMailPrefetch({
+        reference: 'prf_fg_defer',
+        apiClient: fgApi,
+        cacheStore: store,
+        isForeground: () => true,
+      });
+      expect(fgResult.status).toBe('deferred_foreground');
+      expect(fgApi.GET).not.toHaveBeenCalled();
+
+      // 404 push reference still syncs the Inbox list before returning not_found,
+      // and never collapses a multi-page scrolled Inbox already loaded in QueryClient.
+      const scrolledQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+      });
+      const inboxKey = MAIL_QUERY_KEYS.list(DEFAULT_INBOX_SELECTION_KEY, true, 'default');
+      scrolledQueryClient.setQueryData(inboxKey, {
+        pages: [
+          { items: [], nextCursor: 'cur_2', hasMore: true, totalCount: 50 },
+          { items: [], nextCursor: null, hasMore: false, totalCount: 25 },
+        ],
+        pageParams: [undefined, 'cur_2'],
+      });
+      const notFoundApi = {
+        GET: jest.fn(async (route: string) => {
+          if (route === '/api/v1/push/notifications/{id}') {
+            return { response: new Response(null, { status: 404 }) };
+          }
+          if (route === '/api/v1/mail/folders') {
+            return { response: new Response(null, { status: 200 }), data: { items: [] } };
+          }
+          if (route === '/api/v1/mail/conversations') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], has_more: false, next_cursor: null },
+            };
+          }
+          return { response: new Response(null, { status: 404 }) };
+        }),
+      } as unknown as OutpostApiClient;
+
+      try {
+        const notFoundRes = await runPushNewMailPrefetch({
+          reference: 'prf_expired_404',
+          apiClient: notFoundApi,
+          cacheStore: store,
+          queryClient: scrolledQueryClient,
+        });
+        expect(notFoundRes.status).toBe('not_found');
+        expect(notFoundRes.inboxSynced).toBe(true);
+        // Multi-page scrolled Inbox stays intact (2 pages) instead of resetting to 1 page.
+        const afterPages = scrolledQueryClient.getQueryData<{ readonly pages: readonly unknown[] }>(
+          inboxKey,
+        );
+        expect(afterPages?.pages).toHaveLength(2);
+      } finally {
+        scrolledQueryClient.clear();
+      }
+    } finally {
       await store.close();
     }
   });

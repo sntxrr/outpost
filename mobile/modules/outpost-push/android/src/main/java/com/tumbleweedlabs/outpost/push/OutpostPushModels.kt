@@ -48,6 +48,8 @@ object OutpostPushExtras {
   const val OP_SWEEP = "sweep"
   const val OP_CHALLENGE = "challenge"
 
+  const val TRIGGER_PUSH_NEW_MAIL = "push_new_mail"
+
   const val EVENT_MAIL = "mail"
   const val EVENT_MAIL_FOLLOWUP = "mail_followup"
   const val EVENT_CALENDAR_REMINDER = "calendar_reminder"

@@ -106,7 +106,8 @@ class OutpostPushMessageProcessor(
   private val silentOpTimeoutMs: Long = OutpostPushExtras.SERVICE_SILENT_OP_TIMEOUT_MS,
   private val clock: () -> Long = { System.currentTimeMillis() },
   private val timezoneProvider: () -> String = { TimeZone.getDefault().id },
-  private val challengeBuffer: OutpostPushChallengeBuffer = OutpostPushChallengeBuffer()
+  private val challengeBuffer: OutpostPushChallengeBuffer = OutpostPushChallengeBuffer(),
+  private val mailSyncWakeScheduler: PushMailSyncWakeScheduler? = null
 ) {
 
   suspend fun handleMessage(data: Map<String, String>): MessageHandlingOutcome {
@@ -183,6 +184,7 @@ class OutpostPushMessageProcessor(
             eventType = eventType
           )
         )
+        maybeEnqueueNewMailSyncWake(reference, collapseId, eventType)
         MessageHandlingOutcome.FALLBACK_AND_ENQUEUED
       }
 
@@ -202,6 +204,7 @@ class OutpostPushMessageProcessor(
 
           is FastPathResult.Hydrated -> {
             presenter.postNotification(collapseId, fastPathResult.payload, onlyAlertOnce = false)
+            maybeEnqueueNewMailSyncWake(reference, collapseId, eventType)
             MessageHandlingOutcome.FAST_PATH_POSTED
           }
 
@@ -223,6 +226,7 @@ class OutpostPushMessageProcessor(
                 staleTokenSha256 = Base64UrlCodec.sha256Hex(cached.accessToken)
               )
             )
+            maybeEnqueueNewMailSyncWake(reference, collapseId, eventType)
             MessageHandlingOutcome.FALLBACK_AND_ENQUEUED
           }
 
@@ -252,11 +256,29 @@ class OutpostPushMessageProcessor(
                 eventType = eventType
               )
             )
+            maybeEnqueueNewMailSyncWake(reference, collapseId, eventType)
             MessageHandlingOutcome.FALLBACK_AND_ENQUEUED
           }
         }
       }
     }
+  }
+
+  private fun maybeEnqueueNewMailSyncWake(
+    reference: String,
+    collapseId: String,
+    eventType: String?
+  ) {
+    if (eventType != OutpostPushExtras.EVENT_MAIL) {
+      return
+    }
+    mailSyncWakeScheduler?.enqueueNewMailWake(
+      PushMailSyncWakeRequest(
+        reference = reference,
+        collapseId = collapseId,
+        eventType = OutpostPushExtras.EVENT_MAIL
+      )
+    )
   }
 
   private suspend fun handleForegroundNotify(

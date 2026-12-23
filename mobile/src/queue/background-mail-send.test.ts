@@ -29,17 +29,26 @@ import {
   BACKGROUND_TASK_RESULT,
   BACKGROUND_TASK_STATUS,
   defineBackgroundMailSendTask,
+  isLiveStorageOpening,
+  markLiveStorageOpening,
   registerBackgroundMailSendTask,
   runBackgroundMailSendPass,
+  runPushNewMailBackgroundWake,
   runUnifiedBackgroundRefresh,
   setActiveBackgroundMailSendProvider,
   setActiveBackgroundRefreshProvider,
   setBackgroundForegroundStateReader,
   unregisterBackgroundMailSendTask,
+  waitForHeadlessStorageIdle,
   type BackgroundMailSendTaskAdapter,
   type BackgroundTaskExecutionBody,
   type BackgroundTaskExpirationEvent,
 } from './background-mail-send';
+import {
+  BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+  parseBackgroundRefreshTrigger,
+  parsePushNewMailWakePayload,
+} from './background-refresh';
 import { createPendingChangesEngine } from './engine';
 import {
   enqueueMailTriageAction,
@@ -1645,5 +1654,207 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
       queryClient.clear();
       await cacheStore.close();
     }
+  });
+
+  it('routes push_new_mail wakes through headless handler, honors 3s auth lock, defers in foreground, and serializes back-to-back pushes (#1333)', async () => {
+    // 1. Trigger and payload parsing.
+    expect(parseBackgroundRefreshTrigger({ trigger: 'push_new_mail' })).toBe('push_new_mail');
+    expect(
+      parsePushNewMailWakePayload({
+        trigger: 'push_new_mail',
+        reference: 'prf_wake_1',
+        collapseId: 'op_wake_1',
+        eventType: 'mail',
+      }),
+    ).toEqual({ reference: 'prf_wake_1', collapseId: 'op_wake_1', eventType: 'mail' });
+    expect(
+      parsePushNewMailWakePayload({
+        trigger: 'push_new_mail',
+        reference: 'prf_cal_1',
+        eventType: 'calendar_reminder',
+      }),
+    ).toBeNull();
+    expect(
+      parsePushNewMailWakePayload({
+        trigger: 'push_new_mail',
+        reference: 'bad/ref',
+        eventType: 'mail',
+      }),
+    ).toBeNull();
+
+    const fakeClock = createFakeClock('2026-12-23T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const taskAdapter = createFakeBackgroundTaskAdapter();
+    defineBackgroundMailSendTask({ adapter: taskAdapter.adapter });
+
+    const observedLockTimeouts: (number | undefined)[] = [];
+    let lockBusy = false;
+    const fakeAuthSession = {
+      state: {
+        status: 'signed_in' as const,
+        instanceUrl: 'https://mail.example.test',
+        familyId: 'fam_1',
+        protocolStatus: 'compatible' as const,
+        capabilities: [] as readonly string[],
+      },
+      getAccessToken: async () => 'at_1',
+      refreshSession: async (opts?: { readonly lockTimeoutMs?: number }) => {
+        observedLockTimeouts.push(opts?.lockTimeoutMs);
+        if (lockBusy) {
+          return {
+            status: 'transient_error' as const,
+            error: new Error('lock busy'),
+            errorCode: AUTH_LOCK_TIMEOUT_ERROR_CODE,
+          };
+        }
+        return {
+          status: 'ok' as const,
+          accessToken: 'at_1',
+          accessExpiresAt: new Date(fakeClock.now() + 900_000).toISOString(),
+          familyId: 'fam_1',
+          refreshed: false,
+        };
+      },
+    };
+
+    // 2. Direct runPushNewMailBackgroundWake enforces 3s lock timeout and skips cleanly on AUTH_LOCK_TIMEOUT.
+    lockBusy = true;
+    const busyWakeSpy = jest.fn(async () => 'success' as const);
+    const busyRes = await runPushNewMailBackgroundWake({
+      wake: { reference: 'prf_lock_busy', collapseId: null, eventType: 'mail' },
+      authSession: fakeAuthSession,
+      isForeground: () => false,
+      runWake: busyWakeSpy,
+    });
+    expect(busyRes).toEqual({ taskResult: 'success', skippedReason: 'auth_lock_busy' });
+    expect(observedLockTimeouts).toEqual([BACKGROUND_REFRESH_LOCK_TIMEOUT_MS]);
+    expect(busyWakeSpy).not.toHaveBeenCalled();
+
+    // 3. Foreground active defers immediately to foreground sync without running wake or auth refresh.
+    lockBusy = false;
+    const deferredSpy = jest.fn();
+    const fgRes = await runPushNewMailBackgroundWake({
+      wake: { reference: 'prf_fg_1', collapseId: null, eventType: 'mail' },
+      authSession: fakeAuthSession,
+      isForeground: () => true,
+      onDeferToForeground: deferredSpy,
+      runWake: busyWakeSpy,
+    });
+    expect(fgRes).toEqual({ taskResult: 'success', skippedReason: 'foreground_active' });
+    expect(deferredSpy).toHaveBeenCalledTimes(1);
+    expect(busyWakeSpy).not.toHaveBeenCalled();
+
+    // 4. Task executor routes push_new_mail strictly to runPushNewMailWake, serializes
+    //    rapid back-to-back pushes with max concurrency 1, scopes expiry by reference,
+    //    and queues a periodic refresh arriving during a push wake instead of skipping it!
+    const periodicStepSpy = jest.fn(async () => undefined);
+    const wakeOrder: string[] = [];
+    let activeHandlers = 0;
+    let maxConcurrentHandlers = 0;
+    let releaseFirstWake!: () => void;
+    let firstWakeStarted!: () => void;
+    const firstWakeStartedPromise = new Promise<void>((resolve) => {
+      firstWakeStarted = resolve;
+    });
+
+    setBackgroundForegroundStateReader(() => false);
+    setActiveBackgroundMailSendProvider(() => ({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      stagingStore,
+      authSession: fakeAuthSession,
+      clock: fakeClock.clock,
+    }));
+    setActiveBackgroundRefreshProvider(() => ({
+      isForeground: () => false,
+      readConditions: async () => ({
+        networkConnected: true,
+        batteryLevel: 0.5,
+        charging: false,
+        lowPowerMode: false,
+      }),
+      steps: {
+        read_prefetch: periodicStepSpy,
+        pending_flush: periodicStepSpy,
+      },
+      runPushNewMailWake: async ({ wake, signal }) => {
+        activeHandlers += 1;
+        maxConcurrentHandlers = Math.max(maxConcurrentHandlers, activeHandlers);
+        wakeOrder.push(`start:${wake.reference}`);
+        try {
+          if (wake.reference === 'prf_first') {
+            firstWakeStarted();
+            await new Promise<void>((resolve) => {
+              releaseFirstWake = resolve;
+            });
+          }
+          if (signal.aborted) {
+            return 'failed';
+          }
+          wakeOrder.push(`end:${wake.reference}`);
+          return 'success';
+        } finally {
+          activeHandlers -= 1;
+        }
+      },
+    }));
+
+    const executor = taskAdapter.definedTasks.get(BACKGROUND_MAIL_SEND_TASK_NAME)!;
+    const firstPromise = executor({
+      data: { trigger: 'push_new_mail', platform: 'ios', reference: 'prf_first', eventType: 'mail' },
+    });
+    await firstWakeStartedPromise;
+
+    const secondPromise = executor({
+      data: { trigger: 'push_new_mail', platform: 'android', reference: 'prf_second', eventType: 'mail' },
+    });
+    const expiredQueuedPromise = executor({
+      data: { trigger: 'push_new_mail', platform: 'ios', reference: 'prf_expired_in_queue', eventType: 'mail' },
+    });
+    const periodicDuringPushPromise = executor({
+      data: { trigger: 'app_refresh', platform: 'ios' },
+    });
+
+    // Drain several microtask turns so unserialized async handlers would have entered.
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+    expect(maxConcurrentHandlers).toBe(1);
+    expect(wakeOrder).toEqual(['start:prf_first']);
+    expect(periodicStepSpy).not.toHaveBeenCalled();
+
+    // Expiry scoped to `prf_expired_in_queue` must NOT abort `prf_first` or `prf_second`,
+    // and must cause `prf_expired_in_queue` to skip when its turn arrives.
+    taskAdapter.emitExpired({ trigger: 'push_new_mail', reference: 'prf_expired_in_queue' });
+    releaseFirstWake();
+
+    const [res1, res2, resExpired, resPeriodic] = await Promise.all([
+      firstPromise,
+      secondPromise,
+      expiredQueuedPromise,
+      periodicDuringPushPromise,
+    ]);
+    expect(res1).toBe(BACKGROUND_TASK_RESULT.Success);
+    expect(res2).toBe(BACKGROUND_TASK_RESULT.Success);
+    expect(resExpired).toBe(BACKGROUND_TASK_RESULT.Failed);
+    expect(resPeriodic).toBe(BACKGROUND_TASK_RESULT.Success);
+    expect(maxConcurrentHandlers).toBe(1);
+    expect(wakeOrder).toEqual([
+      'start:prf_first',
+      'end:prf_first',
+      'start:prf_second',
+      'end:prf_second',
+    ]);
+    // Periodic refresh queued behind push wake MUST have run (not skipped!).
+    expect(periodicStepSpy).toHaveBeenCalledTimes(2);
+
+    // 5. Live storage opening gate toggles cleanly and waitForHeadlessStorageIdle resolves immediately when idle.
+    expect(isLiveStorageOpening()).toBe(false);
+    const releaseOpening = markLiveStorageOpening();
+    expect(isLiveStorageOpening()).toBe(true);
+    releaseOpening();
+    releaseOpening();
+    expect(isLiveStorageOpening()).toBe(false);
+    await expect(waitForHeadlessStorageIdle()).resolves.toBeUndefined();
   });
 });
