@@ -1,0 +1,278 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "Model.js" as Model
+
+// Conflicts tab: shows both timestamps + server device attribution, lets user
+// compare either version (`outpost-drive conflicts open <id> --mine|--server`)
+// or jump to Folio, and resolves per-item or in bulk (Keep mine / server's / both).
+Column {
+  id: root
+
+  required property var service
+  required property var strings
+  property color foreground: Commons.Color.popups.text
+  property color dimColor: Qt.darker(foreground, 1.55)
+  property color urgentColor: Commons.Color.urgent
+  property color warningColor: Commons.Color.warning
+  property color accentColor: Commons.Color.accent
+  property string fontFamily: Style.font.family
+
+  readonly property var conflicts: service ? service.conflicts : []
+
+  spacing: Style.space(10)
+
+  // Bulk resolution actions
+  Column {
+    visible: root.conflicts.length > 0
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSectionHeader {
+      text: root.strings.t("conflicts.section.bulk")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        Layout.fillWidth: true
+        text: root.strings.t("conflicts.keepAllMine")
+        bordered: true
+        enabled: !!(root.service && !root.service.busy)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: if (root.service) root.service.resolveAllConflicts("keep_mine")
+      }
+
+      Button {
+        Layout.fillWidth: true
+        text: root.strings.t("conflicts.keepAllServer")
+        bordered: true
+        enabled: !!(root.service && !root.service.busy)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: if (root.service) root.service.resolveAllConflicts("keep_server")
+      }
+
+      Button {
+        Layout.fillWidth: true
+        text: root.strings.t("conflicts.keepAllBoth")
+        bordered: true
+        enabled: !!(root.service && !root.service.busy)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: if (root.service) root.service.resolveAllConflicts("keep_both")
+      }
+    }
+  }
+
+  PanelSeparator {
+    visible: root.conflicts.length > 0
+    foreground: root.foreground
+  }
+
+  // Per-conflict cards
+  Column {
+    width: parent.width
+    spacing: Style.space(8)
+
+    PanelSectionHeader {
+      text: root.strings.t("conflicts.section.list")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+
+    PlainText {
+      visible: root.conflicts.length === 0
+      width: parent.width
+      text: root.strings.t("conflicts.empty")
+      color: root.dimColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      horizontalAlignment: Text.AlignHCenter
+    }
+
+    Repeater {
+      model: root.conflicts
+      BorderSurface {
+        id: conflictCard
+        required property var modelData
+        width: root.width
+        implicitHeight: cardCol.implicitHeight + Style.space(16)
+        color: Style.normalFillFor(root.foreground, root.urgentColor)
+        borderSpec: Border.controlSpec("normal", root.urgentColor, root.urgentColor)
+        radius: Style.cornerRadius
+
+        Column {
+          id: cardCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          PlainText {
+            width: parent.width
+            text: conflictCard.modelData.localPath
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            elide: Text.ElideMiddle
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+            PlainText {
+              text: root.strings.t("conflicts.mineLabel")
+              color: root.dimColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+            PlainText {
+              Layout.fillWidth: true
+              text: Model.formatShortTimestamp(conflictCard.modelData.localModifiedAt, root.strings.t("conflicts.unknownTime"))
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+            }
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+            PlainText {
+              text: root.strings.t("conflicts.serverLabel")
+              color: root.dimColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+            PlainText {
+              Layout.fillWidth: true
+              text: Model.formatShortTimestamp(conflictCard.modelData.serverModifiedAt, root.strings.t("conflicts.unknownTime"))
+                + " · " + (conflictCard.modelData.attribution || root.strings.t("conflicts.unknownDevice"))
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+            }
+          }
+
+          PlainText {
+            visible: conflictCard.modelData.activeShareCount > 0
+            width: parent.width
+            text: root.strings.tn("conflicts.activeSharesWarning", conflictCard.modelData.activeShareCount)
+              .arg(Commons.I18n.formatNumber(conflictCard.modelData.activeShareCount))
+            color: root.warningColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          // Compare actions
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.openMine")
+              bordered: true
+              enabled: conflictCard.modelData.canOpenMine
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.openConflictSide(conflictCard.modelData.id, "mine")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.openServer")
+              bordered: true
+              enabled: conflictCard.modelData.canOpenServer
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.openConflictSide(conflictCard.modelData.id, "server")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.showInFolio")
+              bordered: true
+              enabled: conflictCard.modelData.parentDir !== ""
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.openInFolio(conflictCard.modelData.parentDir)
+            }
+          }
+
+          // Resolve actions
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.keepMine")
+              bordered: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "keep_mine")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.keepServer")
+              bordered: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "keep_server")
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.strings.t("conflicts.keepBoth")
+              bordered: true
+              enabled: !!(root.service && !root.service.busy)
+              foreground: root.foreground
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: if (root.service) root.service.resolveConflict(conflictCard.modelData.id, "keep_both")
+            }
+          }
+        }
+      }
+    }
+  }
+}

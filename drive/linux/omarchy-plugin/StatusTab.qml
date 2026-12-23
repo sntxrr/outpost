@@ -1,0 +1,408 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// Status & Activity tab: sync state, live transfers, Pending Changes, errors,
+// server compatibility warnings / 426 refusals, and opt-out update notices.
+Column {
+  id: root
+
+  required property var service
+  required property var strings
+  property color foreground: Commons.Color.popups.text
+  property color dimColor: Qt.darker(foreground, 1.55)
+  property color urgentColor: Commons.Color.urgent
+  property color warningColor: Commons.Color.warning
+  property color accentColor: Commons.Color.accent
+  property string fontFamily: Style.font.family
+
+  signal openConflictsTab()
+
+  spacing: Style.space(10)
+
+  readonly property var st: service ? service.status : null
+  readonly property bool reachable: !!(service && service.daemonReachable)
+
+  // Degraded standalone notice when running under a service-less replacement bar
+  BorderSurface {
+    visible: !!(root.service && root.service.degradedStandalone)
+    width: parent.width
+    implicitHeight: degradedText.implicitHeight + Style.space(12)
+    color: Style.normalFillFor(root.foreground, root.accentColor)
+    borderSpec: Border.controlSpec("normal", root.foreground, root.accentColor)
+    radius: Style.cornerRadius
+
+    PlainText {
+      id: degradedText
+      anchors.fill: parent
+      anchors.margins: Style.space(6)
+      text: root.strings.t("status.degradedNotice")
+      color: root.dimColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+  }
+
+  // Daemon stopped / signed out / locked notice card
+  BorderSurface {
+    visible: !root.reachable || !root.st || !root.st.account.signedIn || root.st.account.locked
+    width: parent.width
+    implicitHeight: stateNoticeCol.implicitHeight + Style.space(16)
+    color: Style.normalFillFor(root.foreground, root.accentColor)
+    borderSpec: Border.controlSpec("normal", root.st && root.st.account.locked ? root.urgentColor : root.foreground, root.accentColor)
+    radius: Style.cornerRadius
+
+    Column {
+      id: stateNoticeCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(8)
+      spacing: Style.space(4)
+
+      PlainText {
+        width: parent.width
+        text: !root.reachable
+          ? root.strings.t("status.daemonStoppedTitle")
+          : (root.st && root.st.account.locked
+            ? root.strings.t("status.lockedTitle")
+            : root.strings.t("status.signedOutTitle"))
+        color: root.st && root.st.account.locked ? root.urgentColor : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        wrapMode: Text.WordWrap
+      }
+
+      PlainText {
+        width: parent.width
+        text: !root.reachable
+          ? root.strings.t("status.daemonStoppedDetail")
+          : (root.st && root.st.account.locked
+            ? root.strings.t("status.lockedDetail")
+            : root.strings.t("status.signedOutDetail"))
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+    }
+  }
+
+  // Error banner (sync error or action error)
+  BorderSurface {
+    id: errorBanner
+    readonly property string errMsg: root.service && root.service.lastError
+      ? root.service.lastError
+      : (root.st && root.st.sync.lastError ? root.st.sync.lastError : "")
+    visible: errMsg !== ""
+    width: parent.width
+    implicitHeight: errText.implicitHeight + Style.space(14)
+    color: Qt.rgba(root.urgentColor.r, root.urgentColor.g, root.urgentColor.b, 0.14)
+    borderSpec: Border.controlSpec("normal", root.urgentColor, root.urgentColor)
+    radius: Style.cornerRadius
+
+    PlainText {
+      id: errText
+      anchors.fill: parent
+      anchors.margins: Style.space(7)
+      text: errorBanner.errMsg
+      color: root.urgentColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      wrapMode: Text.WordWrap
+    }
+  }
+
+  // Server compatibility warning (warn_drive_protocol_revision) or refusal (426 app_too_old)
+  BorderSurface {
+    id: compatBanner
+    visible: !!(root.st && root.st.compatibility.showBanner)
+    width: parent.width
+    implicitHeight: compatCol.implicitHeight + Style.space(16)
+    readonly property color tone: root.st && root.st.compatibility.blocking ? root.urgentColor : root.warningColor
+    color: Qt.rgba(tone.r, tone.g, tone.b, 0.12)
+    borderSpec: Border.controlSpec("normal", tone, tone)
+    radius: Style.cornerRadius
+
+    Column {
+      id: compatCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(8)
+      spacing: Style.space(4)
+
+      PlainText {
+        width: parent.width
+        text: (root.st && root.st.compatibility.headline) || root.strings.t("status.compatHeadline")
+        color: compatBanner.tone
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        wrapMode: Text.WordWrap
+      }
+
+      PlainText {
+        visible: !!(root.st && root.st.compatibility.detail)
+        width: parent.width
+        text: root.st ? root.st.compatibility.detail : ""
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Repeater {
+        model: root.st ? root.st.compatibility.missingCapabilities : []
+        PlainText {
+          required property var modelData
+          width: compatCol.width
+          text: modelData.capability + ": " + modelData.message
+          color: root.dimColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Button {
+        visible: !!(root.st && root.st.compatibility.actionUrl)
+        text: root.strings.t("action.openRelease")
+        bordered: true
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        onClicked: if (root.service && root.st) root.service.openExternalReleaseUrl(root.st.compatibility.actionUrl)
+      }
+    }
+  }
+
+  // Opt-out update available notice row (respects daemon local + Instance outside-calls gates)
+  BorderSurface {
+    visible: !!(root.st && root.st.update.available)
+    width: parent.width
+    implicitHeight: updateRow.implicitHeight + Style.space(14)
+    color: Style.normalFillFor(root.foreground, root.accentColor)
+    borderSpec: Border.controlSpec("normal", root.accentColor, root.accentColor)
+    radius: Style.cornerRadius
+
+    RowLayout {
+      id: updateRow
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.margins: Style.space(7)
+      spacing: Style.space(8)
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(2)
+
+        PlainText {
+          Layout.fillWidth: true
+          text: (root.st && root.st.update.headline) || root.strings.t("status.updateHeadline")
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+          elide: Text.ElideRight
+        }
+
+        PlainText {
+          visible: !!(root.st && root.st.update.detail)
+          Layout.fillWidth: true
+          text: root.st ? root.st.update.detail : ""
+          color: root.dimColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Button {
+        visible: !!(root.st && root.st.update.releaseUrl)
+        text: root.strings.t("action.openRelease")
+        bordered: true
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: if (root.service && root.st) root.service.openExternalReleaseUrl(root.st.update.releaseUrl)
+      }
+    }
+  }
+
+  // Account & Mount details
+  Column {
+    visible: root.reachable && !!(root.st && root.st.account.signedIn)
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSectionHeader {
+      text: root.strings.t("status.section.account")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(8)
+      PlainText {
+        text: root.strings.t("status.instance")
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      PlainText {
+        Layout.fillWidth: true
+        text: root.st ? root.st.account.instanceUrl : ""
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        horizontalAlignment: Text.AlignRight
+        elide: Text.ElideMiddle
+      }
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(8)
+      PlainText {
+        text: root.strings.t("status.mountpoint")
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      PlainText {
+        Layout.fillWidth: true
+        text: root.st ? root.st.mountpoint : ""
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        horizontalAlignment: Text.AlignRight
+        elide: Text.ElideMiddle
+      }
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(8)
+
+      Button {
+        Layout.fillWidth: true
+        text: root.strings.t("action.openFolio")
+        bordered: true
+        enabled: !!(root.st && root.st.mountpoint)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        onClicked: if (root.service && root.st) root.service.openInFolio(root.st.mountpoint)
+      }
+
+      Button {
+        Layout.fillWidth: true
+        text: root.strings.t("action.syncNow")
+        bordered: true
+        enabled: !!(root.service && !root.service.busy && root.st && !root.st.sync.paused)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        onClicked: if (root.service) root.service.syncNow()
+      }
+    }
+  }
+
+  PanelSeparator {
+    visible: root.reachable && !!(root.st && root.st.account.signedIn)
+    foreground: root.foreground
+  }
+
+  // Sync Activity counters
+  Column {
+    visible: root.reachable && !!(root.st && root.st.account.signedIn)
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSectionHeader {
+      text: root.strings.t("status.section.activity")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+
+    RowLayout {
+      width: parent.width
+      PlainText {
+        text: root.strings.t("status.transfers")
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      PlainText {
+        Layout.fillWidth: true
+        text: root.strings.tn("status.transferCount", root.st ? root.st.sync.activeTransfers : 0)
+          .arg(Commons.I18n.formatNumber(root.st ? root.st.sync.activeTransfers : 0))
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        horizontalAlignment: Text.AlignRight
+      }
+    }
+
+    RowLayout {
+      width: parent.width
+      PlainText {
+        text: root.strings.t("status.pendingChanges")
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      PlainText {
+        Layout.fillWidth: true
+        text: root.strings.tn("status.pendingCount", root.st ? root.st.sync.pendingChangesCount : 0)
+          .arg(Commons.I18n.formatNumber(root.st ? root.st.sync.pendingChangesCount : 0))
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        horizontalAlignment: Text.AlignRight
+      }
+    }
+
+    RowLayout {
+      width: parent.width
+      PlainText {
+        text: root.strings.t("status.conflicts")
+        color: root.dimColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      PlainText {
+        Layout.fillWidth: true
+        text: root.strings.tn("status.conflictCount", root.st ? root.st.sync.conflictsCount : 0)
+          .arg(Commons.I18n.formatNumber(root.st ? root.st.sync.conflictsCount : 0))
+        color: root.st && root.st.sync.conflictsCount > 0 ? root.urgentColor : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: !!(root.st && root.st.sync.conflictsCount > 0)
+        horizontalAlignment: Text.AlignRight
+      }
+      Button {
+        visible: !!(root.st && root.st.sync.conflictsCount > 0)
+        text: root.strings.t("tab.conflicts")
+        bordered: true
+        foreground: root.urgentColor
+        accent: root.urgentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: root.openConflictsTab()
+      }
+    }
+  }
+}

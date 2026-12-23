@@ -1,0 +1,99 @@
+import assert from "node:assert/strict"
+import { createRequire } from "node:module"
+
+const require = createRequire(import.meta.url)
+const Model = require("../Model.js")
+
+// 1. Markup neutralization for AutoText/tooltip/notification safety
+{
+  const evil = "<b>evil</b><img src=\"https://evil.test/x\">&amp;\n\r\u0000ok"
+  const clean = Model.neutralizeMarkup(evil, 200)
+  assert.equal(clean.includes("<"), false)
+  assert.equal(clean.includes(">"), false)
+  assert.equal(clean.includes("\u0000"), false)
+  assert.equal(clean.includes("\n"), false)
+  assert.equal(clean.includes("evil"), true)
+  assert.equal(Model.neutralizeMarkup("Notes/2026 Plan.md"), "Notes/2026 Plan.md")
+}
+
+// 2. URL safety
+{
+  assert.equal(
+    Model.safeHttpsUrl("https://github.com/tumbleweedlabs/outpost/releases"),
+    "https://github.com/tumbleweedlabs/outpost/releases"
+  )
+  assert.equal(Model.safeHttpsUrl("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+  assert.equal(Model.safeHttpsUrl("javascript:alert(1)"), "")
+  assert.equal(Model.safeHttpsUrl("http://evil.example/"), "")
+}
+
+// 3. Argv builders (zero shell interpolation, option-injection safe)
+{
+  assert.deepEqual(
+    Model.buildConflictOpenArgv("-id", "mine"),
+    ["outpost-drive", "conflicts", "open", "--mine", "--", "-id"]
+  )
+  assert.deepEqual(
+    Model.buildConflictOpenArgv("cnf_1", "server"),
+    ["outpost-drive", "conflicts", "open", "--server", "--", "cnf_1"]
+  )
+  assert.deepEqual(
+    Model.buildOpenUiArgv("shares"),
+    ["outpost-drive", "open-ui", "--tab", "shares"]
+  )
+  assert.deepEqual(
+    Model.buildWlCopyArgv("-n test"),
+    ["wl-copy", "--", "-n test"]
+  )
+  assert.deepEqual(Model.buildFolioOpenArgv("--bad"), [])
+  assert.deepEqual(
+    Model.buildFolderPickerArgv("zenity", "/home/alice/Outpost Drive", "Choose folder"),
+    ["zenity", "--file-selection", "--directory", "--title=Choose folder", "--filename=/home/alice/Outpost Drive/"]
+  )
+  assert.deepEqual(
+    Model.buildFolderPickerArgv("kdialog", "/home/alice/Outpost Drive", "Choose folder"),
+    ["kdialog", "--getexistingdirectory", "/home/alice/Outpost Drive", "--title", "Choose folder"]
+  )
+
+  const notif = Model.buildConflictNotificationArgv(
+    {
+      id: "cnf_1",
+      localPath: "Docs/<b>a<img src=x>.md",
+      localAbsPath: "/home/alice/Outpost Drive/Docs/<b>a<img src=x>.md",
+      serverDeviceName: "<img>Laptop",
+      serverSource: "drive"
+    },
+    1,
+    "/home/alice/Outpost Drive",
+    null
+  )
+  assert.equal(notif[0], "omarchy-notification-send")
+  const body = notif[notif.indexOf("--body-text") + 1]
+  assert.equal(body.includes("<"), false)
+  assert.equal(body.includes(">"), false)
+  assert.ok(notif.includes("Resolve Conflict"))
+  assert.ok(notif.includes("Show in Folio"))
+  assert.ok(notif.includes("/home/alice/Outpost Drive/Docs"))
+}
+
+// 4. IPC builders & parsers
+{
+  const lease = JSON.parse(Model.buildLeaseRequest("l1", 60, false))
+  assert.equal(lease.method, "lease_plugin")
+  assert.equal(lease.params.plugin_id, "com.tumbleweedlabs.outpost-drive")
+  const ev = Model.parseIpcMessage("{\"v\":1,\"seq\":2,\"event\":\"conflicts_changed\",\"data\":{\"conflicts_count\":2}}")
+  assert.equal(ev.kind, "event")
+  assert.equal(ev.event, "conflicts_changed")
+}
+
+// 5. Conflict diff deduplication & formatters
+{
+  const conflicts = [{ id: "c1" }, { id: "c2" }]
+  const r1 = Model.diffNewConflicts({}, conflicts)
+  assert.equal(r1.newConflicts.length, 2)
+  const r2 = Model.diffNewConflicts(r1.nextSeenMap, conflicts)
+  assert.equal(r2.newConflicts.length, 0)
+  assert.equal(Model.formatBytes(1024 * 1024), "1 MiB")
+}
+
+console.log("Model.js Node.js test suite passed")

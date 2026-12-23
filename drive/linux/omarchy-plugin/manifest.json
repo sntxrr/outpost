@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "com.tumbleweedlabs.outpost-drive",
+  "name": "Outpost Drive",
+  "version": "0.1.0",
+  "author": "Tumbleweed Labs",
+  "license": "Apache-2.0",
+  "description": "Outpost Drive sync status, Offline Manager, Sync Conflicts, and Share Links in the Omarchy bar.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Outpost Drive",
+    "description": "Monitor Outpost Drive sync, manage Available Offline files, resolve Sync Conflicts, and manage Share Links.",
+    "category": "Files",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "notifyOnConflicts": true
+    },
+    "schema": [
+      {
+        "key": "notifyOnConflicts",
+        "type": "boolean",
+        "label": "Notify on Sync Conflicts",
+        "defaultValue": true
+      }
+    ]
+  }
+}
