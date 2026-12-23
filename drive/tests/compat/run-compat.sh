@@ -77,7 +77,6 @@ EOF
 cleanup() {
     if [[ -n $wt_dir && -n $repo_dir ]]; then
         git -C "$repo_dir" worktree remove --force "$wt_dir" >/dev/null 2>&1 || true
-        git -C "$repo_dir" worktree prune >/dev/null 2>&1 || true
     fi
     if [[ -n $tmp_dir && -d $tmp_dir ]]; then
         rm -rf -- "$tmp_dir"
@@ -359,27 +358,49 @@ filter_args=(
 if ((allow_missing_files == 1)); then
     filter_args+=(--allow-missing-files)
 fi
+if [[ $edge == server || $edge == current ]]; then
+    filter_args+=(--forbid-skips)
+fi
 
 python3 -I "$filter_script" "${filter_args[@]}" >"$plan_json"
 
 server_version=$(jq -r '.server_version' "$plan_json")
 drive_proto=$(jq -r '.drive_protocol_revision' "$plan_json")
 caps_csv=$(jq -r '.server_capabilities | join(",")' "$plan_json")
+expected_run_count=$(jq -r '.run | length' "$plan_json")
 
 printf 'drive-compat (%s edge): target=%s server_version=%s drive_protocol_revision=%s capabilities=[%s]\n' \
     "$edge" "$target_tag" "$server_version" "$drive_proto" "$caps_csv"
 
+skip_rows=()
+skip_data=$(jq -r '.skip[] | [.package, .test, (.test_name // ""), .reason] | join("\u001f")' "$plan_json")
+if [[ -n $skip_data ]]; then
+    while IFS= read -r row; do
+        [[ -n $row ]] && skip_rows+=("$row")
+    done <<<"$skip_data"
+fi
+
 skipped_count=0
-while IFS=$'\x1f' read -r s_pkg s_test s_name s_reason; do
+for row in "${skip_rows[@]+"${skip_rows[@]}"}"; do
+    IFS=$'\x1f' read -r s_pkg s_test s_name s_reason <<<"$row"
     [[ -n $s_pkg ]] || continue
     label="${s_pkg}::${s_test}"
     [[ -n $s_name ]] && label="${label}::${s_name}"
     printf 'drive-compat (%s edge): SKIP %s (%s)\n' "$edge" "$label" "$s_reason"
     skipped_count=$((skipped_count + 1))
-done < <(jq -r '.skip[] | [.package, .test, (.test_name // ""), .reason] | join("\u001f")' "$plan_json")
+done
+
+run_rows=()
+run_data=$(jq -r '.run[] | [.package, .test, (.test_name // ""), (.needs_fakes3 | tostring), ((.exclude_tests // []) | join(","))] | join("\u001f")' "$plan_json")
+if [[ -n $run_data ]]; then
+    while IFS= read -r row; do
+        [[ -n $row ]] && run_rows+=("$row")
+    done <<<"$run_data"
+fi
 
 executed_count=0
-while IFS=$'\x1f' read -r r_pkg r_test r_name r_fakes3; do
+for row in "${run_rows[@]+"${run_rows[@]}"}"; do
+    IFS=$'\x1f' read -r r_pkg r_test r_name r_fakes3 r_exclude_csv <<<"$row"
     [[ -n $r_pkg ]] || continue
     label="${r_pkg}::${r_test}"
     [[ -n $r_name ]] && label="${label}::${r_name}"
@@ -396,6 +417,34 @@ while IFS=$'\x1f' read -r r_pkg r_test r_name r_fakes3; do
         env_args+=("OUTPOST_FAKES3_BIN=$fakes3_bin")
     fi
 
+    libtest_filter_args=(--include-ignored)
+    if [[ -n $r_name ]]; then
+        libtest_filter_args+=(--exact "$r_name")
+    elif [[ -n $r_exclude_csv ]]; then
+        libtest_filter_args+=(--exact)
+        IFS=',' read -r -a excluded_names <<<"$r_exclude_csv"
+        for ex in "${excluded_names[@]}"; do
+            [[ -n $ex ]] && libtest_filter_args+=(--skip "$ex")
+        done
+    fi
+
+    list_args=(
+        test
+        --locked
+        --manifest-path "$drive_dir/Cargo.toml"
+        --package "$r_pkg"
+        --test "$r_test"
+        --
+        --list
+        "${libtest_filter_args[@]}"
+    )
+
+    list_out=$( (cd -- "$drive_dir" && env "${env_args[@]}" cargo "${list_args[@]}" </dev/null) )
+    matched_tests=$(printf '%s\n' "$list_out" | grep -Ec ': test$' || true)
+    if ((matched_tests < 1)); then
+        die "suite $label matched 0 tests (refusing vacuous pass); --list output:\n$list_out"
+    fi
+
     cargo_args=(
         test
         --locked
@@ -403,17 +452,18 @@ while IFS=$'\x1f' read -r r_pkg r_test r_name r_fakes3; do
         --package "$r_pkg"
         --test "$r_test"
         --
-        --ignored
+        "${libtest_filter_args[@]}"
         --nocapture
     )
-    if [[ -n $r_name ]]; then
-        cargo_args+=("$r_name" --exact)
-    fi
 
-    printf 'drive-compat (%s edge): RUN %s\n' "$edge" "$label"
-    env "${env_args[@]}" cargo "${cargo_args[@]}"
+    printf 'drive-compat (%s edge): RUN %s (%d test(s))\n' "$edge" "$label" "$matched_tests"
+    (cd -- "$drive_dir" && env "${env_args[@]}" cargo "${cargo_args[@]}" </dev/null)
     executed_count=$((executed_count + 1))
-done < <(jq -r '.run[] | [.package, .test, (.test_name // ""), (.needs_fakes3 | tostring)] | join("\u001f")' "$plan_json")
+done
+
+if ((executed_count != expected_run_count)); then
+    die "executed suite count ($executed_count) did not match planned count ($expected_run_count)"
+fi
 
 printf 'drive-compat (%s edge): summary target=%s server_version=%s drive_protocol_revision=%s executed=%d skipped=%d\n' \
     "$edge" "$target_tag" "$server_version" "$drive_proto" "$executed_count" "$skipped_count"

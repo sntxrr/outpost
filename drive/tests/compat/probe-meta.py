@@ -168,10 +168,14 @@ def try_probe_once(outpost_bin: str, work_dir: str, cert_path: str, key_path: st
                         break
 
         ctx = ssl.create_default_context(cafile=cert_path)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
         url = f"https://{ready_addr}/api/v1/meta"
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS, context=ctx) as resp:
+            with opener.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"GET {url} returned HTTP {resp.status}")
                 body = resp.read().decode("utf-8")

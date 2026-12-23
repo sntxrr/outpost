@@ -4,7 +4,8 @@
     "drive_recursive_list",
     "drive_mutation_preconditions",
     "drive_device_attribution",
-    "drive_content_sha256"
+    "drive_content_sha256",
+    "external_lookups_preference"
   ],
   "suites": [
     {
@@ -56,7 +57,7 @@
     {
       "package": "outpost-drive-core",
       "test": "live_shares_updates",
-      "baseline": false,
+      "baseline": true,
       "required_capabilities": [
         "drive_oauth",
         "external_lookups_preference"

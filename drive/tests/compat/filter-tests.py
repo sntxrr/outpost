@@ -5,6 +5,12 @@ Reads a live GET /api/v1/meta payload and drive/tests/compat/capabilities-manife
 verifies every baseline Wave 1 Drive capability is present (failing loudly on any
 missing baseline capability so regressions can never hide behind skips), and cleanly
 skips only non-baseline tests that require capabilities newer than the target server.
+
+When a test binary has both a whole-file entry (`test_name` omitted) and one or more
+separately declared named test entries (`test_name` set), the whole-file entry records
+those names in `exclude_tests` so:
+  - skipped named tests never run as part of the whole-file binary against an older server, and
+  - enabled named tests are not executed twice.
 """
 
 from __future__ import annotations
@@ -65,7 +71,12 @@ def main() -> None:
     parser.add_argument(
         "--allow-missing-files",
         action="store_true",
-        help="Skip manifest entries whose test source file does not exist in --drive-dir (for older drive-v* tags without a manifest)",
+        help="Skip non-baseline manifest entries whose test source file does not exist in --drive-dir",
+    )
+    parser.add_argument(
+        "--forbid-skips",
+        action="store_true",
+        help="Fail loudly on any capability skip (used on server and current edges where candidate server must satisfy every suite)",
     )
     args = parser.parse_args()
 
@@ -76,8 +87,10 @@ def main() -> None:
     server_caps = set(server_caps_list)
 
     baseline_caps_raw = manifest.get("baseline_capabilities")
-    if not isinstance(baseline_caps_raw, list) or not all(
-        isinstance(c, str) and c for c in baseline_caps_raw
+    if (
+        not isinstance(baseline_caps_raw, list)
+        or not baseline_caps_raw
+        or not all(isinstance(c, str) and c for c in baseline_caps_raw)
     ):
         fail("manifest baseline_capabilities must be a non-empty array of strings")
     baseline_caps = set(baseline_caps_raw)
@@ -94,8 +107,10 @@ def main() -> None:
     if not isinstance(suites, list) or not suites:
         fail("manifest suites must be a non-empty array")
 
-    run_list: list[dict[str, Any]] = []
-    skip_list: list[dict[str, Any]] = []
+    # Validate structure up front and collect separately declared test names per
+    # (package, test) binary so whole-file runs exclude them cleanly.
+    validated_entries: list[dict[str, Any]] = []
+    named_tests_by_target: dict[tuple[str, str], list[str]] = {}
 
     for idx, entry in enumerate(suites):
         if not isinstance(entry, dict):
@@ -120,6 +135,32 @@ def main() -> None:
         if not isinstance(required, list) or not all(isinstance(c, str) and c for c in required):
             fail(f"manifest suites[{idx}].required_capabilities must be an array of strings")
 
+        validated_entries.append(
+            {
+                "package": package,
+                "test": test_target,
+                "test_name": test_name,
+                "baseline": is_baseline,
+                "required_capabilities": required,
+                "needs_fakes3": needs_fakes3,
+                "description": description,
+            }
+        )
+        if test_name is not None:
+            named_tests_by_target.setdefault((package, test_target), []).append(test_name)
+
+    run_list: list[dict[str, Any]] = []
+    skip_list: list[dict[str, Any]] = []
+
+    for entry in validated_entries:
+        package = entry["package"]
+        test_target = entry["test"]
+        test_name = entry["test_name"]
+        is_baseline = entry["baseline"]
+        required = entry["required_capabilities"]
+        needs_fakes3 = entry["needs_fakes3"]
+        description = entry["description"]
+
         label = f"{package}::{test_target}"
         if test_name:
             label = f"{label}::{test_name}"
@@ -127,14 +168,14 @@ def main() -> None:
         if args.drive_dir:
             test_file = os.path.join(args.drive_dir, "crates", package, "tests", f"{test_target}.rs")
             if not os.path.isfile(test_file):
-                if args.allow_missing_files:
+                if args.allow_missing_files and not is_baseline:
                     skip_list.append(
                         {
                             "package": package,
                             "test": test_target,
                             "test_name": test_name,
                             "missing_capabilities": [],
-                            "reason": f"test file {test_target}.rs not present in checked-out drive tag",
+                            "reason": f"non-baseline test file {test_target}.rs not present in checked-out drive tag",
                         }
                     )
                     continue
@@ -143,9 +184,9 @@ def main() -> None:
         missing = sorted(c for c in required if c not in server_caps)
         if missing:
             missing_baseline = sorted(c for c in missing if c in baseline_caps)
-            if is_baseline or missing_baseline:
+            if is_baseline or missing_baseline or args.forbid_skips:
                 fail(
-                    f"baseline suite {label} cannot be skipped; missing capability/capabilities: "
+                    f"suite {label} cannot be skipped; missing capability/capabilities: "
                     + ", ".join(missing)
                 )
             skip_list.append(
@@ -158,11 +199,15 @@ def main() -> None:
                 }
             )
         else:
+            exclude_tests: list[str] = []
+            if test_name is None:
+                exclude_tests = sorted(set(named_tests_by_target.get((package, test_target), [])))
             run_list.append(
                 {
                     "package": package,
                     "test": test_target,
                     "test_name": test_name,
+                    "exclude_tests": exclude_tests,
                     "baseline": is_baseline,
                     "needs_fakes3": needs_fakes3,
                     "required_capabilities": sorted(set(required)),

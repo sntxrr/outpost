@@ -173,9 +173,18 @@ test_drive_edge_requires_drive_capabilities_in_git_tag_tree_and_reads_updates_rs
     new_repo "$t/repo"
     local now=1800000000
 
-    # Tag v1.1.0 WITHOUT drive_oauth / drive_protocol_revision in internal/httpapi -> must be skipped!
-    commit_and_tag "$t/repo" "pre-drive-v1.1.0" "v1.1.0" $((now - 86400 * 20)) 1
+    # Tag v1.0.5 WITH drive_oauth/drive_protocol_revision below floor v1.1.0 -> warns on stderr!
     local out
+    mark_repo_drive_capable "$t/repo"
+    commit_and_tag "$t/repo" "drive-capable-v1.0.5" "v1.0.5" $((now - 86400 * 25)) 1
+    out=$("$select_script" --edge drive --repo-dir "$t/repo" --now "$now" 2>"$t/stderr")
+    assert_eq "$out" "" "v1.0.5 below floor v1.1.0 should still be excluded"
+    assert_contains "$(cat "$t/stderr")" "WARNING:"
+    assert_contains "$(cat "$t/stderr")" "v1.0.5"
+
+    # Reset back to non-Drive and tag v1.1.0 WITHOUT drive_oauth / drive_protocol_revision -> must be skipped!
+    printf 'package httpapi\n// pre-drive server\n' >"$t/repo/internal/httpapi/meta.go"
+    commit_and_tag "$t/repo" "pre-drive-v1.1.0" "v1.1.0" $((now - 86400 * 20)) 1
     out=$("$select_script" --edge drive --repo-dir "$t/repo" --now "$now" 2>"$t/stderr")
     assert_eq "$out" "" "drive edge must skip v1.1.0 when tag tree lacks drive_oauth/drive_protocol_revision"
     assert_contains "$(cat "$t/stderr")" "no-op"
@@ -266,6 +275,25 @@ test_select_floor_tag_cli_validation() {
     status=0
     "$select_script" --edge drive --window-days -5 >/dev/null 2>&1 || status=$?
     assert_eq "$status" "2" "negative --window-days should exit 2"
+
+    # Missing --tags-file must fail loudly (exit non-zero), NEVER silently no-op.
+    status=0
+    local out
+    out=$("$select_script" --edge drive --tags-file "$scratch/does-not-exist.txt" 2>&1) || status=$?
+    ((status != 0)) || fail "missing --tags-file must fail loudly instead of no-op"
+    assert_contains "$out" "tags file not found"
+}
+
+test_select_floor_tag_survives_branch_with_same_name_as_tag() {
+    local t="$scratch/$current"
+    new_repo "$t/repo"
+    local now=1800000000
+    commit_and_tag "$t/repo" "drive-v0.1.0" "drive-v0.1.0" $((now - 86400 * 10)) 1
+    # Create a branch with the exact same name as the tag; refname:strip=2 must still match.
+    git -C "$t/repo" branch "drive-v0.1.0"
+    local out
+    out=$("$select_script" --edge server --repo-dir "$t/repo" --now "$now" 2>/dev/null)
+    assert_eq "$out" "drive-v0.1.0" "branch sharing tag name must not hide drive-v0.1.0 tag"
 }
 
 test_filter_runs_all_wave1_suites_when_all_capabilities_present() {
@@ -316,7 +344,8 @@ test_filter_skips_newer_capability_tests_without_affecting_baseline_flows() {
     "drive_device_attribution",
     "drive_mutation_preconditions",
     "drive_oauth",
-    "drive_recursive_list"
+    "drive_recursive_list",
+    "external_lookups_preference"
   ]
 }
 EOF
@@ -327,7 +356,8 @@ EOF
     "drive_recursive_list",
     "drive_mutation_preconditions",
     "drive_device_attribution",
-    "drive_content_sha256"
+    "drive_content_sha256",
+    "external_lookups_preference"
   ],
   "suites": [
     {
@@ -361,7 +391,7 @@ EOF
     {
       "package": "outpost-drive-core",
       "test": "live_shares_updates",
-      "baseline": false,
+      "baseline": true,
       "required_capabilities": ["drive_oauth", "external_lookups_preference"],
       "needs_fakes3": false
     },
@@ -385,12 +415,21 @@ EOF
 EOF
     local plan
     plan=$(python3 -I "$filter_script" --meta "$t/meta.json" --manifest "$t/manifest.json")
-    assert_eq "$(printf '%s' "$plan" | jq -r '.run | length')" "4" "all 4 baseline suites must run"
-    assert_eq "$(printf '%s' "$plan" | jq -r '.skip | length')" "3" "only the 3 newer/optional capability entries should skip"
-    local skipped_caps
+    assert_eq "$(printf '%s' "$plan" | jq -r '.run | length')" "5" "all 5 baseline suites must run"
+    assert_eq "$(printf '%s' "$plan" | jq -r '.skip | length')" "2" "only the 2 newer capability entries should skip"
+    local skipped_caps sync_excludes
     skipped_caps=$(printf '%s' "$plan" | jq -r '[.skip[].missing_capabilities[]] | sort | join(",")')
-    assert_eq "$skipped_caps" "drive_delta_v2,drive_future_comments,external_lookups_preference" \
+    assert_eq "$skipped_caps" "drive_delta_v2,drive_future_comments" \
         "skipped entries must list exact missing capabilities"
+    sync_excludes=$(printf '%s' "$plan" | jq -r '.run[] | select(.test == "live_sync" and .test_name == null) | .exclude_tests | join(",")')
+    assert_eq "$sync_excludes" "live_delta_v2_cursors" \
+        "whole-file live_sync run must exclude separately declared test_name"
+
+    # With --forbid-skips (server/current edge), any missing non-baseline capability must fail loudly.
+    local forbid_out forbid_status=0
+    forbid_out=$(python3 -I "$filter_script" --meta "$t/meta.json" --manifest "$t/manifest.json" --forbid-skips 2>&1) || forbid_status=$?
+    ((forbid_status != 0)) || fail "--forbid-skips must reject capability skips"
+    assert_contains "$forbid_out" "drive_delta_v2"
 }
 
 test_filter_fails_loudly_on_missing_baseline_capability_or_invalid_protocol() {
@@ -454,6 +493,62 @@ EOF
     out=$(python3 -I "$filter_script" --meta "$t/minimal-meta.json" --manifest "$t/all-skipped-manifest.json" 2>&1) || status=$?
     ((status != 0)) || fail "expected failure when 0 suites would execute"
     assert_contains "$out" "zero"
+
+    # Missing external_lookups_preference (a Wave 1 / v1.0.4 baseline capability) must fail loudly.
+    cat >"$t/missing-ext-lookups.json" <<'EOF'
+{
+  "server_version": "1.1.0",
+  "drive_protocol_revision": 1,
+  "capabilities": [
+    "drive_content_sha256",
+    "drive_device_attribution",
+    "drive_mutation_preconditions",
+    "drive_oauth",
+    "drive_recursive_list"
+  ]
+}
+EOF
+    status=0
+    out=$(python3 -I "$filter_script" --meta "$t/missing-ext-lookups.json" --manifest "$manifest_file" 2>&1) || status=$?
+    ((status != 0)) || fail "missing external_lookups_preference must fail loudly"
+    assert_contains "$out" "external_lookups_preference"
+
+    # Empty baseline_capabilities list must fail loudly.
+    cat >"$t/empty-baseline.json" <<'EOF'
+{
+  "baseline_capabilities": [],
+  "suites": [
+    {"package": "outpost-drive-core", "test": "live_auth", "baseline": true, "required_capabilities": ["drive_oauth"]}
+  ]
+}
+EOF
+    status=0
+    out=$(python3 -I "$filter_script" --meta "$t/minimal-meta.json" --manifest "$t/empty-baseline.json" 2>&1) || status=$?
+    ((status != 0)) || fail "empty baseline_capabilities must fail loudly"
+    assert_contains "$out" "non-empty"
+
+    # --allow-missing-files must STILL fail loudly if a baseline test file is missing.
+    mkdir -p "$t/partial-drive/crates/outpost-drive-core/tests"
+    printf '// only auth\n' >"$t/partial-drive/crates/outpost-drive-core/tests/live_auth.rs"
+    cat >"$t/full-meta.json" <<'EOF'
+{
+  "server_version": "1.1.0",
+  "drive_protocol_revision": 1,
+  "capabilities": [
+    "drive_content_sha256",
+    "drive_device_attribution",
+    "drive_mutation_preconditions",
+    "drive_oauth",
+    "drive_recursive_list",
+    "external_lookups_preference"
+  ]
+}
+EOF
+    status=0
+    out=$(python3 -I "$filter_script" --meta "$t/full-meta.json" --manifest "$manifest_file" \
+        --drive-dir "$t/partial-drive" --allow-missing-files 2>&1) || status=$?
+    ((status != 0)) || fail "--allow-missing-files must never skip missing baseline files"
+    assert_contains "$out" "live_sync"
 }
 
 test_capabilities_manifest_tracks_all_live_integration_tests() {
@@ -531,7 +626,9 @@ EOF
     chmod +x "$t/fake-outpost"
 
     local out
-    out=$(python3 -I "$probe_script" --outpost-bin "$t/fake-outpost")
+    # Verify probe-meta ignores HTTPS_PROXY for loopback probes.
+    out=$(HTTPS_PROXY="http://127.0.0.1:1" ALL_PROXY="http://127.0.0.1:1" \
+        python3 -I "$probe_script" --outpost-bin "$t/fake-outpost")
     assert_eq "$(printf '%s' "$out" | jq -r '.server_version')" "1.1.0-fake" "probe-meta must return live /api/v1/meta JSON"
     assert_eq "$(printf '%s' "$out" | jq -r '.drive_protocol_revision')" "1" "probe-meta must return drive_protocol_revision"
 
@@ -578,7 +675,7 @@ if [[ ${1:-} == build ]]; then
     if [[ -f "$PWD/TAG_MARKER" ]]; then
         version=$(cat "$PWD/TAG_MARKER")
     fi
-    caps_json='["drive_oauth","drive_recursive_list","drive_mutation_preconditions","drive_device_attribution","drive_content_sha256"]'
+    caps_json='["drive_oauth","drive_recursive_list","drive_mutation_preconditions","drive_device_attribution","drive_content_sha256","external_lookups_preference"]'
     if [[ -f "$PWD/FAKE_CAPS.json" ]]; then
         caps_json=$(cat "$PWD/FAKE_CAPS.json")
     fi
@@ -637,6 +734,7 @@ set -euo pipefail
 manifest=""
 pkg=""
 test_name=""
+is_list=0
 args=("$@")
 i=0
 while ((i < ${#args[@]})); do
@@ -653,11 +751,23 @@ while ((i < ${#args[@]})); do
             test_name=${args[i + 1]}
             i=$((i + 2))
             ;;
+        --list)
+            is_list=1
+            i=$((i + 1))
+            ;;
         *)
             i=$((i + 1))
             ;;
     esac
 done
+if ((is_list == 1)); then
+    if [[ -n ${FAKE_CARGO_LIST_EMPTY:-} ]]; then
+        echo "0 tests, 0 benchmarks"
+        exit 0
+    fi
+    printf '%s_case: test\n\n1 test, 0 benchmarks\n' "${test_name:-fake}"
+    exit 0
+fi
 suite_marker="none"
 if [[ -n $manifest ]]; then
     repo_candidate=$(cd -- "$(dirname -- "$manifest")/.." && pwd -P)
@@ -673,8 +783,8 @@ fakes3_info="unset"
 if [[ -n ${OUTPOST_FAKES3_BIN:-} && -x ${OUTPOST_FAKES3_BIN:-} ]]; then
     fakes3_info=$("$OUTPOST_FAKES3_BIN" --which-marker)
 fi
-printf 'cargo args=[%s] suite_marker=%s pkg=%s test=%s OUTPOST_BIN=(%s) FAKES3=(%s) CAPS=(%s) PROTO=(%s)\n' \
-    "$*" "$suite_marker" "$pkg" "$test_name" "$outpost_info" "$fakes3_info" \
+printf 'cargo cwd=%s args=[%s] suite_marker=%s pkg=%s test=%s OUTPOST_BIN=(%s) FAKES3=(%s) CAPS=(%s) PROTO=(%s)\n' \
+    "$PWD" "$*" "$suite_marker" "$pkg" "$test_name" "$outpost_info" "$fakes3_info" \
     "${OUTPOST_DRIVE_COMPAT_SERVER_CAPABILITIES:-}" "${OUTPOST_DRIVE_COMPAT_PROTOCOL_REVISION:-}" >>"$FAKE_LOG"
 if [[ -n ${FAKE_CARGO_EXIT:-} ]]; then
     echo "simulated cargo integration test failure" >&2
@@ -721,43 +831,73 @@ test_run_compat_drive_edge_builds_floor_server_filters_capabilities_and_cleans_u
     mark_repo_drive_capable "$t/repo"
     local now=1800000000
 
-    # Floor server v1.1.0 advertises ONLY the 5 Wave 1 baseline capabilities (not external_lookups_preference or drive_future_cap).
-    printf '["drive_oauth","drive_recursive_list","drive_mutation_preconditions","drive_device_attribution","drive_content_sha256"]\n' \
+    # Floor server v1.1.0 advertises all Wave 1 baseline capabilities (not drive_future_cap or drive_delta_v2).
+    printf '["drive_oauth","drive_recursive_list","drive_mutation_preconditions","drive_device_attribution","drive_content_sha256","external_lookups_preference"]\n' \
         >"$t/repo/FAKE_CAPS.json"
     commit_and_tag "$t/repo" "server-v1.1.0" "v1.1.0" $((now - 86400 * 10)) 1
 
-    # Advance current checkout with a newer non-baseline test requiring drive_future_cap.
+    # Advance current checkout with BOTH a separate newer file AND a named test inside live_sync.
     printf '// stub future\n' >"$t/repo/drive/crates/outpost-drive-core/tests/live_future_cap.rs"
-    jq '.suites += [{
+    jq '.suites += [
+      {
+        "package": "outpost-drive-core",
+        "test": "live_sync",
+        "test_name": "live_delta_v2_cursors",
+        "baseline": false,
+        "required_capabilities": ["drive_oauth", "drive_delta_v2"],
+        "needs_fakes3": false
+      },
+      {
         "package": "outpost-drive-core",
         "test": "live_future_cap",
         "baseline": false,
         "required_capabilities": ["drive_oauth", "drive_future_cap"],
         "needs_fakes3": false
-    }]' "$manifest_file" >"$t/repo/drive/tests/compat/capabilities-manifest.json"
+      }
+    ]' "$manifest_file" >"$t/repo/drive/tests/compat/capabilities-manifest.json"
     commit_and_tag "$t/repo" "current-drive-head" "v1.2.0" $((now - 86400 * 1)) 0
 
     local out
     out=$(PATH="$t/bin:$PATH" FAKE_LOG="$t/log" OUTPOST_BIN="/nonexistent/stale" \
         "$run_script" --edge drive --repo-dir "$t/repo" --now "$now" 2>&1)
     assert_contains "$out" "v1.1.0"
+    assert_contains "$out" "SKIP outpost-drive-core::live_sync::live_delta_v2_cursors"
+    assert_contains "$out" "drive_delta_v2"
     assert_contains "$out" "SKIP outpost-drive-core::live_future_cap"
     assert_contains "$out" "drive_future_cap"
-    assert_contains "$out" "SKIP outpost-drive-core::live_shares_updates"
-    assert_contains "$out" "executed=4 skipped=2"
+    assert_contains "$out" "executed=5 skipped=2"
 
     local log
     log=$(cat "$t/log")
+    assert_contains "$log" "cwd=$t/repo/drive "
     assert_contains "$log" "suite_marker=current-drive-head pkg=outpost-drive-core test=live_auth OUTPOST_BIN=(built_from=server-v1.1.0 pkg=./cmd/outpost)"
-    assert_contains "$log" "suite_marker=current-drive-head pkg=outpost-drive-core test=live_sync OUTPOST_BIN=(built_from=server-v1.1.0 pkg=./cmd/outpost)"
+    # Whole-file live_sync run MUST pass --include-ignored --exact --skip live_delta_v2_cursors!
+    assert_contains "$log" "--test live_sync -- --include-ignored --exact --skip live_delta_v2_cursors --nocapture"
     assert_contains "$log" "suite_marker=current-drive-head pkg=outpost-drive-core test=live_content OUTPOST_BIN=(built_from=server-v1.1.0 pkg=./cmd/outpost)"
     assert_contains "$log" "suite_marker=current-drive-head pkg=outpost-drive-core test=live_offline OUTPOST_BIN=(built_from=server-v1.1.0 pkg=./cmd/outpost) FAKES3=(built_from=current-drive-head pkg=./cmd/outpost-fakes3)"
+    assert_contains "$log" "suite_marker=current-drive-head pkg=outpost-drive-core test=live_shares_updates OUTPOST_BIN=(built_from=server-v1.1.0 pkg=./cmd/outpost)"
     assert_not_contains "$log" "test=live_future_cap"
-    assert_not_contains "$log" "test=live_shares_updates"
+    # Verify named test itself was NOT invoked separately.
+    assert_not_contains "$log" "--exact live_delta_v2_cursors"
 
     local wt_count
     wt_count=$(git -C "$t/repo" worktree list --porcelain | grep -c '^worktree ')
     assert_eq "$wt_count" "1" "temp git worktree must be removed after drive-edge run"
+}
+
+test_run_compat_fails_loudly_when_suite_matches_zero_tests() {
+    local t="$scratch/$current"
+    make_fake_toolchain "$t/bin" "$t/log"
+    new_repo "$t/repo"
+    seed_drive_test_files "$t/repo"
+    mark_repo_drive_capable "$t/repo"
+    commit_and_tag "$t/repo" "current-zero" "" 1800000000 0
+
+    local out status=0
+    out=$(PATH="$t/bin:$PATH" FAKE_LOG="$t/log" FAKE_CARGO_LIST_EMPTY=1 \
+        "$run_script" --edge current --repo-dir "$t/repo" 2>&1) || status=$?
+    ((status != 0)) || fail "run-compat must fail loudly when cargo --list matches 0 tests"
+    assert_contains "$out" "matched 0 tests"
 }
 
 test_run_compat_server_edge_runs_oldest_drive_tag_against_candidate_server() {
@@ -854,21 +994,28 @@ test_drive_compat_workflow_guards_pinning_and_security() {
     local wf="$root/.github/workflows/drive-compat.yml"
     [[ -f $wf ]] || fail "missing $wf"
 
-    local body drive_job server_job current_job
+    local body unit_job drive_job server_job current_job
     body=$(cat "$wf")
+    unit_job=$(extract_job_block "$wf" "compat-unit-tests")
     drive_job=$(extract_job_block "$wf" "drive-edge")
     server_job=$(extract_job_block "$wf" "server-edge")
     current_job=$(extract_job_block "$wf" "current-self-test")
 
-    # Triggers & reusable workflow hygiene.
+    # Triggers, concurrency isolation per edge/ref, and reusable workflow hygiene.
     assert_contains "$body" "schedule:"
     assert_contains "$body" "pull_request:"
     assert_contains "$body" "workflow_dispatch:"
     assert_contains "$body" "workflow_call:"
     assert_contains "$body" "contents: read"
+    assert_contains "$body" "inputs.edge || 'all'"
+    assert_contains "$body" "inputs.ref || github.ref"
     assert_not_contains "$body" "contents: write"
     assert_not_contains "$body" "github.event_name == 'workflow_call'"
     assert_not_contains "$body" "github.event_name != 'workflow_call'"
+
+    # compat-unit-tests validates edge input and fetches tags.
+    assert_contains "$unit_job" "Validate edge input"
+    assert_contains "$unit_job" "fetch-tags: true"
 
     # Every `uses:` action must be pinned to a full 40-hex commit SHA.
     local uses_line ref
@@ -894,21 +1041,29 @@ test_drive_compat_workflow_guards_pinning_and_security() {
     assert_contains "$server_job" "drive/tests/compat/run-compat.sh"
     assert_contains "$server_job" "--edge server"
 
+    # current-self-test must run automatically on PRs and nightly schedule as well as edge=current.
+    assert_contains "$current_job" "inputs.edge == 'current'"
+    assert_contains "$current_job" "github.event_name == 'pull_request'"
+    assert_contains "$current_job" "github.event_name == 'schedule'"
     assert_contains "$current_job" "drive/tests/compat/run-compat.sh --edge current"
 
-    # Guard against GitHub Actions script injection: no `${{ inputs.*` inside `run:` blocks.
+    # Guard against GitHub Actions script injection across BOTH single-line and multi-line run: blocks.
     local bad_interp
     bad_interp=$(awk '
-        /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ { in_run=1; indent=0; next }
+        /^[[:space:]]*run:[[:space:]]*[|>][+-]?[[:space:]]*$/ { in_run=1; indent=0; next }
+        /^[[:space:]]*run:[[:space:]]*/ {
+            if ($0 ~ /\$\{\{[[:space:]]*(inputs\.|github\.event\.|github\.head_ref)/) { print NR ":" $0 }
+            next
+        }
         in_run {
             if ($0 ~ /^[[:space:]]*$/) { next }
             match($0, /^[[:space:]]*/)
             if (indent == 0) { indent = RLENGTH }
             if (RLENGTH < indent) { in_run=0; next }
-            if ($0 ~ /\$\{\{[[:space:]]*inputs\./) { print NR ":" $0 }
+            if ($0 ~ /\$\{\{[[:space:]]*(inputs\.|github\.event\.|github\.head_ref)/) { print NR ":" $0 }
         }
     ' "$wf")
-    assert_eq "$bad_interp" "" "must pass inputs via env:, never interpolate inputs.* directly in run:"
+    assert_eq "$bad_interp" "" "must pass inputs/event fields via env:, never interpolate directly in run:"
 
     # Verify drive/ci/11-compat.sh exists and is executable.
     local ci_script="$root/drive/ci/11-compat.sh"
@@ -920,6 +1075,7 @@ run test_drive_edge_selects_oldest_supported_semver_within_12m_window
 run test_drive_edge_requires_drive_capabilities_in_git_tag_tree_and_reads_updates_rs
 run test_server_edge_noop_and_selects_oldest_supported_drive_tag_within_6m_window
 run test_select_floor_tag_cli_validation
+run test_select_floor_tag_survives_branch_with_same_name_as_tag
 run test_filter_runs_all_wave1_suites_when_all_capabilities_present
 run test_filter_skips_newer_capability_tests_without_affecting_baseline_flows
 run test_filter_fails_loudly_on_missing_baseline_capability_or_invalid_protocol
@@ -927,6 +1083,7 @@ run test_capabilities_manifest_tracks_all_live_integration_tests
 run test_probe_meta_handles_https_server_and_failures
 run test_run_compat_drive_edge_noop_before_floor_tag
 run test_run_compat_drive_edge_builds_floor_server_filters_capabilities_and_cleans_up
+run test_run_compat_fails_loudly_when_suite_matches_zero_tests
 run test_run_compat_server_edge_runs_oldest_drive_tag_against_candidate_server
 run test_run_compat_cleans_up_worktree_on_test_failure
 run test_run_compat_current_edge_and_cli_validation

@@ -127,13 +127,24 @@ collect_tag_records() {
         cat -- "$tags_file"
         return 0
     fi
-    git -C "$repo_dir" for-each-ref --format='%(refname:short) %(creatordate:unix)' refs/tags
+    git -C "$repo_dir" for-each-ref --format='%(refname:strip=2) %(creatordate:unix)' refs/tags
+}
+
+git_grep_tag() {
+    local tag=$1 needle=$2
+    local err_out status=0
+    err_out=$(git -C "$repo_dir" grep -q "$needle" "refs/tags/${tag}^{commit}" -- internal/ api/openapi.json 2>&1) || status=$?
+    if ((status == 0)); then
+        return 0
+    elif ((status == 1)); then
+        return 1
+    fi
+    die "git grep failed while inspecting tag $tag for $needle (exit $status): $err_out"
 }
 
 tag_advertises_drive_support() {
     local tag=$1
-    git -C "$repo_dir" grep -q '"drive_oauth"' "refs/tags/${tag}^{commit}" -- internal/ api/openapi.json >/dev/null 2>&1 &&
-        git -C "$repo_dir" grep -q '"drive_protocol_revision"' "refs/tags/${tag}^{commit}" -- internal/ api/openapi.json >/dev/null 2>&1
+    git_grep_tag "$tag" '"drive_oauth"' && git_grep_tag "$tag" '"drive_protocol_revision"'
 }
 
 while (($# > 0)); do
@@ -248,6 +259,9 @@ fi
 best_at_or_before_cutoff=""
 best_oldest_eligible=""
 eligible_count=0
+below_floor_drive_tag=""
+
+tag_records=$(collect_tag_records)
 
 while IFS= read -r line || [[ -n $line ]]; do
     [[ -n $line && $line != \#* ]] || continue
@@ -263,6 +277,13 @@ while IFS= read -r line || [[ -n $line ]]; do
     if [[ -n $floor_ver ]]; then
         cmp=$(compare_semver "$tag" "$floor_ver")
         if ((cmp < 0)); then
+            if [[ $edge == drive && -z $tags_file && $skip_capability_tag_check -eq 0 ]]; then
+                if tag_advertises_drive_support "$tag"; then
+                    if [[ -z $below_floor_drive_tag ]] || (($(compare_semver "$tag" "$below_floor_drive_tag") < 0)); then
+                        below_floor_drive_tag=$tag
+                    fi
+                fi
+            fi
             continue
         fi
     fi
@@ -294,10 +315,14 @@ while IFS= read -r line || [[ -n $line ]]; do
             fi
         fi
     fi
-done < <(collect_tag_records)
+done <<<"$tag_records"
 
 if ((eligible_count == 0)); then
     if [[ $edge == drive ]]; then
+        if [[ -n $below_floor_drive_tag ]]; then
+            printf 'WARNING: drive-compat (drive edge): tag %s advertises Drive support but is below floor %s (MIN_DRIVE_SERVER_VERSION); update updates.rs if Drive shipped earlier\n' \
+                "$below_floor_drive_tag" "$min_server_version" >&2
+        fi
         printf 'drive-compat (drive edge): no final Drive-capable server tag >= %s found; clean no-op\n' "$min_server_version" >&2
     else
         printf 'drive-compat (server edge): no final drive-v* tag found; clean no-op\n' >&2
