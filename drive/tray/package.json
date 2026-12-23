@@ -1,0 +1,10 @@
+{
+  "name": "outpost-drive-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Outpost Drive lazy-spawned Tauri v2 Offline Manager UI",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
