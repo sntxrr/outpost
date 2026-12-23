@@ -93,6 +93,15 @@ The usual portable name rules apply. A file occupying a folder name returns
 `409 already_exists`. Clients send each file to its resolved parent through
 the normal simple or resumable upload endpoint.
 
+### Outpost Drive additive `/api/v1` extensions
+
+To support **Outpost Drive** and unified offline Drive mutations ([ADR-0039](0039-outpost-drive-native-virtual-drive-architecture.md)) without breaking existing clients, `/api/v1` adds:
+
+- **Recursive flat tree listing (`drive_recursive_list`)**: `GET /api/v1/drive/items?recursive=true` returns an ID-keyset-paginated flat tree snapshot directly from SQLite (zero per-row disk `stat` or S3 `HEAD`, excluding `.trash/` and missing rows, omitting per-folder summary subqueries, default limit 500 / max 1,000, cursor bound to `(recursive, show_hidden)`, `422` on incompatible `parent_id`/`view`/`folders_only`/`sort`/`order`), emitting `X-Outpost-Latest-Seq` on every page and supporting `show_hidden=true`.
+- **Mutation preconditions & idempotency (`drive_mutation_preconditions`)**: Optional `If-Match` / per-item `expected_write_etag` and `Idempotency-Key` support on Drive rename, move/transfer, and soft Trash (`DELETE /api/v1/drive/items/{id}`), returning `412 version_conflict` on stale tags.
+- **Optional `content_sha256` (`drive_content_sha256`) and device attribution (`drive_device_attribution`)**: Authenticated `drive.Item` responses expose optional lowercase hex `content_sha256` (never S3 MD5 ETags), `last_modified_device_name`, and `last_modified_source` (`drive | mobile | desktop | web | mcp | server | external`), all strictly omitted from public `Share Link` endpoints.
+- **Drive compatibility protocol (`drive_oauth`)**: `GET /api/v1/meta` adds independent `drive_protocol_revision`, `min_drive_protocol_revision`, and `warn_drive_protocol_revision` fields paired with `X-Outpost-Drive-Protocol` (`426 app_too_old` without token teardown).
+
 ## Considered Options
 
 - **Bare UUIDv7 IDs (no type prefix) or separate `note_id`s + `/s/{token}/api/...`**: Bare UUIDs parse natively into `UUID` structs in Swift/Kotlin/Rust, but sacrifice instant log/URL readability and runtime type-safety across five apps; separate `note_id`s add a fragile 1:1 mapping layer on top of Drive's `item_id`; mounting `Share Link` APIs at `/s/{token}/api/...` splits API routing across two prefixes.

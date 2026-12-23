@@ -128,13 +128,21 @@ _Avoid_: Device linking, QR login, magic link, device code
 An optional setting in the mobile app that asks for Face ID, a fingerprint or the device passcode before showing anything in Outpost after it has been out of view. Off by default. It hides the screens only: the device stays signed in and notifications still arrive.
 _Avoid_: Biometric login, PIN lock, screen lock, privacy lock
 
+**Outpost Drive**:
+The standalone native desktop virtual-drive utility (background sync daemon, OS-native mount at `~/Outpost Drive` on Linux/Windows or `~/Library/CloudStorage` on macOS, CLI, file-manager extensions, and tray or Omarchy bar UI) that gives desktop apps and editors on-demand access to a **User**'s Drive files and `Note Folder`s. Distinct from the **Drive** Workspace **App** inside the web and mobile UIs.
+_Avoid_: Desktop app, sync client, Drive app, mount agent
+
+**Free Up Space**:
+The action in **Outpost Drive** (and mobile Drive) that evicts locally cached bytes to reclaim disk space. On a specific file or folder, **Free Up Space** removes any **Available Offline** mark and evicts local copies back to online-only (blocked if unsent **Pending Changes** exist). Globally (the Offline Manager button or `outpost-drive free-up-space` with no path), it clears only the automatic cache and leaves **Available Offline** items untouched.
+_Avoid_: Unpin, dehydrate, evict, clear offline
+
 **Available Offline**:
-A mark a **User** puts on a Drive file or folder in the mobile app so a copy is kept on that device and kept current, for opening without a connection. A marked folder covers everything inside it. Distinct from the automatic cache of things recently opened, which the device may clear at any time.
+A mark a **User** puts on a Drive file or folder in the mobile app or **Outpost Drive** so a copy is kept on that device and kept current, for opening without a connection. A marked folder covers everything inside it, including newly added items. Distinct from the automatic cache of things recently opened, which the device may clear at any time and which never evicts **Available Offline** items.
 _Avoid_: Pinned file, downloaded, synced folder, saved for offline, offline pin
 
 **Pending Changes**:
-Things a **User** did in the mobile app that the **Instance** has not accepted yet, such as an email written without a connection or a note edited on a plane. They stay on that device until the Instance accepts them or the User cancels them, and the app shows them as "Waiting to send". Distinct from the **Provider Outbox**, which is on the Instance, and from Mail's scheduled sends.
-_Avoid_: Outbox, offline queue, offline edits, unsent items
+Changes a **User** made on a mobile app or in **Outpost Drive** that the **Instance** has not accepted yet — such as an email written without a connection, a note edited on a plane, or offline Drive edits, renames, moves, folder creates, and Trash deletes. They stay durably on that device until the **Instance** accepts them or the **User** cancels them, and the mobile app shows them as "Waiting to send". Distinct from the **Provider Outbox** (which lives on the **Instance**) and from Mail's scheduled sends.
+_Avoid_: Outbox, offline queue, outbound queue, offline edits, unsent items
 
 **Push Relay**:
 The service run by the Outpost project that passes notifications from an **Instance** to Apple's and Google's push services, so the mobile apps from the app stores can be woken. It is told only that something happened and an opaque ID, never what the notification says. An **Admin** chooses whether their Instance uses it.
@@ -188,8 +196,8 @@ A Mail conversation, or a single message when conversations aren't grouped, that
 _Avoid_: Starred, flagged, sticky
 
 **Sync Conflict**:
-A preserved local edit to a Calendar event or Contact that collided with a newer remote change on a Sync Connection, held for User review while the remote copy stays live.
-_Avoid_: Merge conflict, sync error, duplicate copy
+A preserved local edit that collided with a newer remote change. For Calendar events and Contacts on a **Sync Connection**, the remote copy stays live while the local edit is held for review. In **Outpost Drive** (and unified mobile Drive), the **User**'s local file stays live while the server's version is held read-only in the durable conflict store with both versions' timestamps and device attribution until the **User** chooses **Keep mine**, **Keep the server's**, or **Keep both**.
+_Avoid_: Merge conflict, sync error, duplicate copy, conflicted copy
 
 **Contact Group**:
 A named set of contacts scoped to a single Address Book, stored natively as a separate group vCard locally or mapped to the upstream provider's native group model on a Sync Connection.
