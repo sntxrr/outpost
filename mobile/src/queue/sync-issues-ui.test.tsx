@@ -13,6 +13,9 @@ import { MOBILE_CAPABILITIES } from '../auth/capabilities';
 import type { AuthSessionState, ForegroundAppState } from '../core/contracts';
 import { openDurableDatabase, type DurableStore } from '../storage/durable-db';
 import {
+  createDurableDriveStagingStore,
+} from '../storage/durable-drive-staging';
+import {
   createDurableWave2StagingStore,
   type DurableWave2StagingStore,
 } from '../storage/durable-wave2-staging';
@@ -29,6 +32,10 @@ import {
   enqueueCalendarEventResponse,
   registerCalendarReplayRules,
 } from './calendar-replay-rules';
+import {
+  enqueueDriveFileEdit,
+  registerDriveReplayRules,
+} from './drive-replay-rules';
 import { createPendingChangesEngine, type PendingChangesEngine } from './engine';
 import { MAIL_PENDING_ACTIONS, MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import { PendingCalendarConfirmPrompt } from './PendingCalendarConfirmPrompt';
@@ -42,7 +49,7 @@ import {
   enqueueTaskScalarPatch,
   registerTaskReplayRules,
 } from './tasks-replay-rules';
-import type { QueueAuthSession } from './types';
+import type { PendingChangesRegistry, QueueAuthSession } from './types';
 
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
@@ -127,6 +134,7 @@ interface TestHarness {
   readonly tempDir: string;
   readonly durableStore: DurableStore;
   readonly stagingStore: DurableWave2StagingStore;
+  readonly registry: PendingChangesRegistry;
   readonly engine: PendingChangesEngine;
   readonly requests: { url: string; method: string; body: unknown }[];
   advanceMs: (ms: number) => void;
@@ -201,6 +209,7 @@ async function createTestHarness(options?: {
     tempDir,
     durableStore,
     stagingStore,
+    registry,
     engine,
     requests,
     advanceMs,
@@ -1144,4 +1153,202 @@ describe('SyncIssuesSheet', () => {
       }
     },
   );
+
+  it('surfaces Drive 412 conflicts with timestamps, device attribution, Open to compare, and Keep mine / Keep the server’s / Keep both (#1287)', async () => {
+    const harness = await createTestHarness();
+    const driveStagingStore = createDurableDriveStagingStore({
+      durableStore: harness.durableStore,
+    });
+    registerDriveReplayRules(harness.registry, {
+      durableStore: harness.durableStore,
+      driveStagingStore,
+      getLocalDeviceName: () => 'Pixel 9',
+    });
+
+    try {
+      const uploadCalls: { name: string | null; collision: string | null; ifMatch: string | null }[] = [];
+      harness.setFetchHandler(async (url, init) => {
+        const parsed = new URL(url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const headers = new Headers(init?.headers);
+        if (parsed.pathname === '/api/v1/drive/items/itm_report' && method === 'GET') {
+          return jsonResponse({
+            id: 'itm_report',
+            kind: 'file',
+            name: 'Report.md',
+            parent_id: 'fld_work',
+            path: 'Work/Report.md',
+            mime_type: 'text/markdown',
+            size_bytes: 28,
+            write_etag: '"w-srv-5"',
+            content_sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            modified_at: '2026-12-23T09:10:00.000Z',
+            last_modified_device_name: 'MacBook Pro',
+            last_modified_source: 'drive',
+          });
+        }
+        if (parsed.pathname === '/api/v1/drive/items/itm_report/download' && method === 'GET') {
+          return new Response('Server version from MacBook', { status: 200 });
+        }
+        if (parsed.pathname === '/api/v1/drive/items/upload' && method === 'POST') {
+          const ifMatch = headers.get('if-match');
+          uploadCalls.push({
+            name: parsed.searchParams.get('name'),
+            collision: parsed.searchParams.get('collision'),
+            ifMatch,
+          });
+          if (ifMatch === '"w-base-1"') {
+            return jsonResponse({ code: 'version_conflict', detail: 'Changed remotely' }, 412);
+          }
+          return jsonResponse({
+            id: 'itm_report_saved',
+            kind: 'file',
+            name: parsed.searchParams.get('name'),
+            write_etag: '"w-srv-6"',
+          }, 200);
+        }
+        return jsonResponse({ title: 'Unexpected' }, 500);
+      });
+
+      const edit = await enqueueDriveFileEdit(
+        harness.engine,
+        harness.durableStore,
+        {
+          itemId: 'itm_report',
+          name: 'Report.md',
+          parentId: 'fld_work',
+          mimeType: 'text/markdown',
+          textContent: 'Local draft on Pixel',
+          baseWriteEtag: '"w-base-1"',
+          localModifiedAt: '2026-12-23T09:15:00.000Z',
+          localDeviceName: 'Pixel 9',
+        },
+        driveStagingStore,
+      );
+      await harness.engine.flush();
+
+      const metrics = mockViewport(390, 844);
+      const queryClient = new QueryClient();
+      const view = await render(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <SyncIssuesSheet
+                visible
+                onClose={jest.fn()}
+                engine={harness.engine}
+                stagingStore={harness.stagingStore}
+                driveStagingStore={driveStagingStore}
+                durableStore={harness.durableStore}
+                localDeviceName="Pixel 9"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      // Attribution card shows both versions' device names and timestamps.
+      const attribution = await screen.findByTestId(`sync-issue-drive-attribution-${edit.id}`);
+      expect(attribution).toHaveTextContent(/Pixel 9/);
+      expect(attribution).toHaveTextContent(/MacBook Pro \(Outpost Drive\)/);
+      expect(attribution).toHaveTextContent(/Dec 23, 2026/);
+
+      // Open to compare renders shared ConflictCompareSheet with both versions' text.
+      await fireEvent.press(screen.getByTestId(`sync-issue-drive-compare-${edit.id}`));
+      const compareSheet = await screen.findByTestId('sync-issues-drive-compare-sheet');
+      expect(compareSheet).toBeTruthy();
+      expect(screen.getByTestId('sync-issues-drive-compare-sheet-remote')).toHaveTextContent(
+        /Server version from MacBook/,
+      );
+      expect(screen.getByTestId('sync-issues-drive-compare-sheet-local')).toHaveTextContent(
+        /Local draft on Pixel/,
+      );
+
+      // Choosing Keep both inside compare sheet creates conflict copy & clears the issue!
+      await fireEvent.press(screen.getByTestId('sync-issues-drive-compare-sheet-save-copy'));
+      await waitFor(() => {
+        expect(screen.queryByTestId(`sync-issue-item-${edit.id}`)).toBeNull();
+      });
+      await act(async () => {
+        await harness.engine.flush();
+      });
+      expect(
+        uploadCalls.some(
+          (c) =>
+            c.name === 'Report (Conflict from Pixel 9 2026-12-23).md' &&
+            c.collision === 'keep_both',
+        ),
+      ).toBe(true);
+
+      // Stage a second conflict and verify inline Keep mine and Keep the server's buttons.
+      let edit2Id = '';
+      await act(async () => {
+        const edit2 = await enqueueDriveFileEdit(
+          harness.engine,
+          harness.durableStore,
+          {
+            itemId: 'itm_report',
+            name: 'Report.md',
+            parentId: 'fld_work',
+            mimeType: 'text/markdown',
+            textContent: 'Second local edit',
+            baseWriteEtag: '"w-base-1"',
+            localModifiedAt: '2026-12-23T09:20:00.000Z',
+            localDeviceName: 'Pixel 9',
+          },
+          driveStagingStore,
+        );
+        edit2Id = edit2.id;
+        await harness.engine.flush();
+      });
+      await screen.findByTestId(`sync-issue-drive-keep-mine-${edit2Id}`);
+      await fireEvent.press(screen.getByTestId(`sync-issue-drive-keep-mine-${edit2Id}`));
+      await waitFor(() => {
+        expect(screen.queryByTestId(`sync-issue-item-${edit2Id}`)).toBeNull();
+      });
+      await act(async () => {
+        await harness.engine.flush();
+      });
+      expect(
+        uploadCalls.some(
+          (c) =>
+            c.name === 'Report.md' &&
+            c.collision === 'replace' &&
+            c.ifMatch === '"w-srv-5"',
+        ),
+      ).toBe(true);
+
+      let edit3Id = '';
+      await act(async () => {
+        const edit3 = await enqueueDriveFileEdit(
+          harness.engine,
+          harness.durableStore,
+          {
+            itemId: 'itm_report',
+            name: 'Report.md',
+            parentId: 'fld_work',
+            mimeType: 'text/markdown',
+            textContent: 'Third local edit to drop',
+            baseWriteEtag: '"w-base-1"',
+            localModifiedAt: '2026-12-23T09:25:00.000Z',
+            localDeviceName: 'Pixel 9',
+          },
+          driveStagingStore,
+        );
+        edit3Id = edit3.id;
+        await harness.engine.flush();
+      });
+      await screen.findByTestId(`sync-issue-drive-keep-server-${edit3Id}`);
+      await fireEvent.press(screen.getByTestId(`sync-issue-drive-keep-server-${edit3Id}`));
+      await waitFor(() => {
+        expect(screen.queryByTestId(`sync-issue-item-${edit3Id}`)).toBeNull();
+      });
+      expect(await driveStagingStore.listConflicts()).toHaveLength(0);
+
+      await view.unmount();
+      queryClient.clear();
+    } finally {
+      await harness.cleanup();
+    }
+  });
 });

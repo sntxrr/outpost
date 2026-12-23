@@ -184,23 +184,25 @@ export function PreviewFrame({
     const actions: ActionSheetAction[] = [];
     if (itemActions.onRename) {
       const onRename = itemActions.onRename;
+      const renameDisabled = isOffline && !itemActions.canRenameOffline;
       actions.push({
         id: 'rename',
         label: 'Rename',
         icon: Pencil,
-        disabled: isOffline,
-        detail: offlineDetail,
+        disabled: renameDisabled,
+        detail: renameDisabled ? (itemActions.structuralOfflineHint ?? offlineDetail) : null,
         onPress: () => onRename(item),
       });
     }
     if (itemActions.onMove) {
       const onMove = itemActions.onMove;
+      const moveDisabled = isOffline && !itemActions.canMoveOffline;
       actions.push({
         id: 'move',
         label: 'Move',
         icon: FolderInput,
-        disabled: isOffline,
-        detail: offlineDetail,
+        disabled: moveDisabled,
+        detail: moveDisabled ? (itemActions.structuralOfflineHint ?? offlineDetail) : null,
         onPress: () => onMove(item),
       });
     }
@@ -272,7 +274,7 @@ export function PreviewFrame({
         tone: 'danger',
         destructive: true,
         disabled: trashDisabled,
-        detail: trashDisabled ? offlineDetail : null,
+        detail: trashDisabled ? (itemActions.structuralOfflineHint ?? offlineDetail) : null,
         onPress: () => void onTrash(item),
       });
     }
