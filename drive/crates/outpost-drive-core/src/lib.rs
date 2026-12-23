@@ -19,10 +19,12 @@ pub mod keystore;
 pub mod offline;
 pub mod protocol;
 pub mod revocation;
+pub mod shares;
 pub mod sse;
 pub mod storage;
 pub mod sync;
 pub mod tls;
+pub mod updates;
 
 pub use error::{DriveError, Result};
 pub use protocol::{
@@ -31,3 +33,14 @@ pub use protocol::{
     PARAM_DRIVE_PROTOCOL,
 };
 pub use revocation::{reconcile_accounts_on_sign_in, SignInReconciliation};
+pub use shares::{
+    CreateShareLinkRequest, ListShareLinksOptions, ShareLink, ShareLinkLifecycle, ShareLinkStatus,
+    ShareLinksClient, ShareLinksPage, UpdateShareLinkRequest,
+};
+pub use updates::{
+    CompatibilityState, CompatibilityStatus, DriveVersion, FileUpdateStateStore,
+    InMemoryUpdateStateStore, MissingCapabilityNotice, NoticeSeverity, SystemUpdateClock,
+    UpdateAndCompatibilityStatus, UpdateCheckContext, UpdateCheckGate, UpdateCheckState,
+    UpdateChecker, UpdateCheckerConfig, UpdateClock, UpdateStateStore, UpdateStatus,
+    UpdateStatusKind,
+};

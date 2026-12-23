@@ -94,6 +94,75 @@ pub struct CapabilitiesResponse {
     pub limits: serde_json::Value,
 }
 
+impl CapabilitiesResponse {
+    /// Returns `true` when the Instance advertises the named capability (e.g. `"drive_oauth"`).
+    pub fn has_capability(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|c| c == name)
+    }
+
+    /// Returns `true` when the `Instance` permits optional external lookups / outside calls
+    /// according to `GET /api/v1/me/capabilities`.
+    ///
+    /// Obeys both the current `features.external_lookups` boolean and any successor global
+    /// outside-calls switch (`features.external_calls`, `features.optional_external_calls`,
+    /// `features.external_lookups_enabled`, `features.external_calls_enabled`, or inverted
+    /// `features.disable_optional_external_calls` / `features.disable_external_calls`).
+    /// Fails closed (`false`) if `features` is missing or omits all positive switches.
+    pub fn allows_external_lookups(&self) -> bool {
+        let Some(features) = self.features.as_object() else {
+            return false;
+        };
+
+        const NEGATIVE_SWITCHES: &[&str] =
+            &["disable_optional_external_calls", "disable_external_calls"];
+        for key in NEGATIVE_SWITCHES {
+            if let Some(val) = features.get(*key) {
+                match val.as_bool() {
+                    Some(true) => return false,
+                    Some(false) => {}
+                    None => return false,
+                }
+            }
+        }
+
+        const POSITIVE_SWITCHES: &[&str] = &[
+            "external_lookups",
+            "external_calls",
+            "optional_external_calls",
+            "external_lookups_enabled",
+            "external_calls_enabled",
+        ];
+        let mut saw_positive_true = false;
+        for key in POSITIVE_SWITCHES {
+            if let Some(val) = features.get(*key) {
+                match val.as_bool() {
+                    Some(false) => return false,
+                    Some(true) => saw_positive_true = true,
+                    None => return false,
+                }
+            }
+        }
+
+        saw_positive_true
+    }
+
+    /// Returns `true` when `Share Link` creation is currently enabled on the `Instance`.
+    pub fn share_links_enabled(&self) -> bool {
+        self.features
+            .get("share_links")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Returns the Instance's maximum `Share Link` lifetime in hours, if capped.
+    pub fn share_max_lifetime_hours(&self) -> Option<u64> {
+        self.limits
+            .get("share_max_lifetime_hours")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&h| h > 0)
+    }
+}
+
 /// One page of `GET /api/v1/drive/items?recursive=true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecursiveListingPage {
@@ -1388,7 +1457,7 @@ impl DriveHttpClient {
         Ok(url)
     }
 
-    fn build_api_request(
+    pub(crate) fn build_api_request(
         &self,
         method: Method,
         url: url::Url,
@@ -1461,7 +1530,7 @@ fn apply_optional_if_match(req: RequestBuilder, if_match: Option<&str>) -> Resul
     }
 }
 
-fn apply_optional_idempotency_key(
+pub(crate) fn apply_optional_idempotency_key(
     req: RequestBuilder,
     idempotency_key: Option<&str>,
 ) -> Result<RequestBuilder> {
@@ -1586,7 +1655,7 @@ async fn decode_json_response<T: DeserializeOwned>(resp: Response, is_oauth: boo
     decode_ok_json(resp).await
 }
 
-async fn decode_ok_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+pub(crate) async fn decode_ok_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
     let status = resp.status();
     let bytes = resp.bytes().await?;
     let body_len = bytes.len();
@@ -1696,7 +1765,7 @@ fn parse_optional_latest_seq(resp: &Response) -> Result<Option<i64>> {
     Ok(Some(seq))
 }
 
-async fn ensure_success_status(resp: Response, is_oauth: bool) -> Result<Response> {
+pub(crate) async fn ensure_success_status(resp: Response, is_oauth: bool) -> Result<Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);

@@ -10,12 +10,14 @@ import React from 'react';
 import { Alert, Dimensions, Platform, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import {
   MobileRuntimeProvider,
   type MobileRuntimeContextValue,
 } from '@/core';
 
 import {
+  DRIVE_PENDING_ACTIONS,
   createPendingChangesEngine,
   createPendingChangesRegistry,
   registerDriveReplayRules,
@@ -1345,6 +1347,165 @@ describe('DriveScreen (live Drive browser)', () => {
     } finally {
       jest.useRealTimers();
       Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+    }
+  });
+
+  it('queues offline folder create, rename, and move with optimistic UI projection and replays on reconnect (#1287)', async () => {
+    const server = createFakeDriveServer();
+    let networkUp = false;
+    const queueEngine = await createTestQueueEngine(async (input, init) => {
+      if (!networkUp) {
+        throw new Error('Network offline');
+      }
+      return server.fakeFetch(input, init);
+    });
+    const controller = createDriveAvailableOfflineController(
+      createDurableAvailableOfflineStore({ durableStore }),
+    );
+    try {
+      queryClient.setQueryData(['drive', 'listing', 'folder', 'root', 'name', 'asc', false], {
+        pages: [
+          {
+            items: [
+              folder('fld_projects', 'Projects', { has_subfolders: true }),
+              file('itm_report', 'Report.pdf', { size_bytes: 1_200_000, write_etag: '"w-rep-1"' }),
+            ],
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          },
+        ],
+        pageParams: [null],
+      });
+
+      const { view } = await renderDrive({
+        apiClient: server.apiClient,
+        isOffline: true,
+        queueEngine,
+        durableStore,
+        availableOffline: controller,
+        capabilities: [MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS],
+      });
+
+      expect(await screen.findByText('Report.pdf')).toBeTruthy();
+
+      // 1. Offline New folder queues drive.folder.create and appears optimistically in the list.
+      await fireEvent.press(screen.getByTestId('drive-new-button'));
+      await fireEvent.press(await screen.findByTestId('drive-new-menu-new-folder'));
+      await fireEvent.changeText(await screen.findByTestId('drive-name-sheet-input'), 'Offline Docs');
+      await fireEvent.press(screen.getByTestId('drive-name-sheet-submit'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('toast-host')).toHaveTextContent(/Created folder “Offline Docs” · Offline/),
+      );
+      expect(await screen.findByText('Offline Docs')).toBeTruthy();
+
+      // 2. Offline Rename queues drive.item.rename and updates the visible row name optimistically.
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-menu'));
+      await fireEvent.press(await screen.findByTestId('drive-item-menu-rename'));
+      await fireEvent.changeText(await screen.findByTestId('drive-name-sheet-input'), 'Q4 Report.pdf');
+      await fireEvent.press(screen.getByTestId('drive-name-sheet-submit'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('toast-host')).toHaveTextContent(/Renamed to “Q4 Report\.pdf” · Offline/),
+      );
+      expect(await screen.findByText('Q4 Report.pdf')).toBeTruthy();
+
+      // 3. Offline Move can target the newly created offline folder in DriveFolderPickerSheet!
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-menu'));
+      await fireEvent.press(await screen.findByTestId('drive-item-menu-move'));
+      const picker = await screen.findByTestId('drive-folder-picker');
+      const offlineFolderInPicker = await within(picker).findByText('Offline Docs');
+      await fireEvent.press(offlineFolderInPicker);
+      await fireEvent.press(screen.getByTestId('drive-folder-picker-confirm'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('toast-host')).toHaveTextContent(/Moved Q4 Report\.pdf · Offline/),
+      );
+      expect(queueEngine.getSnapshot().items.map((row) => row.action)).toEqual([
+        DRIVE_PENDING_ACTIONS.FOLDER_CREATE,
+        DRIVE_PENDING_ACTIONS.ITEM_RENAME,
+        DRIVE_PENDING_ACTIONS.ITEM_MOVE,
+      ]);
+
+      // 4. Reconnect and flush: folder create + rename + move replay cleanly against server.
+      networkUp = true;
+      await act(async () => {
+        await queueEngine.flush({ ignoreBackoff: true });
+      });
+      expect(queueEngine.getSnapshot().counts.total).toBe(0);
+      expect(
+        server.requests.some(
+          (r) =>
+            r.method === 'POST' &&
+            r.path === '/api/v1/drive/items/folders' &&
+            (r.body as { name?: string })?.name === 'Offline Docs',
+        ),
+      ).toBe(true);
+      expect(
+        server.requests.some(
+          (r) =>
+            r.method === 'PATCH' &&
+            r.path === '/api/v1/drive/items/itm_report' &&
+            (r.body as { name?: string })?.name === 'Q4 Report.pdf',
+        ),
+      ).toBe(true);
+      expect(
+        server.requests.some(
+          (r) =>
+            r.method === 'POST' &&
+            r.path === '/api/v1/drive/items/transfer' &&
+            (r.body as { operation?: string })?.operation === 'move',
+        ),
+      ).toBe(true);
+
+      await view.unmount();
+    } finally {
+      await queueEngine.stop();
+    }
+  });
+
+  it('keeps structural offline Drive mutations online-only with "Needs Outpost server 1.1.0 or later" when drive_mutation_preconditions is absent (#1287)', async () => {
+    const server = createFakeDriveServer();
+    const queueEngine = await createTestQueueEngine();
+    try {
+      queryClient.setQueryData(['drive', 'listing', 'folder', 'root', 'name', 'asc', false], {
+        pages: [
+          {
+            items: [file('itm_report', 'Report.pdf', { size_bytes: 1_200_000 })],
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          },
+        ],
+        pageParams: [null],
+      });
+
+      const { view } = await renderDrive({
+        apiClient: server.apiClient,
+        isOffline: true,
+        queueEngine,
+        durableStore,
+        capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH],
+      });
+
+      await screen.findByText('Report.pdf');
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-menu'));
+
+      const renameAction = await screen.findByTestId('drive-item-menu-rename');
+      const moveAction = screen.getByTestId('drive-item-menu-move');
+      const trashAction = screen.getByTestId('drive-item-menu-trash');
+
+      expect(renameAction.props.accessibilityState?.disabled).toBe(true);
+      expect(moveAction.props.accessibilityState?.disabled).toBe(true);
+      expect(trashAction.props.accessibilityState?.disabled).toBe(true);
+      expect(renameAction).toHaveTextContent(/Needs Outpost server 1\.1\.0 or later/);
+      expect(moveAction).toHaveTextContent(/Needs Outpost server 1\.1\.0 or later/);
+      expect(trashAction).toHaveTextContent(/Needs Outpost server 1\.1\.0 or later/);
+
+      await view.unmount();
+    } finally {
+      await queueEngine.stop();
     }
   });
 });
