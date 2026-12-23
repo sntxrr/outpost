@@ -16,7 +16,7 @@
  * Workspace Header, its slots, the User menu and the Navigation Rail are the
  * `shell` feature (shell/*.css).
  */
-@layer components.shared, components.shell, components.workbench, components.ui, components.mcp, components.emoji, components.mail, components.notes, components.drive, components.calendar, components.calendar-invitations, components.contacts, components.tasks, components.settings, components.admin, components.shares, components.admin-system, components.admin-jobs, components.admin-logs, components.admin-audit, components.admin-backups, components.admin-smtp, components.admin-notices, components.admin-connected, components.admin-ai, components.oauth, components.account-refusal;
+@layer components.shared, components.shell, components.workbench, components.ui, components.preview, components.mcp, components.emoji, components.mail, components.notes, components.drive, components.calendar, components.calendar-invitations, components.contacts, components.tasks, components.settings, components.admin, components.shares, components.admin-system, components.admin-jobs, components.admin-logs, components.admin-audit, components.admin-backups, components.admin-smtp, components.admin-notices, components.admin-connected, components.admin-ai, components.oauth, components.account-refusal;
 
 @theme {
   --font-sans: "Inter Variable", system-ui, sans-serif;

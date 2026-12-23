@@ -2,7 +2,7 @@ import { readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BrowserContext, Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, regularUser, setPreferences, test, type FakeMailServer } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, openUserMenu, pickTime, post, regularUser, searchableMultiPagePDF, setPreferences, test, type FakeMailServer } from './instance';
 import {
   phoneLandmarksForRow, phoneRowProblems, surfaceRowProblems, surfaceStyles, surfaceWalks,
   type LandmarkReadings, type PhoneLandmarkReading, type PhoneLandmarkReadings, type SurfaceRow, type SurfaceSeed, type SurfaceStyle,
@@ -1982,5 +1982,142 @@ test('User Settings external_lookups_enabled and Admin -> General Privacy opt-ou
     await expect(privacySection).toBeVisible();
     const userOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(userOverflow, `/settings/security phone/${mode} overflow`).toBeLessThanOrEqual(1);
+  }
+});
+
+test('Shared full-screen Web File Previewer renders distinctly across inset, hybrid, and flat Surface styles in Light and Dark modes and uses the edge-to-edge phone look', async ({
+  page,
+  context,
+  origin,
+  dataDir,
+}) => {
+  await turnMotionOff(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+  const uploadRes = await context.request.post(`${origin}/api/v1/drive/items/folders`, {
+    headers: { Origin: origin },
+    data: { name: 'PreviewSurface' },
+  });
+  expect(uploadRes.ok()).toBe(true);
+  const usersDir = join(dataDir, 'storage', 'users');
+  const [userFolder] = await readdir(usersDir);
+  await writeFile(
+    join(usersDir, userFolder!, 'PreviewSurface', 'surface.pdf'),
+    searchableMultiPagePDF(['Surface PDF Check Page One', 'Surface PDF Check Page Two']),
+  );
+  await post(context, origin, '/drive/rescan');
+
+  await page.goto('/drive');
+  await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'PreviewSurface', exact: true }).click();
+  await page.getByRole('table', { name: 'PreviewSurface list' }).getByRole('link', { name: 'surface.pdf', exact: true }).click();
+
+  const lightbox = page.getByTestId('drive-lightbox');
+  await expect(lightbox).toBeVisible();
+  await expect(lightbox.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
+  await lightbox.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(lightbox.getByRole('complementary', { name: 'File details', exact: true })).toBeVisible();
+  await page.keyboard.press('Control+f');
+  await expect(lightbox.getByTestId('preview-pdf-find-bar')).toBeVisible();
+
+  const readPreviewMetrics = () =>
+    page.evaluate(() => {
+      const dialog = document.querySelector<HTMLElement>('[data-testid="drive-lightbox"]')!;
+      const header = dialog.querySelector<HTMLElement>('.drive-lightbox-header')!;
+      const body = dialog.querySelector<HTMLElement>('.drive-lightbox-body')!;
+      const footer = dialog.querySelector<HTMLElement>('.drive-lightbox-footer')!;
+      const stage = dialog.querySelector<HTMLElement>('.drive-lightbox-stage')!;
+      const meta = dialog.querySelector<HTMLElement>('.drive-lightbox-meta')!;
+      const findBar = dialog.querySelector<HTMLElement>('.preview-pdf-find')!;
+      const zoomControls = dialog.querySelector<HTMLElement>('.preview-zoom-controls')!;
+      const rect = dialog.getBoundingClientRect();
+      const bodyRect = body.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      const h = getComputedStyle(header);
+      const s = getComputedStyle(stage);
+      const m = getComputedStyle(meta);
+      const f = getComputedStyle(findBar);
+      const z = getComputedStyle(zoomControls);
+      return {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        bodyBottom: Math.round(bodyRect.bottom),
+        footerTop: Math.round(footerRect.top),
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        headerBg: h.backgroundColor,
+        headerBorderBottom: `${h.borderBottomWidth} ${h.borderBottomColor}`,
+        stageMargin: s.margin,
+        stageRadius: s.borderTopLeftRadius,
+        stageShadow: s.boxShadow,
+        stageBg: s.backgroundColor,
+        metaMargin: m.margin,
+        metaRadius: m.borderTopLeftRadius,
+        metaShadow: m.boxShadow,
+        metaBorderLeft: `${m.borderLeftWidth} ${m.borderLeftColor}`,
+        findRadius: f.borderTopLeftRadius,
+        zoomRadius: z.borderTopLeftRadius,
+      };
+    });
+
+  for (const mode of ['light', 'dark'] as const) {
+    const bySurface: Record<SurfaceStyle, Awaited<ReturnType<typeof readPreviewMetrics>>> = {} as never;
+    for (const surface of surfaceStyles) {
+      await page.evaluate(
+        ([s, m]) => {
+          document.documentElement.dataset.surface = s;
+          document.documentElement.dataset.mode = m;
+        },
+        [surface, mode] as const,
+      );
+      const metrics = await readPreviewMetrics();
+      expect(Math.abs(metrics.width - metrics.vw), `${surface}/${mode} full-width`).toBeLessThanOrEqual(1);
+      expect(Math.abs(metrics.height - metrics.vh), `${surface}/${mode} full-height`).toBeLessThanOrEqual(1);
+      expect(metrics.footerTop, `${surface}/${mode} footer below body`).toBeGreaterThanOrEqual(metrics.bodyBottom - 1);
+      expect(metrics.overflowX, `${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+      bySurface[surface] = metrics;
+    }
+
+    // Inset vs Hybrid: Details card framing & header differ while both keep inset stage.
+    expect(bySurface.inset.metaRadius, `${mode}: inset Details card differs from hybrid`).not.toBe(bySurface.hybrid.metaRadius);
+    expect(bySurface.inset.metaShadow, `${mode}: inset Details shadow differs from hybrid`).not.toBe(bySurface.hybrid.metaShadow);
+
+    // Hybrid vs Flat: Stage framing, Find bar radius, and zoom group radius differ.
+    expect(bySurface.hybrid.stageMargin, `${mode}: hybrid stage margin differs from flat`).not.toBe(bySurface.flat.stageMargin);
+    expect(bySurface.hybrid.stageRadius, `${mode}: hybrid stage radius differs from flat`).not.toBe(bySurface.flat.stageRadius);
+    expect(bySurface.hybrid.stageShadow, `${mode}: hybrid stage shadow differs from flat`).not.toBe(bySurface.flat.stageShadow);
+    expect(bySurface.hybrid.findRadius, `${mode}: hybrid Find bar radius differs from flat`).not.toBe(bySurface.flat.findRadius);
+    expect(bySurface.hybrid.zoomRadius, `${mode}: hybrid zoom controls radius differs from flat`).not.toBe(bySurface.flat.zoomRadius);
+
+    // Flat invariants: edge-to-edge zero margin/radius/shadow.
+    expect(bySurface.flat.stageMargin).toBe('0px');
+    expect(bySurface.flat.stageRadius).toBe('0px');
+    expect(bySurface.flat.stageShadow).toBe('none');
+  }
+
+  // Verify Light vs Dark background contrast in Flat mode.
+  await page.evaluate(() => {
+    document.documentElement.dataset.surface = 'flat';
+    document.documentElement.dataset.mode = 'light';
+  });
+  const lightBg = (await readPreviewMetrics()).stageBg;
+  await page.evaluate(() => {
+    document.documentElement.dataset.mode = 'dark';
+  });
+  const darkBg = (await readPreviewMetrics()).stageBg;
+  expect(lightBg).not.toBe(darkBg);
+
+  // Verify Phone look (390×844) in Light & Dark modes.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => { document.documentElement.dataset.mode = m; }, mode);
+    const phoneMetrics = await readPreviewMetrics();
+    expect(Math.abs(phoneMetrics.width - phoneMetrics.vw), `phone/${mode} width`).toBeLessThanOrEqual(1);
+    expect(Math.abs(phoneMetrics.height - phoneMetrics.vh), `phone/${mode} height`).toBeLessThanOrEqual(1);
+    expect(phoneMetrics.stageMargin, `phone/${mode} margin`).toBe('0px');
+    expect(phoneMetrics.stageRadius, `phone/${mode} radius`).toBe('0px');
+    expect(phoneMetrics.stageShadow, `phone/${mode} shadow`).toBe('none');
+    expect(phoneMetrics.overflowX, `phone/${mode} overflow`).toBeLessThanOrEqual(1);
   }
 });

@@ -28,7 +28,7 @@ import { downloadItemURL, downloadSelectionURL, useDriveDownload } from './downl
 import { DriveEntries, type DropTarget } from './entries';
 import { DriveFolderDialog, DriveMoveFilterDialog } from './folder-picker';
 import { arrowDirections, nearestInDirection } from './list-keys';
-import { DriveLightbox } from './lightbox';
+import { DriveFilePreviewer } from './drive-previewer';
 import { DriveFolderTree } from './folder-tree';
 import { isIndexing, useListing, type Breadcrumb, type DriveOrder, type DriveSort, type DriveView, type Item } from './listing';
 import { DriveOrganizeDialog, runDriveAction, type DriveAction } from './organize';
@@ -1498,7 +1498,7 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
             } />}
         </div>
         </>}
-        {previewItem && !uploadsLoading && <DriveLightbox userID={userID} items={previewFiles} active={previewItem}
+        {previewItem && !uploadsLoading && <DriveFilePreviewer userID={userID} items={previewFiles} active={previewItem}
           onSelect={setPreviewID} close={() => {
             const id = previewItem.id;
             setPreviewID(undefined);

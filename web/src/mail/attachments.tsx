@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
-  Download, Eye, File, FileArchive, FileImage, FileMusic, FileSpreadsheet, FileText, FileType, FileVideoCamera, FolderInput,
+  Download, Eye, File, FileArchive, FileImage, FileMusic, FileSpreadsheet, FileText, FileType, FileVideoCamera, FolderInput, X,
 } from 'lucide-react';
 import { useId, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
@@ -9,15 +9,15 @@ import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { LazyBoundary, lazyComponent } from '../components/ui/lazy-boundary';
 import { useDriveDownload } from '../drive/download';
-import type { LightboxItem, LightboxSource } from '../drive/lightbox';
+import type { PreviewItem, PreviewSource } from '../preview/file-previewer';
 import { formatSize } from '../drive/format-size';
 import './attachments.css';
 
 const LazyDriveFolderDialog = lazyComponent(() =>
   import('../drive/folder-picker').then((m) => ({ default: m.DriveFolderDialog })),
 );
-const LazyDriveLightbox = lazyComponent(() =>
-  import('../drive/lightbox').then((m) => ({ default: m.DriveLightbox })),
+const LazyFilePreviewer = lazyComponent(() =>
+  import('../preview/file-previewer').then((m) => ({ default: m.FilePreviewer })),
 );
 
 export type MailAttachment = components['schemas']['MailAttachmentMeta'];
@@ -32,8 +32,8 @@ export function mailAttachmentsZipURL(messageID: string) {
 
 // Previews read the part through the Drive preview pipeline: the server
 // inspects the bytes and serves only the safe inline types it names.
-function mailLightboxSource(userID: string, messageID: string): LightboxSource {
-  const contentURL = (item: LightboxItem) => mailPartURL(messageID, item.id) + '?disposition=inline';
+function mailPreviewSource(userID: string, messageID: string): PreviewSource {
+  const contentURL = (item: PreviewItem) => mailPartURL(messageID, item.id) + '?disposition=inline';
   return {
     queryKey: (kind) => ['mail', userID, 'attachment-' + kind, messageID],
     metadata: async (item, signal) => requireData(await apiClient.GET('/api/v1/mail/messages/{id}/parts/{part_id}/metadata', {
@@ -70,7 +70,7 @@ export function canPreviewAttachment(att: MailAttachment) {
 /** What a Save to Drive dialog is saving: one attachment or all of them. */
 type SaveTarget = { kind: 'one'; partID: string; name: string } | { kind: 'all' };
 
-type SavedNotice = { text: string; folder?: string };
+type SavedNotice = { text: string; folder?: string; partID?: string };
 
 async function saveToDrive(messageID: string, target: SaveTarget, folder: string | undefined, key: string): Promise<SavedNotice> {
   const options = { body: folder ? { folder_id: folder } : {}, params: { header: { 'Idempotency-Key': key } } };
@@ -82,7 +82,7 @@ async function saveToDrive(messageID: string, target: SaveTarget, folder: string
       ...options, params: { ...options.params, path: { id: messageID } },
     }));
   const text = items.length === 1 ? `Saved ${items[0]?.name ?? 'the attachment'} to Drive.` : `Saved ${items.length} attachments to Drive.`;
-  return { text, folder };
+  return { text, folder, partID: target.kind === 'one' ? target.partID : undefined };
 }
 
 function AttachmentIcon({ att }: { att: MailAttachment }) {
@@ -128,8 +128,8 @@ export function MailAttachments({ userID, messageID, attachments }: {
   const queryClient = useQueryClient();
   const { start, checking } = useDriveDownload(setNotice);
   const items = attachments ?? [];
-  const source = useMemo(() => mailLightboxSource(userID, messageID), [userID, messageID]);
-  const previewable = useMemo<LightboxItem[]>(() => items.filter(canPreviewAttachment).map((att) => ({
+  const source = useMemo(() => mailPreviewSource(userID, messageID), [userID, messageID]);
+  const previewable = useMemo<PreviewItem[]>(() => items.filter(canPreviewAttachment).map((att) => ({
     id: att.part_id,
     name: attachmentName(att),
     size_bytes: att.size_bytes,
@@ -206,17 +206,49 @@ export function MailAttachments({ userID, messageID, attachments }: {
           );
         })}
       </ul>
+      {active && (
+        <LazyBoundary label="Attachment preview" resetKey={active.id} onError={() => setPreviewPartID(undefined)}>
+          <LazyFilePreviewer
+            items={previewable}
+            active={active}
+            source={source}
+            onSelect={setPreviewPartID}
+            close={() => setPreviewPartID(undefined)}
+            renderHeaderActions={({ item }) => (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => openSave({ kind: 'one', partID: item.id, name: item.name })}
+              >
+                <FolderInput size={15} aria-hidden="true" />
+                Save to Drive
+              </button>
+            )}
+            renderNoticeBanner={({ item }) => saved && (!saved.partID || saved.partID === item.id) ? (
+              <div className="drive-lightbox-task-notice" role="status" data-testid="mail-preview-saved-notice">
+                <div className="drive-lightbox-task-notice-text">
+                  <strong>{saved.text}</strong>
+                </div>
+                <div className="drive-lightbox-task-notice-actions">
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="Dismiss notice"
+                    onClick={() => setSaved(undefined)}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          />
+        </LazyBoundary>
+      )}
       {saveTarget && (
         <LazyBoundary label="Drive folder picker" resetKey={saveTarget} onError={() => setSaveTarget(undefined)}>
           <LazyDriveFolderDialog userID={userID} testID="mail-save-to-drive" rememberAs="mail-save-to-drive"
             title={saveTarget.kind === 'all' ? 'Save all attachments to Drive' : `Save ${saveTarget.name} to Drive`}
             confirmLabel="Save here" close={() => setSaveTarget(undefined)} submit={submitSave} />
-        </LazyBoundary>
-      )}
-      {active && (
-        <LazyBoundary label="Attachment preview" resetKey={active.id} onError={() => setPreviewPartID(undefined)}>
-          <LazyDriveLightbox userID={userID} items={previewable} active={active} source={source}
-            onSelect={setPreviewPartID} close={() => setPreviewPartID(undefined)} />
         </LazyBoundary>
       )}
     </section>
