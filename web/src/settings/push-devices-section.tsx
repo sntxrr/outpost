@@ -139,12 +139,72 @@ function deviceIconFor(device: Pick<PushDeviceItem, 'kind' | 'device_label'>) {
   return Smartphone;
 }
 
-function mobileStatusNote(device: PushDeviceItem, effectiveEnabled = device.enabled): string | null {
+export type PushDeviceAttentionPillKind =
+  | 'pending'
+  | 'needs_reregister'
+  | 'system_alerts_off'
+  | 'paused';
+
+export type PushDeviceAttentionPillTone = 'warn' | 'err' | 'muted';
+
+export interface PushDeviceAttentionPill {
+  kind: PushDeviceAttentionPillKind;
+  label: string;
+  tone: PushDeviceAttentionPillTone;
+}
+
+/**
+ * Returns every independent attention pill for a mobile device so `Paused`
+ * never masks `Pending`, `Needs re-register`, or `System alerts off`.
+ */
+export function getPushDeviceAttentionPills(
+  device: Pick<PushDeviceItem, 'kind' | 'enabled' | 'registration_state' | 'os_notifications_enabled'>,
+  effectiveEnabled = device.enabled,
+): PushDeviceAttentionPill[] {
+  if (!isMobileDevice(device)) return [];
+  const pills: PushDeviceAttentionPill[] = [];
+  if (device.registration_state === 'pending') {
+    pills.push({ kind: 'pending', label: 'Pending', tone: 'warn' });
+  }
+  if (device.registration_state === 'needs_reregister') {
+    pills.push({ kind: 'needs_reregister', label: 'Needs re-register', tone: 'err' });
+  }
+  if (device.os_notifications_enabled === false) {
+    pills.push({ kind: 'system_alerts_off', label: 'System alerts off', tone: 'warn' });
+  }
+  if (!effectiveEnabled) {
+    pills.push({ kind: 'paused', label: 'Paused', tone: 'muted' });
+  }
+  return pills;
+}
+
+interface MobileStatusNote {
+  text: string;
+  tone: 'warn' | 'muted';
+  showBellOff: boolean;
+}
+
+function mobileStatusNote(
+  device: PushDeviceItem,
+  effectiveEnabled = device.enabled,
+): MobileStatusNote | null {
   if (!isMobileDevice(device)) return null;
-  if (!effectiveEnabled) return 'Notifications paused';
-  if (device.os_notifications_enabled === false) return 'System notifications turned off on device';
-  if (device.registration_state === 'pending') return 'Finishing push setup…';
-  if (device.registration_state === 'needs_reregister') return 'Reconnects next time app opens';
+  if (device.registration_state === 'needs_reregister') {
+    return { text: 'Reconnects next time app opens', tone: 'muted', showBellOff: false };
+  }
+  if (device.os_notifications_enabled === false) {
+    return {
+      text: 'System notifications turned off on device',
+      tone: 'warn',
+      showBellOff: true,
+    };
+  }
+  if (device.registration_state === 'pending') {
+    return { text: 'Finishing push setup…', tone: 'muted', showBellOff: false };
+  }
+  if (!effectiveEnabled) {
+    return { text: 'Notifications paused', tone: 'muted', showBellOff: false };
+  }
   return null;
 }
 
@@ -349,6 +409,7 @@ export function PushDevicesSection({
             const platformLabel = formatPushDevicePlatform(device);
             const mobile = isMobileDevice(device);
             const effectiveEnabled = draftEnabledByID[device.id] ?? device.enabled;
+            const attentionPills = getPushDeviceAttentionPills(device, effectiveEnabled);
             const statusNote = mobileStatusNote(device, effectiveEnabled);
             const rowBusy = action.pending && pendingDeviceID === device.id;
             const rowError = actionTargetID === device.id ? action.error : null;
@@ -382,6 +443,17 @@ export function PushDevicesSection({
                           This device
                         </span>
                       )}
+                      {attentionPills.map((pill) => (
+                        <span
+                          key={pill.kind}
+                          className="push-device-pill"
+                          data-pill={pill.kind}
+                          data-tone={pill.tone}
+                          data-testid="push-device-pill"
+                        >
+                          {pill.label}
+                        </span>
+                      ))}
                     </div>
                     <p className="muted push-device-meta">
                       Added <RelativeTime value={device.created_at} midSentence />
@@ -395,13 +467,11 @@ export function PushDevicesSection({
                     {statusNote && (
                       <p
                         className="push-device-status"
-                        data-tone={device.os_notifications_enabled === false ? 'warn' : 'muted'}
+                        data-tone={statusNote.tone}
                         data-testid="push-device-status"
                       >
-                        {device.os_notifications_enabled === false && (
-                          <BellOff size={13} aria-hidden="true" />
-                        )}
-                        <span>{statusNote}</span>
+                        {statusNote.showBellOff && <BellOff size={13} aria-hidden="true" />}
+                        <span>{statusNote.text}</span>
                       </p>
                     )}
                     {rowError && <ActionError error={rowError} />}

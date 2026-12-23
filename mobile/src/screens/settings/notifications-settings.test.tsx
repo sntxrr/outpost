@@ -3264,4 +3264,212 @@ describe('Settings -> NotificationsSettingsScreen (live wiring #1184)', () => {
 
     await view.unmount();
   });
+
+  it('renders independent bordered attention pills (Pending, Needs re-register, System alerts off, Paused) on Mobile without Paused masking warnings', async () => {
+    const devices: NotificationDeviceItem[] = [
+      {
+        id: 'dev_browser',
+        kind: 'browser',
+        label: 'Chrome on macOS',
+        current: false,
+        enabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:59:00Z',
+      },
+      {
+        id: 'dev_healthy',
+        kind: 'ios',
+        label: 'Healthy iPhone',
+        current: true,
+        enabled: true,
+        registrationState: 'active',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:58:00Z',
+      },
+      {
+        id: 'dev_pending',
+        kind: 'android',
+        label: 'Pending Pixel',
+        current: false,
+        enabled: true,
+        registrationState: 'pending',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:57:00Z',
+      },
+      {
+        id: 'dev_reregister',
+        kind: 'ios',
+        label: 'Stale iPad',
+        current: false,
+        enabled: true,
+        registrationState: 'needs_reregister',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:56:00Z',
+      },
+      {
+        id: 'dev_os_off',
+        kind: 'android',
+        label: 'Muted Galaxy',
+        current: false,
+        enabled: true,
+        registrationState: 'active',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:55:00Z',
+      },
+      {
+        id: 'dev_paused_pending_os_off',
+        kind: 'android',
+        label: 'Paused Pending Galaxy',
+        current: false,
+        enabled: false,
+        registrationState: 'pending',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:54:00Z',
+      },
+      {
+        id: 'dev_paused_reregister_os_off',
+        kind: 'ios',
+        label: 'Paused Stale iPad',
+        current: false,
+        enabled: false,
+        registrationState: 'needs_reregister',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:53:00Z',
+      },
+    ];
+
+    await renderNotifications({
+      props: {
+        initialState: { devices },
+      },
+    });
+
+    // Expand Show all so all 7 devices are visible.
+    await fireEvent.press(screen.getByTestId('notifications-devices-show-all'));
+
+    // Browser and healthy mobile devices render zero attention pills.
+    expect(screen.queryByTestId('notifications-device-pill-paused-dev_browser')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-pending-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-needs_reregister-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-system_alerts_off-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-paused-dev_healthy')).toBeNull();
+
+    // Pending pill -> yellow warning border & text.
+    const pendingPill = screen.getByTestId('notifications-device-pill-pending-dev_pending');
+    expect(pendingPill).toHaveTextContent('Pending');
+    expect(StyleSheet.flatten(pendingPill.props.style)?.borderWidth).toBe(1);
+
+    // Needs re-register pill -> red error border & text.
+    const reregisterPill = screen.getByTestId(
+      'notifications-device-pill-needs_reregister-dev_reregister',
+    );
+    expect(reregisterPill).toHaveTextContent('Needs re-register');
+    expect(StyleSheet.flatten(reregisterPill.props.style)?.borderWidth).toBe(1);
+
+    // System alerts off pill -> yellow warning border & text (matching Pending border color, distinct from error).
+    const osOffPill = screen.getByTestId('notifications-device-pill-system_alerts_off-dev_os_off');
+    expect(osOffPill).toHaveTextContent('System alerts off');
+    const pendingBorder = StyleSheet.flatten(pendingPill.props.style)?.borderColor;
+    const reregisterBorder = StyleSheet.flatten(reregisterPill.props.style)?.borderColor;
+    const osOffBorder = StyleSheet.flatten(osOffPill.props.style)?.borderColor;
+    expect(StyleSheet.flatten(osOffPill.props.style)?.borderWidth).toBe(1);
+    expect(osOffBorder).toBe(pendingBorder);
+    expect(reregisterBorder).not.toBe(pendingBorder);
+
+    // Combined states: Paused never masks Pending, Needs re-register, or System alerts off.
+    expect(
+      screen.getByTestId('notifications-device-pill-pending-dev_paused_pending_os_off'),
+    ).toHaveTextContent('Pending');
+    expect(
+      screen.getByTestId('notifications-device-pill-system_alerts_off-dev_paused_pending_os_off'),
+    ).toHaveTextContent('System alerts off');
+    const pausedPill = screen.getByTestId(
+      'notifications-device-pill-paused-dev_paused_pending_os_off',
+    );
+    expect(pausedPill).toHaveTextContent('Paused');
+    const pausedBorder = StyleSheet.flatten(pausedPill.props.style)?.borderColor;
+    expect(pausedBorder).not.toBe(pendingBorder);
+    expect(pausedBorder).not.toBe(reregisterBorder);
+
+    expect(
+      screen.getByTestId('notifications-device-pill-needs_reregister-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('Needs re-register');
+    expect(
+      screen.getByTestId('notifications-device-pill-system_alerts_off-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('System alerts off');
+    expect(
+      screen.getByTestId('notifications-device-pill-paused-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('Paused');
+  });
+
+  it('surfaces System alerts off alongside Paused from live GET /api/v1/push/devices for other devices', async () => {
+    const mock = createLiveMockApiClient({
+      devices: [
+        {
+          id: 'mpd_current',
+          kind: 'ios',
+          device_label: 'Current iPhone',
+          current: true,
+          enabled: true,
+          registration_state: 'active',
+          os_notifications_enabled: true,
+          created_at: '2026-12-01T10:00:00Z',
+          last_push_at: '2026-12-20T21:55:00Z',
+        },
+        {
+          id: 'mpd_other_muted',
+          kind: 'android',
+          device_label: 'Other Galaxy',
+          current: false,
+          enabled: false,
+          registration_state: 'needs_reregister',
+          os_notifications_enabled: false,
+          created_at: '2026-12-01T10:00:00Z',
+          last_push_at: '2026-12-20T21:50:00Z',
+        },
+      ],
+    });
+    const push = createFakePushManager({
+      osPermission: 'granted',
+      osNotificationsEnabled: true,
+      registrationState: 'active',
+      deviceId: 'mpd_current',
+      deviceEnabled: true,
+    });
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+    });
+
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          platform="ios"
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('notifications-device-pill-system_alerts_off-mpd_other_muted'),
+      ).toHaveTextContent('System alerts off');
+    });
+    expect(
+      screen.getByTestId('notifications-device-pill-needs_reregister-mpd_other_muted'),
+    ).toHaveTextContent('Needs re-register');
+    expect(
+      screen.getByTestId('notifications-device-pill-paused-mpd_other_muted'),
+    ).toHaveTextContent('Paused');
+
+    await view.unmount();
+  });
 });

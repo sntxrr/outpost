@@ -1726,6 +1726,22 @@ function setMobileDeviceLastPushAt(dataDir: string, deviceID: string, timestamp:
   }
 }
 
+function setMobileDeviceRegistrationState(
+  dataDir: string,
+  deviceID: string,
+  state: 'pending' | 'active' | 'needs_reregister',
+) {
+  const database = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    database.exec('PRAGMA busy_timeout = 5000');
+    database
+      .prepare('UPDATE mobile_push_devices SET registration_state = ? WHERE id = ?')
+      .run(state, deviceID);
+  } finally {
+    database.close();
+  }
+}
+
 test.describe('Unified push devices', () => {
   test.use({ preSeedAdmin: true, pushRelayEnabled: true, serviceWorkers: 'allow' });
 
@@ -1801,6 +1817,8 @@ test.describe('Unified push devices', () => {
       setMobileDeviceLastPushAt(dataDir, created.id, spec.lastPushAt);
       registeredIDs.set(spec.deviceLabel, created.id);
     }
+    setMobileDeviceRegistrationState(dataDir, registeredIDs.get('Pixel 9 Pro')!, 'pending');
+    setMobileDeviceRegistrationState(dataDir, registeredIDs.get('Studio iPad Air')!, 'needs_reregister');
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/settings/notifications');
@@ -1824,13 +1842,20 @@ test.describe('Unified push devices', () => {
     await expect(rows.nth(0)).toHaveAttribute('data-current', 'true');
     await expect(rows.nth(0)).toContainText('This device');
     await expect(rows.nth(0).getByTestId('push-device-mobile-switch')).toHaveCount(0);
+    await expect(rows.nth(0).getByTestId('push-device-pill')).toHaveCount(0);
     await expect(rows.nth(1)).toContainText('Work iPhone 16');
     await expect(rows.nth(1).getByTestId('push-device-kind')).toHaveText('iPhone');
+    await expect(rows.nth(1).getByTestId('push-device-pill')).toHaveCount(0);
     await expect(rows.nth(2)).toContainText('Pixel 9 Pro');
     await expect(rows.nth(2).getByTestId('push-device-kind')).toHaveText('Android');
+    await expect(rows.nth(2).locator('[data-testid="push-device-pill"][data-pill="pending"][data-tone="warn"]')).toHaveText('Pending');
+    await expect(rows.nth(2).getByTestId('push-device-status')).toHaveText('Finishing push setup…');
     await expect(rows.nth(3)).toContainText('Studio iPad Air');
     await expect(rows.nth(3).getByTestId('push-device-kind')).toHaveText('iPad');
+    await expect(rows.nth(3).locator('[data-testid="push-device-pill"][data-pill="needs_reregister"][data-tone="err"]')).toHaveText('Needs re-register');
+    await expect(rows.nth(3).getByTestId('push-device-status')).toHaveText('Reconnects next time app opens');
     await expect(rows.nth(4)).toContainText('Galaxy S24');
+    await expect(rows.nth(4).locator('[data-testid="push-device-pill"][data-pill="system_alerts_off"][data-tone="warn"]')).toHaveText('System alerts off');
     await expect(rows.nth(4).getByTestId('push-device-status')).toContainText('System notifications turned off on device');
     await expect(section).not.toContainText('Oldest Travel Android');
 
@@ -1877,11 +1902,34 @@ test.describe('Unified push devices', () => {
     await patchOff;
     await expect(iphoneSwitch).not.toBeChecked();
     await expect(iphoneRow).toHaveAttribute('data-paused', 'true');
+    await expect(iphoneRow.locator('[data-testid="push-device-pill"][data-pill="paused"][data-tone="muted"]')).toHaveText('Paused');
     await expect(iphoneRow.getByTestId('push-device-status')).toHaveText('Notifications paused');
+
+    // Pausing a device with System alerts off renders BOTH pills independently without Paused masking the warning.
+    const galaxyRow = section.locator(`[data-device-id="${registeredIDs.get('Galaxy S24')}"]`);
+    const patchGalaxyOff = page.waitForResponse(
+      (res) => res.url().includes(`/api/v1/push/mobile/devices/${registeredIDs.get('Galaxy S24')}`) && res.request().method() === 'PATCH' && res.ok(),
+    );
+    await galaxyRow.getByTestId('push-device-mobile-switch').click();
+    await patchGalaxyOff;
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="system_alerts_off"][data-tone="warn"]')).toHaveText('System alerts off');
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="paused"][data-tone="muted"]')).toHaveText('Paused');
+    await expect(galaxyRow.getByTestId('push-device-status')).toContainText('System notifications turned off on device');
 
     await page.reload();
     await expect(iphoneRow.getByTestId('push-device-mobile-switch')).not.toBeChecked();
+    await expect(iphoneRow.locator('[data-testid="push-device-pill"][data-pill="paused"][data-tone="muted"]')).toHaveText('Paused');
     await expect(iphoneRow.getByTestId('push-device-status')).toHaveText('Notifications paused');
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="system_alerts_off"][data-tone="warn"]')).toHaveText('System alerts off');
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="paused"][data-tone="muted"]')).toHaveText('Paused');
+
+    const patchGalaxyOn = page.waitForResponse(
+      (res) => res.url().includes(`/api/v1/push/mobile/devices/${registeredIDs.get('Galaxy S24')}`) && res.request().method() === 'PATCH' && res.ok(),
+    );
+    await galaxyRow.getByTestId('push-device-mobile-switch').click();
+    await patchGalaxyOn;
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="paused"]')).toHaveCount(0);
+    await expect(galaxyRow.locator('[data-testid="push-device-pill"][data-pill="system_alerts_off"][data-tone="warn"]')).toHaveText('System alerts off');
 
     const patchOn = page.waitForResponse(
       (res) => res.url().includes(`/api/v1/push/mobile/devices/${registeredIDs.get('Work iPhone 16')}`) && res.request().method() === 'PATCH' && res.ok(),
@@ -1889,6 +1937,7 @@ test.describe('Unified push devices', () => {
     await iphoneRow.getByTestId('push-device-mobile-switch').click();
     await patchOn;
     await expect(iphoneRow.getByTestId('push-device-mobile-switch')).toBeChecked();
+    await expect(iphoneRow.getByTestId('push-device-pill')).toHaveCount(0);
     await expect(iphoneRow.getByTestId('push-device-status')).toHaveCount(0);
 
     // Removing one mobile device drops non-current count from 6 to 5 -> Show all disappears cleanly and persists across reload.
