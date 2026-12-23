@@ -184,6 +184,156 @@ impl LocalContentStore {
         }
     }
 
+    /// Removes durable `Available Offline` bytes for `item_id` if present,
+    /// returning the byte size removed (or `0` if absent).
+    pub fn remove_offline_bytes(&self, item_id: &str) -> Result<u64> {
+        let target = self.paths.offline_file_path(item_id)?;
+        let size = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(source) => {
+                return Err(DriveError::Io {
+                    path: target,
+                    source,
+                });
+            }
+        };
+        remove_path_any(&target)?;
+        Ok(size)
+    }
+
+    /// Lists item IDs currently materialized as regular files inside `offline/`
+    /// (ignoring hidden `.tmp` staging files).
+    pub fn list_offline_item_ids(&self) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.paths.offline_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(DriveError::Io {
+                    path: self.paths.offline_dir.clone(),
+                    source,
+                });
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| DriveError::Io {
+                path: self.paths.offline_dir.clone(),
+                source,
+            })?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if entry.path().is_file() {
+                ids.push(name_str.into_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Writes one 256 KiB auto-cache block atomically into `blocks/<item_id>.<block_index>.blk`
+    /// under the revocation gate (`0700` dir, `0600` temp file, atomic rename).
+    pub fn write_block_bytes(
+        &self,
+        item_id: &str,
+        block_index: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf> {
+        let _read_guard = self
+            .io_gate
+            .read()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(DriveError::ContentStoreRevoked);
+        }
+
+        let target = self.paths.block_file_path(item_id, block_index)?;
+        ensure_private_dir(&self.paths.blocks_dir)?;
+
+        let tmp = self.paths.blocks_dir.join(format!(
+            ".{item_id}.{block_index}.{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(bytes)?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(DriveError::Io { path: tmp, source });
+        }
+
+        fs::rename(&tmp, &target).map_err(|source| {
+            let _ = fs::remove_file(&tmp);
+            DriveError::Io {
+                path: target.clone(),
+                source,
+            }
+        })?;
+        Ok(target)
+    }
+
+    /// Reads one cached 256 KiB block from `blocks/<item_id>.<block_index>.blk`, if present.
+    pub fn read_block_bytes(&self, item_id: &str, block_index: u64) -> Result<Option<Vec<u8>>> {
+        let target = self.paths.block_file_path(item_id, block_index)?;
+        match fs::read(&target) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(DriveError::Io {
+                path: target,
+                source,
+            }),
+        }
+    }
+
+    /// Removes a single cached block file if present.
+    pub fn remove_block_file(&self, item_id: &str, block_index: u64) -> Result<()> {
+        let target = self.paths.block_file_path(item_id, block_index)?;
+        remove_path_any(&target)
+    }
+
+    /// Removes orphaned `.tmp` staging files left behind by an interrupted write in
+    /// `blocks/` and `offline/`.
+    pub fn clean_stale_temp_files(&self) -> Result<()> {
+        for dir in [&self.paths.blocks_dir, &self.paths.offline_dir] {
+            let entries = match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(DriveError::Io {
+                        path: dir.clone(),
+                        source,
+                    });
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(|source| DriveError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') && name_str.ends_with(".tmp") {
+                    let _ = remove_path_any(&entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn invalidate_blocks_for_item(&self, item_id: &str) -> Result<()> {
         validate_safe_item_filename(item_id)?;
         let entries = match fs::read_dir(&self.paths.blocks_dir) {

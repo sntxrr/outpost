@@ -98,6 +98,36 @@ pub enum DriveError {
     #[error("content store is revoked and no longer accepts writes")]
     ContentStoreRevoked,
 
+    /// Requested Drive item does not exist locally or on the server.
+    #[error("Drive item not found: {item_id}")]
+    ItemNotFound { item_id: String },
+
+    /// Conditional `If-Match` / `ETag` check failed (HTTP `412 Precondition Failed`).
+    #[error(
+        "remote Drive item {item_id} changed during read (412 precondition failed): {message}"
+    )]
+    PreconditionFailed { item_id: String, message: String },
+
+    /// HTTP `416 Range Not Satisfiable` during a block Range download.
+    #[error("requested byte range is not satisfiable for Drive item {item_id}")]
+    RangeNotSatisfiable {
+        item_id: String,
+        total_size: Option<u64>,
+    },
+
+    /// Requested file range is not available locally while offline.
+    #[error("Drive item {item_id} is not available locally while offline")]
+    OfflineContentUnavailable { item_id: String },
+
+    /// Per-item or per-folder `Free Up Space` refused because unsent `Pending Changes`
+    /// or unresolved conflicts exist on the item or its subtree.
+    #[error("cannot free up space for {item_id}: {pending_changes} unsent Pending Changes and {conflicts} unresolved conflicts exist")]
+    FreeUpSpaceBlocked {
+        item_id: String,
+        pending_changes: usize,
+        conflicts: usize,
+    },
+
     /// Loopback callback listener failed or timed out waiting for browser redirect.
     #[error("OAuth callback failed: {0}")]
     OAuthCallback(String),

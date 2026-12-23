@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, RANGE,
+};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -126,6 +128,34 @@ pub struct SyncChangesPage {
     pub latest_seq: i64,
     #[serde(default)]
     pub has_more: bool,
+}
+
+/// Response from `GET /api/v1/drive/items/{id}/download` when sending a `Range` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeDownloadResponse {
+    /// Server honored `Range` with HTTP `206 Partial Content`.
+    Partial {
+        start: u64,
+        end_inclusive: u64,
+        total_size: Option<u64>,
+        http_etag: Option<String>,
+        write_etag: Option<String>,
+        bytes: Vec<u8>,
+    },
+    /// Server or proxy ignored `Range` and returned the full representation (`200 OK`).
+    Full {
+        http_etag: Option<String>,
+        write_etag: Option<String>,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Response from a full `GET /api/v1/drive/items/{id}/download` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullDownloadResponse {
+    pub http_etag: Option<String>,
+    pub write_etag: Option<String>,
+    pub bytes: Vec<u8>,
 }
 
 /// RFC 9457 Problem Details or OAuth error payload parsed from non-2xx responses.
@@ -373,6 +403,229 @@ impl DriveHttpClient {
         }
     }
 
+    /// Downloads a single byte range `[start, end_inclusive]` of a Drive file via
+    /// `GET /api/v1/drive/items/{id}/download?show_hidden=<bool>`.
+    ///
+    /// Supports `206 Partial Content`, `200 OK` fallback, optional `If-Match` strong
+    /// ETag pinning (`412 Precondition Failed` -> [`DriveError::PreconditionFailed`]),
+    /// `416 Range Not Satisfiable`, and `404 code="not_found"` -> [`DriveError::ItemNotFound`].
+    pub async fn download_item_range(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        start: u64,
+        end_inclusive: u64,
+        if_match: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<RangeDownloadResponse> {
+        if start > end_inclusive {
+            return Err(DriveError::InvalidConfig(format!(
+                "invalid byte range: start ({start}) > end_inclusive ({end_inclusive})"
+            )));
+        }
+
+        let url = self.drive_item_download_url(item_id, show_hidden)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let range_val = HeaderValue::from_str(&format!("bytes={start}-{end_inclusive}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Range header: {e}")))?;
+
+        let mut req = self
+            .http
+            .request(Method::GET, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer)
+            .header(
+                ACCEPT,
+                HeaderValue::from_static("application/octet-stream, application/json;q=0.9"),
+            )
+            .header(RANGE, range_val);
+
+        if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+            let val = HeaderValue::from_str(etag)
+                .map_err(|e| DriveError::InvalidConfig(format!("invalid If-Match header: {e}")))?;
+            req = req.header(IF_MATCH, val);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+
+        if status == StatusCode::PRECONDITION_FAILED {
+            let body = resp.bytes().await.unwrap_or_default();
+            let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+            let message = parsed
+                .detail
+                .or(parsed.title)
+                .unwrap_or_else(|| "precondition failed".to_string());
+            return Err(DriveError::PreconditionFailed {
+                item_id: item_id.to_string(),
+                message,
+            });
+        }
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let total_size = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_unsatisfied_content_range_total);
+            return Err(DriveError::RangeNotSatisfiable {
+                item_id: item_id.to_string(),
+                total_size,
+            });
+        }
+
+        let resp = match ensure_success_status(resp, false).await {
+            Ok(r) => r,
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => {
+                return Err(DriveError::ItemNotFound {
+                    item_id: item_id.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let http_etag = header_string(&resp, ETAG);
+        let write_etag = header_string_name(&resp, "x-outpost-write-etag");
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            let content_range_raw = header_string(&resp, CONTENT_RANGE).ok_or_else(|| {
+                DriveError::InvalidResponse(
+                    "HTTP 206 Partial Content missing Content-Range header".to_string(),
+                )
+            })?;
+            let (resp_start, resp_end, total_size) = parse_content_range(&content_range_raw)?;
+            let bytes = resp.bytes().await?.to_vec();
+            let expected_len = resp_end
+                .checked_sub(resp_start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| {
+                    DriveError::InvalidResponse(format!(
+                        "Content-Range overflow: {content_range_raw:?}"
+                    ))
+                })?;
+            if resp_start != start || (bytes.len() as u64) != expected_len {
+                return Err(DriveError::InvalidResponse(format!(
+                    "HTTP 206 byte range mismatch: requested start={start}, got Content-Range {content_range_raw:?} with {} bytes",
+                    bytes.len()
+                )));
+            }
+            return Ok(RangeDownloadResponse::Partial {
+                start: resp_start,
+                end_inclusive: resp_end,
+                total_size,
+                http_etag,
+                write_etag,
+                bytes,
+            });
+        }
+
+        if status == StatusCode::OK {
+            let bytes = resp.bytes().await?.to_vec();
+            return Ok(RangeDownloadResponse::Full {
+                http_etag,
+                write_etag,
+                bytes,
+            });
+        }
+
+        Err(DriveError::InvalidResponse(format!(
+            "unexpected HTTP status {} for Drive range download",
+            status.as_u16()
+        )))
+    }
+
+    /// Downloads the complete bytes of a Drive file via
+    /// `GET /api/v1/drive/items/{id}/download?show_hidden=<bool>` (handles 0-byte files cleanly).
+    pub async fn download_item_full(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        if_match: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<FullDownloadResponse> {
+        let url = self.drive_item_download_url(item_id, show_hidden)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let mut req = self
+            .http
+            .request(Method::GET, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer)
+            .header(
+                ACCEPT,
+                HeaderValue::from_static("application/octet-stream, application/json;q=0.9"),
+            );
+
+        if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+            let val = HeaderValue::from_str(etag)
+                .map_err(|e| DriveError::InvalidConfig(format!("invalid If-Match header: {e}")))?;
+            req = req.header(IF_MATCH, val);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+
+        if status == StatusCode::PRECONDITION_FAILED {
+            let body = resp.bytes().await.unwrap_or_default();
+            let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+            let message = parsed
+                .detail
+                .or(parsed.title)
+                .unwrap_or_else(|| "precondition failed".to_string());
+            return Err(DriveError::PreconditionFailed {
+                item_id: item_id.to_string(),
+                message,
+            });
+        }
+
+        let resp = match ensure_success_status(resp, false).await {
+            Ok(r) => r,
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => {
+                return Err(DriveError::ItemNotFound {
+                    item_id: item_id.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let http_etag = header_string(&resp, ETAG);
+        let write_etag = header_string_name(&resp, "x-outpost-write-etag");
+        let bytes = resp.bytes().await?.to_vec();
+        Ok(FullDownloadResponse {
+            http_etag,
+            write_etag,
+            bytes,
+        })
+    }
+
+    fn drive_item_download_url(&self, item_id: &str, show_hidden: bool) -> Result<url::Url> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/drive/items"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid Drive item URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(item_id);
+            segments.push("download");
+        }
+        url.query_pairs_mut()
+            .append_pair("show_hidden", &show_hidden.to_string());
+        Ok(url)
+    }
+
     /// Fetches Drive delta changes strictly after `since` via
     /// `GET /api/v1/sync/changes?since=<since>&pillars=drive`.
     /// Surfaces `DriveError::SyncCursorExpired` on HTTP `410 Gone` (`sync_cursor_expired`).
@@ -500,6 +753,79 @@ async fn decode_ok_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
             e.column()
         ))
     })
+}
+
+fn header_string(resp: &Response, name: HeaderName) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn header_string_name(resp: &Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_content_range(raw: &str) -> Result<(u64, u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .ok_or_else(|| {
+            DriveError::InvalidResponse(format!("unsupported Content-Range unit: {raw:?}"))
+        })?;
+    let (range_part, total_part) = rest.split_once('/').ok_or_else(|| {
+        DriveError::InvalidResponse(format!("malformed Content-Range header: {raw:?}"))
+    })?;
+    let (start_s, end_s) = range_part.split_once('-').ok_or_else(|| {
+        DriveError::InvalidResponse(format!("malformed Content-Range bounds: {raw:?}"))
+    })?;
+    let start = start_s.trim().parse::<u64>().map_err(|_| {
+        DriveError::InvalidResponse(format!("invalid Content-Range start: {raw:?}"))
+    })?;
+    let end = end_s
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| DriveError::InvalidResponse(format!("invalid Content-Range end: {raw:?}")))?;
+    if start > end {
+        return Err(DriveError::InvalidResponse(format!(
+            "inverted Content-Range bounds: {raw:?}"
+        )));
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        s => {
+            let parsed = s.parse::<u64>().map_err(|_| {
+                DriveError::InvalidResponse(format!("invalid Content-Range total: {raw:?}"))
+            })?;
+            if end >= parsed {
+                return Err(DriveError::InvalidResponse(format!(
+                    "Content-Range end exceeds total size: {raw:?}"
+                )));
+            }
+            Some(parsed)
+        }
+    };
+    Ok((start, end, total))
+}
+
+fn parse_unsatisfied_content_range_total(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (star, total_s) = rest.split_once('/')?;
+    if star.trim() != "*" {
+        return None;
+    }
+    total_s.trim().parse::<u64>().ok()
 }
 
 fn parse_required_latest_seq(resp: &Response) -> Result<i64> {
@@ -801,5 +1127,153 @@ mod tests {
                 latest_seq: 145
             }
         ));
+    }
+
+    async fn spawn_raw_http_server(
+        status_line: &'static str,
+        extra_headers: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = tx.send(req);
+            let mut head = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in extra_headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn download_item_range_handles_206_200_412_416_and_malformed_content_range() {
+        // 206 Partial Content with ETag, X-Outpost-Write-ETag, and If-Match sent
+        let (addr, req_rx) = spawn_raw_http_server(
+            "206 Partial Content",
+            vec![
+                ("Content-Range", "bytes 4-7/16"),
+                ("ETag", "\"etag-read-1\""),
+                ("X-Outpost-Write-ETag", "\"etag-write-1\""),
+            ],
+            b"4567".to_vec(),
+        )
+        .await;
+        let client = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr}")).unwrap(),
+        ))
+        .unwrap();
+        let resp = client
+            .download_item_range("tok", "drv_1", 4, 7, Some("\"etag-read-1\""), true)
+            .await
+            .unwrap();
+        let raw_req = req_rx.await.unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("range: bytes=4-7"));
+        assert!(raw_req.contains("if-match: \"etag-read-1\""));
+        assert!(raw_req.contains("/api/v1/drive/items/drv_1/download?show_hidden=true"));
+        assert_eq!(
+            resp,
+            RangeDownloadResponse::Partial {
+                start: 4,
+                end_inclusive: 7,
+                total_size: Some(16),
+                http_etag: Some("\"etag-read-1\"".to_string()),
+                write_etag: Some("\"etag-write-1\"".to_string()),
+                bytes: b"4567".to_vec(),
+            }
+        );
+
+        // 200 OK fallback
+        let (addr2, _) = spawn_raw_http_server(
+            "200 OK",
+            vec![("ETag", "\"etag-full\"")],
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        let client2 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr2}")).unwrap(),
+        ))
+        .unwrap();
+        let resp2 = client2
+            .download_item_range("tok", "drv_1", 0, 3, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp2,
+            RangeDownloadResponse::Full {
+                http_etag: Some("\"etag-full\"".to_string()),
+                write_etag: None,
+                bytes: b"0123456789abcdef".to_vec(),
+            }
+        );
+
+        // 412 Precondition Failed
+        let (addr3, _) = spawn_raw_http_server(
+            "412 Precondition Failed",
+            vec![("Content-Type", "application/json")],
+            br#"{"code":"version_conflict","detail":"newer version"}"#.to_vec(),
+        )
+        .await;
+        let client3 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr3}")).unwrap(),
+        ))
+        .unwrap();
+        let err3 = client3
+            .download_item_range("tok", "drv_1", 0, 3, Some("\"stale\""), true)
+            .await
+            .expect_err("412 must surface PreconditionFailed");
+        assert!(matches!(err3, DriveError::PreconditionFailed { .. }));
+
+        // 416 Range Not Satisfiable
+        let (addr4, _) = spawn_raw_http_server(
+            "416 Range Not Satisfiable",
+            vec![("Content-Range", "bytes */0")],
+            br#"{"code":"range_not_satisfiable"}"#.to_vec(),
+        )
+        .await;
+        let client4 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr4}")).unwrap(),
+        ))
+        .unwrap();
+        let err4 = client4
+            .download_item_range("tok", "drv_empty", 0, 10, None, true)
+            .await
+            .expect_err("416 must surface RangeNotSatisfiable");
+        assert!(matches!(
+            err4,
+            DriveError::RangeNotSatisfiable {
+                total_size: Some(0),
+                ..
+            }
+        ));
+
+        // 206 with mismatched body length must be rejected (never cached!)
+        let (addr5, _) = spawn_raw_http_server(
+            "206 Partial Content",
+            vec![("Content-Range", "bytes 0-10/100")],
+            b"too-short".to_vec(),
+        )
+        .await;
+        let client5 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr5}")).unwrap(),
+        ))
+        .unwrap();
+        let err5 = client5
+            .download_item_range("tok", "drv_1", 0, 10, None, true)
+            .await
+            .expect_err("truncated 206 must fail");
+        assert!(matches!(err5, DriveError::InvalidResponse(_)));
     }
 }
