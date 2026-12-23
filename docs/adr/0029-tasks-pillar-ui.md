@@ -39,7 +39,7 @@ The Tasks App is a Kanban Board of compact Cards, also viewable as a List. Two l
 - **Today** lists everything due today or overdue, the same set that drives the Tasks Rail and Workbench badges (shown as a calm `Dot` by default, or a numeric `Count` / `Off` per Settings → Notifications → Badges), grouped into Overdue and Today. Subtasks appear on their own lines with their parent's name. Tasks checked off today stay visible, crossed out, until tomorrow.
 - **Upcoming** lists tasks waiting to show on the Board, grouped by the day they will show and with the due date beside each. That covers tasks with a future Start date and finished recurring tasks waiting to come back. "Show now" brings one onto the Board early.
 - **List** shows the same tasks as rows, grouped by Stage in Board order by default, with Done collapsed. It can instead be grouped by due date, priority, tag or nothing, and sorted by manual order, due date, priority or newest. It remembers the choice.
-- **Archive** is a list grouped by month finished, with Unarchive. **Trash** is a list with Restore, Delete forever and Empty Trash.
+- **Archive** is a list grouped by month finished, with Unarchive. **Trash** is a list with Restore, Delete permanently and Empty Trash.
 
 ### The task dialog
 
