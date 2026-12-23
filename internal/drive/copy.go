@@ -106,9 +106,10 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 
 	copies := make([]stagedCopy, 0, len(plans))
 	skipped := 0
+	destClass := classifyPath(destPath, true)
 	for _, plan := range plans {
 		copy := stagedCopy{name: temporaryName(), target: plan.name}
-		if err := copy.copyEntry(ctx, plan.source, plan.row.Name, plan.info, staging, copy.name, plan.row.RelPath, itemPath(destPath, plan.name), visible); err != nil {
+		if err := copy.copyEntry(ctx, plan.source, plan.row.Name, plan.info, staging, copy.name, plan.row.RelPath, itemPath(destPath, plan.name), destClass); err != nil {
 			return fallbackReplay(err)
 		}
 		copies = append(copies, copy)

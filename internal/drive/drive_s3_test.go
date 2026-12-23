@@ -1161,7 +1161,7 @@ func TestDriveS3CopyTrashRestorePurgeAndRetention(t *testing.T) {
 	const bucket = "trash-bucket"
 	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
 	s3.Put(bucket, "ws/Project/Keep.md", []byte("[[Reference]]\n"), time.Time{})
-	s3.Put(bucket, "ws/Project/.obsidian/config", []byte("vault settings"), time.Time{})
+	s3.Put(bucket, "ws/Project/.git/config", []byte("git config"), time.Time{})
 	s3.Put(bucket, "ws/Destination/", nil, time.Time{})
 	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
 	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
@@ -1193,14 +1193,14 @@ func TestDriveS3CopyTrashRestorePurgeAndRetention(t *testing.T) {
 	if data, _ := s3.Object(bucket, "ws/Destination/Project/Keep.md"); string(data) != "[[Reference]]\n" {
 		t.Fatalf("copied Markdown = %q", data)
 	}
-	if _, ok := s3.Object(bucket, "ws/Destination/Project/.obsidian/config"); ok {
+	if _, ok := s3.Object(bucket, "ws/Destination/Project/.git/config"); ok {
 		t.Fatal("copy included an ignored tool directory")
 	}
 
 	const trash = "/api/v1/drive/trash"
 	run(http.MethodPost, trash, map[string]any{"item_ids": []string{project.ID}})
 	stash := "ws/.trash/" + project.ID
-	if data, _ := s3.Object(bucket, stash+"/.obsidian/config"); string(data) != "vault settings" {
+	if data, _ := s3.Object(bucket, stash+"/.git/config"); string(data) != "git config" {
 		t.Fatalf("Trash lost tool data: %q", data)
 	}
 	if _, ok := s3.Object(bucket, "ws/Project/Keep.md"); ok {

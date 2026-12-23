@@ -198,7 +198,7 @@ func (m *storageMutation) planTrash(ctx context.Context, ids []string, expectedW
 	items := make([]transferItem, 0, len(ids))
 	paths := make(map[string]struct{}, len(ids))
 	for _, itemID := range ids {
-		row, err := findVisibleItem(ctx, m.queries, m.workspaceID, itemID)
+		row, err := findActiveItem(ctx, m.queries, m.workspaceID, itemID)
 		if err != nil {
 			return nil, err
 		}
@@ -522,7 +522,7 @@ func (m *storageMutation) recordRestoreParent(ctx context.Context, dir *os.Root,
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	found := foundItem{relPath: rel, info: info, class: visible, localID: localIdentityIn(dir, ".", info)}
+	found := foundItem{relPath: rel, info: info, class: classifyPath(rel, true), localID: localIdentityIn(dir, ".", info)}
 	found.preserveIdentity = !created && row.Kind == "folder" && matchesLocalInode(row.LocalIdentity, found.localID)
 	found.preserveAttribution = found.preserveIdentity && row.ID != ""
 	if found.preserveIdentity && row.MissingSince == 0 && len(m.applied) == 0 {

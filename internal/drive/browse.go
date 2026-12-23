@@ -216,6 +216,20 @@ func findVisibleItem(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemI
 	return row, err
 }
 
+// findActiveItem resolves a live Drive item eligible for Drive write paths
+// (visible or hidden dotfiles/dotfolders such as Notes/.obsidian/, excluding
+// external_tool, protected, transient, Trash, and missing rows).
+func findActiveItem(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID string) (sqlcgen.DriveItem, error) {
+	if _, err := id.Parse(id.PrefixItem, itemID); err != nil {
+		return sqlcgen.DriveItem{}, ErrNotFound
+	}
+	row, err := q.GetActiveDriveItem(ctx, sqlcgen.GetActiveDriveItemParams{WorkspaceID: workspaceID, ID: itemID})
+	if errors.Is(err, sql.ErrNoRows) {
+		return row, ErrNotFound
+	}
+	return row, err
+}
+
 func (s *Service) Get(ctx context.Context, workspaceID, itemID string) (Item, error) {
 	return s.GetBrowsable(ctx, workspaceID, itemID, false)
 }

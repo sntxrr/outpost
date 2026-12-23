@@ -38,17 +38,31 @@ func classify(name string, directory bool, inherited string) string {
 	switch {
 	case lower == ".trash", lower == ".outpost":
 		return protected
-	case lower == ".ds_store", strings.HasPrefix(name, "~$"),
+	case lower == ".ds_store", lower == ".outpost-drive-status.json", strings.HasPrefix(name, "~$"),
 		strings.HasPrefix(lower, ".syncthing.") && strings.HasSuffix(lower, ".tmp"),
 		strings.HasPrefix(lower, ".outpost.") && strings.HasSuffix(lower, ".tmp"):
 		return transient
-	case inherited == externalTool, directory && (lower == ".git" || lower == ".obsidian" || lower == ".stfolder"):
+	case inherited == externalTool, directory && (lower == ".git" || lower == ".stfolder"):
 		return externalTool
 	case inherited == hidden, strings.HasPrefix(name, "."):
 		return hidden
 	default:
 		return visible
 	}
+}
+
+// classifyPath classifies a Workspace-relative path from root to leaf so items
+// created, moved, or restored under a hidden folder inherit the hidden class.
+func classifyPath(rel string, directory bool) string {
+	if rel == "" || rel == "." {
+		return visible
+	}
+	class := visible
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		class = classify(part, i < len(parts)-1 || directory, class)
+	}
+	return class
 }
 
 func normalizeName(name string) (string, error) {

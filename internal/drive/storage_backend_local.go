@@ -278,11 +278,12 @@ func (b *localStorageBackend) CreateFolder(ctx context.Context, parentPath, name
 		if !info.IsDir() {
 			return storageFolderResult{}, ErrNameTaken
 		}
+		rel := itemPath(parentPath, existing)
 		return storageFolderResult{
 			Existing: &foundItem{
-				relPath: itemPath(parentPath, existing),
+				relPath: rel,
 				info:    info,
-				class:   classify(existing, true, visible),
+				class:   classifyPath(rel, true),
 				localID: localIdentityIn(parent, existing, info),
 			},
 		}, nil
@@ -302,10 +303,11 @@ func (b *localStorageBackend) CreateFolder(ctx context.Context, parentPath, name
 	if !info.IsDir() {
 		return storageFolderResult{}, ErrUnsafePath
 	}
+	rel := itemPath(parentPath, name)
 	created := &foundItem{
-		relPath: itemPath(parentPath, name),
+		relPath: rel,
 		info:    info,
-		class:   classify(name, true, visible),
+		class:   classifyPath(rel, true),
 		localID: localIdentityIn(parent, name, info),
 	}
 	return storageFolderResult{Created: created}, syncDirectory(parent)
@@ -395,7 +397,7 @@ func (b *localStorageBackend) WriteStaged(ctx context.Context, req storageStaged
 			found := foundItem{
 				relPath:       rel,
 				info:          info,
-				class:         classify(target, false, visible),
+				class:         classifyPath(rel, false),
 				localID:       localIdentityIn(parent, target, info),
 				contentSHA256: stagedSHA,
 			}

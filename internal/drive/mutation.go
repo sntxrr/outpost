@@ -534,7 +534,7 @@ func (m *storageMutation) folderPath(ctx context.Context, folderID string) (stri
 	if folderID == "" {
 		return ".", nil
 	}
-	parent, err := findVisibleItem(ctx, m.queries, m.workspaceID, folderID)
+	parent, err := findActiveItem(ctx, m.queries, m.workspaceID, folderID)
 	if err != nil {
 		return "", err
 	}

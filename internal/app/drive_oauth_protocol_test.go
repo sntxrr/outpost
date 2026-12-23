@@ -212,10 +212,6 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 		{http.MethodGet, "/api/v1/drive/downloads"}:            auth.ScopeDriveRead,
 		{http.MethodGet, "/api/v1/drive/items/{id}/thumbnail"}: auth.ScopeDriveRead,
 		{http.MethodGet, "/api/v1/drive/items/{id}/preview"}:   auth.ScopeDriveRead,
-		{http.MethodGet, "/api/v1/drive/search"}:               auth.ScopeDriveRead,
-		{http.MethodGet, "/api/v1/drive/tags"}:                 auth.ScopeDriveRead,
-		{http.MethodGet, "/api/v1/drive/trash"}:                auth.ScopeDriveRead,
-		{http.MethodGet, "/api/v1/drive/watch"}:                auth.ScopeDriveRead,
 		{http.MethodGet, "/api/v1/drive/jobs"}:                 auth.ScopeDriveRead,
 		{http.MethodGet, "/api/v1/shares"}:                     auth.ScopeDriveRead,
 		{http.MethodGet, "/api/v1/shares/{id}"}:                auth.ScopeDriveRead,
@@ -231,11 +227,6 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 		{http.MethodPost, "/api/v1/drive/trash"}:              auth.ScopeDriveWrite,
 		{http.MethodPost, "/api/v1/drive/trash/impact"}:       auth.ScopeDriveWrite,
 		{http.MethodPost, "/api/v1/drive/trash/{id}/restore"}: auth.ScopeDriveWrite,
-		{http.MethodPut, "/api/v1/drive/items/stars"}:         auth.ScopeDriveWrite,
-		{http.MethodPut, "/api/v1/drive/items/{id}/layout"}:   auth.ScopeDriveWrite,
-		{http.MethodPut, "/api/v1/drive/items/{id}/tags"}:     auth.ScopeDriveWrite,
-		{http.MethodPost, "/api/v1/drive/items/tags"}:         auth.ScopeDriveWrite,
-		{http.MethodPost, "/api/v1/drive/jobs/{id}/retry"}:    auth.ScopeDriveWrite,
 		{http.MethodPost, "/api/v1/drive/rescan"}:             auth.ScopeDriveWrite,
 		{http.MethodOptions, "/api/v1/uploads"}:               auth.ScopeDriveWrite,
 		{http.MethodPost, "/api/v1/uploads"}:                  auth.ScopeDriveWrite,
@@ -315,6 +306,15 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 	visitedAllowed := make(map[routeKey]bool)
 	deniedCount := 0
 	explicitlyCheckedDenied := map[routeKey]bool{
+		{http.MethodGet, "/api/v1/drive/search"}:                 false,
+		{http.MethodGet, "/api/v1/drive/tags"}:                   false,
+		{http.MethodGet, "/api/v1/drive/trash"}:                  false,
+		{http.MethodGet, "/api/v1/drive/watch"}:                  false,
+		{http.MethodPut, "/api/v1/drive/items/stars"}:            false,
+		{http.MethodPut, "/api/v1/drive/items/{id}/layout"}:      false,
+		{http.MethodPut, "/api/v1/drive/items/{id}/tags"}:        false,
+		{http.MethodPost, "/api/v1/drive/items/tags"}:            false,
+		{http.MethodPost, "/api/v1/drive/jobs/{id}/retry"}:       false,
 		{http.MethodDelete, "/api/v1/drive/trash"}:               false,
 		{http.MethodDelete, "/api/v1/drive/trash/{id}"}:          false,
 		{http.MethodPost, "/api/v1/shares/{id}/password/reveal"}: false,
@@ -776,4 +776,57 @@ func TestDriveProtocolRevisionEnforcementAndDualHeaders(t *testing.T) {
 	}
 	resp, body = doJSONReq(t, ti, http.MethodGet, "/api/v1/drive/items", nil, nil, driveBearerHeaders(refreshed.Access, "2"))
 	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+}
+
+func TestCapabilitiesReturnsStableUserID(t *testing.T) {
+	t.Parallel()
+
+	ti := testutil.NewTestInstance(t)
+	alice, aliceSession := setupAdminHTTP(t, ti, "alice@example.test", "alice", "correct horse battery staple")
+	stepUpAccount(t, ti, aliceSession, "correct horse battery staple")
+	bobUserID := createUserByAdminHTTP(t, ti, aliceSession, "bob@example.test", "bob", "another horse battery staple")
+	bobSession := loginAccount(t, ti, "bob", "another horse battery staple")
+
+	decodeUserID := func(resp *http.Response, body []byte) string {
+		t.Helper()
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		var payload struct {
+			UserID string `json:"user_id"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode /api/v1/me/capabilities: %v (%s)", err, body)
+		}
+		return payload.UserID
+	}
+
+	// Browser session returns exact stable User ID.
+	resp, body := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/capabilities", nil, aliceSession, nil)
+	if got := decodeUserID(resp, body); got != alice.ID {
+		t.Fatalf("session /api/v1/me/capabilities user_id = %q, want %q", got, alice.ID)
+	}
+
+	// Two distinct Drive OAuth logins (different family_id) return the identical stable user_id, never family_id.
+	driveLogin1, _ := issueDriveOAuthTokens(t, ti, aliceSession, driveIPv4Redirect, "drive:read offline_access")
+	driveLogin2, _ := issueDriveOAuthTokens(t, ti, aliceSession, driveIPv6Redirect, "drive:read drive:write offline_access")
+	if driveLogin1.FamilyID == "" || driveLogin2.FamilyID == "" || driveLogin1.FamilyID == driveLogin2.FamilyID {
+		t.Fatalf("expected two distinct Drive family_ids, got %q and %q", driveLogin1.FamilyID, driveLogin2.FamilyID)
+	}
+
+	resp1, body1 := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/capabilities", nil, nil, driveBearerHeaders(driveLogin1.Access))
+	uid1 := decodeUserID(resp1, body1)
+	resp2, body2 := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/capabilities", nil, nil, driveBearerHeaders(driveLogin2.Access))
+	uid2 := decodeUserID(resp2, body2)
+
+	if uid1 != alice.ID || uid2 != alice.ID {
+		t.Fatalf("Drive OAuth /api/v1/me/capabilities user_id = (%q, %q), want both %q", uid1, uid2, alice.ID)
+	}
+	if uid1 == driveLogin1.FamilyID || uid2 == driveLogin2.FamilyID {
+		t.Fatalf("user_id must never equal family_id: user_id=%q family_ids=(%q,%q)", uid1, driveLogin1.FamilyID, driveLogin2.FamilyID)
+	}
+
+	// Different user returns their own distinct stable User ID.
+	bobResp, bobBody := doJSONReq(t, ti, http.MethodGet, "/api/v1/me/capabilities", nil, bobSession, nil)
+	if got := decodeUserID(bobResp, bobBody); got != bobUserID || got == alice.ID {
+		t.Fatalf("bob /api/v1/me/capabilities user_id = %q, want %q (not %q)", got, bobUserID, alice.ID)
+	}
 }

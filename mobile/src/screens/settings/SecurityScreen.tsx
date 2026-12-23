@@ -1164,7 +1164,7 @@ export function SecurityScreen({
                       </View>
                       <Text style={[typography.secondary, { color: colors.textSecondary }]}>
                         Other browsers and mobile devices will sign out and need to sign in again.
-                        Outpost Drive computers will lock while preserving unsent edits until you
+                        Outpost Drive computers will lock while preserving Pending Changes until you
                         sign in again or remotely wipe them.
                       </Text>
                       <View style={styles.confirmActions}>

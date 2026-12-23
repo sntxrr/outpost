@@ -42,7 +42,7 @@ func TestDriveUpgradesPhaseZeroAndDiscoversPlainFiles(t *testing.T) {
 	decomposed := "cafe\u0301.md"
 	for _, file := range []string{
 		oddName, "Notes", filepath.Join("Files", "Projects", decomposed), ".private",
-		".DS_Store", ".syncthing.test.tmp", ".outpost.stage.tmp", "~$office.txt",
+		".DS_Store", ".outpost-drive-status.json", ".syncthing.test.tmp", ".outpost.stage.tmp", "~$office.txt",
 		filepath.Join(".trash", "trashed.txt"), filepath.Join(".obsidian", "configuration.json"),
 		filepath.Join(".git", "config"), filepath.Join(".stfolder", "marker"),
 	} {
@@ -114,7 +114,7 @@ func TestDriveUpgradesPhaseZeroAndDiscoversPlainFiles(t *testing.T) {
 	if note.SizeBytes != int64(len(original)) || note.ParentID != projects.ID {
 		t.Fatalf("incorrect original file metadata: %+v", note)
 	}
-	for rel, want := range map[string]string{".private": "hidden", ".obsidian/configuration.json": "external_tool",
+	for rel, want := range map[string]string{".private": "hidden", ".obsidian/configuration.json": "hidden",
 		".git/config": "external_tool", ".stfolder/marker": "external_tool"} {
 		row, err := ti.DB.Queries().GetDriveItemByPath(t.Context(), sqlcgen.GetDriveItemByPathParams{WorkspaceID: user.WorkspaceID, RelPath: rel})
 		if err != nil || row.Classification != want {

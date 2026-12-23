@@ -1436,4 +1436,89 @@ describe('Drive unified offline replay rules (#1287)', () => {
       await harness.cleanup();
     }
   });
+
+  it('replays retried folder create with an identical body hash for the same Idempotency-Key and adopts an existing folder on 409', async () => {
+    const harness = await createDriveQueueHarness();
+    try {
+      const seenBodyHashByKey = new Map<string, string>();
+      const sentBodies: string[] = [];
+      let attempts = 0;
+
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/drive/items/folders' && req.method === 'POST') {
+          const key = req.headers.get('idempotency-key') ?? '';
+          const bodyText = new TextDecoder().decode(req.rawBody);
+          const bodyHash = sha256Hex(bodyText);
+          sentBodies.push(bodyText);
+
+          // Mirror internal/httpx/idempotency.go: reject body drift on the same Idempotency-Key.
+          const prevHash = seenBodyHashByKey.get(key);
+          if (prevHash !== undefined && prevHash !== bodyHash) {
+            return json(
+              {
+                code: 'idempotency_key_reused',
+                title: 'Idempotency-Key was already used with a different request body.',
+              },
+              422,
+            );
+          }
+          seenBodyHashByKey.set(key, bodyHash);
+          attempts += 1;
+
+          if (attempts === 1) {
+            // Simulate a dropped response / 503 after the request reached the server.
+            return json({ title: 'Service unavailable' }, 503);
+          }
+          // Simulate idempotency cache expiry on retry: folder already exists -> 409.
+          return json({ code: 'name_taken', existing_name: 'Offline Vault' }, 409);
+        }
+        if (req.pathname === '/api/v1/drive/items' && req.method === 'GET') {
+          return json({
+            items: [
+              {
+                id: 'fld_adopted_1',
+                kind: 'folder',
+                name: 'Offline Vault',
+                parent_id: 'fld_parent',
+                path: 'Parent/Offline Vault',
+              },
+            ],
+            has_more: false,
+          });
+        }
+        return json({ title: 'Unexpected' }, 500);
+      });
+
+      const created = await enqueueDriveFolderCreate(
+        harness.engine,
+        harness.durableStore,
+        {
+          parentId: 'fld_parent',
+          name: 'Offline Vault',
+        },
+        harness.driveStagingStore,
+      );
+
+      // First attempt hits 503 and marks createDispatched=true.
+      const afterFirst = await harness.engine.flush();
+      expect(afterFirst.counts.total).toBe(1);
+      expect(attempts).toBe(1);
+
+      // Advance past retry backoff and flush again: retry must send the exact same JSON body
+      // (without injecting reuse_existing: true) so Idempotency-Key body-hash validation passes,
+      // and the 409 branch adopts the existing folder cleanly.
+      harness.advanceClock(10_000);
+      const afterRetry = await harness.engine.flush();
+      expect(afterRetry.counts.total).toBe(0);
+      expect(attempts).toBe(2);
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[0]).toBe(sentBodies[1]);
+      expect(JSON.parse(sentBodies[1] ?? '{}')).not.toHaveProperty('reuse_existing');
+      expect(await harness.driveStagingStore.resolveServerId(created.localFolderId)).toBe(
+        'fld_adopted_1',
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  });
 });

@@ -324,7 +324,7 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 	}
 	targets := make([]plannedTarget, 0, len(req.ItemIDs))
 	for _, itemID := range req.ItemIDs {
-		row, err := findVisibleItem(ctx, m.queries, m.workspaceID, itemID)
+		row, err := findActiveItem(ctx, m.queries, m.workspaceID, itemID)
 		if err != nil {
 			return nil, err
 		}

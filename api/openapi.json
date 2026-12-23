@@ -2914,9 +2914,14 @@
           },
           "limits": {
             "$ref": "#/components/schemas/LimitsStruct"
+          },
+          "user_id": {
+            "description": "Stable User ID of the authenticated principal.",
+            "type": "string"
           }
         },
         "required": [
+          "user_id",
           "limits",
           "features",
           "drive",

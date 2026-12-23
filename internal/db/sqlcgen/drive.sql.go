@@ -42,6 +42,47 @@ func (q *Queries) FreeMissingDriveItemPath(ctx context.Context, arg FreeMissingD
 	return result.RowsAffected()
 }
 
+const getActiveDriveItem = `-- name: GetActiveDriveItem :one
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items
+WHERE workspace_id = ? AND id = ?
+AND classification IN ('visible', 'hidden')
+AND missing_since = 0
+AND rel_path <> '.trash'
+AND (rel_path < '.trash/' OR rel_path >= '.trash0')
+`
+
+type GetActiveDriveItemParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) GetActiveDriveItem(ctx context.Context, arg GetActiveDriveItemParams) (DriveItem, error) {
+	row := q.db.QueryRowContext(ctx, getActiveDriveItem, arg.WorkspaceID, arg.ID)
+	var i DriveItem
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RelPath,
+		&i.ParentID,
+		&i.Name,
+		&i.Kind,
+		&i.SizeBytes,
+		&i.ModifiedNs,
+		&i.Classification,
+		&i.ScanGeneration,
+		&i.SelfWrite,
+		&i.SortKey,
+		&i.LocalIdentity,
+		&i.LocalVersion,
+		&i.ContentHash,
+		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
+	)
+	return i, err
+}
+
 const getDriveItemByPath = `-- name: GetDriveItemByPath :one
 SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND rel_path = ?
 `

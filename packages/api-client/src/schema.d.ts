@@ -7754,6 +7754,8 @@ export interface components {
             drive: components["schemas"]["DriveStruct"];
             features: components["schemas"]["FeaturesStruct"];
             limits: components["schemas"]["LimitsStruct"];
+            /** @description Stable User ID of the authenticated principal. */
+            user_id: string;
         };
         CatalogModel: {
             commit_sha: string;
