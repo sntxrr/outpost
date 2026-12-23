@@ -305,7 +305,7 @@ describe('Android DocumentsProvider unified offline Drive contract & conflict ha
     const createdFolder = (await createFolderRes.json()) as DriveItemPayload;
     assert.ok(createdFolder.id);
 
-    // Idempotent retry with same Idempotency-Key returns the same folder ID.
+    // Idempotent retry with the exact same body and Idempotency-Key replays the same folder ID (H2).
     const retryFolderRes = await fetch(`${server.baseUrl}/api/v1/drive/items/folders`, {
       method: 'POST',
       headers: {
@@ -317,6 +317,18 @@ describe('Android DocumentsProvider unified offline Drive contract & conflict ha
     });
     assert.ok(retryFolderRes.status === 200 || retryFolderRes.status === 201);
     assert.equal(((await retryFolderRes.json()) as DriveItemPayload).id, createdFolder.id);
+
+    // Mutating the body (e.g. adding reuse_existing: true) with the same Idempotency-Key fails with 422 idempotency_key_reused.
+    const mismatchedRetryRes = await fetch(`${server.baseUrl}/api/v1/drive/items/folders`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': folderIdem,
+      },
+      body: JSON.stringify({ name: 'AndroidOfflineTrip', reuse_existing: true }),
+    });
+    assert.equal(mismatchedRetryRes.status, 422);
 
     const destFolderRes = await fetch(`${server.baseUrl}/api/v1/drive/items/folders`, {
       method: 'POST',

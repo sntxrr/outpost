@@ -6,6 +6,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -336,7 +338,13 @@ class DocumentsConflictHandoffStore(
     fun extractTextPreviewIfEligible(file: File, mimeType: String?, fileName: String): String? {
       if (!file.isFile || file.length() > TEXT_PREVIEW_MAX_BYTES) return null
       if (!isLikelyTextMimeOrName(mimeType, fileName)) return null
-      return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+      return runCatching {
+        val bytes = file.readBytes()
+        val decoder = Charsets.UTF_8.newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+        decoder.decode(ByteBuffer.wrap(bytes)).toString()
+      }.getOrNull()
     }
   }
 }

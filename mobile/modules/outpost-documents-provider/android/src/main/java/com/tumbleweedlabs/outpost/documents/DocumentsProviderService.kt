@@ -49,7 +49,10 @@ class DocumentsProviderService(
   private val generateId: () -> String = { UUID.randomUUID().toString().lowercase() }
 ) {
   private val inFlightRefreshes: MutableSet<String> = ConcurrentHashMap.newKeySet()
+  private val inFlightMutationIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
   private val queueProcessLock = Any()
+
+  private class MissingUserIdForConflictHandoff(message: String) : Exception(message)
 
   // MARK: - Enablement, Capabilities, & Sign-out Teardown
 
@@ -133,7 +136,8 @@ class DocumentsProviderService(
   fun queryDocument(documentId: String): DocumentRow {
     ensureSignedInMarker()
     val writeEnabled = isWriteEnabled()
-    if (documentId == DocumentsProviderConstants.ROOT_DOCUMENT_ID) {
+    val resolvedId = stateStore.resolveIdOrOriginal(documentId) ?: documentId
+    if (resolvedId == DocumentsProviderConstants.ROOT_DOCUMENT_ID) {
       val cachedRoot = stateStore.getCachedFolderListing(DocumentsProviderConstants.ROOT_DOCUMENT_ID)
       return DocumentMetadataHelper.rootDocumentRow(
         writeEnabled = writeEnabled,
@@ -141,17 +145,17 @@ class DocumentsProviderService(
       )
     }
 
-    stateStore.getCachedItem(documentId)?.let { cached ->
+    stateStore.getCachedItem(resolvedId)?.let { cached ->
       return DocumentMetadataHelper.toDocumentRow(
         item = cached,
         writeEnabled = writeEnabled,
-        overrideWriteETag = stateStore.getWriteETag(documentId)
+        overrideWriteETag = stateStore.getWriteETag(resolvedId)
       )
     }
 
     // Stale persisted content:// URI or uncached item -> fetch single item metadata.
     val context = requireAuthenticatedBlocking()
-    val fetched = fetchDriveItem(documentId, context)
+    val fetched = fetchDriveItem(resolvedId, context)
     stateStore.upsertItem(fetched)
     return DocumentMetadataHelper.toDocumentRow(fetched, writeEnabled = writeEnabled)
   }
@@ -167,7 +171,8 @@ class DocumentsProviderService(
    */
   fun queryChildDocuments(parentDocumentId: String): QueryChildrenResult {
     ensureSignedInMarker()
-    val normalizedParent = parentDocumentId.trim().ifEmpty { DocumentsProviderConstants.ROOT_DOCUMENT_ID }
+    val rawParent = parentDocumentId.trim().ifEmpty { DocumentsProviderConstants.ROOT_DOCUMENT_ID }
+    val normalizedParent = stateStore.resolveIdOrOriginal(rawParent) ?: rawParent
     val writeEnabled = isWriteEnabled()
     val cached = stateStore.getCachedFolderListing(normalizedParent)
     val now = clock()
@@ -181,7 +186,7 @@ class DocumentsProviderService(
       )
     } ?: emptyList()
 
-    if (!isFresh) {
+    if (!isFresh && !isPendingDocumentId(normalizedParent)) {
       triggerAsyncFolderRefresh(normalizedParent)
       return QueryChildrenResult(documents = rows, isLoading = true)
     }
@@ -258,10 +263,11 @@ class DocumentsProviderService(
 
   fun prepareReadFile(documentId: String): File {
     val context = requireAuthenticatedBlocking()
+    val resolvedId = stateStore.resolveIdOrOriginal(documentId) ?: documentId
 
     // If this document has a locally staged pending write, serve the local staged bytes
     // immediately so the user sees their unsent offline edits consistently.
-    stateStore.findPendingWriteForDocument(documentId)?.let { pending ->
+    (stateStore.findPendingWriteForDocument(resolvedId) ?: stateStore.findPendingWriteForDocument(documentId))?.let { pending ->
       val staged = stateStore.stagedWritePayloadFile(pending.writeId)
       if (staged.isFile) {
         val copy = stateStore.allocateDownloadTempFile("read-${generateId()}")
@@ -270,8 +276,8 @@ class DocumentsProviderService(
       }
     }
 
-    val cachedItem = stateStore.getCachedItem(documentId)
-    val item = cachedItem ?: fetchDriveItem(documentId, context).also { stateStore.upsertItem(it) }
+    val cachedItem = stateStore.getCachedItem(resolvedId)
+    val item = cachedItem ?: fetchDriveItem(resolvedId, context).also { stateStore.upsertItem(it) }
     if (item.isFolder) {
       throw DocumentsProviderException.InvalidOperation("Folders cannot be opened as file streams.")
     }
@@ -279,14 +285,14 @@ class DocumentsProviderService(
     val destination = stateStore.allocateDownloadTempFile("read-${generateId()}")
     val download = downloadAuthenticated(
       context = context,
-      apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(documentId)}/download",
+      apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(resolvedId)}/download",
       destination = destination
     )
     if (download.statusCode !in 200..299 || download.file == null) {
       destination.delete()
       throw mapHttpError(
         DocumentsHttpResponse(download.statusCode, download.headers, download.errorBody),
-        documentId = documentId
+        documentId = resolvedId
       )
     }
 
@@ -306,17 +312,22 @@ class DocumentsProviderService(
    */
   fun prepareWriteSession(documentId: String, truncate: Boolean): StagedWriteSession {
     val context = requireWriteEnabledBlocking()
-    val isPendingNew = documentId.startsWith(DocumentsProviderConstants.PENDING_DOCUMENT_PREFIX)
-    var item = stateStore.getCachedItem(documentId)
-    var baseWriteETag = stateStore.getWriteETag(documentId)
+    val resolvedId = stateStore.resolveIdOrOriginal(documentId) ?: documentId
+    val isPendingNew = resolvedId.startsWith(DocumentsProviderConstants.PENDING_DOCUMENT_PREFIX)
+    var item = stateStore.getCachedItem(resolvedId) ?: stateStore.getCachedItem(documentId)
+    var baseWriteETag = stateStore.getWriteETag(resolvedId) ?: stateStore.getWriteETag(documentId)
+    var baseContentSha256 = item?.contentSha256?.trim()?.lowercase()
 
     if (!isPendingNew && (item == null || baseWriteETag == null)) {
       try {
-        val fetched = fetchDriveItem(documentId, context)
+        val fetched = fetchDriveItem(resolvedId, context)
         item = fetched
         stateStore.upsertItem(fetched)
         if (baseWriteETag == null) {
           baseWriteETag = DocumentMetadataHelper.normalizedStrongETag(fetched.writeETag)
+        }
+        if (baseContentSha256.isNullOrBlank()) {
+          baseContentSha256 = fetched.contentSha256?.trim()?.lowercase()
         }
       } catch (e: Throwable) {
         if (!DocumentsInstanceUrlResolver.isOfflineOrNetworkError(e)) throw e
@@ -326,7 +337,7 @@ class DocumentsProviderService(
       }
     }
 
-    val resolvedItem = item ?: throw DocumentsProviderException.NotFound(documentId)
+    val resolvedItem = item ?: throw DocumentsProviderException.NotFound(resolvedId)
     if (resolvedItem.isFolder) {
       throw DocumentsProviderException.InvalidOperation("Cannot open a folder for writing.")
     }
@@ -338,7 +349,8 @@ class DocumentsProviderService(
     if (truncate) {
       FileOutputStream(stagedFile).use { it.fd.sync() }
     } else {
-      val existingPending = stateStore.findPendingWriteForDocument(documentId)
+      val existingPending = (stateStore.findPendingWriteForDocument(resolvedId)
+        ?: stateStore.findPendingWriteForDocument(documentId))
         ?.let { stateStore.stagedWritePayloadFile(it.writeId) }
         ?.takeIf { it.isFile }
       if (existingPending != null) {
@@ -346,15 +358,16 @@ class DocumentsProviderService(
       } else if (!isPendingNew) {
         val download = downloadAuthenticated(
           context = context,
-          apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(documentId)}/download",
+          apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(resolvedId)}/download",
           destination = stagedFile
         )
         if (download.statusCode in 200..299) {
           val headerETag = DocumentMetadataHelper.normalizedStrongETag(download.headerValue("X-Outpost-Write-ETag"))
           if (headerETag != null) {
             baseWriteETag = headerETag
-            stateStore.saveWriteETag(documentId, headerETag)
+            stateStore.saveWriteETag(resolvedId, headerETag)
           }
+          baseContentSha256 = DocumentsByteComparator.sha256Hex(stagedFile)
         } else {
           FileOutputStream(stagedFile).use { it.fd.sync() }
         }
@@ -365,10 +378,11 @@ class DocumentsProviderService(
 
     return StagedWriteSession(
       writeId = writeId,
-      documentId = documentId,
+      documentId = resolvedId,
       parentId = resolvedItem.parentId,
       fileName = resolvedItem.name,
       baseWriteETag = baseWriteETag,
+      baseContentSha256 = baseContentSha256,
       isNewPendingDocument = isPendingNew,
       stagedFile = stagedFile,
       idempotencyKey = generateId(),
@@ -400,7 +414,11 @@ class DocumentsProviderService(
       userId = session.userId,
       createdAtMs = now
     )
-    stateStore.savePendingWrite(pending)
+    stateStore.savePendingWrite(
+      record = pending,
+      baseContentSha256 = session.baseContentSha256,
+      activeInFlightMutationIds = inFlightMutationIds.toSet()
+    )
 
     val existing = stateStore.getCachedItem(session.documentId)
     val updatedCacheItem = (existing ?: DriveDocumentItem(
@@ -429,6 +447,9 @@ class DocumentsProviderService(
    * the Outpost React Native app. Handles a single queued mutation by ID.
    */
   fun processPendingWrite(writeId: String): PendingWriteProcessResult = synchronized(queueProcessLock) {
+    if (hasMutationPreconditionsCapability()) {
+      stateStore.releaseCapabilityHeldMutations()
+    }
     val mutation = stateStore.getPendingMutation(writeId)
       ?: return@synchronized PendingWriteProcessResult.Discarded("Pending mutation $writeId no longer exists.")
 
@@ -456,9 +477,12 @@ class DocumentsProviderService(
 
   /**
    * Drains all ready mutations in strict causal order while never blocking independent
-   * subtrees behind a conflicted, Share-Link-held, or S3-job-running item (ADR-0039).
+   * subtrees behind a conflicted or Share-Link-held item (ADR-0039).
    */
   fun processPendingQueue(): PendingQueueDrainResult = synchronized(queueProcessLock) {
+    if (hasMutationPreconditionsCapability()) {
+      stateStore.releaseCapabilityHeldMutations()
+    }
     var succeeded = 0
     var matchedRemote = 0
     var handedOffConflicts = 0
@@ -530,13 +554,30 @@ class DocumentsProviderService(
   }
 
   /**
-   * Confirms revoking the observed active Share Links for a held offline Trash mutation
-   * and re-enqueues WorkManager so the delete completes cleanly.
+   * Lists offline Trash mutations currently held because of active Share Links (H6, L6).
    */
-  fun confirmPendingTrashShareHold(mutationId: String): Boolean = synchronized(queueProcessLock) {
-    val existing = stateStore.getPendingMutation(mutationId) ?: return@synchronized false
+  fun listHeldTrashShareHolds(): List<HeldTrashShareHold> =
+    stateStore.listPendingMutations()
+      .filter { it.kind == DocumentMutationKind.ITEM_TRASH && it.status == PendingMutationStatus.HELD_SHARE_LINK }
+      .map {
+        HeldTrashShareHold(
+          mutationId = it.mutationId,
+          documentId = it.documentId,
+          fileName = it.fileName,
+          itemKind = it.itemKind,
+          observedActiveShareCount = it.observedActiveShareCount,
+          createdAtMs = it.createdAtMs
+        )
+      }
+
+  /**
+   * Confirms revoking the observed active Share Links for a held offline Trash mutation
+   * and re-enqueues WorkManager so the delete completes cleanly (L6: non-blocking on uploads).
+   */
+  fun confirmPendingTrashShareHold(mutationId: String): Boolean {
+    val existing = stateStore.getPendingMutation(mutationId) ?: return false
     if (existing.kind != DocumentMutationKind.ITEM_TRASH || existing.status != PendingMutationStatus.HELD_SHARE_LINK) {
-      return@synchronized false
+      return false
     }
     val updated = existing.copy(
       status = PendingMutationStatus.PENDING,
@@ -545,20 +586,20 @@ class DocumentsProviderService(
     )
     stateStore.updatePendingMutation(updated)
     writeScheduler.enqueueUpload(updated.mutationId)
-    true
+    return true
   }
 
   /**
-   * Cancels a held offline Trash mutation so the shared item stays intact.
+   * Cancels a held offline Trash mutation so the shared item stays intact (L6).
    */
-  fun cancelPendingTrashShareHold(mutationId: String): Boolean = synchronized(queueProcessLock) {
-    val existing = stateStore.getPendingMutation(mutationId) ?: return@synchronized false
-    if (existing.kind != DocumentMutationKind.ITEM_TRASH) return@synchronized false
+  fun cancelPendingTrashShareHold(mutationId: String): Boolean {
+    val existing = stateStore.getPendingMutation(mutationId) ?: return false
+    if (existing.kind != DocumentMutationKind.ITEM_TRASH) return false
     stateStore.removePendingMutation(mutationId)
     val parentDocId = existing.parentId ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID
     stateStore.invalidateFolderFreshness(parentDocId)
     changeNotifier.notifyChildDocumentsChanged(parentDocId)
-    true
+    return true
   }
 
   private fun isMutationBlocked(
@@ -645,14 +686,11 @@ class DocumentsProviderService(
         }
       }
 
-      // 4. Trashing a folder waits for mutations moving items OUT of it or modifying children inside it
+      // 4. Trashing a folder waits for mutations moving items OUT of it or modifying any
+      //    direct or transitive descendant inside it (M8).
       if (mutation.kind == DocumentMutationKind.ITEM_TRASH && mutation.isFolder) {
-        val earlierParent = stateStore.resolveIdOrOriginal(earlier.parentId) ?: earlier.parentId
-        val earlierSource = stateStore.resolveIdOrOriginal(earlier.sourceParentId) ?: earlier.sourceParentId
-        val earlierTarget = stateStore.resolveIdOrOriginal(earlier.targetParentId) ?: earlier.targetParentId
-        if (earlierParent == resolvedDocId || earlierParent == mutation.documentId ||
-          earlierSource == resolvedDocId || earlierSource == mutation.documentId ||
-          earlierTarget == resolvedDocId || earlierTarget == mutation.documentId
+        if (stateStore.isMutationInsideFolder(earlier, resolvedDocId) ||
+          stateStore.isMutationInsideFolder(earlier, mutation.documentId)
         ) {
           return true
         }
@@ -693,6 +731,7 @@ class DocumentsProviderService(
       )
     }
 
+    inFlightMutationIds.add(mutation.mutationId)
     return try {
       when (mutation.kind) {
         DocumentMutationKind.FOLDER_CREATE -> replayFolderCreate(mutation, context)
@@ -708,13 +747,33 @@ class DocumentsProviderService(
           clearState()
           PendingWriteProcessResult.Unauthenticated
         }
+        e is DocumentsProviderException.StorageJobConflict ->
+          PendingWriteProcessResult.RetryOffline(e.message ?: "Another Drive storage job is running.")
+        e is MissingUserIdForConflictHandoff ->
+          PendingWriteProcessResult.RetryOffline(e.message ?: "Waiting for signed-in userId.")
         DocumentsInstanceUrlResolver.isOfflineOrNetworkError(e) ->
           PendingWriteProcessResult.RetryOffline(e.message ?: "Network unavailable.")
-        else -> {
+        e is DocumentsProviderException.HttpError && isRetryableHttpStatus(e.statusCode) ->
+          PendingWriteProcessResult.RetryOffline(e.message ?: "Temporary server error (${e.statusCode}).")
+        e is DocumentsProviderException.HttpError && e.statusCode in 400..499 && !mutation.isFileWrite -> {
           stateStore.removePendingMutation(mutation.mutationId)
-          PendingWriteProcessResult.Discarded(e.message ?: "Mutation failed.")
+          if (mutation.kind == DocumentMutationKind.FOLDER_CREATE && isPendingDocumentId(mutation.documentId)) {
+            handOffOrphanedDependents(mutation.documentId, context)
+          }
+          PendingWriteProcessResult.Discarded(e.message ?: "Mutation rejected (${e.statusCode}).")
+        }
+        e is DocumentsProviderException.InvalidName ||
+          e is DocumentsProviderException.InvalidOperation -> {
+          stateStore.removePendingMutation(mutation.mutationId)
+          PendingWriteProcessResult.Discarded(e.message ?: "Invalid mutation.")
+        }
+        else -> {
+          // Never silently delete user edits on unexpected transient errors (H1).
+          PendingWriteProcessResult.RetryOffline(e.message ?: "Temporary failure replaying mutation.")
         }
       }
+    } finally {
+      inFlightMutationIds.remove(mutation.mutationId)
     }
   }
 
@@ -724,10 +783,11 @@ class DocumentsProviderService(
   ): PendingWriteProcessResult {
     val resolvedParent = resolveRemoteParentId(mutation.parentId)
     val parentDocId = resolvedParent ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID
+    // Always resend the exact identical body with the original Idempotency-Key so server
+    // idempotency replays cleanly without 422 idempotency_key_reused (H2).
     val payload = JSONObject().apply {
       put("name", mutation.fileName)
       if (resolvedParent != null) put("parent_id", resolvedParent)
-      if (mutation.createDispatched) put("reuse_existing", true)
     }.toString().toByteArray(Charsets.UTF_8)
 
     val response = try {
@@ -748,15 +808,35 @@ class DocumentsProviderService(
       throw e
     }
 
-    if (response.statusCode >= 500 || response.statusCode == 408) {
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
+    if (isRetryableHttpStatus(response.statusCode)) {
       stateStore.updatePendingMutation(mutation.copy(createDispatched = true))
       throw DocumentsProviderException.ServerUnreachable("Temporary server error creating folder (${response.statusCode}).")
     }
+    if (response.statusCode == 404 || response.statusCode == 410) {
+      val handed = handOffConflict(
+        conflictKind = "edit_vs_remote_delete",
+        mutationKind = DocumentMutationKind.FOLDER_CREATE.wireName,
+        itemId = mutation.documentId,
+        itemKind = "folder",
+        itemName = mutation.fileName,
+        parentId = resolvedParent,
+        idempotencyKey = mutation.idempotencyKey,
+        localModifiedAtMs = mutation.createdAtMs,
+        mutationId = mutation.mutationId,
+        remoteItem = null,
+        context = context
+      )
+      stateStore.removePendingMutation(mutation.mutationId)
+      handOffOrphanedDependents(mutation.documentId, context)
+      changeNotifier.notifyChildDocumentsChanged(parentDocId)
+      return handed
+    }
 
-    if (response.statusCode == 409) {
-      val existingNameHint = runCatching {
-        JSONObject(response.body.toString(Charsets.UTF_8)).optString("existing_name", "").takeIf { it.isNotBlank() }
-      }.getOrNull()
+    if (isNameCollision409(response)) {
+      val existingNameHint = extractJsonString(response.body, "existing_name")
       val remote = findRemoteItemByNameInParent(resolvedParent, mutation.fileName, existingNameHint, context)
       if (remote != null && remote.isFolder && mutation.createDispatched) {
         stateStore.propagateMutationCompletion(
@@ -784,10 +864,12 @@ class DocumentsProviderService(
         parentId = resolvedParent,
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
+        mutationId = mutation.mutationId,
         remoteItem = remote,
         context = context
       )
       stateStore.removePendingMutation(mutation.mutationId)
+      handOffOrphanedDependents(mutation.documentId, context)
       changeNotifier.notifyChildDocumentsChanged(parentDocId)
       return handed
     }
@@ -850,6 +932,8 @@ class DocumentsProviderService(
           localFile = payloadFile,
           context = context
         )
+        is DocumentsTusUploadOutcome.StorageJobConflict ->
+          throw DocumentsProviderException.StorageJobConflict(outcome.message)
         else -> {
           val uploaded = handleTusOutcome(
             outcome = outcome,
@@ -878,10 +962,36 @@ class DocumentsProviderService(
       ),
       sourceFile = payloadFile
     )
-    if (response.statusCode == 409) {
-      val existingNameHint = runCatching {
-        JSONObject(response.body.toString(Charsets.UTF_8)).optString("existing_name", "").takeIf { it.isNotBlank() }
-      }.getOrNull()
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
+    if (response.statusCode == 404 || response.statusCode == 410) {
+      val localSha = mutation.sha256Hex.trim().lowercase().ifEmpty {
+        DocumentsByteComparator.sha256Hex(payloadFile)
+      }
+      val handed = handOffConflict(
+        conflictKind = "edit_vs_remote_delete",
+        mutationKind = DocumentMutationKind.FILE_CREATE.wireName,
+        itemId = mutation.documentId,
+        itemKind = "file",
+        itemName = mutation.fileName,
+        parentId = resolvedParent,
+        mimeType = mutation.mimeType,
+        idempotencyKey = mutation.idempotencyKey,
+        localFile = payloadFile,
+        localSha256 = localSha,
+        localModifiedAtMs = mutation.createdAtMs,
+        mutationId = mutation.mutationId,
+        remoteItem = null,
+        context = context
+      )
+      stateStore.removePendingMutation(mutation.mutationId)
+      handOffOrphanedDependents(mutation.documentId, context)
+      changeNotifier.notifyChildDocumentsChanged(parentDocId)
+      return handed
+    }
+    if (isNameCollision409(response)) {
+      val existingNameHint = extractJsonString(response.body, "existing_name")
       return resolveCreate409Collision(
         mutation = mutation,
         resolvedParent = resolvedParent,
@@ -960,6 +1070,9 @@ class DocumentsProviderService(
           apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(remote.id)}/download",
           destination = compareFile
         )
+        if (isRetryableHttpStatus(download.statusCode)) {
+          throw DocumentsProviderException.ServerUnreachable("Temporary error downloading conflicting file (${download.statusCode}).")
+        }
         val downloaded = if (download.statusCode in 200..299 && download.file != null) download.file else null
         val headerETag = DocumentMetadataHelper.normalizedStrongETag(download.headerValue("X-Outpost-Write-ETag"))
         val mergedRemote = if (headerETag != null) remote.copy(writeETag = headerETag) else remote
@@ -997,11 +1110,13 @@ class DocumentsProviderService(
           localFile = localFile,
           localSha256 = localSha,
           localModifiedAtMs = mutation.createdAtMs,
+          mutationId = mutation.mutationId,
           remoteItem = mergedRemote,
           serverFile = downloaded,
           context = context
         )
         stateStore.removePendingMutation(mutation.mutationId)
+        handOffOrphanedDependents(mutation.documentId, context)
         changeNotifier.notifyChildDocumentsChanged(parentDocId)
         return handed
       } finally {
@@ -1022,12 +1137,66 @@ class DocumentsProviderService(
       localFile = localFile,
       localSha256 = localSha,
       localModifiedAtMs = mutation.createdAtMs,
+      mutationId = mutation.mutationId,
       remoteItem = remote,
       context = context
     )
     stateStore.removePendingMutation(mutation.mutationId)
+    handOffOrphanedDependents(mutation.documentId, context)
     changeNotifier.notifyChildDocumentsChanged(parentDocId)
     return handed
+  }
+
+  /**
+   * When an offline `FOLDER_CREATE` or `FILE_CREATE` (`pending:...`) fails or is handed off
+   * as a conflict with no server ID mapping, cascade-hand off any queued child/dependent
+   * mutations referencing that unresolved ID (including staged file bytes!) so nothing is
+   * permanently stranded silently in the queue (H3).
+   */
+  private fun handOffOrphanedDependents(
+    failedLocalId: String,
+    context: DocumentsAuthBridge.AuthenticatedContext
+  ) {
+    if (!isPendingDocumentId(failedLocalId)) return
+    val failedIds = mutableSetOf(failedLocalId)
+    var madeProgress = true
+    while (madeProgress) {
+      madeProgress = false
+      for (m in stateStore.listPendingMutations()) {
+        val referencesFailed = m.documentId in failedIds ||
+          m.parentId in failedIds ||
+          m.targetParentId in failedIds
+        if (!referencesFailed) continue
+        val stagedFile = if (m.isFileWrite) stateStore.stagedWritePayloadFile(m.mutationId).takeIf { it.isFile } else null
+        val localSha = stagedFile?.let {
+          m.sha256Hex.trim().lowercase().ifEmpty { DocumentsByteComparator.sha256Hex(it) }
+        }
+        handOffConflict(
+          conflictKind = "name_collision",
+          mutationKind = m.kind.wireName,
+          itemId = m.documentId,
+          itemKind = m.itemKind,
+          itemName = m.fileName,
+          parentId = m.parentId?.takeUnless { isPendingDocumentId(it) },
+          destinationId = m.targetParentId?.takeUnless { isPendingDocumentId(it) },
+          previousName = m.previousName,
+          mimeType = m.mimeType,
+          idempotencyKey = m.idempotencyKey,
+          localFile = stagedFile,
+          localSha256 = localSha,
+          localModifiedAtMs = m.createdAtMs,
+          baseWriteETag = m.baseWriteETag,
+          mutationId = m.mutationId,
+          remoteItem = null,
+          context = context
+        )
+        stateStore.removePendingMutation(m.mutationId)
+        if (isPendingDocumentId(m.documentId)) {
+          failedIds.add(m.documentId)
+        }
+        madeProgress = true
+      }
+    }
   }
 
   private fun replayFileEdit(
@@ -1044,42 +1213,36 @@ class DocumentsProviderService(
     val resolvedParent = resolveRemoteParentId(mutation.parentId)
     val parentDocId = resolvedParent ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID
     val baseETag = mutation.baseWriteETag
-    if (baseETag == null) {
-      val uploaded = uploadNewFile(
+    // When an edit has no base write_etag, compare against live remote via resolve412Conflict
+    // (self-heals identical bytes or hands off version_conflict / edit_vs_remote_delete) rather
+    // than uploading create-only and losing bytes on 409 (M1).
+    val result = if (baseETag == null) {
+      resolve412Conflict(
+        mutation = mutation,
+        documentId = resolvedDocId,
         parentId = resolvedParent,
         fileName = mutation.fileName,
-        sourceFile = payloadFile,
+        baseWriteETag = null,
+        localFile = payloadFile,
+        localSha256 = mutation.sha256Hex,
+        localModifiedAtMs = mutation.createdAtMs,
         idempotencyKey = mutation.idempotencyKey,
-        collision = null,
         context = context
       )
-      stateStore.propagateMutationCompletion(
-        localId = mutation.documentId,
-        serverId = uploaded.id,
-        updatedWriteETag = uploaded.writeETag,
-        updatedName = uploaded.name,
-        updatedParentId = uploaded.parentId,
-        updatedContentSha256 = uploaded.contentSha256 ?: mutation.sha256Hex.takeIf { it.isNotBlank() },
-        excludeMutationId = mutation.mutationId
+    } else {
+      replaceFileWithConflictHandling(
+        mutation = mutation,
+        documentId = resolvedDocId,
+        parentId = resolvedParent,
+        fileName = mutation.fileName,
+        ifMatch = baseETag,
+        sourceFile = payloadFile,
+        localSha256 = mutation.sha256Hex,
+        localModifiedAtMs = mutation.createdAtMs,
+        idempotencyKey = mutation.idempotencyKey,
+        context = context
       )
-      stateStore.removePendingMutation(mutation.mutationId)
-      stateStore.upsertItem(uploaded, addToParentListing = true)
-      changeNotifier.notifyChildDocumentsChanged(parentDocId)
-      return PendingWriteProcessResult.Succeeded(uploaded)
     }
-
-    val result = replaceFileWithConflictHandling(
-      mutation = mutation,
-      documentId = resolvedDocId,
-      parentId = resolvedParent,
-      fileName = mutation.fileName,
-      ifMatch = baseETag,
-      sourceFile = payloadFile,
-      localSha256 = mutation.sha256Hex,
-      localModifiedAtMs = mutation.createdAtMs,
-      idempotencyKey = mutation.idempotencyKey,
-      context = context
-    )
     when (result) {
       is PendingWriteProcessResult.Succeeded -> {
         stateStore.propagateMutationCompletion(
@@ -1142,9 +1305,12 @@ class DocumentsProviderService(
       body = body
     )
 
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
     if (response.statusCode == 202) {
       val jobId = parseAcceptedJobId(response)
-      val tracked = mutation.copy(pendingJobId = jobId)
+      val tracked = mutation.copy(pendingJobId = jobId, jobMissingRetries = 0)
       stateStore.updatePendingMutation(tracked)
       return finishS3MutationJob(tracked, serverId, parentDocId, null, context)
     }
@@ -1160,6 +1326,7 @@ class DocumentsProviderService(
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
         baseWriteETag = mutation.baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = null,
         context = context
       )
@@ -1167,8 +1334,8 @@ class DocumentsProviderService(
       changeNotifier.notifyChildDocumentsChanged(parentDocId)
       return handed
     }
-    if (response.statusCode == 412 || response.statusCode == 409) {
-      val remote = runCatching { fetchDriveItem(serverId, context) }.getOrNull()
+    if (response.statusCode == 412 || isNameCollision409(response)) {
+      val remote = fetchRemoteItemForConflict(serverId, context)
       if (response.statusCode == 412 && tryRecoverPathEtagShift(mutation, remote, context)) {
         val refreshedMutation = stateStore.getPendingMutation(mutation.mutationId)!!
         return replayItemRename(refreshedMutation, context)
@@ -1186,6 +1353,7 @@ class DocumentsProviderService(
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
         baseWriteETag = mutation.baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = remote,
         context = context
       )
@@ -1246,9 +1414,12 @@ class DocumentsProviderService(
       body = bodyObj.toString().toByteArray(Charsets.UTF_8)
     )
 
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
     if (response.statusCode == 202) {
       val jobId = parseAcceptedJobId(response)
-      val tracked = mutation.copy(pendingJobId = jobId)
+      val tracked = mutation.copy(pendingJobId = jobId, jobMissingRetries = 0)
       stateStore.updatePendingMutation(tracked)
       return finishS3MutationJob(tracked, serverId, sourceDocId, targetDocId, context)
     }
@@ -1264,6 +1435,7 @@ class DocumentsProviderService(
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
         baseWriteETag = mutation.baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = null,
         context = context
       )
@@ -1272,8 +1444,8 @@ class DocumentsProviderService(
       changeNotifier.notifyChildDocumentsChanged(targetDocId)
       return handed
     }
-    if (response.statusCode == 412 || response.statusCode == 409) {
-      val remote = runCatching { fetchDriveItem(serverId, context) }.getOrNull()
+    if (response.statusCode == 412 || isNameCollision409(response)) {
+      val remote = fetchRemoteItemForConflict(serverId, context)
       if (response.statusCode == 412 && tryRecoverPathEtagShift(mutation, remote, context)) {
         val refreshedMutation = stateStore.getPendingMutation(mutation.mutationId)!!
         return replayItemMove(refreshedMutation, context)
@@ -1291,6 +1463,7 @@ class DocumentsProviderService(
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
         baseWriteETag = mutation.baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = remote,
         context = context
       )
@@ -1346,6 +1519,9 @@ class DocumentsProviderService(
       extraHeaders = mapOf("Content-Type" to "application/json"),
       body = JSONObject().put("item_ids", JSONArray(listOf(serverId))).toString().toByteArray(Charsets.UTF_8)
     )
+    if (isStorageJobConflict(impactResponse)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
     if (impactResponse.statusCode == 404 || impactResponse.statusCode == 410) {
       stateStore.removePendingMutation(mutation.mutationId)
       stateStore.removeItem(serverId)
@@ -1392,6 +1568,9 @@ class DocumentsProviderService(
       body = trashObj.toString().toByteArray(Charsets.UTF_8)
     )
 
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
     if (response.statusCode == 404 || response.statusCode == 410 || response.statusCode == 204 || response.statusCode == 200) {
       stateStore.removePendingMutation(mutation.mutationId)
       stateStore.removeItem(serverId)
@@ -1400,12 +1579,12 @@ class DocumentsProviderService(
     }
     if (response.statusCode == 202) {
       val jobId = parseAcceptedJobId(response)
-      val tracked = mutation.copy(pendingJobId = jobId)
+      val tracked = mutation.copy(pendingJobId = jobId, jobMissingRetries = 0)
       stateStore.updatePendingMutation(tracked)
       return finishS3MutationJob(tracked, serverId, parentDocId, null, context)
     }
     if (response.statusCode == 412) {
-      val remote = runCatching { fetchDriveItem(serverId, context) }.getOrNull()
+      val remote = fetchRemoteItemForConflict(serverId, context)
       if (tryRecoverPathEtagShift(mutation, remote, context)) {
         val refreshedMutation = stateStore.getPendingMutation(mutation.mutationId)!!
         return replayItemTrash(refreshedMutation, context)
@@ -1422,6 +1601,7 @@ class DocumentsProviderService(
         idempotencyKey = mutation.idempotencyKey,
         localModifiedAtMs = mutation.createdAtMs,
         baseWriteETag = mutation.baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = remote,
         context = context
       )
@@ -1446,9 +1626,56 @@ class DocumentsProviderService(
     val jobId = mutation.pendingJobId ?: return PendingWriteProcessResult.Discarded("Missing S3 job ID.")
     val outcome = try {
       pollJob(jobId, context)
+    } catch (_: DocumentsProviderException.NotFound) {
+      // Job record temporarily missing or pruned (M5): retry up to 3 times before inspecting
+      // the target item itself so we never silently discard a completed or still-needed op.
+      val nextRetries = mutation.jobMissingRetries + 1
+      if (nextRetries < 3) {
+        stateStore.updatePendingMutation(mutation.copy(jobMissingRetries = nextRetries))
+        return PendingWriteProcessResult.RetryOffline("Storage job $jobId not found yet; retrying.")
+      }
+      val remote = fetchRemoteItemForConflict(serverId, context)
+      if (mutation.kind == DocumentMutationKind.ITEM_TRASH && remote == null) {
+        stateStore.removePendingMutation(mutation.mutationId)
+        stateStore.removeItem(serverId)
+        changeNotifier.notifyChildDocumentsChanged(sourceParentDocId)
+        return PendingWriteProcessResult.DeletedItem(serverId)
+      }
+      val targetRemoteParent = resolveRemoteParentId(mutation.targetParentId)
+      val alreadyApplied = when (mutation.kind) {
+        DocumentMutationKind.ITEM_RENAME -> remote != null && remote.name == mutation.fileName
+        DocumentMutationKind.ITEM_MOVE -> remote != null && remote.parentId == targetRemoteParent
+        else -> false
+      }
+      if (alreadyApplied && remote != null) {
+        stateStore.propagateMutationCompletion(
+          localId = mutation.documentId,
+          serverId = remote.id,
+          updatedWriteETag = remote.writeETag,
+          updatedName = remote.name,
+          updatedParentId = remote.parentId ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID,
+          updatedContentSha256 = remote.contentSha256,
+          excludeMutationId = mutation.mutationId
+        )
+        stateStore.removePendingMutation(mutation.mutationId)
+        if (mutation.kind == DocumentMutationKind.ITEM_MOVE && targetParentDocId != null) {
+          stateStore.moveItemInCache(serverId, sourceParentDocId, targetParentDocId, remote)
+          changeNotifier.notifyChildDocumentsChanged(sourceParentDocId)
+          changeNotifier.notifyChildDocumentsChanged(targetParentDocId)
+        } else {
+          stateStore.upsertItem(remote, addToParentListing = true)
+          changeNotifier.notifyChildDocumentsChanged(remote.normalizedParentDocumentId)
+        }
+        return PendingWriteProcessResult.Succeeded(remote)
+      }
+      // Reset job tracking with a fresh Idempotency-Key and retry cleanly.
+      stateStore.updatePendingMutation(
+        mutation.copy(pendingJobId = null, jobMissingRetries = 0, idempotencyKey = generateId())
+      )
+      return PendingWriteProcessResult.RetryOffline("Storage job $jobId expired before completion; replaying.")
     } catch (e: DocumentsProviderException.JobFailed) {
       val errLower = (e.message ?: "").lowercase()
-      val cleared = mutation.copy(pendingJobId = null, idempotencyKey = generateId())
+      val cleared = mutation.copy(pendingJobId = null, jobMissingRetries = 0, idempotencyKey = generateId())
       if (errLower.contains("share link") && mutation.kind == DocumentMutationKind.ITEM_TRASH) {
         stateStore.updatePendingMutation(cleared.copy(status = PendingMutationStatus.HELD_SHARE_LINK, observedActiveShareCount = maxOf(1, cleared.observedActiveShareCount)))
         stateStore.invalidateFolderFreshness(sourceParentDocId)
@@ -1467,7 +1694,7 @@ class DocumentsProviderService(
         errLower.contains("version_conflict") ||
         errLower.contains("precondition")
       if (isDestCollision || isSourceChanged) {
-        val remote = runCatching { fetchDriveItem(serverId, context) }.getOrNull()
+        val remote = fetchRemoteItemForConflict(serverId, context)
         val conflictKind = when {
           isDestCollision -> "name_collision"
           mutation.kind == DocumentMutationKind.ITEM_MOVE -> "move_conflict"
@@ -1488,6 +1715,7 @@ class DocumentsProviderService(
           idempotencyKey = mutation.idempotencyKey,
           localModifiedAtMs = mutation.createdAtMs,
           baseWriteETag = mutation.baseWriteETag,
+          mutationId = mutation.mutationId,
           remoteItem = remote,
           context = context
         )
@@ -1538,6 +1766,38 @@ class DocumentsProviderService(
   }
 
   /**
+   * Fetches a remote item strictly for conflict inspection: returns `null` ONLY on a
+   * confirmed `404`/`410`, rethrowing network/5xx/401 errors so callers retry instead of
+   * staging false conflicts (M4).
+   */
+  private fun fetchRemoteItemForConflict(
+    id: String,
+    context: DocumentsAuthBridge.AuthenticatedContext
+  ): DriveDocumentItem? = try {
+    fetchDriveItem(id, context)
+  } catch (_: DocumentsProviderException.NotFound) {
+    null
+  }
+
+  private fun isRetryableHttpStatus(statusCode: Int): Boolean =
+    statusCode == 408 || statusCode == 425 || statusCode == 429 ||
+      statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 507
+
+  private fun extractJsonString(body: ByteArray, key: String): String? =
+    runCatching { JSONObject(body.toString(Charsets.UTF_8)).optString(key, "").trim().takeIf { it.isNotEmpty() } }
+      .getOrNull()
+
+  private fun isStorageJobConflict(response: DocumentsHttpResponse): Boolean =
+    response.statusCode == 409 && extractJsonString(response.body, "code") == "storage_job_conflict"
+
+  private fun isNameCollision409(response: DocumentsHttpResponse): Boolean {
+    if (response.statusCode != 409) return false
+    val code = extractJsonString(response.body, "code")
+    if (code == "storage_job_conflict") return false
+    return code == null || code == "already_exists" || code == "name_conflict"
+  }
+
+  /**
    * Local Disk ETags incorporate relative path; moving/renaming a parent folder shifts child
    * ETags even when bytes are unchanged. If `baseContentSha256` still matches the server's
    * live content, adopt the server's refreshed `write_etag` and retry once cleanly.
@@ -1561,6 +1821,9 @@ class DocumentsProviderService(
           apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(remote.id)}/download",
           destination = tmp
         )
+        if (isRetryableHttpStatus(dl.statusCode)) {
+          throw DocumentsProviderException.ServerUnreachable("Temporary error inspecting remote bytes (${dl.statusCode}).")
+        }
         if (dl.statusCode in 200..299 && dl.file != null) {
           remoteSha = DocumentsByteComparator.sha256Hex(dl.file)
         }
@@ -1603,8 +1866,11 @@ class DocumentsProviderService(
         apiPath = "/api/v1/drive/items",
         queryParams = query
       )
-      if (response.statusCode !in 200..299) {
+      if (response.statusCode == 404 || response.statusCode == 410) {
         return foldedMatch
+      }
+      if (response.statusCode !in 200..299) {
+        throw mapHttpError(response, documentId = parentId)
       }
       val parsed = parseListingResponse(response.body)
       for (item in parsed.items) {
@@ -1675,6 +1941,7 @@ class DocumentsProviderService(
               normalizedParent = normalizedParent,
               name = trimmedName,
               idempotencyKey = idempotencyKey,
+              createDispatched = true,
               context = context
             )
           }
@@ -1695,6 +1962,7 @@ class DocumentsProviderService(
         normalizedParent = normalizedParent,
         name = trimmedName,
         idempotencyKey = idempotencyKey,
+        createDispatched = false,
         context = context
       )
     }
@@ -1743,6 +2011,7 @@ class DocumentsProviderService(
     normalizedParent: String,
     name: String,
     idempotencyKey: String,
+    createDispatched: Boolean = false,
     context: DocumentsAuthBridge.AuthenticatedContext
   ): String {
     val pendingFolderId = "${DocumentsProviderConstants.PENDING_FOLDER_PREFIX}${generateId()}"
@@ -1765,7 +2034,8 @@ class DocumentsProviderService(
       idempotencyKey = idempotencyKey,
       instanceUrl = context.instanceUrl,
       userId = context.userId,
-      createdAtMs = now
+      createdAtMs = now,
+      createDispatched = createDispatched
     )
     stateStore.savePendingMutation(mutation)
     stateStore.upsertItem(placeholder, addToParentListing = true)
@@ -1812,6 +2082,23 @@ class DocumentsProviderService(
     val preconditionsEnabled = hasMutationPreconditionsCapability()
     val idempotencyKey = generateId()
 
+    val isPendingUnwrittenFile = isPendingDocumentId(resolvedDocId) &&
+      !isFolder &&
+      !stateStore.hasPendingMutationsForDocument(documentId)
+    if (isPendingUnwrittenFile) {
+      // Unwritten offline file placeholder (no FILE_CREATE queued yet): rename directly
+      // in local cache so subsequent commitWriteSession uses the new name with zero deadlock (H5).
+      val updated = (cachedItem ?: DriveDocumentItem(
+        id = resolvedDocId,
+        parentId = remoteParentId,
+        name = trimmedName,
+        kind = "file"
+      )).copy(name = trimmedName, modifiedAt = OutpostAuthStoreCore.formatIso8601Utc(clock()))
+      stateStore.upsertItem(updated, addToParentListing = true)
+      changeNotifier.notifyChildDocumentsChanged(existingParent)
+      return MutationOutcome(documentId = resolvedDocId, item = updated, queuedOffline = true)
+    }
+
     if (isPendingDocumentId(resolvedDocId) || stateStore.hasPendingMutationsForDocument(documentId)) {
       if (!preconditionsEnabled) {
         throw DocumentsProviderException.OfflineMutationNotSupported(
@@ -1840,7 +2127,7 @@ class DocumentsProviderService(
       }
     }
     val payload = JSONObject().put("name", trimmedName).toString().toByteArray(Charsets.UTF_8)
-    val response = try {
+    var response = try {
       sendAuthenticated(
         context = context,
         method = "PATCH",
@@ -1871,6 +2158,27 @@ class DocumentsProviderService(
       throw e
     }
 
+    // Online path-ETag recovery (L2): if bytes did not change remotely, adopt refreshed ETag and retry once.
+    if (response.statusCode == 412 && preconditionsEnabled && !isFolder) {
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
+      val cachedSha = cachedItem?.contentSha256?.trim()?.lowercase()
+      if (remote != null && !cachedSha.isNullOrEmpty() && remote.contentSha256 == cachedSha && !remote.writeETag.isNullOrBlank()) {
+        stateStore.saveWriteETag(remote.id, remote.writeETag)
+        val retryHeaders = linkedMapOf(
+          "Content-Type" to "application/json",
+          "Idempotency-Key" to generateId(),
+          "If-Match" to remote.writeETag
+        )
+        response = sendAuthenticated(
+          context = context,
+          method = "PATCH",
+          apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(resolvedDocId)}",
+          extraHeaders = retryHeaders,
+          body = payload
+        )
+      }
+    }
+
     if (response.statusCode == 202) {
       val jobId = parseAcceptedJobId(response)
       return when (pollJob(jobId, context)) {
@@ -1889,7 +2197,7 @@ class DocumentsProviderService(
     }
 
     if (response.statusCode == 412) {
-      val remote = runCatching { fetchDriveItem(resolvedDocId, context) }.getOrNull()
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
       handOffConflict(
         conflictKind = "version_conflict",
         mutationKind = DocumentMutationKind.ITEM_RENAME.wireName,
@@ -1986,6 +2294,23 @@ class DocumentsProviderService(
     val preconditionsEnabled = hasMutationPreconditionsCapability()
     val idempotencyKey = generateId()
 
+    val isPendingUnwrittenFile = isPendingDocumentId(resolvedDocId) &&
+      !isFolder &&
+      !stateStore.hasPendingMutationsForDocument(sourceDocumentId)
+    if (isPendingUnwrittenFile) {
+      // Unwritten offline file placeholder: update parent in local cache directly (H5).
+      val updated = (cachedItem ?: DriveDocumentItem(
+        id = resolvedDocId,
+        parentId = remoteDestinationId,
+        name = resolvedDocId,
+        kind = "file"
+      )).copy(parentId = remoteDestinationId, modifiedAt = OutpostAuthStoreCore.formatIso8601Utc(clock()))
+      stateStore.moveItemInCache(resolvedDocId, normalizedSourceParent, normalizedTarget, updated)
+      changeNotifier.notifyChildDocumentsChanged(normalizedSourceParent)
+      changeNotifier.notifyChildDocumentsChanged(normalizedTarget)
+      return MutationOutcome(documentId = resolvedDocId, item = updated, queuedOffline = true)
+    }
+
     val mustQueue = isPendingDocumentId(resolvedDocId) ||
       isPendingDocumentId(remoteDestinationId) ||
       stateStore.hasPendingMutationsForDocument(sourceDocumentId) ||
@@ -2024,7 +2349,7 @@ class DocumentsProviderService(
       headers["Idempotency-Key"] = idempotencyKey
     }
 
-    val response = try {
+    var response = try {
       sendAuthenticated(
         context = context,
         method = "POST",
@@ -2056,6 +2381,31 @@ class DocumentsProviderService(
       throw e
     }
 
+    // Online path-ETag recovery (L2)
+    if (response.statusCode == 412 && preconditionsEnabled && !isFolder) {
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
+      val cachedSha = cachedItem?.contentSha256?.trim()?.lowercase()
+      if (remote != null && !cachedSha.isNullOrEmpty() && remote.contentSha256 == cachedSha && !remote.writeETag.isNullOrBlank()) {
+        stateStore.saveWriteETag(remote.id, remote.writeETag)
+        val retryPayload = JSONObject().apply {
+          put("item_ids", JSONArray(listOf(resolvedDocId)))
+          put("operation", "move")
+          if (remoteDestinationId != null) put("destination_id", remoteDestinationId)
+          put("expected_write_etag", JSONObject().put(resolvedDocId, remote.writeETag))
+        }
+        response = sendAuthenticated(
+          context = context,
+          method = "POST",
+          apiPath = "/api/v1/drive/items/transfer",
+          extraHeaders = mapOf(
+            "Content-Type" to "application/json",
+            "Idempotency-Key" to generateId()
+          ),
+          body = retryPayload.toString().toByteArray(Charsets.UTF_8)
+        )
+      }
+    }
+
     if (response.statusCode == 202) {
       val jobId = parseAcceptedJobId(response)
       return when (pollJob(jobId, context)) {
@@ -2077,7 +2427,7 @@ class DocumentsProviderService(
     }
 
     if (response.statusCode == 412) {
-      val remote = runCatching { fetchDriveItem(resolvedDocId, context) }.getOrNull()
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
       handOffConflict(
         conflictKind = "move_conflict",
         mutationKind = DocumentMutationKind.ITEM_MOVE.wireName,
@@ -2179,7 +2529,20 @@ class DocumentsProviderService(
     val preconditionsEnabled = hasMutationPreconditionsCapability()
     val idempotencyKey = generateId()
 
-    if (isPendingDocumentId(resolvedDocId) || stateStore.hasPendingMutationsForDocument(documentId)) {
+    val isPendingUnwrittenFile = isPendingDocumentId(resolvedDocId) &&
+      !isFolder &&
+      !stateStore.hasPendingMutationsForDocument(documentId)
+    if (isPendingUnwrittenFile) {
+      // Unwritten offline file placeholder: remove cleanly without queueing a deadlocked delete (H5).
+      stateStore.removeItem(resolvedDocId)
+      changeNotifier.notifyChildDocumentsChanged(existingParent)
+      return MutationOutcome(documentId = resolvedDocId, queuedOffline = true)
+    }
+
+    val mustQueueTrash = isPendingDocumentId(resolvedDocId) ||
+      stateStore.hasPendingMutationsForDocument(documentId) ||
+      (isFolder && stateStore.hasPendingMutationsUnderFolder(resolvedDocId))
+    if (mustQueueTrash) {
       if (!preconditionsEnabled) {
         throw DocumentsProviderException.OfflineMutationNotSupported(
           operation = "delete items",
@@ -2256,7 +2619,7 @@ class DocumentsProviderService(
       headers["Idempotency-Key"] = idempotencyKey
     }
 
-    val response = try {
+    var response = try {
       sendAuthenticated(
         context = context,
         method = "POST",
@@ -2286,6 +2649,29 @@ class DocumentsProviderService(
       throw e
     }
 
+    // Online path-ETag recovery (L2)
+    if (response.statusCode == 412 && preconditionsEnabled && !isFolder) {
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
+      val cachedSha = cachedItem?.contentSha256?.trim()?.lowercase()
+      if (remote != null && !cachedSha.isNullOrEmpty() && remote.contentSha256 == cachedSha && !remote.writeETag.isNullOrBlank()) {
+        stateStore.saveWriteETag(remote.id, remote.writeETag)
+        val retryPayload = JSONObject().apply {
+          put("item_ids", JSONArray(listOf(resolvedDocId)))
+          put("expected_write_etag", JSONObject().put(resolvedDocId, remote.writeETag))
+        }
+        response = sendAuthenticated(
+          context = context,
+          method = "POST",
+          apiPath = "/api/v1/drive/trash",
+          extraHeaders = mapOf(
+            "Content-Type" to "application/json",
+            "Idempotency-Key" to generateId()
+          ),
+          body = retryPayload.toString().toByteArray(Charsets.UTF_8)
+        )
+      }
+    }
+
     if (response.statusCode == 204 || response.statusCode == 200) {
       stateStore.removeItem(resolvedDocId)
       changeNotifier.notifyChildDocumentsChanged(existingParent)
@@ -2310,7 +2696,7 @@ class DocumentsProviderService(
     }
 
     if (response.statusCode == 412) {
-      val remote = runCatching { fetchDriveItem(resolvedDocId, context) }.getOrNull()
+      val remote = fetchRemoteItemForConflict(resolvedDocId, context)
       handOffConflict(
         conflictKind = "trash_conflict",
         mutationKind = DocumentMutationKind.ITEM_TRASH.wireName,
@@ -2385,7 +2771,8 @@ class DocumentsProviderService(
     } catch (_: Throwable) {
       return null
     }
-    val apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(documentId)}/thumbnail"
+    val resolvedId = stateStore.resolveIdOrOriginal(documentId) ?: documentId
+    val apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(resolvedId)}/thumbnail"
     for (attempt in 0..DocumentsProviderConstants.THUMBNAIL_MAX_202_RETRIES) {
       val response = try {
         sendAuthenticated(context = context, method = "GET", apiPath = apiPath)
@@ -2436,8 +2823,8 @@ class DocumentsProviderService(
             throw DocumentsProviderException.JobFailed(err)
           }
         }
-      } else if (response.statusCode == 404) {
-        throw DocumentsProviderException.JobFailed("Background storage job $jobId was not found.")
+      } else if (response.statusCode == 404 || response.statusCode == 410) {
+        throw DocumentsProviderException.NotFound(jobId)
       } else {
         throw mapHttpError(response)
       }
@@ -2556,6 +2943,8 @@ class DocumentsProviderService(
           idempotencyKey = idempotencyKey,
           context = context
         )
+        is DocumentsTusUploadOutcome.StorageJobConflict ->
+          throw DocumentsProviderException.StorageJobConflict(outcome.message)
         else -> {
           val item = handleTusOutcome(outcome, fallbackId = documentId, parentId = parentId, fileName = fileName, byteSize = byteSize, context = context)
           stateStore.upsertItem(item, addToParentListing = true)
@@ -2580,6 +2969,34 @@ class DocumentsProviderService(
       ),
       sourceFile = sourceFile
     )
+    if (isStorageJobConflict(response)) {
+      throw DocumentsProviderException.StorageJobConflict()
+    }
+    if (response.statusCode == 404 || response.statusCode == 410) {
+      val effectiveLocalSha = localSha256.trim().lowercase().ifEmpty {
+        DocumentsByteComparator.sha256Hex(sourceFile)
+      }
+      val cachedItem = stateStore.getCachedItem(documentId)
+      return handOffConflict(
+        conflictKind = "edit_vs_remote_delete",
+        mutationKind = "file_edit",
+        itemId = documentId,
+        itemKind = "file",
+        itemName = fileName,
+        itemPath = cachedItem?.path,
+        parentId = parentId,
+        mimeType = cachedItem?.mimeType,
+        idempotencyKey = idempotencyKey,
+        localFile = sourceFile,
+        localSha256 = effectiveLocalSha,
+        localModifiedAtMs = localModifiedAtMs,
+        baseWriteETag = ifMatch,
+        mutationId = mutation.mutationId,
+        remoteItem = null,
+        serverFile = null,
+        context = context
+      )
+    }
     if (response.statusCode == 412) {
       return resolve412Conflict(
         mutation = mutation,
@@ -2606,7 +3023,8 @@ class DocumentsProviderService(
    * On HTTP `412 version_conflict`:
    * 1. Inspect current remote item metadata via `GET /api/v1/drive/items/{id}`.
    *    - If `404`/`410`, hand off `edit_vs_remote_delete` to the shared conflict hand-off store.
-   * 2. Recover Local Disk path-ETag shifts cleanly if `baseContentSha256` still matches remote.
+   * 2. Recover Local Disk path-ETag shifts cleanly if `baseContentSha256` still matches remote
+   *    (adopting `remoteItem.name` & `remoteItem.parentId` so edits survive remote renames/moves!).
    * 3. Fast-path: if `remote.content_sha256` matches the local SHA-256 -> self-heal with ZERO
    *    download and ZERO duplicate.
    * 4. Fallback when `content_sha256` is absent: stream remote bytes into a temporary file and
@@ -2632,10 +3050,8 @@ class DocumentsProviderService(
       DocumentsByteComparator.sha256Hex(localFile)
     }
     val cachedItem = stateStore.getCachedItem(documentId)
-    val remoteItem = try {
-      fetchDriveItem(documentId, context)
-    } catch (_: DocumentsProviderException.NotFound) {
-      return handOffConflict(
+    val remoteItem = fetchRemoteItemForConflict(documentId, context)
+      ?: return handOffConflict(
         conflictKind = "edit_vs_remote_delete",
         mutationKind = "file_edit",
         itemId = documentId,
@@ -2649,11 +3065,11 @@ class DocumentsProviderService(
         localSha256 = effectiveLocalSha,
         localModifiedAtMs = localModifiedAtMs,
         baseWriteETag = baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = null,
         serverFile = null,
         context = context
       )
-    }
 
     // 1. Fast-path content_sha256 checks (no download needed when server supplies content_sha256).
     val remoteSha = remoteItem.contentSha256?.trim()?.lowercase()
@@ -2668,6 +3084,8 @@ class DocumentsProviderService(
         !remoteItem.writeETag.isNullOrBlank()
       ) {
         val refreshed = mutation.copy(
+          fileName = remoteItem.name,
+          parentId = remoteItem.parentId,
           baseWriteETag = remoteItem.writeETag,
           pathEtagRecovered = true,
           idempotencyKey = generateId()
@@ -2677,8 +3095,8 @@ class DocumentsProviderService(
         return replaceFileWithConflictHandling(
           mutation = refreshed,
           documentId = documentId,
-          parentId = parentId,
-          fileName = fileName,
+          parentId = remoteItem.parentId,
+          fileName = remoteItem.name,
           ifMatch = remoteItem.writeETag,
           sourceFile = localFile,
           localSha256 = effectiveLocalSha,
@@ -2698,6 +3116,9 @@ class DocumentsProviderService(
         apiPath = "/api/v1/drive/items/${DocumentsInstanceUrlResolver.encodePathSegment(documentId)}/download",
         destination = compareFile
       )
+      if (isRetryableHttpStatus(download.statusCode)) {
+        throw DocumentsProviderException.ServerUnreachable("Temporary error downloading remote version (${download.statusCode}).")
+      }
       val downloadedFile = if (download.statusCode in 200..299 && download.file != null) {
         download.file
       } else {
@@ -2725,6 +3146,8 @@ class DocumentsProviderService(
           !mergedRemote.writeETag.isNullOrBlank()
         ) {
           val refreshed = mutation.copy(
+            fileName = mergedRemote.name,
+            parentId = mergedRemote.parentId,
             baseWriteETag = mergedRemote.writeETag,
             pathEtagRecovered = true,
             idempotencyKey = generateId()
@@ -2734,8 +3157,8 @@ class DocumentsProviderService(
           return replaceFileWithConflictHandling(
             mutation = refreshed,
             documentId = documentId,
-            parentId = parentId,
-            fileName = fileName,
+            parentId = mergedRemote.parentId,
+            fileName = mergedRemote.name,
             ifMatch = mergedRemote.writeETag,
             sourceFile = localFile,
             localSha256 = effectiveLocalSha,
@@ -2760,6 +3183,7 @@ class DocumentsProviderService(
         localSha256 = effectiveLocalSha,
         localModifiedAtMs = localModifiedAtMs,
         baseWriteETag = baseWriteETag,
+        mutationId = mutation.mutationId,
         remoteItem = mergedRemote,
         serverFile = downloadedFile,
         context = context
@@ -2785,18 +3209,25 @@ class DocumentsProviderService(
     localSha256: String? = null,
     localModifiedAtMs: Long,
     baseWriteETag: String? = null,
+    mutationId: String? = null,
     remoteItem: DriveDocumentItem? = null,
     serverFile: File? = null,
     context: DocumentsAuthBridge.AuthenticatedContext
   ): PendingWriteProcessResult.HandedOffConflict {
-    val conflictId = "android_cnf_${generateId()}"
+    // Deterministic conflictId derived from mutationId so a crash between hand-off write
+    // and queue removal never creates duplicate conflict entries (L4).
+    val safeSuffix = (mutationId?.trim()?.takeIf { it.isNotEmpty() } ?: generateId())
+      .replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val conflictId = "android_cnf_$safeSuffix".take(128)
     val nowIso = OutpostAuthStoreCore.formatIso8601Utc(clock())
     val localModifiedIso = OutpostAuthStoreCore.formatIso8601Utc(
       if (localModifiedAtMs > 0L) localModifiedAtMs else clock()
     )
+    // Missing userId in sign-in marker must hold/retry WITHOUT triggering AuthenticationRequired
+    // wipe (M6).
     val resolvedUserId = context.userId?.trim()?.takeIf { it.isNotEmpty() }
       ?: authStore.getSignInMarker().userId?.trim()?.takeIf { it.isNotEmpty() }
-      ?: throw DocumentsProviderException.AuthenticationRequired("Missing signed-in userId for conflict hand-off.")
+      ?: throw MissingUserIdForConflictHandoff("Missing signed-in userId for conflict hand-off; retrying later.")
 
     val serverVersion = remoteItem?.let { remote ->
       val serverSha = serverFile?.takeIf { it.isFile }?.let { DocumentsByteComparator.sha256Hex(it) }
@@ -2881,6 +3312,8 @@ class DocumentsProviderService(
       throw DocumentsProviderException.VersionConflict(outcome.currentETag)
     is DocumentsTusUploadOutcome.NameCollision ->
       throw DocumentsProviderException.FilenameCollision(outcome.existingName)
+    is DocumentsTusUploadOutcome.StorageJobConflict ->
+      throw DocumentsProviderException.StorageJobConflict(outcome.message)
     is DocumentsTusUploadOutcome.Unauthenticated -> {
       clearState()
       throw DocumentsProviderException.AuthenticationRequired()
@@ -3139,12 +3572,19 @@ class DocumentsProviderService(
       } else {
         DocumentsProviderException.HttpError(403, code, message)
       }
-      404 -> DocumentsProviderException.NotFound(documentId ?: "")
-      409 -> if (code == "already_exists") {
-        val existingName = json?.optString("existing_name", "")?.takeIf { it.isNotBlank() }
-        DocumentsProviderException.FilenameCollision(existingName)
-      } else {
-        DocumentsProviderException.HttpError(409, code, message)
+      404, 410 -> DocumentsProviderException.NotFound(documentId ?: "")
+      408, 425, 429, 500, 502, 503, 504, 507 -> DocumentsProviderException.ServerUnreachable(
+        message.ifEmpty { "Outpost server is temporarily unavailable (${response.statusCode})." }
+      )
+      409 -> when (code) {
+        "storage_job_conflict" -> DocumentsProviderException.StorageJobConflict(
+          message.ifEmpty { "Another Drive storage operation is running; retrying shortly." }
+        )
+        "already_exists", "name_conflict" -> {
+          val existingName = json?.optString("existing_name", "")?.takeIf { it.isNotBlank() }
+          DocumentsProviderException.FilenameCollision(existingName)
+        }
+        else -> DocumentsProviderException.HttpError(409, code, message)
       }
       412 -> {
         val etag = json?.optString("etag", "")?.takeIf { it.isNotBlank() }
@@ -3157,9 +3597,6 @@ class DocumentsProviderService(
       } else {
         DocumentsProviderException.HttpError(422, code, message)
       }
-      503 -> DocumentsProviderException.ServerUnreachable(
-        message.ifEmpty { "Outpost server is temporarily unavailable." }
-      )
       else -> DocumentsProviderException.HttpError(response.statusCode, code, message)
     }
   }

@@ -187,12 +187,31 @@ data class StagedWriteSession(
   val parentId: String?,
   val fileName: String,
   val baseWriteETag: String?,
+  val baseContentSha256: String? = null,
   val isNewPendingDocument: Boolean,
   val stagedFile: File,
   val idempotencyKey: String,
   val instanceUrl: String,
   val userId: String?
 )
+
+data class HeldTrashShareHold(
+  val mutationId: String,
+  val documentId: String,
+  val fileName: String,
+  val itemKind: String,
+  val observedActiveShareCount: Int,
+  val createdAtMs: Long
+) {
+  fun toMap(): Map<String, Any?> = mapOf(
+    "mutationId" to mutationId,
+    "documentId" to documentId,
+    "fileName" to fileName,
+    "itemKind" to itemKind,
+    "observedActiveShareCount" to observedActiveShareCount,
+    "createdAtMs" to createdAtMs
+  )
+}
 
 data class PendingDocumentWrite(
   val writeId: String,
@@ -302,6 +321,7 @@ data class PendingDocumentMutation(
   val confirmedActiveShareCount: Int = 0,
   val observedActiveShareCount: Int = 0,
   val pendingJobId: String? = null,
+  val jobMissingRetries: Int = 0,
   val createDispatched: Boolean = false,
   val pathEtagRecovered: Boolean = false
 ) {
@@ -355,6 +375,7 @@ data class PendingDocumentMutation(
     put("confirmedActiveShareCount", confirmedActiveShareCount)
     put("observedActiveShareCount", observedActiveShareCount)
     if (!pendingJobId.isNullOrBlank()) put("pendingJobId", pendingJobId)
+    put("jobMissingRetries", jobMissingRetries)
     put("createDispatched", createDispatched)
     put("pathEtagRecovered", pathEtagRecovered)
   }
@@ -424,6 +445,7 @@ data class PendingDocumentMutation(
         confirmedActiveShareCount = json.optInt("confirmedActiveShareCount", 0).coerceAtLeast(0),
         observedActiveShareCount = json.optInt("observedActiveShareCount", 0).coerceAtLeast(0),
         pendingJobId = json.optString("pendingJobId", "").trim().takeIf { it.isNotEmpty() && it != "null" },
+        jobMissingRetries = json.optInt("jobMissingRetries", 0).coerceAtLeast(0),
         createDispatched = json.optBoolean("createDispatched", false),
         pathEtagRecovered = json.optBoolean("pathEtagRecovered", false)
       )
@@ -513,6 +535,10 @@ sealed class DocumentsProviderException(message: String, cause: Throwable? = nul
     message: String,
     cause: Throwable? = null
   ) : DocumentsProviderException(message, cause)
+
+  class StorageJobConflict(
+    message: String = "Another Drive storage operation is running; retrying shortly."
+  ) : DocumentsProviderException(message)
 
   class NotFound(
     val documentId: String

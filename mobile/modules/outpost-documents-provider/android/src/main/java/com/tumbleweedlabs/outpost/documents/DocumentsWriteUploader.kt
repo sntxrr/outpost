@@ -112,6 +112,7 @@ sealed class DocumentsTusUploadOutcome {
   data class Completed(val itemId: String?, val writeETag: String?) : DocumentsTusUploadOutcome()
   data class Conflict(val currentETag: String?) : DocumentsTusUploadOutcome()
   data class NameCollision(val existingName: String? = null) : DocumentsTusUploadOutcome()
+  data class StorageJobConflict(val message: String) : DocumentsTusUploadOutcome()
   data class Offline(val message: String) : DocumentsTusUploadOutcome()
   object Unauthenticated : DocumentsTusUploadOutcome()
   data class Failed(val message: String) : DocumentsTusUploadOutcome()
@@ -168,11 +169,14 @@ class OutpostTusDocumentsUploader(
         when {
           code == "version_conflict" || code == "precondition_failed" || code == "http_412" ->
             DocumentsTusUploadOutcome.Conflict(currentETag = null)
+          code == "storage_job_conflict" ->
+            DocumentsTusUploadOutcome.StorageJobConflict(msg)
           code == "already_exists" || code == "name_conflict" || code == "http_409" ->
             DocumentsTusUploadOutcome.NameCollision()
           code == "unauthenticated" || code == "http_401" || code == "auth_unavailable" ->
             DocumentsTusUploadOutcome.Unauthenticated
-          code == "network_error" ->
+          code == "network_error" || code == "http_408" || code == "http_425" || code == "http_429" ||
+            code == "http_500" || code == "http_502" || code == "http_503" || code == "http_504" || code == "http_507" ->
             DocumentsTusUploadOutcome.Offline(msg)
           else -> DocumentsTusUploadOutcome.Failed(msg)
         }
