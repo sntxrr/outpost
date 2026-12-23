@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 
 	"golang.org/x/sys/unix"
 )
@@ -25,54 +26,81 @@ type stagedCopy struct {
 
 // Stage outside the shared mutation lock. Re-resolve the selected IDs and
 // check the pinned destination before committing under that lock.
-func (s *Service) copySelection(ctx context.Context, workspaceID, folderID string, ids []string) (TransferResult, error) {
+func (s *Service) copySelection(ctx context.Context, workspaceID, folderID string, ids []string, opts MutationOptions[TransferResult]) (MutationOutcome[TransferResult], error) {
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[TransferResult]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
+	// If a concurrent request with the same Idempotency-Key commits while we
+	// are staging outside lockWorkspace, recheck replay under lockWorkspace
+	// before surfacing a collision or source error to the client.
+	fallbackReplay := func(origErr error) (MutationOutcome[TransferResult], error) {
+		if opts.Before == nil {
+			return MutationOutcome[TransferResult]{}, origErr
+		}
+		unlock := s.lockWorkspace(workspaceID)
+		replayed, replayErr := opts.Before(ctx)
+		unlock()
+		if replayErr != nil {
+			return MutationOutcome[TransferResult]{}, replayErr
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+		return MutationOutcome[TransferResult]{}, origErr
+	}
 	m, err := s.openMutation(ctx, s.store.Queries(), workspaceID)
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	defer m.close()
 	destPath, err := m.folderPath(ctx, folderID)
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	if m.enforceShareLinkWall {
 		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
-			return TransferResult{}, err
+			return fallbackReplay(err)
 		}
 	}
 	dest, err := m.openFolder(destPath)
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	defer dest.Close()
 	destinationInfo, err := dest.Stat(".")
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
-	plans, err := m.planTransfer(ctx, dest, destPath, ids, true)
+	plans, err := m.planTransfer(ctx, dest, destPath, ids, true, opts.ExpectedWriteETags)
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	defer closeTransferSources(plans)
 	if m.enforceShareLinkWall {
 		if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, folderID, destPath, false); err != nil {
-			return TransferResult{}, err
+			return fallbackReplay(err)
 		}
 		for _, plan := range plans {
 			if err := s.checkShareLinkWriteWallTx(ctx, m.queries.DB(), workspaceID, "", itemPath(destPath, plan.name), false); err != nil {
-				return TransferResult{}, err
+				return fallbackReplay(err)
 			}
 		}
 	}
 
 	stageName := s.copyStagePrefix() + uuid.NewString() + ".tmp"
 	if err := dest.Mkdir(stageName, 0o700); err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	defer dest.RemoveAll(stageName)
 	staging, err := openDirectory(dest, stageName)
 	if err != nil {
-		return TransferResult{}, err
+		return fallbackReplay(err)
 	}
 	defer staging.Close()
 
@@ -81,13 +109,21 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 	for _, plan := range plans {
 		copy := stagedCopy{name: temporaryName(), target: plan.name}
 		if err := copy.copyEntry(ctx, plan.source, plan.row.Name, plan.info, staging, copy.name, plan.row.RelPath, itemPath(destPath, plan.name), visible); err != nil {
-			return TransferResult{}, err
+			return fallbackReplay(err)
 		}
 		copies = append(copies, copy)
 		skipped += copy.skipped
 	}
 
+	var replay *MutationOutcome[TransferResult]
 	items, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
+		if opts.Before != nil {
+			replayed, err := opts.Before(ctx)
+			replay = replayed
+			if err != nil || replay != nil {
+				return err
+			}
+		}
 		currentPath, err := m.folderPath(ctx, folderID)
 		if err != nil {
 			return err
@@ -107,7 +143,7 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 		if !os.SameFile(info, destinationInfo) {
 			return ErrDestinationChanged
 		}
-		latest, err := m.planTransfer(ctx, current, currentPath, ids, true)
+		latest, err := m.planTransfer(ctx, current, currentPath, ids, true, opts.ExpectedWriteETags)
 		if err != nil {
 			return err
 		}
@@ -128,9 +164,22 @@ func (s *Service) copySelection(ctx context.Context, workspaceID, folderID strin
 				}
 			}
 		}
-		return m.publishCopies(ctx, staging, current, copies)
+		if err := m.publishCopies(ctx, staging, current, copies); err != nil {
+			return err
+		}
+		if opts.Remember != nil {
+			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+				return opts.Remember(ctx, q, MutationOutcome[TransferResult]{
+					Immediate: TransferResult{Items: items, SkippedEntries: skipped},
+				})
+			}
+		}
+		return nil
 	})
-	return TransferResult{Items: items, SkippedEntries: skipped}, err
+	if replay != nil {
+		return *replay, err
+	}
+	return MutationOutcome[TransferResult]{Immediate: TransferResult{Items: items, SkippedEntries: skipped}}, err
 }
 
 func (m *storageMutation) publishCopies(ctx context.Context, staging, dest *os.Root, copies []stagedCopy) error {

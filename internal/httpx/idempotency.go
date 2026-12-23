@@ -288,6 +288,40 @@ func (e IdempotencyEngine) Remember(ctx context.Context, q *sqlcgen.Queries, req
 	})
 }
 
+// UpdateResponse re-encrypts and replaces the cached response status, headers,
+// and body for an existing idempotency key (for example, to include post-commit
+// incoming wikilink rewrite summaries once they finish under the workspace lock).
+func (e IdempotencyEngine) UpdateResponse(ctx context.Context, q *sqlcgen.Queries, req RememberRequest) error {
+	if req.Key.Key == "" {
+		return nil
+	}
+	if e.Cipher == nil {
+		return errors.New("httpx: idempotency cipher unavailable")
+	}
+	headersJSON := "{}"
+	if req.Headers != nil {
+		encoded, err := json.Marshal(req.Headers)
+		if err != nil {
+			return err
+		}
+		headersJSON = string(encoded)
+	}
+	recordID := req.Key.RecordID()
+	sealedBody, err := e.Cipher.EncryptWithExistingUserDEK(ctx, req.UserID, recordID, IdempotencyResponsePurpose, req.Body)
+	if err != nil {
+		return err
+	}
+	return q.UpdateIdempotencyKeyResponse(ctx, sqlcgen.UpdateIdempotencyKeyResponseParams{
+		ResponseStatus:      int64(req.Status),
+		ResponseHeadersJson: headersJSON,
+		ResponseBody:        []byte(sealedBody),
+		WorkspaceID:         req.Key.WorkspaceID,
+		Method:              req.Key.Method,
+		Path:                req.Key.Path,
+		Key:                 req.Key.Key,
+	})
+}
+
 // WriteTxFunc runs fn inside a single SQLite write transaction.
 type WriteTxFunc func(ctx context.Context, fn func(context.Context, *sqlcgen.Queries) error) error
 

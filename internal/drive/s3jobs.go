@@ -43,6 +43,7 @@ type s3MutationRequest struct {
 	Name                 string
 	UpdateLinks          bool
 	EnforceShareLinkWall bool
+	ExpectedWriteETags   map[string]string
 }
 
 type s3MutationPayload struct {
@@ -62,19 +63,21 @@ type s3MutationPayload struct {
 }
 
 type s3MutationPlan struct {
-	ItemID                  string
-	Source                  string
-	Target                  string
-	Folder                  bool
-	Parents                 []string
-	Objects                 []s3MutationObject
-	Skipped                 int
-	TrashToken              string
-	OriginalPath            string
-	Published               bool
-	Name                    string
-	ExplicitTags            map[string][]string `json:",omitempty"`
-	ExplicitTagsSnapshotted bool                `json:",omitempty"`
+	ItemID                       string
+	Source                       string
+	Target                       string
+	Folder                       bool
+	Parents                      []string
+	Objects                      []s3MutationObject
+	Skipped                      int
+	TrashToken                   string
+	OriginalPath                 string
+	Published                    bool
+	Name                         string
+	ExplicitTags                 map[string][]string `json:",omitempty"`
+	ExplicitTagsSnapshotted      bool                `json:",omitempty"`
+	ExpectedWriteETag            string              `json:",omitempty"`
+	ExpectedDescendantWriteETags map[string]string   `json:",omitempty"`
 }
 
 type s3MutationObject struct {
@@ -170,28 +173,56 @@ func (s *Service) canRunS3Action(ctx context.Context, target s3WorkspaceTarget, 
 // queueS3Mutation validates scoped IDs and the destination before accepting a
 // durable operation. A blank job ID delegates to the local operation.
 func (s *Service) queueS3Mutation(ctx context.Context, workspaceID string, req s3MutationRequest) (string, error) {
+	outcome, handled, err := queueS3MutationWithOptions(ctx, s, workspaceID, req, MutationOptions[struct{}]{})
+	if err != nil || !handled {
+		return "", err
+	}
+	return outcome.JobID, nil
+}
+
+func queueS3MutationWithOptions[T any](ctx context.Context, s *Service, workspaceID string, req s3MutationRequest, opts MutationOptions[T]) (MutationOutcome[T], bool, error) {
+	var zero MutationOutcome[T]
 	unlock := s.lockWorkspace(workspaceID)
 	defer unlock()
 	target, remote, err := s.resolveS3WorkspaceForRead(ctx, workspaceID)
 	if err != nil || !remote {
-		return "", err
+		return zero, false, err
+	}
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return zero, true, err
+		}
+		if replayed != nil {
+			return *replayed, true, nil
+		}
 	}
 	if err := s.workspaceStatus(workspaceID); err != nil {
-		return "", err
+		return zero, true, err
 	}
 	if !s.canRunS3Action(ctx, target, req.Action) {
-		return "", ErrReadOnly
+		return zero, true, ErrReadOnly
 	}
 	m := s.newS3Mutation(workspaceID, target, s.store.Queries())
 	m.enforceShareLinkWall = req.EnforceShareLinkWall
 	plans, err := s.planS3Mutation(ctx, m, req)
 	if err != nil {
-		return "", err
+		return zero, true, err
 	}
-	return s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks, req.EnforceShareLinkWall, WriteAttributionFromContext(ctx))
+	var rememberJob func(context.Context, *sqlcgen.Queries, string) error
+	if opts.Remember != nil {
+		rememberJob = func(ctx context.Context, q *sqlcgen.Queries, jobID string) error {
+			return opts.Remember(ctx, q, MutationOutcome[T]{JobID: jobID})
+		}
+	}
+	jobID, err := s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks, req.EnforceShareLinkWall, WriteAttributionFromContext(ctx), rememberJob)
+	if err != nil {
+		return zero, true, err
+	}
+	return MutationOutcome[T]{JobID: jobID}, true, nil
 }
 
-func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks, enforceShareLinkWall bool, attr WriteAttribution) (string, error) {
+func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks, enforceShareLinkWall bool, attr WriteAttribution, remember func(context.Context, *sqlcgen.Queries, string) error) (string, error) {
 	if s.jobs == nil {
 		return "", ErrUnavailable
 	}
@@ -230,7 +261,13 @@ func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, tar
 		job, err = s.jobs.EnqueueTx(ctx, q, jobs.EnqueueInput{
 			WorkspaceID: workspaceID, Kind: s3MutationJobKind, DedupeKey: s3MutationJobKind, Payload: body,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		if remember != nil {
+			return remember(ctx, q, job.ID)
+		}
+		return nil
 	})
 	return job.ID, err
 }
@@ -279,6 +316,13 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 	paths := make(map[string]struct{}, len(req.ItemIDs))
 	names := make(map[string]bool, len(req.ItemIDs))
 	plans := make([]s3MutationPlan, 0, len(req.ItemIDs))
+	rows := make([]sqlcgen.DriveItem, 0, len(req.ItemIDs))
+	type plannedTarget struct {
+		parent string
+		name   string
+		except string
+	}
+	targets := make([]plannedTarget, 0, len(req.ItemIDs))
 	for _, itemID := range req.ItemIDs {
 		row, err := findVisibleItem(ctx, m.queries, m.workspaceID, itemID)
 		if err != nil {
@@ -295,6 +339,8 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 		if req.Action == S3Trash {
 			plan.Target = itemPath(trashDirectory, row.ID)
 			plans = append(plans, plan)
+			rows = append(rows, row)
+			targets = append(targets, plannedTarget{})
 			continue
 		}
 		name, parent, except := row.Name, dest, ""
@@ -312,33 +358,68 @@ func (s *Service) planS3Mutation(ctx context.Context, m *storageMutation, req s3
 			}
 			return nil, &TransferNameError{Path: row.RelPath, Cause: err}
 		}
-		child, err := m.backend.LookupEquivalentChild(ctx, parent, name, except)
+		plan.Target = itemPath(parent, name)
+		plans = append(plans, plan)
+		rows = append(rows, row)
+		targets = append(targets, plannedTarget{parent: parent, name: name, except: except})
+	}
+	if req.Action != S3Trash {
+		for _, plan := range plans {
+			if underSkippedPath(path.Dir(plan.Source), paths) {
+				return nil, ErrInvalidSelection
+			}
+		}
+	}
+	for i, row := range rows {
+		expected := req.ExpectedWriteETags[row.ID]
+		if expected == "" {
+			continue
+		}
+		if err := checkS3WriteETag(ctx, m.s3, row, expected); err != nil {
+			return nil, err
+		}
+		plans[i].ExpectedWriteETag = expected
+	}
+	if req.Action == S3Trash {
+		collapsedExpected := make(map[string]string)
+		plans = slices.DeleteFunc(plans, func(plan s3MutationPlan) bool {
+			if underSkippedPath(path.Dir(plan.Source), paths) {
+				if plan.ExpectedWriteETag != "" {
+					collapsedExpected[plan.Source] = plan.ExpectedWriteETag
+				}
+				return true
+			}
+			return false
+		})
+		for srcPath, expected := range collapsedExpected {
+			for i := range plans {
+				if plans[i].Folder && strings.HasPrefix(srcPath, plans[i].Source+"/") {
+					if plans[i].ExpectedDescendantWriteETags == nil {
+						plans[i].ExpectedDescendantWriteETags = make(map[string]string)
+					}
+					plans[i].ExpectedDescendantWriteETags[srcPath] = expected
+				}
+			}
+		}
+		return plans, nil
+	}
+	for i, plan := range plans {
+		t := targets[i]
+		child, err := m.backend.LookupEquivalentChild(ctx, t.parent, t.name, t.except)
 		if err != nil {
 			return nil, err
 		}
-		if child.Name != "" || names[equivalentName(name)] {
+		if child.Name != "" || names[equivalentName(t.name)] {
 			return nil, ErrNameTaken
 		}
-		names[equivalentName(name)] = true
-		plan.Target = itemPath(parent, name)
+		names[equivalentName(t.name)] = true
 		if req.Action == S3Copy && s.driveTagsEnabled {
-			tagsByPath, tagErr := s.loadSourceExplicitTagsForCopyTx(ctx, m.queries, m.workspaceID, row.RelPath)
+			tagsByPath, tagErr := s.loadSourceExplicitTagsForCopyTx(ctx, m.queries, m.workspaceID, plan.Source)
 			if tagErr != nil {
 				return nil, tagErr
 			}
-			plan.ExplicitTags = tagsByPath
-			plan.ExplicitTagsSnapshotted = true
-		}
-		plans = append(plans, plan)
-	}
-	if req.Action == S3Trash {
-		return slices.DeleteFunc(plans, func(plan s3MutationPlan) bool {
-			return underSkippedPath(path.Dir(plan.Source), paths)
-		}), nil
-	}
-	for _, plan := range plans {
-		if underSkippedPath(path.Dir(plan.Source), paths) {
-			return nil, ErrInvalidSelection
+			plans[i].ExplicitTags = tagsByPath
+			plans[i].ExplicitTagsSnapshotted = true
 		}
 	}
 	if req.EnforceShareLinkWall {
@@ -454,7 +535,7 @@ func (s *Service) queueS3Retention(ctx context.Context, workspaceID string, targ
 		if slices.Contains(failed, row.ItemID) {
 			continue
 		}
-		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false, false, ServerWriteAttribution())
+		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false, false, ServerWriteAttribution(), nil)
 		if errors.Is(err, ErrStorageBusy) {
 			return nil // A user action took the slot before retention.
 		}

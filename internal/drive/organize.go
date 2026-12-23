@@ -60,32 +60,59 @@ type RenameResult struct {
 // Rename renames a folder or file inside its current parent. Local Workspaces
 // complete immediately; S3 Workspaces queue a durable background storage job.
 func (s *Service) Rename(ctx context.Context, workspaceID, itemID, rawName string) (MutationOutcome[RenameResult], error) {
+	return s.RenameWithOptions(ctx, workspaceID, itemID, rawName, MutationOptions[RenameResult]{})
+}
+
+// RenameWithOptions renames a folder or file with optional If-Match
+// precondition and transactional Idempotency-Key hooks.
+func (s *Service) RenameWithOptions(ctx context.Context, workspaceID, itemID, rawName string, opts MutationOptions[RenameResult]) (MutationOutcome[RenameResult], error) {
+	if _, err := normalizeName(rawName); err != nil {
+		return MutationOutcome[RenameResult]{}, err
+	}
 	updateLinks, err := s.shouldAutoUpdateNoteLinks(ctx, workspaceID)
 	if err != nil {
 		return MutationOutcome[RenameResult]{}, err
 	}
-	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
+	var expected map[string]string
+	if opts.IfMatch != "" {
+		expected = map[string]string{itemID: opts.IfMatch}
+	}
+	outcome, handled, err := queueS3MutationWithOptions(ctx, s, workspaceID, s3MutationRequest{
 		Action: S3Rename, ItemIDs: []string{itemID}, Name: rawName, UpdateLinks: updateLinks,
 		EnforceShareLinkWall: HasShareLinkWriteWall(ctx),
-	})
+		ExpectedWriteETags:   expected,
+	}, opts)
+	if err != nil || handled {
+		return outcome, err
+	}
+	return s.renameLocal(ctx, workspaceID, itemID, rawName, updateLinks, opts)
+}
+
+func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName string, updateLinks bool, opts MutationOptions[RenameResult]) (MutationOutcome[RenameResult], error) {
+	name, err := normalizeName(rawName)
 	if err != nil {
 		return MutationOutcome[RenameResult]{}, err
 	}
-	if jobID != "" {
-		return MutationOutcome[RenameResult]{JobID: jobID}, nil
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[RenameResult]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
 	}
-	res, err := s.renameLocal(ctx, workspaceID, itemID, rawName, updateLinks)
-	return MutationOutcome[RenameResult]{Immediate: res}, err
-}
-
-func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName string, updateLinks bool) (RenameResult, error) {
-	name, err := normalizeName(rawName)
-	if err != nil {
-		return RenameResult{}, err
-	}
+	var replay *MutationOutcome[RenameResult]
 	var unchanged Item
 	var links moveLinkReport
 	items, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
+		if opts.Before != nil {
+			replayed, err := opts.Before(ctx)
+			replay = replayed
+			if err != nil || replay != nil {
+				return err
+			}
+		}
 		row, err := findVisibleItem(ctx, m.queries, workspaceID, itemID)
 		if err != nil {
 			return err
@@ -107,19 +134,33 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 			return err
 		}
 		defer parent.Close()
-		if row.Name == name {
-			if _, err := liveItem(parent, row); err != nil {
+		info, err := liveItem(parent, row)
+		if err != nil {
+			return err
+		}
+		if opts.IfMatch != "" {
+			if err := checkLocalWriteETag(workspaceID, row, info, opts.IfMatch); err != nil {
 				return err
 			}
+		}
+		if row.Name == name {
 			item, err := itemWithStar(ctx, m.queries, row)
 			if err != nil {
 				return err
+			}
+			if row.Kind == "file" {
+				item.WriteETag = uploadETag(workspaceID, row.RelPath, info)
 			}
 			batch := []Item{item}
 			if err := s.attachDriveItemTagsTx(ctx, m.queries, workspaceID, batch); err != nil {
 				return err
 			}
 			unchanged = batch[0]
+			if opts.Remember != nil {
+				return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+					return opts.Remember(ctx, q, MutationOutcome[RenameResult]{Immediate: RenameResult{Item: unchanged}})
+				})
+			}
 			return nil
 		}
 		if updateLinks {
@@ -128,12 +169,32 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 				return err
 			}
 		}
-		return m.moveItem(ctx, parent, parent, parentPath, row, name, true)
+		if err := m.moveItemWithPrecondition(ctx, parent, parent, parentPath, row, name, true, opts.IfMatch); err != nil {
+			return err
+		}
+		if opts.Remember != nil {
+			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+				return opts.Remember(ctx, q, MutationOutcome[RenameResult]{
+					Immediate: RenameResult{Item: firstItem(items), LinkUpdates: links.result()},
+				})
+			}
+			if opts.UpdateRemember != nil {
+				m.afterLinks = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+					return opts.UpdateRemember(ctx, q, MutationOutcome[RenameResult]{
+						Immediate: RenameResult{Item: firstItem(items), LinkUpdates: links.result()},
+					})
+				}
+			}
+		}
+		return nil
 	})
-	if unchanged.ID != "" {
-		return RenameResult{Item: unchanged}, err
+	if replay != nil {
+		return *replay, err
 	}
-	return RenameResult{Item: firstItem(items), LinkUpdates: links.result()}, err
+	if unchanged.ID != "" {
+		return MutationOutcome[RenameResult]{Immediate: RenameResult{Item: unchanged}}, err
+	}
+	return MutationOutcome[RenameResult]{Immediate: RenameResult{Item: firstItem(items), LinkUpdates: links.result()}}, err
 }
 
 const MaxTransferItems = 100
@@ -148,6 +209,12 @@ type TransferResult struct {
 // entire selection before changing paths, including collisions between items.
 // Local Workspaces complete immediately; S3 Workspaces queue a durable job.
 func (s *Service) Transfer(ctx context.Context, workspaceID, folderID string, ids []string, copyItems bool) (MutationOutcome[TransferResult], error) {
+	return s.TransferWithOptions(ctx, workspaceID, folderID, ids, copyItems, MutationOptions[TransferResult]{})
+}
+
+// TransferWithOptions moves or copies a selection with optional per-item
+// expected_write_etag preconditions and transactional Idempotency-Key hooks.
+func (s *Service) TransferWithOptions(ctx context.Context, workspaceID, folderID string, ids []string, copyItems bool, opts MutationOptions[TransferResult]) (MutationOutcome[TransferResult], error) {
 	action := S3Move
 	var updateLinks bool
 	if copyItems {
@@ -159,29 +226,43 @@ func (s *Service) Transfer(ctx context.Context, workspaceID, folderID string, id
 			return MutationOutcome[TransferResult]{}, err
 		}
 	}
-	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
+	outcome, handled, err := queueS3MutationWithOptions(ctx, s, workspaceID, s3MutationRequest{
 		Action: action, ItemIDs: ids, DestinationID: folderID, UpdateLinks: updateLinks,
 		EnforceShareLinkWall: HasShareLinkWriteWall(ctx),
-	})
-	if err != nil {
-		return MutationOutcome[TransferResult]{}, err
+		ExpectedWriteETags:   opts.ExpectedWriteETags,
+	}, opts)
+	if err != nil || handled {
+		return outcome, err
 	}
-	if jobID != "" {
-		return MutationOutcome[TransferResult]{JobID: jobID}, nil
-	}
-	res, err := s.transferLocal(ctx, workspaceID, folderID, ids, copyItems, updateLinks)
-	return MutationOutcome[TransferResult]{Immediate: res}, err
+	return s.transferLocal(ctx, workspaceID, folderID, ids, copyItems, updateLinks, opts)
 }
 
-func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID string, ids []string, copyItems, updateLinks bool) (TransferResult, error) {
+func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID string, ids []string, copyItems, updateLinks bool, opts MutationOptions[TransferResult]) (MutationOutcome[TransferResult], error) {
 	if len(ids) == 0 || len(ids) > MaxTransferItems {
-		return TransferResult{}, ErrInvalidSelection
+		return MutationOutcome[TransferResult]{}, ErrInvalidSelection
 	}
 	if copyItems {
-		return s.copySelection(ctx, workspaceID, folderID, ids)
+		return s.copySelection(ctx, workspaceID, folderID, ids, opts)
 	}
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[TransferResult]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
+	var replay *MutationOutcome[TransferResult]
 	var links moveLinkReport
 	items, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
+		if opts.Before != nil {
+			replayed, err := opts.Before(ctx)
+			replay = replayed
+			if err != nil || replay != nil {
+				return err
+			}
+		}
 		destPath, err := m.folderPath(ctx, folderID)
 		if err != nil {
 			return err
@@ -196,7 +277,7 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 			return err
 		}
 		defer dest.Close()
-		plans, err := m.planTransfer(ctx, dest, destPath, ids, false)
+		plans, err := m.planTransfer(ctx, dest, destPath, ids, false, opts.ExpectedWriteETags)
 		if err != nil {
 			return err
 		}
@@ -223,20 +304,43 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 			}
 		}
 		for _, plan := range plans {
-			if err := m.moveItem(ctx, plan.source, dest, destPath, plan.row, plan.name, false); err != nil {
+			if err := m.moveItemWithPrecondition(ctx, plan.source, dest, destPath, plan.row, plan.name, false, opts.ExpectedWriteETags[plan.row.ID]); err != nil {
 				return err
+			}
+		}
+		if opts.Remember != nil {
+			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+				return opts.Remember(ctx, q, MutationOutcome[TransferResult]{
+					Immediate: TransferResult{Items: items, LinkUpdates: links.result()},
+				})
+			}
+			if opts.UpdateRemember != nil {
+				m.afterLinks = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+					return opts.UpdateRemember(ctx, q, MutationOutcome[TransferResult]{
+						Immediate: TransferResult{Items: items, LinkUpdates: links.result()},
+					})
+				}
 			}
 		}
 		return nil
 	})
-	return TransferResult{Items: items, LinkUpdates: links.result()}, err
+	if replay != nil {
+		return *replay, err
+	}
+	return MutationOutcome[TransferResult]{Immediate: TransferResult{Items: items, LinkUpdates: links.result()}}, err
+}
+
+type expectedDescendantCheck struct {
+	row      sqlcgen.DriveItem
+	expected string
 }
 
 type transferItem struct {
-	row    sqlcgen.DriveItem
-	name   string
-	source *os.Root
-	info   fs.FileInfo
+	row                 sqlcgen.DriveItem
+	name                string
+	source              *os.Root
+	info                fs.FileInfo
+	expectedDescendants []expectedDescendantCheck
 }
 
 func closeTransferSources(items []transferItem) {
@@ -247,7 +351,7 @@ func closeTransferSources(items []transferItem) {
 	}
 }
 
-func (m *storageMutation) planTransfer(ctx context.Context, dest *os.Root, destPath string, ids []string, copyItems bool) ([]transferItem, error) {
+func (m *storageMutation) planTransfer(ctx context.Context, dest *os.Root, destPath string, ids []string, copyItems bool, expectedWriteETags map[string]string) ([]transferItem, error) {
 	items := make([]transferItem, 0, len(ids))
 	paths := make(map[string]bool, len(ids))
 	names := make(map[string]bool, len(ids))
@@ -273,14 +377,6 @@ func (m *storageMutation) planTransfer(ctx context.Context, dest *os.Root, destP
 		if err != nil {
 			return nil, &TransferNameError{Path: row.RelPath, Cause: err}
 		}
-		key := equivalentName(name)
-		if names[key] {
-			return nil, ErrNameTaken
-		}
-		names[key] = true
-		if err := requireAvailableName(dest, name); err != nil {
-			return nil, err
-		}
 		items = append(items, transferItem{row: row, name: name})
 	}
 	for _, item := range items {
@@ -299,6 +395,24 @@ func (m *storageMutation) planTransfer(ctx context.Context, dest *os.Root, destP
 		}
 		if err != nil {
 			closeTransferSources(items[:i+1])
+			return nil, err
+		}
+		if expected := expectedWriteETags[item.row.ID]; expected != "" {
+			if err := checkLocalWriteETag(m.workspaceID, item.row, item.info, expected); err != nil {
+				closeTransferSources(items[:i+1])
+				return nil, err
+			}
+		}
+	}
+	for _, item := range items {
+		key := equivalentName(item.name)
+		if names[key] {
+			closeTransferSources(items)
+			return nil, ErrNameTaken
+		}
+		names[key] = true
+		if err := requireAvailableName(dest, item.name); err != nil {
+			closeTransferSources(items)
 			return nil, err
 		}
 	}
@@ -320,9 +434,18 @@ func liveItem(parent *os.Root, row sqlcgen.DriveItem) (fs.FileInfo, error) {
 }
 
 func (m *storageMutation) moveItem(ctx context.Context, source, dest *os.Root, destPath string, row sqlcgen.DriveItem, name string, sameParent bool) error {
+	return m.moveItemWithPrecondition(ctx, source, dest, destPath, row, name, sameParent, "")
+}
+
+func (m *storageMutation) moveItemWithPrecondition(ctx context.Context, source, dest *os.Root, destPath string, row sqlcgen.DriveItem, name string, sameParent bool, expectedWriteETag string) error {
 	info, err := liveItem(source, row)
 	if err != nil {
 		return err
+	}
+	if expectedWriteETag != "" {
+		if err := checkLocalWriteETag(m.workspaceID, row, info, expectedWriteETag); err != nil {
+			return err
+		}
 	}
 	return m.moveObservedItem(ctx, source, dest, destPath, row, name, sameParent, info, "")
 }
