@@ -87,8 +87,10 @@ func WriteAttributionFromContext(ctx context.Context) WriteAttribution {
 			return WriteAttribution{Source: ModifiedSourceDrive, DeviceName: name}
 		case "outpost-mobile":
 			return WriteAttribution{Source: ModifiedSourceMobile, DeviceName: name}
-		default:
+		case "outpost-desktop":
 			return WriteAttribution{Source: ModifiedSourceDesktop, DeviceName: name}
+		default:
+			return ServerWriteAttribution()
 		}
 	case authctx.AuthKindSession:
 		if liveUA := strings.TrimSpace(httpx.ClientInfoFromContext(ctx).UserAgent); liveUA != "" {
@@ -219,8 +221,8 @@ func resolveDriveObservation(found foundItem, existing *sqlcgen.DriveItem, attr 
 		} else if found.info != nil {
 			// Local Disk observation: only verified 64-char hex contentHash becomes content_sha256.
 			out.contentSHA256 = NormalizeContentSHA256(found.contentHash)
-		} else if preserveExistingMeta && existing != nil && existing.LocalVersion != "" && existing.LocalVersion == found.version() {
-			// S3 non-content metadata refresh where the object version is unchanged.
+		} else if existing != nil && existing.LocalVersion != "" && existing.LocalVersion == found.version() {
+			// S3 observation where the exact object version (size, mtime, ETag) is unchanged.
 			out.contentSHA256 = NormalizeContentSHA256(existing.ContentSha256.String)
 		}
 	}

@@ -304,6 +304,49 @@ func TestDriveContentSHA256AndAttributionAcrossAllWriters(t *testing.T) {
 	restored := decodeIsolation[drive.RestoreResult](t, restoreRaw)
 	assertDriveItemHashAndAttribution(t, "restore (web)", restored.Item, driveTestSHA256Hex(tusFull), drive.ModifiedSourceWeb, "Firefox on Windows")
 
+	// 7b. Folder copy & folder move with children: root gets caller attribution,
+	// moved child preserves its content attribution & verified SHA-256, copied child
+	// gets copier attribution & verified SHA-256.
+	bundleRes, bundleRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/folders", map[string]any{
+		"parent_id": projects.ID,
+		"name":      "Bundle",
+	}, nil, driveHdrs)
+	assertAccountStatus(t, bundleRes, bundleRaw, http.StatusCreated, "")
+	bundleFolder := decodeIsolation[drive.Item](t, bundleRaw)
+	childBytes := []byte("child file bytes inside bundle")
+	bundleChild := uploadSimpleDriveFile(t, ti, bundleFolder.ID, "child.txt", childBytes, nil, mobileHdrs)
+	assertDriveItemHashAndAttribution(t, "bundle child upload (mobile)", bundleChild.Item, driveTestSHA256Hex(childBytes), drive.ModifiedSourceMobile, "Maya's iPhone")
+
+	copyFolderRes, copyFolderRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id": archiveFolder.ID,
+		"item_ids":       []string{bundleFolder.ID},
+		"operation":      "copy",
+	}, nil, desktopHdrs)
+	assertAccountStatus(t, copyFolderRes, copyFolderRaw, http.StatusOK, "")
+	copiedFolder := decodeIsolation[drive.TransferResult](t, copyFolderRaw).Items[0]
+	assertDriveItemHashAndAttribution(t, "folder copy root (desktop)", copiedFolder, "", drive.ModifiedSourceDesktop, "Studio Mac")
+	copiedChild := driveItemNamed(t, listDrive(t, ti, cookie, "?parent_id="+copiedFolder.ID).Items, "child.txt")
+	assertDriveItemHashAndAttribution(t, "folder copy child (desktop)", copiedChild, driveTestSHA256Hex(childBytes), drive.ModifiedSourceDesktop, "Studio Mac")
+
+	moveFolderRes, moveFolderRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id": archiveFolder.ID,
+		"item_ids":       []string{bundleFolder.ID},
+		"operation":      "move",
+	}, cookie, safariHdrs)
+	// Archive already has Bundle from the copy above, so move into root instead.
+	if moveFolderRes.StatusCode == http.StatusConflict {
+		moveFolderRes, moveFolderRaw = doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+			"destination_id": "",
+			"item_ids":       []string{bundleFolder.ID},
+			"operation":      "move",
+		}, cookie, safariHdrs)
+	}
+	assertAccountStatus(t, moveFolderRes, moveFolderRaw, http.StatusOK, "")
+	movedFolder := decodeIsolation[drive.TransferResult](t, moveFolderRaw).Items[0]
+	assertDriveItemHashAndAttribution(t, "folder move root (web)", movedFolder, "", drive.ModifiedSourceWeb, "Safari on Mac")
+	movedChild := getDriveItemHTTP(t, ti, cookie, bundleChild.Item.ID)
+	assertDriveItemHashAndAttribution(t, "folder move child preserves content attribution", movedChild, driveTestSHA256Hex(childBytes), drive.ModifiedSourceMobile, "Maya's iPhone")
+
 	// 8. Notes: template create (web), save content (mobile), rename + automatic internal server link rewrite, batch read, scratchpad.
 	notesFolder := driveItemNamed(t, listDrive(t, ti, cookie, "").Items, "Notes")
 	tplFolderRes, tplFolderRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/folders", map[string]any{
@@ -430,6 +473,49 @@ func TestDriveContentSHA256AndAttributionAcrossAllWriters(t *testing.T) {
 	assertDriveItemHashAndAttribution(t, "mcp note create", getDriveItemHTTP(t, ti, cookie, mcpNote.ID),
 		driveTestSHA256Hex([]byte(mcpNoteBody)), drive.ModifiedSourceMCP, "Test Assistant")
 
+	mcpUpdatedBody := "# Agent Note\nUpdated via MCP\n"
+	var mcpUpdated mcp.NoteWriteOutput
+	m.client.CallToolInto(t, "update_note", map[string]any{
+		"id":      mcpNote.ID,
+		"etag":    mcpNote.ETag,
+		"content": mcpUpdatedBody,
+	}, &mcpUpdated)
+	assertDriveItemHashAndAttribution(t, "mcp note update", getDriveItemHTTP(t, ti, cookie, mcpNote.ID),
+		driveTestSHA256Hex([]byte(mcpUpdatedBody)), drive.ModifiedSourceMCP, "Test Assistant")
+
+	var mcpAppended mcp.NoteWriteOutput
+	m.client.CallToolInto(t, "append_to_note", map[string]any{
+		"id":   mcpNote.ID,
+		"text": "- Appended by MCP",
+	}, &mcpAppended)
+	appendedDocRes, appendedDocRaw := doJSONReq(t, ti, http.MethodGet, notesBasePath+"/"+mcpNote.ID, nil, cookie, nil)
+	assertAccountStatus(t, appendedDocRes, appendedDocRaw, http.StatusOK, "")
+	appendedDoc := decodeIsolation[drive.NoteDocument](t, appendedDocRaw)
+	assertDriveItemHashAndAttribution(t, "mcp note append", getDriveItemHTTP(t, ti, cookie, mcpNote.ID),
+		driveTestSHA256Hex([]byte(appendedDoc.Content)), drive.ModifiedSourceMCP, "Test Assistant")
+
+	var mcpMoved map[string]any
+	m.client.CallToolInto(t, "move_or_rename_drive_item", map[string]any{
+		"id":       mcpFile.ID,
+		"new_name": "agent-moved.txt",
+	}, &mcpMoved)
+	assertDriveItemHashAndAttribution(t, "mcp rename drive file", getDriveItemHTTP(t, ti, cookie, mcpFile.ID),
+		driveTestSHA256Hex([]byte(mcpFileBody)), drive.ModifiedSourceMCP, "Test Assistant")
+
+	var mcpTrashed map[string]any
+	m.client.CallToolInto(t, "trash_drive_item", map[string]any{"id": mcpFile.ID}, &mcpTrashed)
+	var trashedSrc, trashedDev, trashedSHA sql.NullString
+	if err := ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT content_sha256, last_modified_source, last_modified_device_name FROM drive_items WHERE id = ?`, mcpFile.ID,
+	).Scan(&trashedSHA, &trashedSrc, &trashedDev); err != nil {
+		t.Fatalf("query mcp trashed item: %v", err)
+	}
+	if !trashedSHA.Valid || trashedSHA.String != driveTestSHA256Hex([]byte(mcpFileBody)) ||
+		!trashedSrc.Valid || trashedSrc.String != drive.ModifiedSourceMCP ||
+		!trashedDev.Valid || trashedDev.String != "Test Assistant" {
+		t.Fatalf("mcp trash_drive_item DB row = (sha=%+v, src=%+v, dev=%+v)", trashedSHA, trashedSrc, trashedDev)
+	}
+
 	// 10. Internal server write (no principal in ctx -> source="server", device_name omitted).
 	serverBytes := []byte("internal server artifact")
 	serverItem, err := ti.Instance.Drive().CreateFile(context.Background(), m.alice.WorkspaceID, projects.ID, "server.txt", bytes.NewReader(serverBytes))
@@ -519,6 +605,7 @@ func TestDriveS3ContentSHA256AttributionAndExternalOverwrite(t *testing.T) {
 			"OUTPOST_STORAGE_S3_SECRET_ACCESS_KEY": s3TestSecretKey,
 		}),
 		testutil.WithS3HTTPClient(s3.Client()),
+		testutil.WithJobBaseBackoff(time.Second),
 	)
 	ti := f.ti
 	cookie := f.aliceCookie
@@ -598,7 +685,7 @@ func TestDriveS3ContentSHA256AttributionAndExternalOverwrite(t *testing.T) {
 	copiedItem := driveItemNamed(t, listDrive(t, ti, cookie, "?parent_id="+destFolder.ID).Items, "s3-tus.bin")
 	assertDriveItemHashAndAttribution(t, "S3 copy job", copiedItem, driveTestSHA256Hex(tusFull), drive.ModifiedSourceDrive, "Linux ThinkPad")
 
-	// 4. S3 Rename job snapshots caller attribution and preserves verified content_sha256.
+	// 4. S3 Rename, Move, Trash, Restore jobs snapshot caller attribution and preserve verified content_sha256.
 	renRes, renRaw := doJSONReq(t, ti, http.MethodPatch, driveItemsPath+"/"+copiedItem.ID, map[string]any{
 		"name": "s3-tus-renamed.bin",
 	}, cookie, chromeHdrs)
@@ -612,9 +699,94 @@ func TestDriveS3ContentSHA256AttributionAndExternalOverwrite(t *testing.T) {
 	renamedItem := getDriveItemHTTP(t, ti, cookie, copiedItem.ID)
 	assertDriveItemHashAndAttribution(t, "S3 rename job", renamedItem, driveTestSHA256Hex(tusFull), drive.ModifiedSourceWeb, "Chrome on Linux")
 
-	// 5. External S3 object overwrite detected by S3 scanner:
-	// MUST atomically clear content_sha256 to NULL (never stale v1, never ETag)
-	// and reset last_modified_source='external' with NULL device name.
+	s3MoveDestRes, s3MoveDestRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/folders", map[string]any{"name": "S3Moved"}, nil, driveHdrs)
+	assertAccountStatus(t, s3MoveDestRes, s3MoveDestRaw, http.StatusCreated, "")
+	s3MoveDest := decodeIsolation[drive.Item](t, s3MoveDestRaw)
+
+	moveJobRes, moveJobRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id": s3MoveDest.ID,
+		"item_ids":       []string{copiedItem.ID},
+		"operation":      "move",
+	}, nil, mobileHdrs)
+	assertAccountStatus(t, moveJobRes, moveJobRaw, http.StatusAccepted, "")
+	if err := json.Unmarshal(moveJobRaw, &jobAccepted); err != nil || jobAccepted.JobID == "" {
+		t.Fatalf("S3 move response = %s, want job_id", moveJobRaw)
+	}
+	if job := waitForS3JobTerminal(t, ti, cookie, jobAccepted.JobID); job.Status != "succeeded" {
+		t.Fatalf("S3 move job = %+v, want succeeded", job)
+	}
+	assertDriveItemHashAndAttribution(t, "S3 move job", getDriveItemHTTP(t, ti, cookie, copiedItem.ID), driveTestSHA256Hex(tusFull), drive.ModifiedSourceMobile, "Maya's iPhone")
+
+	trashJobRes, trashJobRaw := doJSONReq(t, ti, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids": []string{copiedItem.ID},
+	}, nil, driveHdrs)
+	assertAccountStatus(t, trashJobRes, trashJobRaw, http.StatusAccepted, "")
+	if err := json.Unmarshal(trashJobRaw, &jobAccepted); err != nil || jobAccepted.JobID == "" {
+		t.Fatalf("S3 trash response = %s, want job_id", trashJobRaw)
+	}
+	if job := waitForS3JobTerminal(t, ti, cookie, jobAccepted.JobID); job.Status != "succeeded" {
+		t.Fatalf("S3 trash job = %+v, want succeeded", job)
+	}
+	restoreJobRes, restoreJobRaw := doJSONReq(t, ti, http.MethodPost, driveTrashPath+"/"+copiedItem.ID+"/restore", nil, cookie, chromeHdrs)
+	assertAccountStatus(t, restoreJobRes, restoreJobRaw, http.StatusAccepted, "")
+	if err := json.Unmarshal(restoreJobRaw, &jobAccepted); err != nil || jobAccepted.JobID == "" {
+		t.Fatalf("S3 restore response = %s, want job_id", restoreJobRaw)
+	}
+	if job := waitForS3JobTerminal(t, ti, cookie, jobAccepted.JobID); job.Status != "succeeded" {
+		t.Fatalf("S3 restore job = %+v, want succeeded", job)
+	}
+	assertDriveItemHashAndAttribution(t, "S3 restore job", getDriveItemHTTP(t, ti, cookie, copiedItem.ID), driveTestSHA256Hex(tusFull), drive.ModifiedSourceWeb, "Chrome on Linux")
+
+	// 4b. S3 Notes save, rename, and automatic S3 Note link rewrite (server attribution).
+	s3Note1Res, s3Note1Raw := doJSONReq(t, ti, http.MethodPost, notesBasePath, map[string]any{
+		"name":    "S3Target.md",
+		"content": "# S3 Target\n",
+	}, nil, mobileHdrs)
+	assertAccountStatus(t, s3Note1Res, s3Note1Raw, http.StatusCreated, "")
+	s3Note1 := decodeIsolation[drive.NoteDocument](t, s3Note1Raw)
+	s3Note1Updated := "# S3 Target\nUpdated body on S3\n"
+	s3SaveHdrs := map[string]string{
+		"Authorization":                      mobileHdrs["Authorization"],
+		httpapi.HeaderMobileProtocolRevision: "1",
+		"If-Match":                           s3Note1.ETag,
+	}
+	s3SaveRes, s3SaveRaw := doJSONReq(t, ti, http.MethodPut, notesBasePath+"/"+s3Note1.ID, map[string]any{
+		"content": s3Note1Updated,
+	}, nil, s3SaveHdrs)
+	assertAccountStatus(t, s3SaveRes, s3SaveRaw, http.StatusOK, "")
+	s3Saved := decodeIsolation[drive.NoteSaveResult](t, s3SaveRaw)
+	assertDriveItemHashAndAttribution(t, "S3 note save", getDriveItemHTTP(t, ti, cookie, s3Note1.ID),
+		driveTestSHA256Hex([]byte(s3Note1Updated)), drive.ModifiedSourceMobile, "Maya's iPhone")
+
+	s3LinkerRes, s3LinkerRaw := doJSONReq(t, ti, http.MethodPost, notesBasePath, map[string]any{
+		"name":    "S3Linker.md",
+		"content": "[[S3Target]]\n",
+	}, cookie, chromeHdrs)
+	assertAccountStatus(t, s3LinkerRes, s3LinkerRaw, http.StatusCreated, "")
+	s3Linker := decodeIsolation[drive.NoteDocument](t, s3LinkerRaw)
+
+	s3NoteRenHdrs := sameOriginHeaders(ti)
+	s3NoteRenHdrs["User-Agent"] = chromeHdrs["User-Agent"]
+	s3NoteRenHdrs["If-Match"] = s3Saved.ETag
+	s3NoteRenRes, s3NoteRenRaw := doJSONReq(t, ti, http.MethodPatch, notesBasePath+"/"+s3Note1.ID, map[string]any{
+		"name": "S3TargetRenamed.md",
+	}, cookie, s3NoteRenHdrs)
+	assertAccountStatus(t, s3NoteRenRes, s3NoteRenRaw, http.StatusOK, "")
+	s3NoteRen := decodeIsolation[drive.NoteRenameResult](t, s3NoteRenRaw)
+	if s3NoteRen.LinkUpdates == nil || s3NoteRen.LinkUpdates.Updated != 1 {
+		t.Fatalf("expected 1 automatic S3 link rewrite, got %+v", s3NoteRen.LinkUpdates)
+	}
+	assertDriveItemHashAndAttribution(t, "S3 note rename", getDriveItemHTTP(t, ti, cookie, s3Note1.ID),
+		driveTestSHA256Hex([]byte(s3Note1Updated)), drive.ModifiedSourceWeb, "Chrome on Linux")
+	s3LinkerAfterRes, s3LinkerAfterRaw := doJSONReq(t, ti, http.MethodGet, notesBasePath+"/"+s3Linker.ID, nil, cookie, nil)
+	assertAccountStatus(t, s3LinkerAfterRes, s3LinkerAfterRaw, http.StatusOK, "")
+	s3LinkerAfter := decodeIsolation[drive.NoteDocument](t, s3LinkerAfterRaw)
+	assertDriveItemHashAndAttribution(t, "S3 auto-rewritten linking note (server)", getDriveItemHTTP(t, ti, cookie, s3Linker.ID),
+		driveTestSHA256Hex([]byte(s3LinkerAfter.Content)), drive.ModifiedSourceServer, "")
+
+	// 4c. S3 copy job retry: fail on the second object after the first is already
+	// published on S3 without a checkpoint, then clear the fault and retry. The
+	// adopted first object MUST still receive its verified content_sha256.
 	var storageSlug string
 	if err := ti.DB.Reader().QueryRowContext(t.Context(),
 		`SELECT u.storage_slug FROM workspaces w JOIN users u ON u.id = w.user_id WHERE w.id = ?`,
@@ -623,6 +795,54 @@ func TestDriveS3ContentSHA256AttributionAndExternalOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	s3Prefix := config.S3WorkspacePrefix("", storageSlug)
+
+	retryFolderRes, retryFolderRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/folders", map[string]any{"name": "RetrySrc"}, nil, driveHdrs)
+	assertAccountStatus(t, retryFolderRes, retryFolderRaw, http.StatusCreated, "")
+	retrySrc := decodeIsolation[drive.Item](t, retryFolderRaw)
+	retryA := []byte("first object copied before crash")
+	retryB := []byte("second object fails first attempt")
+	uploadSimpleDriveFile(t, ti, retrySrc.ID, "a.txt", retryA, nil, driveHdrs)
+	uploadSimpleDriveFile(t, ti, retrySrc.ID, "b.txt", retryB, nil, driveHdrs)
+
+	failKey := s3Prefix + "/S3Dest/RetrySrc/b.txt"
+	s3.FailWrite(http.MethodPut, failKey, http.StatusServiceUnavailable)
+	retryCopyRes, retryCopyRaw := doJSONReq(t, ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id": destFolder.ID,
+		"item_ids":       []string{retrySrc.ID},
+		"operation":      "copy",
+	}, nil, driveHdrs)
+	assertAccountStatus(t, retryCopyRes, retryCopyRaw, http.StatusAccepted, "")
+	var retryJobAccepted struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(retryCopyRaw, &retryJobAccepted); err != nil || retryJobAccepted.JobID == "" {
+		t.Fatalf("S3 retry-copy response = %s", retryCopyRaw)
+	}
+	eventuallyDrive(t, "S3 copy job records retryable failure after copying a.txt", func() bool {
+		res, raw := doJSONReq(t, ti, http.MethodGet, "/api/v1/jobs/"+retryJobAccepted.JobID, nil, cookie, nil)
+		if res.StatusCode != http.StatusOK {
+			return false
+		}
+		job := decodeIsolation[httpapi.JobResponseBody](t, raw)
+		return job.Status == "queued" && job.LastError != nil
+	})
+	// Confirm a.txt was already copied to S3 before b.txt failed and was not deleted.
+	if _, exists := s3.Object("drive-sha256-bucket", s3Prefix+"/S3Dest/RetrySrc/a.txt"); !exists {
+		t.Fatal("expected a.txt to already exist on S3 before retry")
+	}
+	s3.FailWrite(http.MethodPut, failKey, 0)
+	ti.Clock.Advance(time.Minute)
+	if job := waitForS3JobTerminal(t, ti, cookie, retryJobAccepted.JobID); job.Status != "succeeded" {
+		t.Fatalf("retried S3 copy job = %+v, want succeeded", job)
+	}
+	copiedRetryFolder := driveItemNamed(t, listDrive(t, ti, cookie, "?parent_id="+destFolder.ID).Items, "RetrySrc")
+	copiedRetryChildren := listDrive(t, ti, cookie, "?parent_id="+copiedRetryFolder.ID).Items
+	assertDriveItemHashAndAttribution(t, "S3 retried adopted a.txt", driveItemNamed(t, copiedRetryChildren, "a.txt"), driveTestSHA256Hex(retryA), drive.ModifiedSourceDrive, "Linux ThinkPad")
+	assertDriveItemHashAndAttribution(t, "S3 retried b.txt", driveItemNamed(t, copiedRetryChildren, "b.txt"), driveTestSHA256Hex(retryB), drive.ModifiedSourceDrive, "Linux ThinkPad")
+
+	// 5. External S3 object overwrite detected by S3 scanner:
+	// MUST atomically clear content_sha256 to NULL (never stale v1, never ETag)
+	// and reset last_modified_source='external' with NULL device name.
 	ti.Clock.Advance(5 * time.Second)
 	s3.Put("drive-sha256-bucket", s3Prefix+"/s3-doc.txt", []byte("external s3 overwrite via scanner"), ti.Clock.Now().UTC())
 	s3.Put("drive-sha256-bucket", s3Prefix+"/external-only.txt", []byte("created directly in s3"), ti.Clock.Now().UTC())

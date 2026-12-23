@@ -490,10 +490,13 @@ func (s *Service) PatchTUSUpload(
 	}
 
 	// All declared bytes arrived cleanly: hash the completed local staged file
-	// before committing to Local Disk or S3, then commit atomically through the
-	// shared Drive mutation path and mark the upload session completed in the
-	// same SQLite tx.
-	contentSHA256, err := hashStagedFileSHA256(ctx, staging, row.StageName, row.TotalBytes)
+	// before committing to Local Disk or S3 using a bounded detached context so
+	// a client disconnect right after sending the final byte does not discard
+	// the completed chunk, then commit atomically through the shared Drive
+	// mutation path and mark the upload session completed in the same SQLite tx.
+	hashCtx, cancelHash := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	contentSHA256, err := hashStagedFileSHA256(hashCtx, staging, row.StageName, row.TotalBytes)
+	cancelHash()
 	if err != nil {
 		truncateStage(staging, row.StageName, row.OffsetBytes)
 		return TUSPatchResult{}, err

@@ -49,6 +49,16 @@ func TestWriteAttributionFromContextCoversAllSources(t *testing.T) {
 		t.Fatalf("desktop ctx = %+v", got)
 	}
 
+	// Unknown OAuth client falls back to server rather than mislabeling as desktop.
+	unknownOAuthCtx := authctx.WithPrincipal(context.Background(), &authctx.Principal{
+		AuthKind:      authctx.AuthKindOAuthBearer,
+		OAuthClientID: "outpost-future-client",
+		DeviceName:    "Future Box",
+	})
+	if got := WriteAttributionFromContext(unknownOAuthCtx); got != (WriteAttribution{Source: ModifiedSourceServer}) {
+		t.Fatalf("unknown oauth client ctx = %+v, want server", got)
+	}
+
 	// Web session prefers live request User-Agent formatted as browser/OS label,
 	// falling back to Principal.DeviceName when request UA is absent.
 	webCtx := authctx.WithPrincipal(context.Background(), &authctx.Principal{
@@ -101,11 +111,11 @@ func TestNormalizeContentSHA256RejectsS3ETagsAndInvalidHex(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"etag:d41d8cd98f00b204e9800998ecf8427e",
-		"d41d8cd98f00b204e9800998ecf8427e",     // 32-char MD5
-		"d41d8cd98f00b204e9800998ecf8427e-4",   // S3 multipart ETag
-		strings.Repeat("g", 64),                // non-hex 64 chars
-		validLower + "0",                       // 65 chars
-		"etag:" + strings.Repeat("a", 59),      // 64 chars starting with etag:
+		"d41d8cd98f00b204e9800998ecf8427e",   // 32-char MD5
+		"d41d8cd98f00b204e9800998ecf8427e-4", // S3 multipart ETag
+		strings.Repeat("g", 64),              // non-hex 64 chars
+		validLower + "0",                     // 65 chars
+		"etag:" + strings.Repeat("a", 59),    // 64 chars starting with etag:
 	} {
 		if got := NormalizeContentSHA256(bad); got.Valid {
 			t.Fatalf("NormalizeContentSHA256(%q) = %+v, want NULL", bad, got)
@@ -142,6 +152,30 @@ func TestResolveDriveObservationClearsStaleHashOnS3ExternalEdit(t *testing.T) {
 	}
 	if obs.lastModifiedDeviceName.Valid {
 		t.Fatalf("S3 external edit device name = %+v, want NULL", obs.lastModifiedDeviceName)
+	}
+
+	// Unchanged S3 item returning with identical version preserves its verified SHA-256 and attribution.
+	s3Existing := sqlcgen.DriveItem{
+		Kind:                   "file",
+		LocalVersion:           "s3:42:100:old-etag",
+		ContentHash:            "etag:old-etag",
+		ContentSha256:          sql.NullString{String: oldSHA, Valid: true},
+		LastModifiedSource:     sql.NullString{String: ModifiedSourceDrive, Valid: true},
+		LastModifiedDeviceName: sql.NullString{String: "Laptop", Valid: true},
+	}
+	s3Unchanged := foundItem{
+		relPath:       "Files/doc.txt",
+		sizeBytes:     42,
+		etag:          "old-etag",
+		contentHash:   "etag:old-etag",
+		remoteVersion: "s3:42:100:old-etag",
+	}
+	returnedObs := resolveDriveObservation(s3Unchanged, &s3Existing, ExternalWriteAttribution(), true)
+	if !returnedObs.contentSHA256.Valid || returnedObs.contentSHA256.String != oldSHA {
+		t.Fatalf("unchanged S3 return dropped content_sha256: %+v", returnedObs.contentSHA256)
+	}
+	if returnedObs.lastModifiedSource.String != ModifiedSourceDrive || returnedObs.lastModifiedDeviceName.String != "Laptop" {
+		t.Fatalf("unchanged S3 return dropped attribution: %+v", returnedObs)
 	}
 
 	// Folder NEVER stores content_sha256.

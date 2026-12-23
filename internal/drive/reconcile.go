@@ -597,7 +597,11 @@ func (s *Service) reconcileItem(ctx context.Context, q *sqlcgen.Queries, workspa
 	}
 	if !item.created {
 		existing := item.old
-		if _, err := applyDriveObservation(ctx, q, workspaceID, item.id, found, &existing, ExternalWriteAttribution(), !item.changed); err != nil {
+		externalEdit := item.contentChanged ||
+			existing.RelPath != found.relPath ||
+			existing.SizeBytes != item.size ||
+			existing.ModifiedNs != item.modified
+		if _, err := applyDriveObservation(ctx, q, workspaceID, item.id, found, &existing, ExternalWriteAttribution(), !externalEdit); err != nil {
 			return wsync.Change{}, err
 		}
 	}

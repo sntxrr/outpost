@@ -210,32 +210,38 @@ func commitNewFile(ctx context.Context, staging, parent *os.Root, name string, s
 		return nil, err
 	}
 	defer staging.Remove(stage)
-	return commitStagedFile(ctx, staging, parent, stage, name, temporaryName(), nil)
+	info, _, err := commitStagedFile(ctx, staging, parent, stage, name, temporaryName(), nil)
+	return info, err
 }
 
 // commitStagedFile publishes bytes from a private stage. On a different
 // filesystem it copies the completed stage to a transient sibling first.
-func commitStagedFile(ctx context.Context, staging, parent *os.Root, stage, name, sibling string, replace func() error) (fs.FileInfo, error) {
-	info, err := publishFile(ctx, staging, parent, stage, name, replace)
+// matchedStaged reports whether the post-rename stat still matches the staged
+// file's size and modification time so callers may safely trust a precomputed
+// staged digest without re-hashing.
+func commitStagedFile(ctx context.Context, staging, parent *os.Root, stage, name, sibling string, replace func() error) (fs.FileInfo, bool, error) {
+	info, matched, err := publishFile(ctx, staging, parent, stage, name, replace)
 	if !errors.Is(err, unix.EXDEV) {
-		return info, err
+		return info, matched, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	completed, err := staging.Open(stage)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer completed.Close()
+	srcInfo, statErr := completed.Stat()
 	if err := stageBytes(parent, sibling, cancelableCopy{ctx: ctx, input: completed}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer parent.Remove(sibling)
-	if srcInfo, statErr := completed.Stat(); statErr == nil {
+	if statErr == nil {
 		_ = setStagedFileMode(parent, sibling, srcInfo.Mode().Perm())
 	}
-	return publishFile(ctx, parent, parent, sibling, name, replace)
+	committed, sibMatched, err := publishFile(ctx, parent, parent, sibling, name, replace)
+	return committed, sibMatched && statErr == nil && committed != nil && committed.Size() == srcInfo.Size(), err
 }
 
 func setStagedFileMode(root *os.Root, name string, mode os.FileMode) error {
@@ -267,36 +273,36 @@ func stageBytes(root *os.Root, stage string, source io.Reader) error {
 
 // publishFile returns a FileInfo once the final name has been attached, even
 // when directory sync fails. The caller must still index visible bytes.
-func publishFile(ctx context.Context, staging, parent *os.Root, stage, name string, replace func() error) (fs.FileInfo, error) {
+func publishFile(ctx context.Context, staging, parent *os.Root, stage, name string, replace func() error) (fs.FileInfo, bool, error) {
 	info, err := staging.Lstat(stage)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, ErrUnsafePath
+		return nil, false, ErrUnsafePath
 	}
 	from, err := staging.Open(".")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer from.Close()
 	to, err := parent.Open(".")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer to.Close()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var unlinkErr error
 	if replace != nil {
 		if err = replace(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		err = unix.Renameat(int(from.Fd()), stage, int(to.Fd()), name)
 	} else {
 		if err := requireAvailableName(parent, name); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		err = renameNoReplace(int(from.Fd()), stage, int(to.Fd()), name)
 		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
@@ -309,19 +315,20 @@ func publishFile(ctx context.Context, staging, parent *os.Root, stage, name stri
 		}
 	}
 	if errors.Is(err, fs.ErrExist) {
-		return nil, ErrNameTaken
+		return nil, false, ErrNameTaken
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	committed, err := parent.Lstat(name)
 	if err != nil {
-		return nil, errors.Join(ErrPartialMutation, err)
+		return nil, false, errors.Join(ErrPartialMutation, err)
 	}
 	if !os.SameFile(info, committed) {
-		return nil, errors.Join(ErrPartialMutation, ErrUnsafePath)
+		return nil, false, errors.Join(ErrPartialMutation, ErrUnsafePath)
 	}
-	return committed, errors.Join(unlinkErr, to.Sync())
+	matchedStaged := committed.Size() == info.Size() && committed.ModTime().Equal(info.ModTime())
+	return committed, matchedStaged, errors.Join(unlinkErr, to.Sync())
 }
 
 func requireAvailableName(parent *os.Root, name string) error {

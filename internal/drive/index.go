@@ -21,16 +21,16 @@ import (
 const indexBatchSize = 128
 
 type foundItem struct {
-	relPath          string
-	sourceRelPath    string // Set on Copy entries so explicit tags clone cleanly.
-	info             fs.FileInfo
-	localID          string
-	isDir            bool
-	explicitFolder   bool // S3 stores a physical placeholder for this folder.
-	sizeBytes        int64
-	modifiedNs       int64
-	etag             string
-	remoteVersion    string
+	relPath             string
+	sourceRelPath       string // Set on Copy entries so explicit tags clone cleanly.
+	info                fs.FileInfo
+	localID             string
+	isDir               bool
+	explicitFolder      bool // S3 stores a physical placeholder for this folder.
+	sizeBytes           int64
+	modifiedNs          int64
+	etag                string
+	remoteVersion       string
 	class               string
 	contentHash         string
 	contentSHA256       string

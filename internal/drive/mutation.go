@@ -153,8 +153,11 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 
 func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Item, error) {
 	// Capture hashes from the committed version before entering SQLite's
-	// writer. If an external editor won the race, the original fingerprint
-	// still lets the next scan report that edit.
+	// writer. Staged creates/copies reuse their streaming digest only when
+	// the post-rename stat still matches the staged file's size and mtime;
+	// otherwise (and for moves) hashObservation re-hashes and checks the
+	// fingerprint before and after reading so an external in-place edit race
+	// can never pair a stale SHA-256 with a newer version.
 	var folders []sqlcgen.DriveItem
 	if s.noteMetadataEnabled || s.driveTagsEnabled {
 		var err error

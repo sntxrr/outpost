@@ -149,6 +149,9 @@ func (m *storageMutation) publishCopies(ctx context.Context, staging, dest *os.R
 			m.needsScan = true
 			return errors.Join(ErrUnsafePath, err)
 		}
+		if !info.IsDir() && (info.Size() != copy.entries[0].info.Size() || !info.ModTime().Equal(copy.entries[0].info.ModTime())) {
+			copy.entries[0].contentSHA256 = ""
+		}
 		copy.entries[0].info = info
 		m.applied = append(m.applied, appliedMutation{entries: copy.entries})
 	}

@@ -315,23 +315,23 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 	visitedAllowed := make(map[routeKey]bool)
 	deniedCount := 0
 	explicitlyCheckedDenied := map[routeKey]bool{
-		{http.MethodDelete, "/api/v1/drive/trash"}:                false,
-		{http.MethodDelete, "/api/v1/drive/trash/{id}"}:           false,
-		{http.MethodPost, "/api/v1/shares/{id}/password/reveal"}:  false,
-		{http.MethodGet, "/api/v1/me/devices"}:                    false,
-		{http.MethodDelete, "/api/v1/me/devices/{id}"}:            false,
-		{http.MethodPost, "/api/v1/me/devices/sign-out-others"}:   false,
-		{http.MethodPost, "/api/v1/me/devices/{id}/wipe"}:         false,
-		{http.MethodPost, "/api/v1/auth/logout"}:                  false,
-		{http.MethodGet, "/api/v1/mail/accounts"}:                 false,
-		{http.MethodGet, "/api/v1/calendars"}:                     false,
-		{http.MethodGet, "/api/v1/contacts"}:                      false,
-		{http.MethodGet, "/api/v1/tasks"}:                         false,
-		{http.MethodGet, "/api/v1/notes"}:                         false,
-		{http.MethodGet, "/api/v1/admin/users"}:                   false,
-		{http.MethodGet, "/api/v1/admin/events"}:                  false,
-		{http.MethodGet, "/api/v1/me/app-passwords"}:              false,
-		{http.MethodGet, "/api/v1/me/mcp"}:                        false,
+		{http.MethodDelete, "/api/v1/drive/trash"}:               false,
+		{http.MethodDelete, "/api/v1/drive/trash/{id}"}:          false,
+		{http.MethodPost, "/api/v1/shares/{id}/password/reveal"}: false,
+		{http.MethodGet, "/api/v1/me/devices"}:                   false,
+		{http.MethodDelete, "/api/v1/me/devices/{id}"}:           false,
+		{http.MethodPost, "/api/v1/me/devices/sign-out-others"}:  false,
+		{http.MethodPost, "/api/v1/me/devices/{id}/wipe"}:        false,
+		{http.MethodPost, "/api/v1/auth/logout"}:                 false,
+		{http.MethodGet, "/api/v1/mail/accounts"}:                false,
+		{http.MethodGet, "/api/v1/calendars"}:                    false,
+		{http.MethodGet, "/api/v1/contacts"}:                     false,
+		{http.MethodGet, "/api/v1/tasks"}:                        false,
+		{http.MethodGet, "/api/v1/notes"}:                        false,
+		{http.MethodGet, "/api/v1/admin/users"}:                  false,
+		{http.MethodGet, "/api/v1/admin/events"}:                 false,
+		{http.MethodGet, "/api/v1/me/app-passwords"}:             false,
+		{http.MethodGet, "/api/v1/me/mcp"}:                       false,
 	}
 
 	routes := ti.Instance.Handler().(chi.Routes)
@@ -749,6 +749,7 @@ func TestDriveProtocolRevisionEnforcementAndDualHeaders(t *testing.T) {
 	assertAccountStatus(t, resp, body, http.StatusUpgradeRequired, httpapi.CodeAppTooOld)
 
 	// 5. Refresh with stale or missing revision returns 426 app_too_old WITHOUT revoking family.
+	// Long-lived outpost-drive refresh grants require attempt_id (#1280).
 	refForm := url.Values{
 		"grant_type":    {"refresh_token"},
 		"client_id":     {auth.ClientIDDrive},

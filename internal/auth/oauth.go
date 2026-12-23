@@ -49,11 +49,11 @@ const (
 	maxOAuthAppVersionBytes     = 64
 	maxOAuthAttemptIDBytes      = 128
 
-	accessLifetime         = 15 * time.Minute
-	codeLifetime           = 5 * time.Minute
-	oauthApprovalLifetime  = 10 * time.Minute
-	mcpRefreshIdleLifetime = 30 * 24 * time.Hour
-	mcpRefreshMaxLifetime  = 90 * 24 * time.Hour
+	accessLifetime           = 15 * time.Minute
+	codeLifetime             = 5 * time.Minute
+	oauthApprovalLifetime    = 10 * time.Minute
+	mcpRefreshIdleLifetime   = 30 * 24 * time.Hour
+	mcpRefreshMaxLifetime    = 90 * 24 * time.Hour
 	refreshGrace             = 20 * time.Second
 	longLivedRefreshGrace    = 72 * time.Hour
 	driveRevocationRetention = 90 * 24 * time.Hour

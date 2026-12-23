@@ -2,6 +2,8 @@ package drive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -577,7 +579,19 @@ func (s *Service) copyS3Object(ctx context.Context, m *s3StorageBackend, obj s3M
 	if existing, err := m.client.HeadObject(ctx, key); err == nil {
 		if existing.Mutation == token && existing.Size == obj.Size &&
 			(obj.PublishedETag == "" || obj.PublishedETag == existing.ETag) {
-			return existing, obj.ContentSHA256, nil
+			sha := obj.ContentSHA256
+			if sha == "" && obj.Source != "" {
+				if existing.Size == 0 {
+					sha = emptyPayloadSHA256
+				} else {
+					var hashErr error
+					sha, hashErr = hashS3ObjectSHA256(ctx, m.client, key, existing.ETag, existing.Size)
+					if hashErr != nil {
+						return s3ObjectMeta{}, "", hashErr
+					}
+				}
+			}
+			return existing, sha, nil
 		}
 		return s3ObjectMeta{}, "", ErrNameTaken
 	} else if !errors.Is(err, ErrNotFound) {
@@ -640,6 +654,29 @@ func (s *Service) copyS3Object(ctx context.Context, m *s3StorageBackend, obj s3M
 		return s3ObjectMeta{}, "", ErrDestinationChanged
 	}
 	return meta, contentSHA256, err
+}
+
+func hashS3ObjectSHA256(ctx context.Context, client *s3Client, key, etag string, size int64) (string, error) {
+	remote, err := client.GetObject(ctx, key, s3GetOptions{IfMatch: etag})
+	if err != nil {
+		return "", err
+	}
+	if remote.Body == nil {
+		return "", ErrDestinationChanged
+	}
+	defer remote.Body.Close()
+	if (etag != "" && remote.ETag != "" && remote.ETag != etag) || (remote.Size >= 0 && remote.Size != size) {
+		return "", ErrDestinationChanged
+	}
+	digest := sha256.New()
+	n, err := io.Copy(digest, cancelableCopy{ctx: ctx, input: io.LimitReader(remote.Body, size+1)})
+	if err != nil {
+		return "", err
+	}
+	if n != size {
+		return "", ErrDestinationChanged
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3MutationPlan, entries []foundItem, payload s3MutationPayload) error {

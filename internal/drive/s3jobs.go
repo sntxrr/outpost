@@ -58,7 +58,7 @@ type s3MutationPayload struct {
 	UpdateLinks          bool                 `json:",omitempty"`
 	LinkUpdates          []incomingLinkUpdate `json:",omitempty"`
 	EnforceShareLinkWall bool                 `json:",omitempty"`
-	Attribution          WriteAttribution     `json:"attribution,omitempty"`
+	Attribution          WriteAttribution     `json:"attribution,omitzero"`
 }
 
 type s3MutationPlan struct {
