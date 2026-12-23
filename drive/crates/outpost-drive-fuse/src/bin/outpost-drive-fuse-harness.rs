@@ -1375,9 +1375,21 @@ mod linux_harness {
         let short_handle =
             mount_drive(short_fs, &short_cfg, tokio::runtime::Handle::current()).unwrap();
         assert!(!short_handle.auto_unmount_active());
+        let read_started = std::time::Instant::now();
         let timeout_err = fs::read(short_mountpoint.join("cloud-doc.txt"))
             .expect_err("stalled read MUST hit bounded io_timeout");
-        assert_eq!(timeout_err.raw_os_error(), Some(libc::ETIMEDOUT));
+        assert!(
+            read_started.elapsed() < Duration::from_secs(2),
+            "stalled read took {:?}, expected bounded io_timeout (150ms)",
+            read_started.elapsed()
+        );
+        // Newer Linux kernels (6.11+) collapse buffered FUSE page-cache folio read errors
+        // (-ETIMEDOUT from fuse_read_folio) into EIO; older kernels surface ETIMEDOUT directly.
+        assert!(
+            matches!(timeout_err.raw_os_error(), Some(libc::ETIMEDOUT | libc::EIO)),
+            "expected ETIMEDOUT or EIO from bounded io_timeout, got {:?}",
+            timeout_err.raw_os_error()
+        );
         short_handle.unmount().unwrap();
 
         // ------------------------------------------------------------------

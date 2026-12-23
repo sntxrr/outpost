@@ -348,6 +348,7 @@ func TestRestoreOlderSchemaMigratesAndReconcilesOnNextStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.LendStartupColumns(t, dataDir, oldFS, fc)
 	store, err := db.Open(ctx, db.OpenOptions{DataDir: dataDir, MigrationsFS: oldFS, Clock: fc})
 	if err != nil {
 		t.Fatal(err)
