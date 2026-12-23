@@ -45,6 +45,7 @@ void MockIpcServer::disconnectClients()
     m_clients.clear();
     m_buffers.clear();
     m_deferredReplies.clear();
+    m_deferredBatchReplies.clear();
     for (QLocalSocket *client : clients) {
         if (client) {
             client->disconnect(this);
@@ -75,10 +76,27 @@ void MockIpcServer::setNextPerformActionError(const QString &code, const QString
     m_nextErrorMessage = message;
 }
 
+void MockIpcServer::setNextStatusBatchError(const QString &code, const QString &message)
+{
+    m_nextStatusBatchErrorCode = code;
+    m_nextStatusBatchErrorMessage = message;
+}
+
 void MockIpcServer::flushDeferredPerformActionReplies()
 {
     const auto replies = m_deferredReplies;
     m_deferredReplies.clear();
+    for (const auto &item : replies) {
+        if (item.client && item.client->state() == QLocalSocket::ConnectedState) {
+            sendJson(item.client, item.response);
+        }
+    }
+}
+
+void MockIpcServer::flushDeferredStatusBatchReplies()
+{
+    const auto replies = m_deferredBatchReplies;
+    m_deferredBatchReplies.clear();
     for (const auto &item : replies) {
         if (item.client && item.client->state() == QLocalSocket::ConnectedState) {
             sendJson(item.client, item.response);
@@ -173,6 +191,78 @@ void MockIpcServer::sendJson(QLocalSocket *client, const QJsonObject &obj)
     client->flush();
 }
 
+QJsonObject MockIpcServer::buildStatusBatchResponse(const QString &id, const QJsonObject &params)
+{
+    QJsonObject resp;
+    resp.insert(QStringLiteral("v"), 1);
+    if (!id.isEmpty()) {
+        resp.insert(QStringLiteral("id"), id);
+    }
+
+    if (!m_nextStatusBatchErrorCode.isEmpty()) {
+        QJsonObject errObj;
+        errObj.insert(QStringLiteral("code"), m_nextStatusBatchErrorCode);
+        errObj.insert(QStringLiteral("message"), m_nextStatusBatchErrorMessage);
+        m_nextStatusBatchErrorCode.clear();
+        m_nextStatusBatchErrorMessage.clear();
+        resp.insert(QStringLiteral("ok"), false);
+        resp.insert(QStringLiteral("error"), errObj);
+        return resp;
+    }
+
+    QJsonArray items;
+    const QJsonArray paths = params.value(QStringLiteral("paths")).toArray();
+    for (const QJsonValue &v : paths) {
+        const QString rawPath = v.toString();
+        const QString normPath = OutpostDrive::normalizeLocalPath(rawPath);
+        QJsonObject entryObj;
+        entryObj.insert(QStringLiteral("path"), normPath);
+
+        if (!OutpostDrive::isPathUnderMountRoot(normPath, m_mountpoint)) {
+            entryObj.insert(QStringLiteral("sync_state"), QStringLiteral("outside_mount"));
+            entryObj.insert(QStringLiteral("display_label"), QStringLiteral("Not in Outpost Drive"));
+            entryObj.insert(QStringLiteral("available_offline"), false);
+            entryObj.insert(QStringLiteral("has_pending_changes"), false);
+            entryObj.insert(QStringLiteral("has_conflict"), false);
+        } else if (m_entries.contains(normPath)) {
+            const MockPathEntry &e = m_entries[normPath];
+            const auto parsedState = OutpostDrive::parsePathSyncState(e.syncState);
+            const QString emblem = OutpostDrive::emblemNameForState(parsedState);
+            entryObj.insert(QStringLiteral("sync_state"), e.syncState);
+            entryObj.insert(QStringLiteral("display_label"), e.syncState);
+            if (!emblem.isEmpty()) {
+                entryObj.insert(QStringLiteral("emblem"), emblem);
+            }
+            if (!e.itemId.isEmpty()) {
+                entryObj.insert(QStringLiteral("item_id"), e.itemId);
+            }
+            if (!e.kind.isEmpty()) {
+                entryObj.insert(QStringLiteral("kind"), e.kind);
+            }
+            entryObj.insert(QStringLiteral("available_offline"), e.availableOffline);
+            entryObj.insert(QStringLiteral("has_pending_changes"), e.hasPendingChanges);
+            entryObj.insert(QStringLiteral("has_conflict"), e.hasConflict);
+        } else {
+            entryObj.insert(QStringLiteral("sync_state"), QStringLiteral("online_only"));
+            entryObj.insert(QStringLiteral("display_label"), QStringLiteral("Online only"));
+            entryObj.insert(QStringLiteral("emblem"), QStringLiteral("emblem-outpost-online-only"));
+            entryObj.insert(QStringLiteral("available_offline"), false);
+            entryObj.insert(QStringLiteral("has_pending_changes"), false);
+            entryObj.insert(QStringLiteral("has_conflict"), false);
+        }
+        items.append(entryObj);
+    }
+
+    QJsonObject result;
+    result.insert(QStringLiteral("mountpoint"), m_mountpoint);
+    result.insert(QStringLiteral("state_token"), static_cast<qint64>(m_stateToken));
+    result.insert(QStringLiteral("items"), items);
+
+    resp.insert(QStringLiteral("ok"), true);
+    resp.insert(QStringLiteral("result"), result);
+    return resp;
+}
+
 QJsonObject MockIpcServer::buildPerformActionResponse(const QString &id, const QJsonObject &params)
 {
     if (!m_nextErrorCode.isEmpty()) {
@@ -193,15 +283,26 @@ QJsonObject MockIpcServer::buildPerformActionResponse(const QString &id, const Q
     const QString action = params.value(QStringLiteral("action")).toString();
     const QJsonArray paths = params.value(QStringLiteral("paths")).toArray();
 
+    int affected = static_cast<int>(paths.size());
+    if (m_nextAffectedOverride >= 0) {
+        affected = m_nextAffectedOverride;
+        m_nextAffectedOverride = -1;
+    }
+
     QJsonObject result;
     result.insert(QStringLiteral("action"), action);
-    result.insert(QStringLiteral("affected"), paths.size());
+    result.insert(QStringLiteral("affected"), affected);
 
     if (action == QLatin1String("copy_share_link") && !paths.isEmpty()) {
         const QString firstPath = OutpostDrive::normalizeLocalPath(paths.at(0).toString());
-        const QString shareUrl = m_shareUrls.value(
-            firstPath, QStringLiteral("https://outpost.example/s/default-token"));
-        result.insert(QStringLiteral("share_url"), shareUrl);
+        if (m_shareUrls.contains(firstPath)) {
+            const QString shareUrl = m_shareUrls.value(firstPath);
+            if (!shareUrl.isEmpty()) {
+                result.insert(QStringLiteral("share_url"), shareUrl);
+            }
+        } else {
+            result.insert(QStringLiteral("share_url"), QStringLiteral("https://outpost.example/s/default-token"));
+        }
     }
 
     QJsonObject resp;
@@ -282,57 +383,12 @@ void MockIpcServer::handleLine(QLocalSocket *client, const QByteArray &line)
     }
 
     if (method == QLatin1String("get_status_batch")) {
-        QJsonArray items;
-        const QJsonArray paths = params.value(QStringLiteral("paths")).toArray();
-        for (const QJsonValue &v : paths) {
-            const QString rawPath = v.toString();
-            const QString normPath = OutpostDrive::normalizeLocalPath(rawPath);
-            QJsonObject entryObj;
-            entryObj.insert(QStringLiteral("path"), normPath);
-
-            if (!OutpostDrive::isPathUnderMountRoot(normPath, m_mountpoint)) {
-                entryObj.insert(QStringLiteral("sync_state"), QStringLiteral("outside_mount"));
-                entryObj.insert(QStringLiteral("display_label"), QStringLiteral("Not in Outpost Drive"));
-                entryObj.insert(QStringLiteral("available_offline"), false);
-                entryObj.insert(QStringLiteral("has_pending_changes"), false);
-                entryObj.insert(QStringLiteral("has_conflict"), false);
-            } else if (m_entries.contains(normPath)) {
-                const MockPathEntry &e = m_entries[normPath];
-                const auto parsedState = OutpostDrive::parsePathSyncState(e.syncState);
-                const QString emblem = OutpostDrive::emblemNameForState(parsedState);
-                entryObj.insert(QStringLiteral("sync_state"), e.syncState);
-                entryObj.insert(QStringLiteral("display_label"), e.syncState);
-                if (!emblem.isEmpty()) {
-                    entryObj.insert(QStringLiteral("emblem"), emblem);
-                }
-                if (!e.itemId.isEmpty()) {
-                    entryObj.insert(QStringLiteral("item_id"), e.itemId);
-                }
-                if (!e.kind.isEmpty()) {
-                    entryObj.insert(QStringLiteral("kind"), e.kind);
-                }
-                entryObj.insert(QStringLiteral("available_offline"), e.availableOffline);
-                entryObj.insert(QStringLiteral("has_pending_changes"), e.hasPendingChanges);
-                entryObj.insert(QStringLiteral("has_conflict"), e.hasConflict);
-            } else {
-                entryObj.insert(QStringLiteral("sync_state"), QStringLiteral("online_only"));
-                entryObj.insert(QStringLiteral("display_label"), QStringLiteral("Online only"));
-                entryObj.insert(QStringLiteral("emblem"), QStringLiteral("emblem-outpost-online-only"));
-                entryObj.insert(QStringLiteral("available_offline"), false);
-                entryObj.insert(QStringLiteral("has_pending_changes"), false);
-                entryObj.insert(QStringLiteral("has_conflict"), false);
-            }
-            items.append(entryObj);
+        const QJsonObject batchResp = buildStatusBatchResponse(id, params);
+        if (m_deferStatusBatchReplies) {
+            m_deferredBatchReplies.append(DeferredReply{QPointer<QLocalSocket>(client), batchResp});
+        } else {
+            sendJson(client, batchResp);
         }
-
-        QJsonObject result;
-        result.insert(QStringLiteral("mountpoint"), m_mountpoint);
-        result.insert(QStringLiteral("state_token"), static_cast<qint64>(m_stateToken));
-        result.insert(QStringLiteral("items"), items);
-
-        resp.insert(QStringLiteral("ok"), true);
-        resp.insert(QStringLiteral("result"), result);
-        sendJson(client, resp);
         return;
     }
 

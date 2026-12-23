@@ -35,7 +35,14 @@ find_package(KF6 6.0 REQUIRED COMPONENTS
 )
 
 set(OUTPOST_DRIVE_PRIVATE_LIBDIR "${KDE_INSTALL_LIBDIR}/outpost-drive")
-set(OUTPOST_DRIVE_PRIVATE_FULL_LIBDIR "${KDE_INSTALL_FULL_LIBDIR}/outpost-drive")
+file(RELATIVE_PATH OUTPOST_OVERLAY_TO_PRIVATE_LIBDIR
+    "/${KDE_INSTALL_PLUGINDIR}/kf6/overlayicon"
+    "/${OUTPOST_DRIVE_PRIVATE_LIBDIR}"
+)
+file(RELATIVE_PATH OUTPOST_ACTION_TO_PRIVATE_LIBDIR
+    "/${KDE_INSTALL_PLUGINDIR}/kf6/kfileitemaction"
+    "/${OUTPOST_DRIVE_PRIVATE_LIBDIR}"
+)
 
 function(outpost_apply_strict_warnings target_name)
     target_compile_options(${target_name} PRIVATE
@@ -54,6 +61,10 @@ add_library(outpost_drive_dolphin_ipc SHARED
     src/ipc/outpost_drive_ipc_client.cpp
 )
 outpost_apply_strict_warnings(outpost_drive_dolphin_ipc)
+
+# Keep the shared helper mapped for process lifetime so the QCoreApplication-owned
+# singleton can never execute its destructor from unloaded code.
+target_link_options(outpost_drive_dolphin_ipc PRIVATE "-Wl,-z,nodelete")
 
 generate_export_header(outpost_drive_dolphin_ipc
     BASE_NAME outpost_drive_dolphin_ipc
@@ -98,7 +109,7 @@ target_link_libraries(outpostdriveoverlayplugin PRIVATE
     KF6::KIOCore
 )
 set_target_properties(outpostdriveoverlayplugin PROPERTIES
-    INSTALL_RPATH "${OUTPOST_DRIVE_PRIVATE_FULL_LIBDIR}"
+    INSTALL_RPATH "\$ORIGIN/${OUTPOST_OVERLAY_TO_PRIVATE_LIBDIR}"
 )
 
 # 2. KDE Dolphin KAbstractFileItemActionPlugin (kf6/kfileitemaction)
@@ -120,7 +131,7 @@ target_link_libraries(outpostdrivefileitemaction PRIVATE
     Qt6::Widgets
 )
 set_target_properties(outpostdrivefileitemaction PROPERTIES
-    INSTALL_RPATH "${OUTPOST_DRIVE_PRIVATE_FULL_LIBDIR}"
+    INSTALL_RPATH "\$ORIGIN/${OUTPOST_ACTION_TO_PRIVATE_LIBDIR}"
 )
 
 if(BUILD_TESTING)

@@ -4,11 +4,8 @@
         "Description": "State-aware Outpost Drive context menu actions for Dolphin",
         "Icon": "outpost-drive",
         "MimeTypes": [
-            "all/all"
+            "application/octet-stream",
+            "inode/directory"
         ]
-    },
-    "X-KDE-Protocols": [
-        "file"
-    ],
-    "X-KDE-MinNumberOfUrls": 1
+    }
 }

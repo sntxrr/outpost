@@ -57,8 +57,12 @@ public:
 
     void setShareUrlForPath(const QString &path, const QString &url);
     void setNextPerformActionError(const QString &code, const QString &message);
+    void setNextPerformActionAffected(int affected) { m_nextAffectedOverride = affected; }
+    void setNextStatusBatchError(const QString &code, const QString &message);
     void setDeferPerformActionReplies(bool defer) { m_deferPerformActionReplies = defer; }
+    void setDeferStatusBatchReplies(bool defer) { m_deferStatusBatchReplies = defer; }
     void flushDeferredPerformActionReplies();
+    void flushDeferredStatusBatchReplies();
 
     const QVector<RecordedRequest> &requests() const { return m_requests; }
     int countRequests(const QString &method) const;
@@ -82,6 +86,7 @@ private Q_SLOTS:
 private:
     void handleLine(QLocalSocket *client, const QByteArray &line);
     void sendJson(QLocalSocket *client, const QJsonObject &obj);
+    QJsonObject buildStatusBatchResponse(const QString &id, const QJsonObject &params);
     QJsonObject buildPerformActionResponse(const QString &id, const QJsonObject &params);
 
     QLocalServer m_server;
@@ -95,13 +100,18 @@ private:
     QHash<QString, QString> m_shareUrls;
     QString m_nextErrorCode;
     QString m_nextErrorMessage;
+    int m_nextAffectedOverride = -1;
+    QString m_nextStatusBatchErrorCode;
+    QString m_nextStatusBatchErrorMessage;
     bool m_deferPerformActionReplies = false;
+    bool m_deferStatusBatchReplies = false;
 
     struct DeferredReply {
         QPointer<QLocalSocket> client;
         QJsonObject response;
     };
     QVector<DeferredReply> m_deferredReplies;
+    QVector<DeferredReply> m_deferredBatchReplies;
 
     QVector<QLocalSocket *> m_clients;
     QHash<QLocalSocket *, QByteArray> m_buffers;

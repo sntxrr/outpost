@@ -4,6 +4,7 @@
 
 #include <KAbstractFileItemActionPlugin>
 #include <KFileItem>
+#include <KFileItemActions>
 #include <KFileItemListProperties>
 #include <KPluginFactory>
 #include <KPluginMetaData>
@@ -16,6 +17,8 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
+#include <QMenu>
+#include <QMimeDatabase>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -28,6 +31,35 @@ using namespace OutpostDrive;
 using namespace OutpostDriveTest;
 
 namespace {
+
+class ScopedEnvVar
+{
+public:
+    ScopedEnvVar(const char *name, const QByteArray &newValue, bool unset = false)
+        : m_name(name)
+        , m_wasSet(qEnvironmentVariableIsSet(name))
+        , m_prevValue(qgetenv(name))
+    {
+        if (unset) {
+            qunsetenv(name);
+        } else {
+            qputenv(name, newValue);
+        }
+    }
+    ~ScopedEnvVar()
+    {
+        if (m_wasSet) {
+            qputenv(m_name, m_prevValue);
+        } else {
+            qunsetenv(m_name);
+        }
+    }
+
+private:
+    const char *m_name;
+    bool m_wasSet;
+    QByteArray m_prevValue;
+};
 
 KFileItemListProperties makePropertiesForPaths(const QStringList &paths)
 {
@@ -49,6 +81,27 @@ QAction *findActionById(const QList<QAction *> &actions, const QString &id)
     return nullptr;
 }
 
+QAction *findActionInMenuRecursive(const QMenu *menu, const QString &id)
+{
+    if (!menu) {
+        return nullptr;
+    }
+    for (QAction *a : menu->actions()) {
+        if (!a) {
+            continue;
+        }
+        if (a->data().toString() == id) {
+            return a;
+        }
+        if (QMenu *sub = a->menu()) {
+            if (QAction *found = findActionInMenuRecursive(sub, id)) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 class TestActionPlugin : public QObject
@@ -56,17 +109,18 @@ class TestActionPlugin : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void ignoresNonLocalAndOutsideMountSelectionsWithZeroIpc();
+    void ignoresNonLocalOutsideMountAndUnmountedSelectionsWithZeroIpc();
     void singleItemActionsReflectStateAccurately();
-    void pendingChangesAndConflictsBlockFreeUpSpace();
+    void pendingChangesConflictsAndMissingItemIdRules();
     void multiSelectActionsFilterTargetsAndHideCopyShareLink();
+    void partialActionFailureAndEmptyShareUrlEmitErrors();
     void copyShareLinkSurvivesTransientPluginDestructionAndWritesClipboard();
     void resolveConflictInvokesOutpostDriveCliDirectlyWithoutShell();
     void menuActionIconsResolveCanonicalHicolorEmblems();
-    void loadsCompiledKf6FileItemActionPluginViaKPluginFactory();
+    void kioKFileItemActionsDiscoversPluginOnTextFileFolderAndMixedSelection();
 };
 
-void TestActionPlugin::ignoresNonLocalAndOutsideMountSelectionsWithZeroIpc()
+void TestActionPlugin::ignoresNonLocalOutsideMountAndUnmountedSelectionsWithZeroIpc()
 {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -74,6 +128,7 @@ void TestActionPlugin::ignoresNonLocalAndOutsideMountSelectionsWithZeroIpc()
 
     MockIpcServer server;
     const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString inMountFile = mount + QStringLiteral("/doc.md");
     server.setMountpoint(mount);
     QVERIFY(server.listen(sockPath));
 
@@ -86,16 +141,26 @@ void TestActionPlugin::ignoresNonLocalAndOutsideMountSelectionsWithZeroIpc()
     OutpostFileItemActionPlugin plugin(&client);
     QWidget parentWidget;
 
-    // Remote URL -> empty
     KFileItemList remoteItems;
     remoteItems.append(KFileItem(QUrl(QStringLiteral("https://example.com/a.txt"))));
     QVERIFY(plugin.actions(KFileItemListProperties(remoteItems), &parentWidget).isEmpty());
 
-    // Local paths outside mount -> empty
     QVERIFY(plugin.actions(makePropertiesForPaths({QStringLiteral("/etc/hosts")}), &parentWidget).isEmpty());
     QVERIFY(plugin.actions(makePropertiesForPaths({QStringLiteral("/home/alice/Outpost Drive Extra/a.md")}), &parentWidget).isEmpty());
-    // Mount root itself is not a Drive item -> empty
     QVERIFY(plugin.actions(makePropertiesForPaths({mount}), &parentWidget).isEmpty());
+
+    // When daemon is unmounted/signed out, even in-mount items must produce NO menu actions.
+    server.pushEvent(
+        QStringLiteral("status_changed"),
+        QJsonObject{
+            {QStringLiteral("state"), QStringLiteral("signed_out")},
+            {QStringLiteral("mounted"), false},
+            {QStringLiteral("state_token"), 2},
+            {QStringLiteral("pending_changes_count"), 0},
+            {QStringLiteral("conflicts_count"), 0},
+        });
+    QTRY_VERIFY_WITH_TIMEOUT(!client.isMounted(), 2000);
+    QVERIFY(plugin.actions(makePropertiesForPaths({inMountFile}), &parentWidget).isEmpty());
 
     QCOMPARE(server.countRequests(QStringLiteral("get_status_batch")), 0);
     QCOMPARE(server.countRequests(QStringLiteral("perform_action")), 0);
@@ -124,7 +189,6 @@ void TestActionPlugin::singleItemActionsReflectStateAccurately()
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
     QVERIFY(rootsSpy.wait(2000));
 
-    // Warm the shared cache (just as KOverlayIconPlugin does while browsing).
     QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
     client.requestStatuses({onlinePath, cachedPath, offlinePath});
     QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 3, 2000);
@@ -132,7 +196,6 @@ void TestActionPlugin::singleItemActionsReflectStateAccurately()
     OutpostFileItemActionPlugin plugin(&client);
     QWidget parentWidget;
 
-    // 1. online_only: Make Available Offline + Copy Share Link (no Free Up Space, no Resolve Conflict)
     {
         const auto acts = plugin.actions(makePropertiesForPaths({onlinePath}), &parentWidget);
         QVERIFY(findActionById(acts, QStringLiteral("make_available_offline")) != nullptr);
@@ -144,7 +207,6 @@ void TestActionPlugin::singleItemActionsReflectStateAccurately()
         }
     }
 
-    // 2. cached: Make Available Offline + Free Up Space + Copy Share Link
     {
         const auto acts = plugin.actions(makePropertiesForPaths({cachedPath}), &parentWidget);
         QVERIFY(findActionById(acts, QStringLiteral("make_available_offline")) != nullptr);
@@ -153,7 +215,6 @@ void TestActionPlugin::singleItemActionsReflectStateAccurately()
         QVERIFY(findActionById(acts, QStringLiteral("resolve_conflicts")) == nullptr);
     }
 
-    // 3. available_offline: Free Up Space + Copy Share Link (already offline -> no Make Available Offline)
     {
         const auto acts = plugin.actions(makePropertiesForPaths({offlinePath}), &parentWidget);
         QVERIFY(findActionById(acts, QStringLiteral("make_available_offline")) == nullptr);
@@ -163,7 +224,7 @@ void TestActionPlugin::singleItemActionsReflectStateAccurately()
     }
 }
 
-void TestActionPlugin::pendingChangesAndConflictsBlockFreeUpSpace()
+void TestActionPlugin::pendingChangesConflictsAndMissingItemIdRules()
 {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -172,10 +233,12 @@ void TestActionPlugin::pendingChangesAndConflictsBlockFreeUpSpace()
     MockIpcServer server;
     const QString mount = QStringLiteral("/home/alice/Outpost Drive");
     const QString pendingPath = mount + QStringLiteral("/draft.md");
+    const QString noItemIdPath = mount + QStringLiteral("/local-only.md");
     const QString conflictPath = mount + QStringLiteral("/conflict.md");
 
     server.setMountpoint(mount);
     server.setPathEntry(pendingPath, MockPathEntry{QStringLiteral("pending_changes"), QString(), QStringLiteral("file"), true, true, false});
+    server.setPathEntry(noItemIdPath, MockPathEntry{QStringLiteral("cached"), QString(), QStringLiteral("file"), false, false, false});
     server.setPathEntry(conflictPath, MockPathEntry{QStringLiteral("conflict"), QStringLiteral("id_conf"), QStringLiteral("file"), true, false, true});
     QVERIFY(server.listen(sockPath));
 
@@ -185,13 +248,13 @@ void TestActionPlugin::pendingChangesAndConflictsBlockFreeUpSpace()
     QVERIFY(rootsSpy.wait(2000));
 
     QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
-    client.requestStatuses({pendingPath, conflictPath});
-    QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 2, 2000);
+    client.requestStatuses({pendingPath, noItemIdPath, conflictPath});
+    QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 3, 2000);
 
     OutpostFileItemActionPlugin plugin(&client);
     QWidget parentWidget;
 
-    // Pending unsynced local-only item: NO Free Up Space, NO Copy Share Link (no item_id yet)
+    // Pending unsynced local-only item: NO Free Up Space, NO Copy Share Link
     {
         const auto acts = plugin.actions(makePropertiesForPaths({pendingPath}), &parentWidget);
         QVERIFY(findActionById(acts, QStringLiteral("free_up_space")) == nullptr);
@@ -199,7 +262,14 @@ void TestActionPlugin::pendingChangesAndConflictsBlockFreeUpSpace()
         QVERIFY(findActionById(acts, QStringLiteral("resolve_conflicts")) == nullptr);
     }
 
-    // Conflicted item: Resolve Conflict… shown, NO Free Up Space
+    // Cached item without server item_id: NO Copy Share Link (prevents "Drive item not found")
+    {
+        const auto acts = plugin.actions(makePropertiesForPaths({noItemIdPath}), &parentWidget);
+        QVERIFY(findActionById(acts, QStringLiteral("free_up_space")) != nullptr);
+        QVERIFY(findActionById(acts, QStringLiteral("copy_share_link")) == nullptr);
+    }
+
+    // Conflicted item with server item_id: Resolve Conflict… shown, NO Free Up Space
     {
         const auto acts = plugin.actions(makePropertiesForPaths({conflictPath}), &parentWidget);
         QAction *resolveAct = findActionById(acts, QStringLiteral("resolve_conflicts"));
@@ -254,10 +324,9 @@ void TestActionPlugin::multiSelectActionsFilterTargetsAndHideCopyShareLink()
 
     QVERIFY(makeOfflineAct != nullptr);
     QVERIFY(freeUpAct != nullptr);
-    QVERIFY(shareAct == nullptr); // Copy Share Link is strictly single-item!
+    QVERIFY(shareAct == nullptr);
     QVERIFY(resolveAct != nullptr);
 
-    // Trigger Make Available Offline -> sends only non-offline items.
     makeOfflineAct->trigger();
     QTRY_COMPARE_WITH_TIMEOUT(server.countRequests(QStringLiteral("perform_action")), 1, 2000);
     {
@@ -269,7 +338,6 @@ void TestActionPlugin::multiSelectActionsFilterTargetsAndHideCopyShareLink()
         QVERIFY(sentPaths.contains(conflictPath));
     }
 
-    // Trigger Free Up Space -> sends ONLY clean cached/offline item (never pending/conflicted!).
     freeUpAct->trigger();
     QTRY_COMPARE_WITH_TIMEOUT(server.countRequests(QStringLiteral("perform_action")), 2, 2000);
     {
@@ -279,6 +347,54 @@ void TestActionPlugin::multiSelectActionsFilterTargetsAndHideCopyShareLink()
         QCOMPARE(sentPaths.size(), 1);
         QCOMPARE(sentPaths.at(0).toString(), cleanOfflinePath);
     }
+}
+
+void TestActionPlugin::partialActionFailureAndEmptyShareUrlEmitErrors()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString pathA = mount + QStringLiteral("/a.txt");
+    const QString pathB = mount + QStringLiteral("/b.txt");
+    server.setMountpoint(mount);
+    server.setPathEntry(pathA, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_a"), QStringLiteral("file"), false, false, false});
+    server.setPathEntry(pathB, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_b"), QStringLiteral("file"), false, false, false});
+    server.setShareUrlForPath(pathA, QString()); // ok: true, but empty share_url
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
+    client.requestStatuses({pathA, pathB});
+    QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 2, 2000);
+
+    OutpostFileItemActionPlugin plugin(&client);
+    QWidget parentWidget;
+    QSignalSpy errorSpy(&plugin, &KAbstractFileItemActionPlugin::error);
+
+    // Partial failure (affected=1 of 2 requested) -> emits error message.
+    server.setNextPerformActionAffected(1);
+    const auto multiActs = plugin.actions(makePropertiesForPaths({pathA, pathB}), &parentWidget);
+    QAction *makeOfflineAct = findActionById(multiActs, QStringLiteral("make_available_offline"));
+    QVERIFY(makeOfflineAct != nullptr);
+    makeOfflineAct->trigger();
+    QVERIFY(errorSpy.wait(2000));
+    QVERIFY(errorSpy.at(0).at(0).toString().contains(QLatin1String("1 of 2")));
+
+    // Empty share_url on ok:true -> emits explicit missing-share-link message.
+    errorSpy.clear();
+    const auto singleActs = plugin.actions(makePropertiesForPaths({pathA}), &parentWidget);
+    QAction *shareAct = findActionById(singleActs, QStringLiteral("copy_share_link"));
+    QVERIFY(shareAct != nullptr);
+    shareAct->trigger();
+    QVERIFY(errorSpy.wait(2000));
+    QVERIFY(errorSpy.at(0).at(0).toString().contains(QLatin1String("did not return a share link")));
 }
 
 void TestActionPlugin::copyShareLinkSurvivesTransientPluginDestructionAndWritesClipboard()
@@ -306,13 +422,10 @@ void TestActionPlugin::copyShareLinkSurvivesTransientPluginDestructionAndWritesC
     client.requestStatus(docPath);
     QVERIFY(statusSpy.wait(2000));
 
-    // Clear system clipboard first.
     QClipboard *clipboard = QGuiApplication::clipboard();
     QVERIFY(clipboard != nullptr);
     clipboard->clear();
 
-    // Simulate Dolphin creating a transient plugin for a popup menu, triggering Copy Share Link,
-    // and destroying the menu + plugin BEFORE the async IPC reply arrives.
     {
         auto plugin = std::make_unique<OutpostFileItemActionPlugin>(&client);
         QWidget parentWidget;
@@ -322,10 +435,8 @@ void TestActionPlugin::copyShareLinkSurvivesTransientPluginDestructionAndWritesC
 
         shareAct->trigger();
         QTRY_COMPARE_WITH_TIMEOUT(server.countRequests(QStringLiteral("perform_action")), 1, 2000);
-        // Menu and plugin go out of scope here!
     }
 
-    // Now the daemon finishes creating the share link and replies asynchronously.
     server.flushDeferredPerformActionReplies();
     QTRY_COMPARE_WITH_TIMEOUT(clipboard->text(QClipboard::Clipboard), expectedUrl, 2000);
 }
@@ -455,37 +566,107 @@ void TestActionPlugin::menuActionIconsResolveCanonicalHicolorEmblems()
     QIcon::setThemeName(prevTheme);
 }
 
-void TestActionPlugin::loadsCompiledKf6FileItemActionPluginViaKPluginFactory()
+void TestActionPlugin::kioKFileItemActionsDiscoversPluginOnTextFileFolderAndMixedSelection()
 {
-    const QString pluginPath = QString::fromUtf8(OUTPOST_ACTION_PLUGIN_PATH);
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString mount = tmp.path() + QStringLiteral("/Outpost Drive");
+    const QString folderPath = mount + QStringLiteral("/Notes");
+    const QString textFilePath = mount + QStringLiteral("/readme.txt");
+    QVERIFY(QDir().mkpath(folderPath));
+    {
+        QFile f(textFilePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("Hello Outpost Drive\n");
+    }
+
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+    MockIpcServer server;
+    server.setMountpoint(mount);
+    server.setPathEntry(textFilePath, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_txt"), QStringLiteral("file"), false, false, false});
+    server.setPathEntry(folderPath, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_dir"), QStringLiteral("folder"), true, false, false});
+    QVERIFY(server.listen(sockPath));
+
+    // Point sharedInstance() at our isolated MockIpcServer socket (never host XDG_RUNTIME_DIR).
+    ScopedEnvVar guardSocket("OUTPOST_DRIVE_SOCKET", sockPath.toUtf8());
+    ScopedEnvVar guardRuntime("XDG_RUNTIME_DIR", tmp.path().toUtf8());
+
+    const QString envPluginPath = qEnvironmentVariable("OUTPOST_TEST_ACTION_PLUGIN_PATH");
+    const QString pluginPath = !envPluginPath.isEmpty()
+        ? envPluginPath
+        : QString::fromUtf8(OUTPOST_ACTION_PLUGIN_PATH);
     QVERIFY2(QFile::exists(pluginPath), qPrintable(QStringLiteral("Missing plugin binary: ") + pluginPath));
 
-    // Verify KPluginMetaData + KPluginFactory direct instantiation.
     const KPluginMetaData meta(pluginPath);
     QVERIFY(meta.isValid());
     QCOMPARE(meta.name(), QStringLiteral("Outpost Drive"));
-    QVERIFY(meta.mimeTypes().contains(QStringLiteral("all/all")));
-    QVERIFY(meta.value(QStringLiteral("X-KDE-Protocols"), QStringList{}).contains(QStringLiteral("file")));
+    QVERIFY(meta.mimeTypes().contains(QStringLiteral("application/octet-stream")));
+    QVERIFY(meta.mimeTypes().contains(QStringLiteral("inode/directory")));
 
-    auto result = KPluginFactory::instantiatePlugin<KAbstractFileItemActionPlugin>(meta);
-    QVERIFY2(result.plugin != nullptr, qPrintable(result.errorString));
+    // Verify QMimeType::inherits matching directly against KIO's filter contract.
+    const QMimeDatabase mimeDb;
+    const QMimeType textMime = mimeDb.mimeTypeForFile(textFilePath);
+    const QMimeType dirMime = mimeDb.mimeTypeForFile(folderPath);
+    QVERIFY2(textMime.inherits(QStringLiteral("application/octet-stream")), qPrintable(textMime.name()));
+    QVERIFY2(dirMime.inherits(QStringLiteral("inode/directory")), qPrintable(dirMime.name()));
 
-    QWidget parentWidget;
-    QVERIFY(result.plugin->actions(makePropertiesForPaths({QStringLiteral("/etc/hosts")}), &parentWidget).isEmpty());
-    delete result.plugin;
-
-    // Verify KF6 namespace discovery under kf6/kfileitemaction.
-    const QString pluginRoot = QString::fromUtf8(OUTPOST_PLUGIN_ROOT_DIR);
+    // Register compiled (or staged) plugin root so KFileItemActions discovers our real .so.
+    const QString envPluginRoot = qEnvironmentVariable("OUTPOST_TEST_PLUGIN_ROOT_DIR");
+    const QString pluginRoot = !envPluginRoot.isEmpty()
+        ? envPluginRoot
+        : QString::fromUtf8(OUTPOST_PLUGIN_ROOT_DIR);
     QCoreApplication::addLibraryPath(pluginRoot);
-    const QList<KPluginMetaData> found = KPluginMetaData::findPlugins(QStringLiteral("kf6/kfileitemaction"));
-    bool foundOurs = false;
-    for (const KPluginMetaData &m : found) {
-        if (m.pluginId() == QLatin1String("outpostdrivefileitemaction")) {
-            foundOurs = true;
-            break;
-        }
+
+    // Warm the process-wide sharedInstance() that the dynamically loaded plugin uses.
+    OutpostDriveIpcClient *shared = OutpostDriveIpcClient::sharedInstance();
+    QVERIFY(shared != nullptr);
+    shared->setBatchDelayMs(1);
+    QTRY_VERIFY_WITH_TIMEOUT(shared->isConnected() && shared->isMounted(), 2000);
+    shared->requestStatuses({textFilePath, folderPath});
+    QTRY_VERIFY_WITH_TIMEOUT(
+        shared->cachedStatus(textFilePath).has_value() && shared->cachedStatus(folderPath).has_value(),
+        2000);
+
+    // Exercise REAL KFileItemActions::addActionsTo() (the exact KF6 KIO code path Dolphin runs!)
+    // on: (1) a text file, (2) a folder, and (3) a mixed file+folder selection.
+    QWidget parentWidget;
+    {
+        KFileItemActions fileActions;
+        fileActions.setParentWidget(&parentWidget);
+        fileActions.setItemListProperties(makePropertiesForPaths({textFilePath}));
+        QMenu menu(&parentWidget);
+        fileActions.addActionsTo(&menu, KFileItemActions::MenuActionSource::Plugins);
+        QVERIFY2(
+            findActionInMenuRecursive(&menu, QStringLiteral("make_available_offline")) != nullptr,
+            "KFileItemActions filtered out Outpost plugin on text/plain file!");
+        QVERIFY(findActionInMenuRecursive(&menu, QStringLiteral("copy_share_link")) != nullptr);
     }
-    QVERIFY2(foundOurs, "outpostdrivefileitemaction not discovered under kf6/kfileitemaction");
+
+    {
+        KFileItemActions dirActions;
+        dirActions.setParentWidget(&parentWidget);
+        dirActions.setItemListProperties(makePropertiesForPaths({folderPath}));
+        QMenu menu(&parentWidget);
+        dirActions.addActionsTo(&menu, KFileItemActions::MenuActionSource::Plugins);
+        QVERIFY2(
+            findActionInMenuRecursive(&menu, QStringLiteral("free_up_space")) != nullptr,
+            "KFileItemActions filtered out Outpost plugin on inode/directory!");
+        QVERIFY(findActionInMenuRecursive(&menu, QStringLiteral("copy_share_link")) != nullptr);
+    }
+
+    {
+        KFileItemActions mixedActions;
+        mixedActions.setParentWidget(&parentWidget);
+        mixedActions.setItemListProperties(makePropertiesForPaths({textFilePath, folderPath}));
+        QMenu menu(&parentWidget);
+        mixedActions.addActionsTo(&menu, KFileItemActions::MenuActionSource::Plugins);
+        QVERIFY2(
+            findActionInMenuRecursive(&menu, QStringLiteral("make_available_offline")) != nullptr,
+            "KFileItemActions filtered out Outpost plugin on mixed file+folder selection!");
+        QVERIFY(findActionInMenuRecursive(&menu, QStringLiteral("free_up_space")) != nullptr);
+        QVERIFY(findActionInMenuRecursive(&menu, QStringLiteral("copy_share_link")) == nullptr);
+    }
 }
 
 QTEST_MAIN(TestActionPlugin)

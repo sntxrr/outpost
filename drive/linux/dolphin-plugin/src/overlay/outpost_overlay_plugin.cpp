@@ -29,6 +29,24 @@ void OutpostOverlayPlugin::wireIpcClient()
     connect(m_ipc, &OutpostDriveIpcClient::pathStatusChanged, this, &OutpostOverlayPlugin::onPathStatusChanged);
 }
 
+void OutpostOverlayPlugin::recordReportedOverlays(const QString &normPath, const QStringList &overlays)
+{
+    if (overlays.isEmpty()) {
+        m_lastReportedOverlays.remove(normPath);
+        return;
+    }
+    const bool existed = m_lastReportedOverlays.contains(normPath);
+    if (!existed) {
+        while (m_lastReportedOverlays.size() >= OutpostDriveIpcClient::kMaxCachedPaths
+               && !m_reportedOrder.isEmpty()) {
+            const QString evicted = m_reportedOrder.dequeue();
+            m_lastReportedOverlays.remove(evicted);
+        }
+        m_reportedOrder.enqueue(normPath);
+    }
+    m_lastReportedOverlays.insert(normPath, overlays);
+}
+
 QStringList OutpostOverlayPlugin::getOverlays(const QUrl &item)
 {
     if (!item.isLocalFile() || !m_ipc) {
@@ -41,8 +59,14 @@ QStringList OutpostOverlayPlugin::getOverlays(const QUrl &item)
     }
 
     if (m_ipc->mountRoots().isEmpty()) {
-        if (m_deferredPreMountPaths.size() < kMaxDeferredPreMountPaths) {
+        if (!m_deferredPreMountPaths.contains(localPath)) {
+            while (m_deferredPreMountPaths.size() >= kMaxDeferredPreMountPaths
+                   && !m_deferredPreMountOrder.isEmpty()) {
+                const QString oldest = m_deferredPreMountOrder.dequeue();
+                m_deferredPreMountPaths.remove(oldest);
+            }
             m_deferredPreMountPaths.insert(localPath);
+            m_deferredPreMountOrder.enqueue(localPath);
         }
         return {};
     }
@@ -51,19 +75,20 @@ QStringList OutpostOverlayPlugin::getOverlays(const QUrl &item)
         return {};
     }
 
+    if (!m_ipc->isMounted()) {
+        m_lastReportedOverlays.remove(localPath);
+        return {};
+    }
+
     if (const auto cached = m_ipc->cachedStatus(localPath)) {
         const QStringList overlays = overlaysForState(cached->syncState);
-        if (overlays.isEmpty()) {
-            m_lastReportedOverlays.remove(localPath);
-        } else {
-            if (m_lastReportedOverlays.size() >= OutpostDriveIpcClient::kMaxCachedPaths) {
-                m_lastReportedOverlays.clear();
-            }
-            m_lastReportedOverlays.insert(localPath, overlays);
-        }
+        recordReportedOverlays(localPath, overlays);
         return overlays;
     }
 
+    // Cache miss returns empty now, so forget any previously reported badge
+    // to ensure the subsequent async status response emits overlaysChanged().
+    m_lastReportedOverlays.remove(localPath);
     m_ipc->requestStatus(localPath);
     return {};
 }
@@ -82,6 +107,7 @@ void OutpostOverlayPlugin::onMountRootsChanged(const QStringList &roots)
         }
     }
     m_deferredPreMountPaths.clear();
+    m_deferredPreMountOrder.clear();
 
     if (!matching.isEmpty()) {
         m_ipc->requestStatuses(matching);
@@ -105,15 +131,7 @@ void OutpostOverlayPlugin::onPathStatusChanged(const QString &localPath, const P
         return;
     }
 
-    if (nextOverlays.isEmpty()) {
-        m_lastReportedOverlays.remove(normPath);
-    } else {
-        if (m_lastReportedOverlays.size() >= OutpostDriveIpcClient::kMaxCachedPaths) {
-            m_lastReportedOverlays.clear();
-        }
-        m_lastReportedOverlays.insert(normPath, nextOverlays);
-    }
-
+    recordReportedOverlays(normPath, nextOverlays);
     Q_EMIT overlaysChanged(QUrl::fromLocalFile(normPath), nextOverlays);
 }
 

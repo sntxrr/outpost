@@ -5,9 +5,11 @@
 #include <KFileItemListProperties>
 
 #include <QAction>
+#include <QDir>
 #include <QIcon>
 #include <QProcess>
 #include <QSet>
+#include <QStandardPaths>
 #include <QWidget>
 
 namespace OutpostDrive {
@@ -33,13 +35,25 @@ OutpostFileItemActionPlugin::~OutpostFileItemActionPlugin() = default;
 bool OutpostFileItemActionPlugin::defaultProcessLauncher(const QString &program,
                                                          const QStringList &arguments)
 {
-    return QProcess::startDetached(program, arguments);
+    if (QProcess::startDetached(program, arguments)) {
+        return true;
+    }
+    const QStringList fallbackDirs{
+        QStringLiteral("/usr/local/bin"),
+        QStringLiteral("/usr/bin"),
+        QDir::homePath() + QStringLiteral("/.local/bin"),
+    };
+    const QString resolved = QStandardPaths::findExecutable(program, fallbackDirs);
+    if (!resolved.isEmpty()) {
+        return QProcess::startDetached(resolved, arguments);
+    }
+    return false;
 }
 
 QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListProperties &fileItemInfos,
                                                       QWidget *parentWidget)
 {
-    if (!m_ipc || !fileItemInfos.isLocal()) {
+    if (!m_ipc || !m_ipc->isMounted() || !fileItemInfos.isLocal()) {
         return {};
     }
 
@@ -111,7 +125,8 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
                 hasConflict = true;
             }
 
-            if (urls.size() == 1 && (!st->itemId.isEmpty() || !st->hasPendingChanges)) {
+            // Copy Share Link requires a synced server item_id (matching daemon build_context_actions).
+            if (urls.size() == 1 && !st->itemId.isEmpty()) {
                 singleCanCopyShareLink = true;
             }
         } else {
@@ -139,19 +154,31 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
     if (!makeOfflinePaths.isEmpty()) {
         auto *action = new QAction(
             emblemIconForState(PathSyncState::AvailableOffline),
-            QStringLiteral("Make Available Offline"),
+            tr("Make Available Offline"),
             parentWidget);
         action->setData(QStringLiteral("make_available_offline"));
-        connect(action, &QAction::triggered, action, [ipcPtr, pluginPtr, makeOfflinePaths]() {
+        const int expectedCount = static_cast<int>(makeOfflinePaths.size());
+        connect(action, &QAction::triggered, action, [ipcPtr, pluginPtr, makeOfflinePaths, expectedCount]() {
             if (!ipcPtr) {
                 return;
             }
             ipcPtr->performAction(
                 QStringLiteral("make_available_offline"),
                 makeOfflinePaths,
-                [pluginPtr](const ActionResult &res) {
-                    if (!res.ok && pluginPtr && !res.errorMessage.isEmpty()) {
-                        Q_EMIT pluginPtr->error(res.errorMessage);
+                [pluginPtr, expectedCount](const ActionResult &res) {
+                    if (!pluginPtr) {
+                        return;
+                    }
+                    if (!res.ok) {
+                        const QString msg = !res.errorMessage.isEmpty()
+                            ? res.errorMessage
+                            : tr("Could not mark selected items Available Offline");
+                        Q_EMIT pluginPtr->error(msg);
+                    } else if (res.affected < expectedCount) {
+                        Q_EMIT pluginPtr->error(
+                            tr("Only %1 of %2 selected items could be marked Available Offline")
+                                .arg(res.affected)
+                                .arg(expectedCount));
                     }
                 });
         });
@@ -161,19 +188,31 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
     if (!freeUpPaths.isEmpty()) {
         auto *action = new QAction(
             emblemIconForState(PathSyncState::OnlineOnly),
-            QStringLiteral("Free Up Space"),
+            tr("Free Up Space"),
             parentWidget);
         action->setData(QStringLiteral("free_up_space"));
-        connect(action, &QAction::triggered, action, [ipcPtr, pluginPtr, freeUpPaths]() {
+        const int expectedCount = static_cast<int>(freeUpPaths.size());
+        connect(action, &QAction::triggered, action, [ipcPtr, pluginPtr, freeUpPaths, expectedCount]() {
             if (!ipcPtr) {
                 return;
             }
             ipcPtr->performAction(
                 QStringLiteral("free_up_space"),
                 freeUpPaths,
-                [pluginPtr](const ActionResult &res) {
-                    if (!res.ok && pluginPtr && !res.errorMessage.isEmpty()) {
-                        Q_EMIT pluginPtr->error(res.errorMessage);
+                [pluginPtr, expectedCount](const ActionResult &res) {
+                    if (!pluginPtr) {
+                        return;
+                    }
+                    if (!res.ok) {
+                        const QString msg = !res.errorMessage.isEmpty()
+                            ? res.errorMessage
+                            : tr("Could not free up space for selected items");
+                        Q_EMIT pluginPtr->error(msg);
+                    } else if (res.affected < expectedCount) {
+                        Q_EMIT pluginPtr->error(
+                            tr("Only %1 of %2 selected items could be freed")
+                                .arg(res.affected)
+                                .arg(expectedCount));
                     }
                 });
         });
@@ -186,7 +225,7 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
             QIcon::fromTheme(
                 QStringLiteral("link"),
                 QIcon::fromTheme(QStringLiteral("insert-link"))),
-            QStringLiteral("Copy Share Link"),
+            tr("Copy Share Link"),
             parentWidget);
         action->setData(QStringLiteral("copy_share_link"));
         connect(action, &QAction::triggered, action, [ipcPtr, pluginPtr, singlePath]() {
@@ -206,7 +245,7 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
         const ProcessLauncher launcher = m_launcher;
         auto *action = new QAction(
             emblemIconForState(PathSyncState::Conflict),
-            QStringLiteral("Resolve Conflict\u2026"),
+            tr("Resolve Conflict\u2026"),
             parentWidget);
         action->setData(QStringLiteral("resolve_conflicts"));
         connect(action, &QAction::triggered, action, [pluginPtr, launcher]() {
@@ -217,7 +256,7 @@ QList<QAction *> OutpostFileItemActionPlugin::actions(const KFileItemListPropert
             };
             if (!launcher(QStringLiteral("outpost-drive"), args) && pluginPtr) {
                 Q_EMIT pluginPtr->error(
-                    QStringLiteral("Could not launch outpost-drive to resolve conflicts"));
+                    tr("Could not launch outpost-drive to resolve conflicts"));
             }
         });
         result.append(action);

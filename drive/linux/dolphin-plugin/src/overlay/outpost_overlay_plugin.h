@@ -6,6 +6,7 @@
 
 #include <QHash>
 #include <QPointer>
+#include <QQueue>
 #include <QSet>
 #include <QStringList>
 #include <QUrl>
@@ -23,7 +24,7 @@ class OutpostOverlayPlugin : public KOverlayIconPlugin
     Q_OBJECT
 
 public:
-    static constexpr qsizetype kMaxDeferredPreMountPaths = 512;
+    static constexpr qsizetype kMaxDeferredPreMountPaths = 2048;
 
     explicit OutpostOverlayPlugin(QObject *parent = nullptr);
     explicit OutpostOverlayPlugin(OutpostDriveIpcClient *ipcClient, QObject *parent = nullptr);
@@ -37,10 +38,13 @@ private Q_SLOTS:
 
 private:
     void wireIpcClient();
+    void recordReportedOverlays(const QString &normPath, const QStringList &overlays);
 
     QPointer<OutpostDriveIpcClient> m_ipc;
     QHash<QString, QStringList> m_lastReportedOverlays;
+    QQueue<QString> m_reportedOrder;
     QSet<QString> m_deferredPreMountPaths;
+    QQueue<QString> m_deferredPreMountOrder;
 };
 
 } // namespace OutpostDrive

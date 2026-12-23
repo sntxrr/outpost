@@ -51,6 +51,9 @@ class OUTPOST_DRIVE_DOLPHIN_IPC_EXPORT OutpostDriveIpcClient : public QObject
 public:
     static constexpr qsizetype kMaxFrameBytes = 1024 * 1024;
     static constexpr qsizetype kMaxBatchPaths = 2048;
+    /// Safe per-request status batch limit keeping daemon replies well below kMaxFrameBytes.
+    static constexpr qsizetype kStatusBatchMaxPaths = 256;
+    static constexpr qsizetype kStatusBatchMaxRequestBytes = 64 * 1024;
     static constexpr qsizetype kMaxCachedPaths = 16384;
 
     using ActionCallback = std::function<void(const ActionResult &)>;
@@ -77,11 +80,12 @@ public:
     std::optional<PathStatus> cachedStatus(const QString &localPath) const;
 
     /// Queues an asynchronous batched `get_status_batch` query if `localPath` is
-    /// inside a cached mount root. Ignored immediately (zero IPC) for outside paths.
+    /// inside a cached mount root and mounted. Ignored immediately (zero IPC) for outside paths.
     void requestStatus(const QString &localPath);
     void requestStatuses(const QStringList &localPaths);
 
-    /// Sends an asynchronous `perform_action` request over the persistent socket.
+    /// Sends an asynchronous `perform_action` request (chunked across kMaxBatchPaths
+    /// when needed) over the persistent socket.
     void performAction(const QString &actionId,
                        const QStringList &localPaths,
                        ActionCallback callback = {});
@@ -95,6 +99,8 @@ public:
     /// Tuning hooks (primarily for deterministic fast unit tests).
     void setReconnectBackoffMs(int initialMs, int maxMs);
     void setBatchDelayMs(int delayMs);
+    void setRefreshThrottleMs(int throttleMs);
+    void setRequestTimeoutMs(int timeoutMs);
     void setClipboardWriter(ClipboardWriter writer);
 
 Q_SIGNALS:
@@ -111,6 +117,8 @@ private Q_SLOTS:
     void onSocketReadyRead();
     void onSocketError(QLocalSocket::LocalSocketError socketError);
     void flushPendingBatch();
+    void flushWildcardRefresh();
+    void checkPendingRequestTimeouts();
 
 private:
     enum class PendingRequestKind {
@@ -123,6 +131,9 @@ private:
 
     struct PendingRequest {
         PendingRequestKind kind = PendingRequestKind::GetStatus;
+        quint64 mountGeneration = 0;
+        qint64 sentAtMs = 0;
+        bool isRetry = false;
         QStringList batchPaths;
         QString actionId;
         ActionCallback actionCallback;
@@ -135,33 +146,43 @@ private:
     void updateMountpoint(const QString &mountpoint);
     void storeStatusAndNotify(const PathStatus &status);
     void clearCachedOverlays();
-    void enqueueBatchPaths(const QStringList &paths, bool forceRefresh);
-    void refreshAllCachedPaths();
+    void trackPath(const QString &normPath);
+    void enqueueBatchPaths(const QStringList &paths, bool forceRefresh, bool markTracked, bool isRetry = false);
+    void scheduleWildcardRefresh();
     void scheduleReconnect();
     void failAllPendingActions(const QString &code, const QString &message);
+    void updateTimeoutTimer();
 
     QString m_socketPath;
     QLocalSocket m_socket;
     QTimer m_reconnectTimer;
     QTimer m_batchTimer;
+    QTimer m_wildcardRefreshTimer;
+    QTimer m_timeoutTimer;
 
     int m_initialReconnectMs = 500;
     int m_maxReconnectMs = 10000;
     int m_currentReconnectMs = 500;
     int m_batchDelayMs = 5;
+    int m_refreshThrottleMs = 150;
+    int m_requestTimeoutMs = 15000;
 
     bool m_mounted = false;
+    quint64 m_mountGeneration = 0;
     quint64 m_lastStateToken = 0;
     quint64 m_nextRequestId = 0;
 
     QStringList m_mountRoots;
+    QString m_primaryMountpoint;
     QString m_registeredRootOnConnection;
     QByteArray m_readBuffer;
 
     QHash<QString, PathStatus> m_statusCache;
     QQueue<QString> m_cacheOrder;
     QSet<QString> m_trackedPaths;
+    QQueue<QString> m_trackedOrder;
     QSet<QString> m_pendingBatchPaths;
+    QSet<QString> m_pendingRetryPaths;
     QSet<QString> m_inFlightBatchPaths;
     QHash<QString, PendingRequest> m_pendingRequests;
 

@@ -24,10 +24,16 @@ private Q_SLOTS:
     void mountRootMatchingRespectsPathComponentBoundaries();
     void asyncHandshakeCachesMountRootsAndIgnoresOutsidePaths();
     void batchedStatusQueriesAndLivePushInvalidation();
+    void statusChangedWithSameTokenStillRefreshesTrackedPaths();
     void resyncRequiredAndUnmountClearRefreshesCachedPaths();
+    void unmountWithInFlightBatchDiscardsStaleReply();
     void oversizedInboundFrameTriggersBoundedRecovery();
-    void reconnectsAutomaticallyAfterServerRestart();
-    void performActionRoundtripAndErrorHandling();
+    void reconnectsAutomaticallyAndHandlesLowerDaemonToken();
+    void largeBatch2048LongPathsChunksBelowMaxFrameLimit();
+    void untrackedPushPathsIgnoredAndBurstWildcardRefreshesThrottled();
+    void performActionRoundtripChunkingTimeoutAndErrorHandling();
+    void failedStatusBatchRetriesOnce();
+    void symlinkedMountRootMatchesCanonicalPath();
 };
 
 void TestIpcAndEmblems::emblemMappingMatchesCanonicalContract()
@@ -65,8 +71,6 @@ void TestIpcAndEmblems::emblemMappingMatchesCanonicalContract()
 
 void TestIpcAndEmblems::emblemIconResolvesViaQIconFromTheme()
 {
-    // Point QIcon's theme search path at a temporary hicolor theme containing
-    // a real emblem SVG so QIcon::fromTheme resolves it deterministically.
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
@@ -151,23 +155,22 @@ void TestIpcAndEmblems::asyncHandshakeCachesMountRootsAndIgnoresOutsidePaths()
 
     OutpostDriveIpcClient client(sockPath);
     client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(5);
 
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
-    QSignalSpy reqSpy(&server, &MockIpcServer::requestReceived);
 
     QVERIFY(rootsSpy.wait(2000));
     QVERIFY(client.isConnected());
     QVERIFY(client.isMounted());
     QCOMPARE(client.mountRoots(), QStringList{QStringLiteral("/home/alice/Outpost Drive")});
 
-    // Wait until handshake (get_status, register_roots, subscribe) has been received.
     QTRY_VERIFY_WITH_TIMEOUT(
         server.countRequests(QStringLiteral("get_status")) >= 1
             && server.countRequests(QStringLiteral("register_roots")) >= 1
             && server.countRequests(QStringLiteral("subscribe")) >= 1,
         2000);
 
-    // Mount-root fast path: unrelated paths must trigger ZERO IPC calls!
+    // Mount-root fast path: unrelated paths must trigger ZERO IPC calls.
     server.clearRequests();
     QVERIFY(!client.isPathInMount(QStringLiteral("/etc/hosts")));
     QVERIFY(!client.isPathInMount(QStringLiteral("/home/alice/Documents/file.txt")));
@@ -176,8 +179,6 @@ void TestIpcAndEmblems::asyncHandshakeCachesMountRootsAndIgnoresOutsidePaths()
     client.requestStatus(QStringLiteral("/home/alice/Documents/file.txt"));
     client.requestStatus(QStringLiteral("/home/alice/Outpost Drive Extra/file.txt"));
 
-    // Drive a real in-mount request right after to prove the event loop drained cleanly
-    // and only the in-mount path was ever sent over IPC.
     const QString inMountFile = QStringLiteral("/home/alice/Outpost Drive/Notes/todo.md");
     QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
     client.requestStatus(inMountFile);
@@ -211,6 +212,7 @@ void TestIpcAndEmblems::batchedStatusQueriesAndLivePushInvalidation()
 
     OutpostDriveIpcClient client(sockPath);
     client.setBatchDelayMs(10);
+    client.setRefreshThrottleMs(5);
 
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
     QVERIFY(rootsSpy.wait(2000));
@@ -221,7 +223,6 @@ void TestIpcAndEmblems::batchedStatusQueriesAndLivePushInvalidation()
     client.requestStatus(fileB);
 
     QTRY_COMPARE_WITH_TIMEOUT(statusSpy.count(), 2, 2000);
-    // Coalesced into a single batched IPC call.
     QCOMPARE(server.countRequests(QStringLiteral("get_status_batch")), 1);
 
     const auto stA = client.cachedStatus(fileA);
@@ -234,7 +235,6 @@ void TestIpcAndEmblems::batchedStatusQueriesAndLivePushInvalidation()
     QCOMPARE(stB->syncState, PathSyncState::Cached);
     QVERIFY(stB->emblem.isEmpty());
 
-    // Push live item_status_changed event -> client refreshes and emits updated PathStatus.
     server.setPathEntry(fileA, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_a"), QStringLiteral("file"), true, false, false});
     statusSpy.clear();
     server.pushEvent(
@@ -252,6 +252,48 @@ void TestIpcAndEmblems::batchedStatusQueriesAndLivePushInvalidation()
     QVERIFY(updatedA->availableOffline);
 }
 
+void TestIpcAndEmblems::statusChangedWithSameTokenStillRefreshesTrackedPaths()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString fileA = mount + QStringLiteral("/movie.mp4");
+    server.setMountpoint(mount);
+    server.setStateToken(7);
+    server.setPathEntry(fileA, MockPathEntry{QStringLiteral("downloading"), QStringLiteral("id_m"), QStringLiteral("file"), true, false, false});
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(10);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
+    client.requestStatus(fileA);
+    QVERIFY(statusSpy.wait(2000));
+    QCOMPARE(client.cachedStatus(fileA)->syncState, PathSyncState::Downloading);
+
+    // Daemon completes download and emits status_changed WITHOUT bumping state_token (still 7).
+    server.setPathEntry(fileA, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_m"), QStringLiteral("file"), true, false, false});
+    statusSpy.clear();
+    server.pushEvent(
+        QStringLiteral("status_changed"),
+        QJsonObject{
+            {QStringLiteral("state"), QStringLiteral("idle")},
+            {QStringLiteral("mounted"), true},
+            {QStringLiteral("state_token"), 7},
+            {QStringLiteral("pending_changes_count"), 0},
+            {QStringLiteral("conflicts_count"), 0},
+        });
+
+    QVERIFY(statusSpy.wait(2000));
+    QCOMPARE(client.cachedStatus(fileA)->syncState, PathSyncState::AvailableOffline);
+}
+
 void TestIpcAndEmblems::resyncRequiredAndUnmountClearRefreshesCachedPaths()
 {
     QTemporaryDir tmp;
@@ -267,6 +309,7 @@ void TestIpcAndEmblems::resyncRequiredAndUnmountClearRefreshesCachedPaths()
 
     OutpostDriveIpcClient client(sockPath);
     client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(5);
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
     QVERIFY(rootsSpy.wait(2000));
 
@@ -275,7 +318,6 @@ void TestIpcAndEmblems::resyncRequiredAndUnmountClearRefreshesCachedPaths()
     QVERIFY(statusSpy.wait(2000));
     QCOMPARE(client.cachedStatus(fileA)->syncState, PathSyncState::Downloading);
 
-    // Push resync_required -> client re-queries cached paths and emits updated state.
     server.setPathEntry(fileA, MockPathEntry{QStringLiteral("conflict"), QStringLiteral("id_r"), QStringLiteral("file"), false, false, true});
     statusSpy.clear();
     QSignalSpy resyncSpy(&client, &OutpostDriveIpcClient::resyncRequested);
@@ -285,7 +327,6 @@ void TestIpcAndEmblems::resyncRequiredAndUnmountClearRefreshesCachedPaths()
     QTRY_COMPARE_WITH_TIMEOUT(client.cachedStatus(fileA)->syncState, PathSyncState::Conflict, 2000);
     QCOMPARE(client.cachedStatus(fileA)->emblem, QStringLiteral("emblem-outpost-conflict"));
 
-    // Push status_changed with mounted=false -> clears stale badges.
     statusSpy.clear();
     server.pushEvent(
         QStringLiteral("status_changed"),
@@ -299,6 +340,57 @@ void TestIpcAndEmblems::resyncRequiredAndUnmountClearRefreshesCachedPaths()
     QVERIFY(statusSpy.wait(2000));
     QVERIFY(!client.isMounted());
     QVERIFY(!client.cachedStatus(fileA).has_value());
+}
+
+void TestIpcAndEmblems::unmountWithInFlightBatchDiscardsStaleReply()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString fileA = mount + QStringLiteral("/inflight.md");
+    server.setMountpoint(mount);
+    server.setPathEntry(fileA, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_if"), QStringLiteral("file"), false, false, false});
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(5);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    // Hold get_status_batch reply in flight while daemon unmounts.
+    server.setDeferStatusBatchReplies(true);
+    server.clearRequests();
+    client.requestStatus(fileA);
+    QTRY_COMPARE_WITH_TIMEOUT(server.countRequests(QStringLiteral("get_status_batch")), 1, 2000);
+
+    // Daemon unmounts BEFORE replying to the in-flight batch.
+    server.pushEvent(
+        QStringLiteral("status_changed"),
+        QJsonObject{
+            {QStringLiteral("state"), QStringLiteral("signed_out")},
+            {QStringLiteral("mounted"), false},
+            {QStringLiteral("state_token"), 9},
+            {QStringLiteral("pending_changes_count"), 0},
+            {QStringLiteral("conflicts_count"), 0},
+        });
+    QTRY_VERIFY_WITH_TIMEOUT(!client.isMounted(), 2000);
+
+    // Now release the stale in-flight batch reply -> must be ignored!
+    QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
+    server.flushDeferredStatusBatchReplies();
+    QCoreApplication::processEvents();
+    QVERIFY(!client.cachedStatus(fileA).has_value());
+    QCOMPARE(statusSpy.count(), 0);
+
+    // New requestStatus while unmounted must send ZERO get_status_batch requests.
+    server.clearRequests();
+    client.requestStatus(fileA);
+    QCoreApplication::processEvents();
+    QCOMPARE(server.countRequests(QStringLiteral("get_status_batch")), 0);
 }
 
 void TestIpcAndEmblems::oversizedInboundFrameTriggersBoundedRecovery()
@@ -320,7 +412,6 @@ void TestIpcAndEmblems::oversizedInboundFrameTriggersBoundedRecovery()
     QVERIFY(client.isConnected());
     QTRY_COMPARE_WITH_TIMEOUT(server.clientCount(), 1, 2000);
 
-    // Send a frame exceeding kMaxFrameBytes with no newline -> must abort & reconnect cleanly.
     const QByteArray huge(OutpostDriveIpcClient::kMaxFrameBytes + 128, 'x');
     server.sendRawBytes(huge);
 
@@ -328,27 +419,27 @@ void TestIpcAndEmblems::oversizedInboundFrameTriggersBoundedRecovery()
     QTRY_VERIFY_WITH_TIMEOUT(client.isConnected(), 2000);
 }
 
-void TestIpcAndEmblems::reconnectsAutomaticallyAfterServerRestart()
+void TestIpcAndEmblems::reconnectsAutomaticallyAndHandlesLowerDaemonToken()
 {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
     const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
 
-    // Start client BEFORE server exists -> must connect once server starts.
     OutpostDriveIpcClient client(sockPath);
     client.setReconnectBackoffMs(20, 80);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(5);
 
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
-    QSignalSpy connectedSpy(&client, &OutpostDriveIpcClient::connectedChanged);
 
     MockIpcServer server;
     server.setMountpoint(QStringLiteral("/home/alice/Outpost Drive"));
+    server.setStateToken(50);
     QVERIFY(server.listen(sockPath));
 
     QVERIFY(rootsSpy.wait(2000));
     QVERIFY(client.isConnected());
 
-    // Drop server connection -> client disconnects, clears stale overlays, and reconnects automatically.
     const QString filePath = QStringLiteral("/home/alice/Outpost Drive/reconn.md");
     server.setPathEntry(filePath, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_rec"), QStringLiteral("file"), false, false, false});
     QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
@@ -356,21 +447,144 @@ void TestIpcAndEmblems::reconnectsAutomaticallyAfterServerRestart()
     QVERIFY(statusSpy.wait(2000));
     QCOMPARE(client.cachedStatus(filePath)->syncState, PathSyncState::OnlineOnly);
 
+    // Simulate daemon restart: token resets back to 1 (lower than prior 50)!
+    server.setStateToken(1);
     server.setPathEntry(filePath, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_rec"), QStringLiteral("file"), true, false, false});
     statusSpy.clear();
     server.disconnectClients();
     QTRY_VERIFY_WITH_TIMEOUT(!client.isConnected(), 2000);
     QVERIFY(!client.cachedStatus(filePath).has_value());
 
-    // After automatic reconnect, tracked paths refresh cleanly with updated status.
+    // After automatic reconnect, tracked paths refresh cleanly.
     QTRY_VERIFY_WITH_TIMEOUT(client.isConnected(), 2000);
     QTRY_VERIFY_WITH_TIMEOUT(
         client.cachedStatus(filePath).has_value()
             && client.cachedStatus(filePath)->syncState == PathSyncState::AvailableOffline,
         2000);
+
+    // Subsequent status_changed with token=2 (still < old 50) MUST still refresh!
+    server.setStateToken(2);
+    server.setPathEntry(filePath, MockPathEntry{QStringLiteral("conflict"), QStringLiteral("id_rec"), QStringLiteral("file"), true, false, true});
+    server.pushEvent(
+        QStringLiteral("status_changed"),
+        QJsonObject{
+            {QStringLiteral("state"), QStringLiteral("idle")},
+            {QStringLiteral("mounted"), true},
+            {QStringLiteral("state_token"), 2},
+            {QStringLiteral("pending_changes_count"), 0},
+            {QStringLiteral("conflicts_count"), 1},
+        });
+    QTRY_COMPARE_WITH_TIMEOUT(client.cachedStatus(filePath)->syncState, PathSyncState::Conflict, 2000);
 }
 
-void TestIpcAndEmblems::performActionRoundtripAndErrorHandling()
+void TestIpcAndEmblems::largeBatch2048LongPathsChunksBelowMaxFrameLimit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    server.setMountpoint(mount);
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(5);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+    server.clearRequests();
+
+    QSignalSpy protocolErrSpy(&client, &OutpostDriveIpcClient::protocolError);
+
+    // Build 2048 long paths (~220 bytes each -> one unchunked reply would exceed 1 MiB).
+    const QString longSegment = QString(180, QLatin1Char('a'));
+    QStringList paths;
+    paths.reserve(2048);
+    for (int i = 0; i < 2048; ++i) {
+        paths.append(mount + QLatin1Char('/') + longSegment + QStringLiteral("/file_%1.txt").arg(i));
+    }
+
+    client.requestStatuses(paths);
+
+    // Wait for first and last path to land in cache with zero protocol errors.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        client.cachedStatus(paths.first()).has_value()
+            && client.cachedStatus(paths.last()).has_value(),
+        5000);
+    QCOMPARE(protocolErrSpy.count(), 0);
+    QVERIFY(client.isConnected());
+
+    const int batchCount = server.countRequests(QStringLiteral("get_status_batch"));
+    QVERIFY2(batchCount >= 8, qPrintable(QStringLiteral("Expected >= 8 chunked batches, got %1").arg(batchCount)));
+    for (const auto &req : server.requests()) {
+        if (req.method == QLatin1String("get_status_batch")) {
+            const qsizetype n = req.params.value(QStringLiteral("paths")).toArray().size();
+            QVERIFY(n > 0 && n <= OutpostDriveIpcClient::kStatusBatchMaxPaths);
+        }
+    }
+}
+
+void TestIpcAndEmblems::untrackedPushPathsIgnoredAndBurstWildcardRefreshesThrottled()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString viewedPath = mount + QStringLiteral("/viewed.md");
+    const QString unviewedPath = mount + QStringLiteral("/background-folder/other.md");
+    server.setMountpoint(mount);
+    server.setPathEntry(viewedPath, MockPathEntry{QStringLiteral("online_only"), QStringLiteral("id_v"), QStringLiteral("file"), false, false, false});
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(40);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
+    client.requestStatus(viewedPath);
+    QVERIFY(statusSpy.wait(2000));
+    server.clearRequests();
+
+    // Push item_status_changed for a path Dolphin never asked about -> zero get_status_batch!
+    server.pushEvent(
+        QStringLiteral("item_status_changed"),
+        QJsonObject{
+            {QStringLiteral("state_token"), 2},
+            {QStringLiteral("paths"), QJsonArray{unviewedPath}},
+        });
+
+    // Now burst 10 wildcard status_changed events -> coalesced into a single refresh!
+    server.setPathEntry(viewedPath, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_v"), QStringLiteral("file"), true, false, false});
+    for (int i = 0; i < 10; ++i) {
+        server.pushEvent(
+            QStringLiteral("status_changed"),
+            QJsonObject{
+                {QStringLiteral("state"), QStringLiteral("syncing")},
+                {QStringLiteral("mounted"), true},
+                {QStringLiteral("state_token"), 3 + i},
+                {QStringLiteral("pending_changes_count"), 10 - i},
+                {QStringLiteral("conflicts_count"), 0},
+            });
+    }
+
+    QTRY_COMPARE_WITH_TIMEOUT(client.cachedStatus(viewedPath)->syncState, PathSyncState::AvailableOffline, 2000);
+    QCOMPARE(server.countRequests(QStringLiteral("get_status_batch")), 1);
+    // Confirm the unviewed path was never queried.
+    for (const auto &req : server.requests()) {
+        if (req.method == QLatin1String("get_status_batch")) {
+            const QJsonArray sent = req.params.value(QStringLiteral("paths")).toArray();
+            QCOMPARE(sent.size(), 1);
+            QCOMPARE(sent.at(0).toString(), viewedPath);
+        }
+    }
+}
+
+void TestIpcAndEmblems::performActionRoundtripChunkingTimeoutAndErrorHandling()
 {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -384,10 +598,11 @@ void TestIpcAndEmblems::performActionRoundtripAndErrorHandling()
     QVERIFY(server.listen(sockPath));
 
     OutpostDriveIpcClient client(sockPath);
+    client.setRequestTimeoutMs(100);
     QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
     QVERIFY(rootsSpy.wait(2000));
 
-    // Success case: copy_share_link returns share_url.
+    // 1. Success case: copy_share_link returns share_url.
     bool gotSuccess = false;
     ActionResult successResult;
     client.performAction(QStringLiteral("copy_share_link"), {docPath}, [&](const ActionResult &res) {
@@ -398,7 +613,7 @@ void TestIpcAndEmblems::performActionRoundtripAndErrorHandling()
     QVERIFY(successResult.ok);
     QCOMPARE(successResult.shareUrl, QStringLiteral("https://outpost.example/s/abc123"));
 
-    // Error case: server returns structured error.
+    // 2. Error case: server returns structured error.
     server.setNextPerformActionError(QStringLiteral("offline"), QStringLiteral("Cannot create share link while offline"));
     bool gotError = false;
     ActionResult errorResult;
@@ -410,6 +625,89 @@ void TestIpcAndEmblems::performActionRoundtripAndErrorHandling()
     QVERIFY(!errorResult.ok);
     QCOMPARE(errorResult.errorCode, QStringLiteral("offline"));
     QCOMPARE(errorResult.errorMessage, QStringLiteral("Cannot create share link while offline"));
+
+    // 3. Chunking case: >2048 paths must send multiple chunks and aggregate affected count.
+    server.clearRequests();
+    QStringList manyPaths;
+    manyPaths.reserve(2100);
+    for (int i = 0; i < 2100; ++i) {
+        manyPaths.append(mount + QStringLiteral("/bulk_%1.txt").arg(i));
+    }
+    bool gotChunked = false;
+    ActionResult chunkedResult;
+    client.performAction(QStringLiteral("make_available_offline"), manyPaths, [&](const ActionResult &res) {
+        gotChunked = true;
+        chunkedResult = res;
+    });
+    QTRY_VERIFY_WITH_TIMEOUT(gotChunked, 2000);
+    QVERIFY(chunkedResult.ok);
+    QCOMPARE(chunkedResult.affected, 2100);
+    QCOMPARE(server.countRequests(QStringLiteral("perform_action")), 2);
+
+    // 4. Timeout case: unanswered perform_action times out cleanly without blocking UI.
+    server.setDeferPerformActionReplies(true);
+    bool gotTimeout = false;
+    ActionResult timeoutResult;
+    client.performAction(QStringLiteral("free_up_space"), {docPath}, [&](const ActionResult &res) {
+        gotTimeout = true;
+        timeoutResult = res;
+    });
+    QTRY_VERIFY_WITH_TIMEOUT(gotTimeout, 2000);
+    QVERIFY(!timeoutResult.ok);
+    QCOMPARE(timeoutResult.errorCode, QStringLiteral("timeout"));
+}
+
+void TestIpcAndEmblems::failedStatusBatchRetriesOnce()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+
+    MockIpcServer server;
+    const QString mount = QStringLiteral("/home/alice/Outpost Drive");
+    const QString filePath = mount + QStringLiteral("/retry.md");
+    server.setMountpoint(mount);
+    server.setPathEntry(filePath, MockPathEntry{QStringLiteral("available_offline"), QStringLiteral("id_rt"), QStringLiteral("file"), true, false, false});
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    client.setBatchDelayMs(1);
+    client.setRefreshThrottleMs(15);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    // Inject a single transient get_status_batch error -> client must retry once and succeed.
+    server.clearRequests();
+    server.setNextStatusBatchError(QStringLiteral("busy"), QStringLiteral("temporary busy"));
+    QSignalSpy statusSpy(&client, &OutpostDriveIpcClient::pathStatusChanged);
+    client.requestStatus(filePath);
+
+    QVERIFY(statusSpy.wait(2000));
+    QCOMPARE(client.cachedStatus(filePath)->syncState, PathSyncState::AvailableOffline);
+    QCOMPARE(server.countRequests(QStringLiteral("get_status_batch")), 2);
+}
+
+void TestIpcAndEmblems::symlinkedMountRootMatchesCanonicalPath()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString realMount = tmp.path() + QStringLiteral("/real-drive");
+    const QString linkMount = tmp.path() + QStringLiteral("/Outpost Drive");
+    QVERIFY(QDir().mkpath(realMount));
+    QVERIFY(QFile::link(realMount, linkMount));
+
+    const QString sockPath = tmp.path() + QStringLiteral("/ipc.sock");
+    MockIpcServer server;
+    server.setMountpoint(linkMount);
+    QVERIFY(server.listen(sockPath));
+
+    OutpostDriveIpcClient client(sockPath);
+    QSignalSpy rootsSpy(&client, &OutpostDriveIpcClient::mountRootsChanged);
+    QVERIFY(rootsSpy.wait(2000));
+
+    QVERIFY(client.isPathInMount(linkMount + QStringLiteral("/doc.md")));
+    QVERIFY(client.isPathInMount(realMount + QStringLiteral("/doc.md")));
 }
 
 QTEST_MAIN(TestIpcAndEmblems)
