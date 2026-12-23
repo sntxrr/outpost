@@ -71,8 +71,8 @@ class WorkManagerDocumentsWriteScheduler(
       .build()
 
     WorkManager.getInstance(appContext).enqueueUniqueWork(
-      "$UNIQUE_WORK_PREFIX$writeId",
-      ExistingWorkPolicy.REPLACE,
+      QUEUE_UNIQUE_WORK_NAME,
+      ExistingWorkPolicy.APPEND_OR_REPLACE,
       request
     )
   }
@@ -83,7 +83,7 @@ class WorkManagerDocumentsWriteScheduler(
 
   companion object {
     const val WORK_TAG = "outpost-documents-provider-upload"
-    private const val UNIQUE_WORK_PREFIX = "outpost-doc-write-"
+    private const val QUEUE_UNIQUE_WORK_NAME = "outpost-documents-provider-queue"
   }
 }
 
@@ -98,7 +98,7 @@ data class DocumentsTusUploadRequest(
   val fileName: String,
   val parentId: String?,
   val byteSize: Long,
-  val collision: String,
+  val collision: String?,
   val ifMatch: String?,
   val idempotencyKey: String,
   val protocolRevision: Int = DocumentsProviderConstants.DEFAULT_PROTOCOL_REVISION,
@@ -111,6 +111,7 @@ data class DocumentsTusUploadRequest(
 sealed class DocumentsTusUploadOutcome {
   data class Completed(val itemId: String?, val writeETag: String?) : DocumentsTusUploadOutcome()
   data class Conflict(val currentETag: String?) : DocumentsTusUploadOutcome()
+  data class NameCollision(val existingName: String? = null) : DocumentsTusUploadOutcome()
   data class Offline(val message: String) : DocumentsTusUploadOutcome()
   object Unauthenticated : DocumentsTusUploadOutcome()
   data class Failed(val message: String) : DocumentsTusUploadOutcome()
@@ -167,6 +168,8 @@ class OutpostTusDocumentsUploader(
         when {
           code == "version_conflict" || code == "precondition_failed" || code == "http_412" ->
             DocumentsTusUploadOutcome.Conflict(currentETag = null)
+          code == "already_exists" || code == "name_conflict" || code == "http_409" ->
+            DocumentsTusUploadOutcome.NameCollision()
           code == "unauthenticated" || code == "http_401" || code == "auth_unavailable" ->
             DocumentsTusUploadOutcome.Unauthenticated
           code == "network_error" ->

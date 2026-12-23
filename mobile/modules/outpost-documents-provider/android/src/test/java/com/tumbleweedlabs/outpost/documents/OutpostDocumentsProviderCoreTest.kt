@@ -51,7 +51,10 @@ class OutpostDocumentsProviderCoreTest {
     signedIn: Boolean = true,
     instanceUrl: String = "https://outpost.example.com",
     userId: String? = "usr_alice",
-    capabilities: List<String> = listOf(DocumentsProviderConstants.DRIVE_WRITE_ETAG_CAPABILITY),
+    capabilities: List<String> = listOf(
+      DocumentsProviderConstants.DRIVE_WRITE_ETAG_CAPABILITY,
+      DocumentsProviderConstants.DRIVE_MUTATION_PRECONDITIONS_CAPABILITY
+    ),
     capabilitiesInstanceUrl: String? = null,
     httpClient: AuthHttpClient = StubAuthHttpClient(),
     clock: () -> Long = { 1_797_930_000_000L }
@@ -509,7 +512,13 @@ class OutpostDocumentsProviderCoreTest {
             body = """{"items":[{"id":"itm_dir_1","parent_id":"itm_archive","name":"2026 Invoices","kind":"folder"}]}""".toByteArray()
           )
         ),
-        // 4. Delete -> Move to Trash
+        // 4. Delete -> Check trash/impact then Move to Trash
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray()
+          )
+        ),
         Result.success(DocumentsHttpResponse(statusCode = 204))
       )
     )
@@ -530,25 +539,34 @@ class OutpostDocumentsProviderCoreTest {
     assertEquals("itm_dir_1", folderId)
     assertEquals("POST", http.sendRequests[0].method)
     assertTrue(http.sendRequests[0].url.endsWith("/api/v1/drive/items/folders"))
+    assertFalse(http.sendRequests[0].headers["Idempotency-Key"].isNullOrBlank())
 
     val renamed = service.renameDocument(folderId, "2026 Invoices")
     assertEquals("itm_dir_1", renamed.documentId)
     assertFalse(renamed.jobStillRunning)
     assertEquals("PATCH", http.sendRequests[1].method)
     assertTrue(http.sendRequests[1].url.endsWith("/api/v1/drive/items/itm_dir_1"))
+    assertFalse(http.sendRequests[1].headers["Idempotency-Key"].isNullOrBlank())
+    // Folders never send If-Match
+    assertNull(http.sendRequests[1].headers["If-Match"])
 
     val moved = service.moveDocument(folderId, DocumentsProviderConstants.ROOT_DOCUMENT_ID, "itm_archive")
     assertEquals("itm_dir_1", moved.documentId)
     assertEquals("POST", http.sendRequests[2].method)
     assertTrue(http.sendRequests[2].url.endsWith("/api/v1/drive/items/transfer"))
+    assertFalse(http.sendRequests[2].headers["Idempotency-Key"].isNullOrBlank())
     val moveBody = JSONObject(http.sendRequests[2].body!!.toString(Charsets.UTF_8))
     assertEquals("move", moveBody.getString("operation"))
     assertEquals("itm_archive", moveBody.getString("destination_id"))
+    assertFalse(moveBody.has("expected_write_etag"))
 
     val deleted = service.deleteDocument(folderId)
     assertFalse(deleted.jobStillRunning)
     assertEquals("POST", http.sendRequests[3].method)
-    assertTrue(http.sendRequests[3].url.endsWith("/api/v1/drive/trash"))
+    assertTrue(http.sendRequests[3].url.endsWith("/api/v1/drive/trash/impact"))
+    assertEquals("POST", http.sendRequests[4].method)
+    assertTrue(http.sendRequests[4].url.endsWith("/api/v1/drive/trash"))
+    assertFalse(http.sendRequests[4].headers["Idempotency-Key"].isNullOrBlank())
     assertNull(service.stateStore.getCachedItem(folderId))
   }
 
@@ -593,6 +611,7 @@ class OutpostDocumentsProviderCoreTest {
     val slowSleeps = mutableListOf<Long>()
     val slowNotifier = RecordingChangeNotifier()
     val slowResponses = mutableListOf<Result<DocumentsHttpResponse>>(
+      Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray())),
       Result.success(DocumentsHttpResponse(statusCode = 202, body = """{"job_id":"job_trash_slow"}""".toByteArray()))
     )
     repeat(30) {
@@ -714,16 +733,52 @@ class OutpostDocumentsProviderCoreTest {
     assertTrue(retryResult is PendingWriteProcessResult.RetryOffline)
     assertNotNull(stateStore.getPendingWrite(pending1.writeId))
 
-    // 2. Reconnect -> 412 version_conflict, but remote bytes are IDENTICAL -> zero duplicate!
+    // 2a. Reconnect -> 412 version_conflict where server item carries matching content_sha256
+    //     -> self-heals immediately with ZERO download and ZERO duplicate!
+    val localBytesSha = DocumentsByteComparator.sha256Hex(stateStore.stagedWritePayloadFile(pending1.writeId))
+    val shaMatchHttp = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray()))
+      ),
+      sendResponses = mutableListOf(
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_flight","parent_id":"itm_notes_dir","name":"notes.md","kind":"file","size_bytes":20,"modified_at":"2026-12-22T10:00:00.000Z","write_etag":"\"w-v2\"","content_sha256":"$localBytesSha","last_modified_device_name":"MacBook Pro","last_modified_source":"drive"}""".toByteArray()
+          )
+        )
+      )
+    )
+    val serviceShaMatch = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = shaMatchHttp,
+      stateStore = stateStore,
+      changeNotifier = notifier,
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val matchedBySha = serviceShaMatch.processPendingWrite(pending1.writeId)
+    assertTrue(matchedBySha is PendingWriteProcessResult.MatchedRemoteNoDuplicate)
+    assertEquals(1, shaMatchHttp.uploadRequests.size)
+    assertEquals(0, shaMatchHttp.downloadRequests.size)
+    assertEquals("\"w-v2\"", stateStore.getWriteETag("itm_flight"))
+    assertNull(stateStore.getPendingWrite(pending1.writeId))
+
+    // 2b. Reconnect -> 412 version_conflict where content_sha256 is ABSENT on server item
+    //     -> falls back to byte comparison and self-heals with ZERO duplicate!
+    val sessionFallback = serviceShaMatch.prepareWriteSession("itm_flight", truncate = true)
+    sessionFallback.stagedFile.writeText("same bytes without sha header")
+    val pendingFallback = serviceShaMatch.commitWriteSession(sessionFallback)
+
     val identicalHttp = StubDocumentsHttpClient(
       uploadResponses = mutableListOf(
         Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray()))
       ),
       downloadHandler = { _, destination ->
-        destination.writeText("same bytes on server")
+        destination.writeText("same bytes without sha header")
         DocumentsDownloadResponse(
           statusCode = 200,
-          headers = mapOf("X-Outpost-Write-ETag" to "\"w-v2\""),
+          headers = mapOf("X-Outpost-Write-ETag" to "\"w-v3\""),
           file = destination
         )
       },
@@ -731,7 +786,7 @@ class OutpostDocumentsProviderCoreTest {
         Result.success(
           DocumentsHttpResponse(
             statusCode = 200,
-            body = """{"id":"itm_flight","parent_id":"itm_notes_dir","name":"notes.md","kind":"file","size_bytes":20,"write_etag":"\"w-v2\""}""".toByteArray()
+            body = """{"id":"itm_flight","parent_id":"itm_notes_dir","name":"notes.md","kind":"file","size_bytes":29,"modified_at":"2026-12-22T10:05:00.000Z","write_etag":"\"w-v3\""}""".toByteArray()
           )
         )
       )
@@ -744,26 +799,28 @@ class OutpostDocumentsProviderCoreTest {
       writeScheduler = RecordingWriteScheduler(),
       tusUploader = RecordingTusUploader()
     )
-    val matched = serviceIdentical.processPendingWrite(pending1.writeId)
+    val matched = serviceIdentical.processPendingWrite(pendingFallback.writeId)
     assertTrue(matched is PendingWriteProcessResult.MatchedRemoteNoDuplicate)
-    // Only the initial If-Match upload happened — ZERO keep_both duplicate upload!
     assertEquals(1, identicalHttp.uploadRequests.size)
-    assertEquals("\"w-v2\"", stateStore.getWriteETag("itm_flight"))
-    assertNull(stateStore.getPendingWrite(pending1.writeId))
+    assertEquals(1, identicalHttp.downloadRequests.size)
+    assertEquals("\"w-v3\"", stateStore.getWriteETag("itm_flight"))
+    assertNull(stateStore.getPendingWrite(pendingFallback.writeId))
 
-    // 3. Diverged 412 -> byte comparison detects divergence -> uploads collision=keep_both conflict copy!
+    // 3. Diverged 412 -> ZERO keep_both copy! Hands off genuine conflict with timestamps & attribution!
     val session2 = serviceIdentical.prepareWriteSession("itm_flight", truncate = true)
     session2.stagedFile.writeText("local diverged text")
     val pending2 = serviceIdentical.commitWriteSession(session2)
 
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-412")
     val divergedHttp = StubDocumentsHttpClient(
       uploadResponses = mutableListOf(
-        Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray()))
+      ),
+      sendResponses = mutableListOf(
         Result.success(
           DocumentsHttpResponse(
-            statusCode = 201,
-            headers = mapOf("ETag" to "\"w-conflict-1\""),
-            body = """{"id":"itm_flight_copy","parent_id":"itm_notes_dir","name":"notes (1).md","kind":"file","size_bytes":19,"write_etag":"\"w-conflict-1\""}""".toByteArray()
+            statusCode = 200,
+            body = """{"id":"itm_flight","parent_id":"itm_notes_dir","name":"notes.md","path":"Notes/notes.md","kind":"file","mime_type":"text/markdown","size_bytes":21,"modified_at":"2026-12-22T10:15:00.000Z","write_etag":"\"w-v4\"","content_sha256":"0000000000000000000000000000000000000000000000000000000000000000","last_modified_device_name":"ThinkPad X1","last_modified_source":"drive"}""".toByteArray()
           )
         )
       ),
@@ -778,23 +835,118 @@ class OutpostDocumentsProviderCoreTest {
       stateStore = stateStore,
       changeNotifier = notifier,
       writeScheduler = RecordingWriteScheduler(),
-      tusUploader = RecordingTusUploader()
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir),
+      localDeviceName = { "Pixel 9" }
     )
     val conflict = serviceDiverged.processPendingWrite(pending2.writeId)
-    assertTrue(conflict is PendingWriteProcessResult.UploadedConflictCopy)
-    assertEquals("itm_flight_copy", (conflict as PendingWriteProcessResult.UploadedConflictCopy).conflictItem.id)
-    assertEquals(2, divergedHttp.uploadRequests.size)
+    assertTrue("Expected HandedOffConflict, got $conflict", conflict is PendingWriteProcessResult.HandedOffConflict)
+    val handedOff = conflict as PendingWriteProcessResult.HandedOffConflict
+    assertEquals("version_conflict", handedOff.conflictKind)
+    // ZERO keep_both duplicate upload!
+    assertEquals(1, divergedHttp.uploadRequests.size)
     assertTrue(divergedHttp.uploadRequests[0].first.url.contains("collision=replace"))
-    assertTrue(divergedHttp.uploadRequests[1].first.url.contains("collision=keep_both"))
     assertNull(stateStore.getPendingWrite(pending2.writeId))
+
+    // Verify exact shared files-provider conflict hand-off JSON & staged files layout
+    assertTrue(handedOff.envelopeFile.isFile)
+    assertFalse(File(handedOff.envelopeFile.parentFile, "${handedOff.envelopeFile.name}.tmp").exists())
+    val envJson = JSONObject(handedOff.envelopeFile.readText(Charsets.UTF_8))
+    assertEquals(1, envJson.getInt("schemaVersion"))
+    assertEquals(handedOff.conflictId, envJson.getString("conflictId"))
+    assertEquals("https://outpost.example.com", envJson.getString("instanceUrl"))
+    assertEquals("usr_alice", envJson.getString("userId"))
+    assertEquals("android_documents_provider", envJson.getString("source"))
+    assertEquals("version_conflict", envJson.getString("conflictKind"))
+    assertEquals("file_edit", envJson.getString("mutationKind"))
+    assertEquals("itm_flight", envJson.getString("itemId"))
+    assertEquals("file", envJson.getString("itemKind"))
+    assertEquals("notes.md", envJson.getString("itemName"))
+    assertEquals("Notes/notes.md", envJson.getString("itemPath"))
+    assertEquals("itm_notes_dir", envJson.getString("parentId"))
+    assertEquals(pending2.idempotencyKey, envJson.getString("idempotencyKey"))
+
+    val localJson = envJson.getJSONObject("localVersion")
+    val localRel = localJson.getString("relativePath")
+    assertTrue(localRel.startsWith("files/${handedOff.conflictId}/local-"))
+    val localStaged = File(handoffDir, localRel)
+    assertEquals("local diverged text", localStaged.readText())
+    assertEquals(DocumentsByteComparator.sha256Hex(localStaged), localJson.getString("contentSha256"))
+    assertEquals("local diverged text", localJson.getString("contentText"))
+    assertEquals("Pixel 9", localJson.getString("deviceName"))
+    assertEquals("\"w-v3\"", localJson.getString("baseWriteEtag"))
+
+    val serverJson = envJson.getJSONObject("serverVersion")
+    val serverRel = serverJson.getString("relativePath")
+    assertTrue(serverRel.startsWith("files/${handedOff.conflictId}/server-"))
+    val serverStaged = File(handoffDir, serverRel)
+    assertEquals("remote different text", serverStaged.readText())
+    assertEquals(DocumentsByteComparator.sha256Hex(serverStaged), serverJson.getString("contentSha256"))
+    assertEquals("remote different text", serverJson.getString("contentText"))
+    assertEquals("\"w-v4\"", serverJson.getString("writeEtag"))
+    assertEquals("2026-12-22T10:15:00.000Z", serverJson.getString("modifiedAt"))
+    assertEquals("ThinkPad X1", serverJson.getString("lastModifiedDeviceName"))
+    assertEquals("drive", serverJson.getString("lastModifiedSource"))
   }
 
   @Test
-  fun offlineStructuralEditsFailImmediately() {
+  fun fileEdit412WhenRemoteDeletedHandsOffEditVsRemoteDeleteConflict() {
     val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-remote-deleted"))
+    stateStore.upsertItem(
+      DriveDocumentItem(
+        id = "itm_deleted",
+        parentId = "itm_dir",
+        name = "draft.md",
+        kind = "file",
+        mimeType = "text/markdown",
+        sizeBytes = 10,
+        writeETag = "\"w-del-1\""
+      )
+    )
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-del")
+    val http = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray()))
+      ),
+      sendResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 404, body = """{"code":"not_found"}""".toByteArray()))
+      )
+    )
+    val service = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = http,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir),
+      localDeviceName = { "Pixel 9" }
+    )
+    val session = service.prepareWriteSession("itm_deleted", truncate = true)
+    session.stagedFile.writeText("my unsaved draft")
+    val pending = service.commitWriteSession(session)
+
+    val result = service.processPendingWrite(pending.writeId)
+    assertTrue("Expected HandedOffConflict, got $result", result is PendingWriteProcessResult.HandedOffConflict)
+    val handedOff = result as PendingWriteProcessResult.HandedOffConflict
+    assertEquals("edit_vs_remote_delete", handedOff.conflictKind)
+    val envJson = JSONObject(handedOff.envelopeFile.readText(Charsets.UTF_8))
+    assertEquals("edit_vs_remote_delete", envJson.getString("conflictKind"))
+    assertEquals("file_edit", envJson.getString("mutationKind"))
+    assertTrue(envJson.isNull("serverVersion") || !envJson.has("serverVersion"))
+    val localRel = envJson.getJSONObject("localVersion").getString("relativePath")
+    assertEquals("my unsaved draft", File(handoffDir, localRel).readText())
+  }
+
+  @Test
+  fun offlineStructuralMutationsFallBackToOnlineOnlyWhenServerLacksDriveMutationPreconditions() {
+    val authStore = makeAuthStore(
+      signedIn = true,
+      capabilities = listOf(DocumentsProviderConstants.DRIVE_WRITE_ETAG_CAPABILITY) // NO drive_mutation_preconditions!
+    )
     val offlineHttp = StubDocumentsHttpClient(
       sendResponses = mutableListOf(
-        Result.failure(UnknownHostException("offline")),
         Result.failure(UnknownHostException("offline")),
         Result.failure(UnknownHostException("offline")),
         Result.failure(UnknownHostException("offline"))
@@ -808,11 +960,745 @@ class OutpostDocumentsProviderCoreTest {
       writeScheduler = RecordingWriteScheduler(),
       tusUploader = RecordingTusUploader()
     )
+    assertTrue(service.isWriteEnabled())
+    assertFalse(service.hasMutationPreconditionsCapability())
 
-    assertThrowsOffline { service.createDocument(DocumentsProviderConstants.ROOT_DOCUMENT_ID, DocumentsProviderConstants.DIRECTORY_MIME_TYPE, "Folder") }
     assertThrowsOffline { service.renameDocument("itm_1", "NewName.md") }
     assertThrowsOffline { service.moveDocument("itm_1", DocumentsProviderConstants.ROOT_DOCUMENT_ID, "itm_dest") }
     assertThrowsOffline { service.deleteDocument("itm_1") }
+
+    // Online rename/move/trash against older 1.0.5 server still work WITHOUT If-Match / expected_write_etag
+    val onlineHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"id":"itm_1","parent_id":null,"name":"NewName.md","kind":"file","write_etag":"\"w-old-2\""}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"items":[{"id":"itm_1","parent_id":"itm_dest","name":"NewName.md","kind":"file","write_etag":"\"w-old-3\""}]}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 204))
+      )
+    )
+    val stateStoreOnline = DocumentsProviderStateStore(File(tempDir, "state-online-old-server"))
+    stateStoreOnline.upsertItem(
+      DriveDocumentItem(id = "itm_1", parentId = null, name = "Old.md", kind = "file", writeETag = "\"w-old-1\"")
+    )
+    val onlineService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = onlineHttp,
+      stateStore = stateStoreOnline,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    assertEquals("itm_1", onlineService.renameDocument("itm_1", "NewName.md").documentId)
+    assertNull(onlineHttp.sendRequests[0].headers["If-Match"])
+    assertEquals("itm_1", onlineService.moveDocument("itm_1", DocumentsProviderConstants.ROOT_DOCUMENT_ID, "itm_dest").documentId)
+    assertFalse(JSONObject(onlineHttp.sendRequests[1].body!!.toString(Charsets.UTF_8)).has("expected_write_etag"))
+    onlineService.deleteDocument("itm_1")
+    assertFalse(JSONObject(onlineHttp.sendRequests[3].body!!.toString(Charsets.UTF_8)).has("expected_write_etag"))
+  }
+
+  @Test
+  fun offlineCausalChainQueuesFolderFileEditRenameMoveTrashAndChainsIdsAndWriteETags() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateDir = File(tempDir, "state-causal-chain")
+    val stateStore = DocumentsProviderStateStore(stateDir)
+    val scheduler = RecordingWriteScheduler()
+    val notifier = RecordingChangeNotifier()
+
+    // Phase 1: completely offline while queuing folder -> file create -> rename -> move -> trash
+    val offlineHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.failure(UnknownHostException("offline"))
+      )
+    )
+    val offlineService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = offlineHttp,
+      stateStore = stateStore,
+      changeNotifier = notifier,
+      writeScheduler = scheduler,
+      tusUploader = RecordingTusUploader()
+    )
+
+    val pendingFolderId = offlineService.createDocument(
+      DocumentsProviderConstants.ROOT_DOCUMENT_ID,
+      DocumentsProviderConstants.DIRECTORY_MIME_TYPE,
+      "Trip"
+    )
+    assertTrue(pendingFolderId.startsWith(DocumentsProviderConstants.PENDING_FOLDER_PREFIX))
+
+    // Creating a file inside a pending folder does NOT even attempt network HTTP
+    val pendingFileId = offlineService.createDocument(pendingFolderId, "text/markdown", "plan.md")
+    assertTrue(pendingFileId.startsWith(DocumentsProviderConstants.PENDING_DOCUMENT_PREFIX))
+    assertEquals(1, offlineHttp.sendRequests.size)
+    assertEquals(0, offlineHttp.uploadRequests.size)
+
+    val session = offlineService.prepareWriteSession(pendingFileId, truncate = true)
+    session.stagedFile.writeText("flight itinerary")
+    offlineService.commitWriteSession(session)
+
+    // Subsequent rename, move, and trash on the pending file queue in causal order
+    val renameOut = offlineService.renameDocument(pendingFileId, "itinerary.md")
+    assertTrue(renameOut.queuedOffline)
+    val moveOut = offlineService.moveDocument(pendingFileId, pendingFolderId, "itm_archive")
+    assertTrue(moveOut.queuedOffline)
+    val trashOut = offlineService.deleteDocument(pendingFileId)
+    assertTrue(trashOut.queuedOffline)
+
+    assertEquals(5, stateStore.listPendingMutations().size)
+
+    // Phase 2: Reconnect in a fresh service instance -> drain causal queue!
+    val reconnectHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        // 1. Folder create
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 201,
+            body = """{"id":"itm_trip_real","parent_id":null,"name":"Trip","kind":"folder"}""".toByteArray()
+          )
+        ),
+        // 3. Rename (after upload #2)
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            headers = mapOf("ETag" to "\"w-chain-2\""),
+            body = """{"id":"itm_plan_real","parent_id":"itm_trip_real","name":"itinerary.md","kind":"file","write_etag":"\"w-chain-2\""}""".toByteArray()
+          )
+        ),
+        // 4. Move
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"items":[{"id":"itm_plan_real","parent_id":"itm_archive","name":"itinerary.md","kind":"file","write_etag":"\"w-chain-3\""}]}""".toByteArray()
+          )
+        ),
+        // 5a. Trash impact
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray()
+          )
+        ),
+        // 5b. Trash
+        Result.success(DocumentsHttpResponse(statusCode = 204))
+      ),
+      uploadResponses = mutableListOf(
+        // 2. File create (create-only, no collision=keep_both!)
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 201,
+            headers = mapOf("ETag" to "\"w-chain-1\""),
+            body = """{"id":"itm_plan_real","parent_id":"itm_trip_real","name":"plan.md","kind":"file","size_bytes":16,"write_etag":"\"w-chain-1\""}""".toByteArray()
+          )
+        )
+      )
+    )
+    val onlineService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = reconnectHttp,
+      stateStore = DocumentsProviderStateStore(stateDir),
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+
+    val drain = onlineService.processPendingQueue()
+    assertEquals(5, drain.succeeded)
+    assertEquals(0, drain.remaining)
+    assertFalse(drain.shouldRetry)
+    assertTrue(onlineService.stateStore.listPendingMutations().isEmpty())
+
+    // Verify exact requests & chained IDs / write_etags:
+    // 1. Folder create
+    assertEquals("POST", reconnectHttp.sendRequests[0].method)
+    assertTrue(reconnectHttp.sendRequests[0].url.endsWith("/api/v1/drive/items/folders"))
+    assertFalse(reconnectHttp.sendRequests[0].headers["Idempotency-Key"].isNullOrBlank())
+
+    // 2. File upload into resolved itm_trip_real (create-only, NOT collision=keep_both!)
+    assertEquals(1, reconnectHttp.uploadRequests.size)
+    val uploadReq = reconnectHttp.uploadRequests[0].first
+    assertTrue(uploadReq.url.contains("parent_id=itm_trip_real"))
+    assertTrue(uploadReq.url.contains("name=plan.md"))
+    assertFalse("Offline FILE_CREATE must not silently use keep_both", uploadReq.url.contains("collision=keep_both"))
+    assertFalse(uploadReq.headers["Idempotency-Key"].isNullOrBlank())
+
+    // 3. Rename on resolved itm_plan_real with chained If-Match: "w-chain-1"
+    val renameReq = reconnectHttp.sendRequests[1]
+    assertEquals("PATCH", renameReq.method)
+    assertTrue(renameReq.url.endsWith("/api/v1/drive/items/itm_plan_real"))
+    assertEquals("\"w-chain-1\"", renameReq.headers["If-Match"])
+    assertFalse(renameReq.headers["Idempotency-Key"].isNullOrBlank())
+
+    // 4. Move on resolved itm_plan_real with chained expected_write_etag: "w-chain-2"
+    val moveReq = reconnectHttp.sendRequests[2]
+    assertEquals("POST", moveReq.method)
+    assertTrue(moveReq.url.endsWith("/api/v1/drive/items/transfer"))
+    assertFalse(moveReq.headers["Idempotency-Key"].isNullOrBlank())
+    val moveBody = JSONObject(moveReq.body!!.toString(Charsets.UTF_8))
+    assertEquals("itm_archive", moveBody.getString("destination_id"))
+    assertEquals("\"w-chain-2\"", moveBody.getJSONObject("expected_write_etag").getString("itm_plan_real"))
+
+    // 5a & 5b. Trash impact then Trash with chained expected_write_etag: "w-chain-3"
+    assertTrue(reconnectHttp.sendRequests[3].url.endsWith("/api/v1/drive/trash/impact"))
+    val trashReq = reconnectHttp.sendRequests[4]
+    assertTrue(trashReq.url.endsWith("/api/v1/drive/trash"))
+    assertFalse(trashReq.headers["Idempotency-Key"].isNullOrBlank())
+    val trashBody = JSONObject(trashReq.body!!.toString(Charsets.UTF_8))
+    assertEquals("\"w-chain-3\"", trashBody.getJSONObject("expected_write_etag").getString("itm_plan_real"))
+  }
+
+  @Test
+  fun offlineTrashImpactHoldsActiveShareLinksDoesNotBlockIndependentSubtreesAndResumesOnConfirm() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-trash-hold"))
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_shared", parentId = "itm_dir_a", name = "shared.pdf", kind = "file", writeETag = "\"w-sh-1\"")
+    )
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_other", parentId = "itm_dir_b", name = "other.txt", kind = "file", writeETag = "\"w-ot-1\"")
+    )
+
+    val offlineHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.failure(UnknownHostException("offline")),
+        Result.failure(UnknownHostException("offline"))
+      )
+    )
+    val offlineService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = offlineHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+
+    val trashQueued = offlineService.deleteDocument("itm_shared")
+    assertTrue(trashQueued.queuedOffline)
+    val trashMutationId = trashQueued.pendingMutationId!!
+
+    val renameQueued = offlineService.renameDocument("itm_other", "other-renamed.txt")
+    assertTrue(renameQueued.queuedOffline)
+
+    // Reconnect: trash/impact reports 2 active Share Links -> held! Independent rename in dir B still runs!
+    val reconnectHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        // 1. trash/impact for itm_shared -> 2 active Share Links!
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"active_share_count":2,"affected_item_count":1}""".toByteArray()
+          )
+        ),
+        // 2. rename for itm_other -> succeeds immediately!
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_other","parent_id":"itm_dir_b","name":"other-renamed.txt","kind":"file","write_etag":"\"w-ot-2\""}""".toByteArray()
+          )
+        )
+      )
+    )
+    val reconnectService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = reconnectHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+
+    val firstDrain = reconnectService.processPendingQueue()
+    assertEquals(1, firstDrain.succeeded)
+    assertEquals(1, firstDrain.heldShareLinks)
+    assertEquals(1, firstDrain.remaining)
+    assertFalse(firstDrain.shouldRetry)
+    // POST /api/v1/drive/trash was NEVER called before confirmation!
+    assertFalse(reconnectHttp.sendRequests.any { it.url.endsWith("/api/v1/drive/trash") })
+    val held = stateStore.getPendingMutation(trashMutationId)!!
+    assertEquals(PendingMutationStatus.HELD_SHARE_LINK, held.status)
+    assertEquals(2, held.observedActiveShareCount)
+
+    // User confirms revoking the 2 Share Links -> next drain succeeds!
+    val confirmed = reconnectService.confirmPendingTrashShareHold(trashMutationId)
+    assertTrue(confirmed)
+
+    val confirmHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"active_share_count":2,"affected_item_count":1}""".toByteArray()
+          )
+        ),
+        Result.success(DocumentsHttpResponse(statusCode = 204))
+      )
+    )
+    val confirmService = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = confirmHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val secondDrain = confirmService.processPendingQueue()
+    assertEquals(1, secondDrain.succeeded)
+    assertEquals(0, secondDrain.remaining)
+    assertTrue(confirmHttp.sendRequests[1].url.endsWith("/api/v1/drive/trash"))
+    val trashBody = JSONObject(confirmHttp.sendRequests[1].body!!.toString(Charsets.UTF_8))
+    assertEquals("\"w-sh-1\"", trashBody.getJSONObject("expected_write_etag").getString("itm_shared"))
+  }
+
+  @Test
+  fun offlineCreateReconnect409CollisionSelfHealsIdenticalAndHandsOffDiverged() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-create-409"))
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-409")
+
+    // Case A: identical content -> self-heals cleanly without duplicate or conflict!
+    val offlineHttp = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(Result.failure(UnknownHostException("offline")))
+    )
+    val svcOffline = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = offlineHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir)
+    )
+    val pendingIdA = svcOffline.createDocument("itm_dir", "text/plain", "same.txt")
+    val sessA = svcOffline.prepareWriteSession(pendingIdA, truncate = true)
+    sessA.stagedFile.writeText("exact same body")
+    val pendA = svcOffline.commitWriteSession(sessA)
+    val shaA = DocumentsByteComparator.sha256Hex(stateStore.stagedWritePayloadFile(pendA.writeId))
+
+    val httpIdentical = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 409, body = """{"code":"already_exists","existing_name":"same.txt"}""".toByteArray()))
+      ),
+      sendResponses = mutableListOf(
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"items":[{"id":"itm_remote_same","parent_id":"itm_dir","name":"same.txt","kind":"file","size_bytes":15,"write_etag":"\"w-same-1\"","content_sha256":"$shaA"}],"has_more":false}""".toByteArray()
+          )
+        )
+      )
+    )
+    val svcIdentical = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = httpIdentical,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir)
+    )
+    val resA = svcIdentical.processPendingWrite(pendA.writeId)
+    assertTrue("Expected MatchedRemoteNoDuplicate, got $resA", resA is PendingWriteProcessResult.MatchedRemoteNoDuplicate)
+    assertTrue(DocumentsConflictHandoffStore(handoffDir).listConflictFiles().isEmpty())
+
+    // Case B: diverged content -> hands off name_collision with attribution, NEVER maps pending ID to unrelated server file!
+    val offlineHttpB = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(Result.failure(UnknownHostException("offline")))
+    )
+    val svcOfflineB = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = offlineHttpB,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir)
+    )
+    val pendingIdB = svcOfflineB.createDocument("itm_dir", "text/plain", "clash.txt")
+    val sessB = svcOfflineB.prepareWriteSession(pendingIdB, truncate = true)
+    sessB.stagedFile.writeText("my phone file")
+    val pendB = svcOfflineB.commitWriteSession(sessB)
+
+    val httpDiverged = StubDocumentsHttpClient(
+      uploadResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 409, body = """{"code":"already_exists","existing_name":"clash.txt"}""".toByteArray()))
+      ),
+      sendResponses = mutableListOf(
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"items":[{"id":"itm_remote_clash","parent_id":"itm_dir","name":"clash.txt","kind":"file","mime_type":"text/plain","size_bytes":16,"modified_at":"2026-12-22T12:00:00.000Z","write_etag":"\"w-cl-1\"","last_modified_device_name":"Linux Laptop","last_modified_source":"drive"}],"has_more":false}""".toByteArray()
+          )
+        )
+      ),
+      downloadHandler = { _, dest ->
+        dest.writeText("other device doc")
+        DocumentsDownloadResponse(statusCode = 200, file = dest)
+      }
+    )
+    val svcDiverged = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = httpDiverged,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir),
+      localDeviceName = { "Pixel 9" }
+    )
+    val resB = svcDiverged.processPendingWrite(pendB.writeId)
+    assertTrue("Expected HandedOffConflict, got $resB", resB is PendingWriteProcessResult.HandedOffConflict)
+    val env = JSONObject((resB as PendingWriteProcessResult.HandedOffConflict).envelopeFile.readText(Charsets.UTF_8))
+    assertEquals("name_collision", env.getString("conflictKind"))
+    assertEquals("file_create", env.getString("mutationKind"))
+    assertEquals("Linux Laptop", env.getJSONObject("serverVersion").getString("lastModifiedDeviceName"))
+    assertEquals("drive", env.getJSONObject("serverVersion").getString("lastModifiedSource"))
+    assertNull("Must never map local pending ID to unrelated server file on 409", stateStore.resolveServerId(pendingIdB))
+  }
+
+  @Test
+  fun offlineTrash412VersionConflictHandsOffTrashConflictWithoutTrashingNewerRemoteEdit() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-trash-412"))
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-trash412")
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_tr412", parentId = "itm_dir", name = "budget.csv", kind = "file", writeETag = "\"w-tr-1\"")
+    )
+    val offlineSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = StubDocumentsHttpClient(sendResponses = mutableListOf(Result.failure(UnknownHostException("offline")))),
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir)
+    )
+    val queued = offlineSvc.deleteDocument("itm_tr412")
+    assertTrue(queued.queuedOffline)
+
+    val reconnectHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 412, body = """{"code":"version_conflict"}""".toByteArray())),
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_tr412","parent_id":"itm_dir","name":"budget.csv","kind":"file","mime_type":"text/csv","size_bytes":50,"modified_at":"2026-12-22T14:00:00.000Z","write_etag":"\"w-tr-2\"","last_modified_device_name":"iPad Air","last_modified_source":"mobile"}""".toByteArray()
+          )
+        )
+      )
+    )
+    val reconnectSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = reconnectHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir),
+      localDeviceName = { "Pixel 9" }
+    )
+    val drain = reconnectSvc.processPendingQueue()
+    assertEquals(1, drain.handedOffConflicts)
+    assertEquals(0, drain.remaining)
+    val files = DocumentsConflictHandoffStore(handoffDir).listConflictFiles()
+    assertEquals(1, files.size)
+    val env = JSONObject(files[0].readText(Charsets.UTF_8))
+    assertEquals("trash_conflict", env.getString("conflictKind"))
+    assertEquals("item_trash", env.getString("mutationKind"))
+    assertEquals("iPad Air", env.getJSONObject("serverVersion").getString("lastModifiedDeviceName"))
+    assertEquals("mobile", env.getJSONObject("serverVersion").getString("lastModifiedSource"))
+    assertEquals("\"w-tr-2\"", env.getJSONObject("serverVersion").getString("writeEtag"))
+  }
+
+  @Test
+  fun s3202AsyncJobWaitBlocksDependentStepsChainsRefreshedETagAndDoesNotBlockIndependentSubtree() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-s3-causal"))
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_s3_a", parentId = "itm_dir_a", name = "report.pdf", kind = "file", writeETag = "\"w-s3-1\"")
+    )
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_s3_b", parentId = "itm_dir_b", name = "other.txt", kind = "file", writeETag = "\"w-b-1\"")
+    )
+
+    // Queue while offline:
+    //   1. Rename itm_s3_a (will return S3 202 and stay running during pass 1)
+    //   2. Move itm_s3_a (depends on rename #1, must wait until S3 job succeeds and chain new write_etag!)
+    //   3. Rename itm_s3_b (independent subtree -> must succeed in pass 1!)
+    val offlineSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = StubDocumentsHttpClient(
+        sendResponses = mutableListOf(
+          Result.failure(UnknownHostException("offline")),
+          Result.failure(UnknownHostException("offline"))
+        )
+      ),
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val qRenameA = offlineSvc.renameDocument("itm_s3_a", "report-2026.pdf")
+    val qMoveA = offlineSvc.moveDocument("itm_s3_a", "itm_dir_a", "itm_archive")
+    val qRenameB = offlineSvc.renameDocument("itm_s3_b", "other-v2.txt")
+    assertTrue(qRenameA.queuedOffline && qMoveA.queuedOffline && qRenameB.queuedOffline)
+
+    // Pass 1: rename A returns 202 job_ren_s3 and exceeds poll window -> StillRunning!
+    // Move A MUST NOT execute yet; rename B in independent dir B MUST succeed!
+    val pass1Clock = AtomicLong(1_000L)
+    val pass1Http = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        // Rename A -> 202
+        Result.success(DocumentsHttpResponse(statusCode = 202, body = """{"job_id":"job_ren_s3"}""".toByteArray())),
+        // Job poll -> still running (max duration 500ms in this test)
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"id":"job_ren_s3","status":"running"}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"id":"job_ren_s3","status":"running"}""".toByteArray())),
+        // Rename B (independent!) -> 200 immediately!
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_s3_b","parent_id":"itm_dir_b","name":"other-v2.txt","kind":"file","write_etag":"\"w-b-2\""}""".toByteArray()
+          )
+        )
+      )
+    )
+    val pass1Svc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = pass1Http,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      jobPollMaxDurationMs = 500L,
+      jobPollScheduleMs = longArrayOf(250L, 250L),
+      clock = { pass1Clock.get() },
+      sleep = { ms -> pass1Clock.addAndGet(ms) }
+    )
+    val drain1 = pass1Svc.processPendingQueue()
+    assertEquals(1, drain1.succeeded) // itm_s3_b
+    assertEquals(1, drain1.s3JobsRunning) // job_ren_s3
+    assertEquals(2, drain1.remaining) // rename A + dependent move A
+    assertTrue(drain1.shouldRetry)
+    assertEquals("job_ren_s3", stateStore.getPendingMutation(qRenameA.pendingMutationId!!)!!.pendingJobId)
+    // Verify transfer endpoint for move A was NOT called while rename job is still running!
+    assertFalse(pass1Http.sendRequests.any { it.url.endsWith("/api/v1/drive/items/transfer") })
+
+    // Pass 2: resumes polling job_ren_s3 (NO duplicate PATCH!), job succeeds, fetches refreshed
+    // write_etag "\"w-s3-2\"", chains it into Move A, and Move A sends expected_write_etag "\"w-s3-2\""!
+    val pass2Http = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        // Resume poll job_ren_s3 -> succeeded!
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"id":"job_ren_s3","status":"succeeded"}""".toByteArray())),
+        // Fetch refreshed item with new write_etag "\"w-s3-2\""
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_s3_a","parent_id":"itm_dir_a","name":"report-2026.pdf","kind":"file","write_etag":"\"w-s3-2\""}""".toByteArray()
+          )
+        ),
+        // Dependent Move A -> 202 job_mov_s3 -> poll succeeds -> fetch refreshed "\"w-s3-3\""
+        Result.success(DocumentsHttpResponse(statusCode = 202, body = """{"job_id":"job_mov_s3"}""".toByteArray())),
+        Result.success(DocumentsHttpResponse(statusCode = 200, body = """{"id":"job_mov_s3","status":"succeeded"}""".toByteArray())),
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"id":"itm_s3_a","parent_id":"itm_archive","name":"report-2026.pdf","kind":"file","write_etag":"\"w-s3-3\""}""".toByteArray()
+          )
+        )
+      )
+    )
+    val pass2Svc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = pass2Http,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      sleep = {}
+    )
+    val drain2 = pass2Svc.processPendingQueue()
+    assertEquals(2, drain2.succeeded)
+    assertEquals(0, drain2.remaining)
+    assertFalse(drain2.shouldRetry)
+
+    // Zero duplicate PATCH on pass 2!
+    assertFalse(pass2Http.sendRequests.any { it.method == "PATCH" })
+    // Move A received chained write_etag "\"w-s3-2\"" from S3 rename completion!
+    val moveReq = pass2Http.sendRequests.first { it.url.endsWith("/api/v1/drive/items/transfer") }
+    val moveBody = JSONObject(moveReq.body!!.toString(Charsets.UTF_8))
+    assertEquals("\"w-s3-2\"", moveBody.getJSONObject("expected_write_etag").getString("itm_s3_a"))
+    assertEquals("\"w-s3-3\"", stateStore.getWriteETag("itm_s3_a"))
+  }
+
+  @Test
+  fun queuedStructuralMutationHoldsCleanlyIfServerCapabilitiesDropDriveMutationPreconditions() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-cap-drop"))
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_cap", parentId = null, name = "a.txt", kind = "file", writeETag = "\"w-c1\"")
+    )
+    val offlineSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = StubDocumentsHttpClient(sendResponses = mutableListOf(Result.failure(UnknownHostException("offline")))),
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val queued = offlineSvc.renameDocument("itm_cap", "b.txt")
+    assertTrue(queued.queuedOffline)
+
+    // Simulate capabilities snapshot downgrading to drive_write_etag only (no drive_mutation_preconditions)
+    authStore.setSharedCapabilities(
+      SharedCapabilitiesMetadata(
+        instanceUrl = "https://outpost.example.com",
+        capabilities = listOf(DocumentsProviderConstants.DRIVE_WRITE_ETAG_CAPABILITY),
+        serverVersion = "1.0.5",
+        updatedAt = "2026-12-22T09:00:00.000Z"
+      )
+    )
+    val http = StubDocumentsHttpClient()
+    val svc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = http,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val drain = svc.processPendingQueue()
+    assertEquals(1, drain.heldCapability)
+    assertEquals(1, drain.remaining)
+    assertEquals(0, http.sendRequests.size)
+    assertEquals(
+      PendingMutationStatus.HELD_CAPABILITY,
+      stateStore.getPendingMutation(queued.pendingMutationId!!)!!.status
+    )
+  }
+
+  @Test
+  fun conflictHandoffStoreSanitizesFilenamesVerifiesSha256AndClearsOnSignOut() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateDir = File(tempDir, "state-handoff-audit")
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-audit")
+    val handoffStore = DocumentsConflictHandoffStore(handoffDir)
+
+    val srcFile = File(tempDir, "payload.md").apply { writeText("hello conflict") }
+    val goodSha = DocumentsByteComparator.sha256Hex(srcFile)
+
+    // Path-traversal filename is sanitized strictly inside files/<conflictId>/
+    val env = ConflictHandoffEnvelope(
+      conflictId = "android_cnf_san_1",
+      instanceUrl = "https://OUTPOST.EXAMPLE.COM/drive",
+      userId = "usr_alice",
+      conflictKind = "version_conflict",
+      mutationKind = "file_edit",
+      itemId = "itm_1",
+      itemKind = "file",
+      itemName = "../../etc/passwd",
+      mimeType = "text/plain",
+      idempotencyKey = "idem-san-1",
+      createdAt = "2026-12-23T10:00:00.000Z",
+      localVersion = ConflictHandoffLocalVersion(
+        contentSha256 = goodSha,
+        modifiedAt = "2026-12-23T09:59:00.000Z"
+      )
+    )
+    val written = handoffStore.writeConflict(env, localSourceFile = srcFile)
+    val parsed = JSONObject(written.readText(Charsets.UTF_8))
+    assertEquals("https://outpost.example.com", parsed.getString("instanceUrl"))
+    val localRel = parsed.getJSONObject("localVersion").getString("relativePath")
+    assertTrue(localRel.startsWith("files/android_cnf_san_1/local-"))
+    assertFalse(localRel.contains(".."))
+    assertEquals("hello conflict", File(handoffDir, localRel).readText())
+
+    // Mismatched SHA-256 fails closed without publishing envelope
+    val badEnv = env.copy(
+      conflictId = "android_cnf_bad_sha",
+      localVersion = env.localVersion.copy(contentSha256 = "0".repeat(64))
+    )
+    try {
+      handoffStore.writeConflict(badEnv, localSourceFile = srcFile)
+      fail("Expected IOException on SHA-256 mismatch")
+    } catch (_: java.io.IOException) {
+      assertFalse(File(handoffStore.conflictsDir, "android_cnf_bad_sha.json").exists())
+    }
+
+    // clearState wipes conflictHandoffStore as well as provider state
+    val service = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = StubDocumentsHttpClient(),
+      stateStore = DocumentsProviderStateStore(stateDir),
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader(),
+      conflictHandoffStore = handoffStore
+    )
+    service.clearState()
+    assertFalse(handoffDir.exists())
+    assertFalse(stateDir.exists())
+  }
+
+  @Test
+  fun folderTrashWaitsForChildMoveOutOfFolderInCausalOrder() {
+    val authStore = makeAuthStore(signedIn = true)
+    val stateStore = DocumentsProviderStateStore(File(tempDir, "state-folder-trash-order"))
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_folder_old", parentId = null, name = "OldFolder", kind = "folder")
+    )
+    stateStore.upsertItem(
+      DriveDocumentItem(id = "itm_child_keep", parentId = "itm_folder_old", name = "keep.txt", kind = "file", writeETag = "\"w-k1\"")
+    )
+
+    // Offline: move keep.txt OUT of OldFolder, then Trash OldFolder
+    val offlineSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = StubDocumentsHttpClient(
+        sendResponses = mutableListOf(
+          Result.failure(UnknownHostException("offline")),
+          Result.failure(UnknownHostException("offline"))
+        )
+      ),
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    offlineSvc.moveDocument("itm_child_keep", "itm_folder_old", DocumentsProviderConstants.ROOT_DOCUMENT_ID)
+    offlineSvc.deleteDocument("itm_folder_old")
+
+    // Reconnect: verify transfer (move) runs BEFORE trash/impact & trash of OldFolder!
+    val reconnectHttp = StubDocumentsHttpClient(
+      sendResponses = mutableListOf(
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"items":[{"id":"itm_child_keep","parent_id":null,"name":"keep.txt","kind":"file","write_etag":"\"w-k2\""}]}""".toByteArray()
+          )
+        ),
+        Result.success(
+          DocumentsHttpResponse(
+            statusCode = 200,
+            body = """{"active_share_count":0,"affected_item_count":0}""".toByteArray()
+          )
+        ),
+        Result.success(DocumentsHttpResponse(statusCode = 204))
+      )
+    )
+    val reconnectSvc = DocumentsProviderService(
+      authStore = authStore,
+      httpClient = reconnectHttp,
+      stateStore = stateStore,
+      changeNotifier = RecordingChangeNotifier(),
+      writeScheduler = RecordingWriteScheduler(),
+      tusUploader = RecordingTusUploader()
+    )
+    val drain = reconnectSvc.processPendingQueue()
+    assertEquals(2, drain.succeeded)
+    assertEquals(0, drain.remaining)
+    assertTrue(reconnectHttp.sendRequests[0].url.endsWith("/api/v1/drive/items/transfer"))
+    assertTrue(reconnectHttp.sendRequests[1].url.endsWith("/api/v1/drive/trash/impact"))
+    assertTrue(reconnectHttp.sendRequests[2].url.endsWith("/api/v1/drive/trash"))
   }
 
   @Test
@@ -984,7 +1870,7 @@ class OutpostDocumentsProviderCoreTest {
     val processed = service.processPendingWrite(pending.writeId)
     assertTrue(processed is PendingWriteProcessResult.Succeeded)
     assertEquals("itm_created_online", (processed as PendingWriteProcessResult.Succeeded).item.id)
-    assertTrue(http.uploadRequests[1].first.url.contains("collision=keep_both"))
+    assertFalse(http.uploadRequests[1].first.url.contains("collision=keep_both"))
     assertNull(service.stateStore.getCachedItem(pendingDocId))
     assertNotNull(service.stateStore.getCachedItem("itm_created_online"))
   }
@@ -1029,15 +1915,17 @@ class OutpostDocumentsProviderCoreTest {
   }
 
   @Test
-  fun tus412ConflictResolvesViaByteCheckAndUploadsKeepBothCopyOnlyOnDivergence() {
+  fun tus412ConflictResolvesViaByteCheckAndHandsOffConflictWithoutKeepBothCopy() {
     val authStore = makeAuthStore(signedIn = true)
     val stateStore = DocumentsProviderStateStore(File(tempDir, "state-tus-412"))
+    val handoffDir = File(tempDir, "outpost-files-provider-conflicts-tus")
     stateStore.upsertItem(
       DriveDocumentItem(
         id = "itm_big_conflict",
         parentId = "itm_dir",
         name = "video.mp4",
         kind = "file",
+        mimeType = "video/mp4",
         sizeBytes = 64,
         writeETag = "\"w-big-1\""
       )
@@ -1045,11 +1933,7 @@ class OutpostDocumentsProviderCoreTest {
     val tusCalls = mutableListOf<DocumentsTusUploadRequest>()
     val tusUploader = RecordingTusUploader { req ->
       tusCalls.add(req)
-      if (req.collision == "replace") {
-        DocumentsTusUploadOutcome.Conflict(currentETag = "\"w-big-2\"")
-      } else {
-        DocumentsTusUploadOutcome.Completed(itemId = "itm_big_copy", writeETag = "\"w-big-copy-1\"")
-      }
+      DocumentsTusUploadOutcome.Conflict(currentETag = "\"w-big-2\"")
     }
     val http = StubDocumentsHttpClient(
       downloadHandler = { _, destination ->
@@ -1060,7 +1944,7 @@ class OutpostDocumentsProviderCoreTest {
         Result.success(
           DocumentsHttpResponse(
             statusCode = 200,
-            body = """{"id":"itm_big_copy","parent_id":"itm_dir","name":"video (1).mp4","kind":"file","size_bytes":64,"write_etag":"\"w-big-copy-1\""}""".toByteArray()
+            body = """{"id":"itm_big_conflict","parent_id":"itm_dir","name":"video.mp4","kind":"file","mime_type":"video/mp4","size_bytes":64,"modified_at":"2026-12-22T11:00:00.000Z","write_etag":"\"w-big-2\"","last_modified_device_name":"Studio Desktop","last_modified_source":"web"}""".toByteArray()
           )
         )
       )
@@ -1072,6 +1956,8 @@ class OutpostDocumentsProviderCoreTest {
       changeNotifier = RecordingChangeNotifier(),
       writeScheduler = RecordingWriteScheduler(),
       tusUploader = tusUploader,
+      conflictHandoffStore = DocumentsConflictHandoffStore(handoffDir),
+      localDeviceName = { "Pixel 9" },
       simpleUploadThresholdBytes = 16L
     )
 
@@ -1080,12 +1966,22 @@ class OutpostDocumentsProviderCoreTest {
     val pending = service.commitWriteSession(session)
     val result = service.processPendingWrite(pending.writeId)
 
-    assertTrue(result is PendingWriteProcessResult.UploadedConflictCopy)
-    assertEquals(2, tusCalls.size)
+    assertTrue("Expected HandedOffConflict, got $result", result is PendingWriteProcessResult.HandedOffConflict)
+    val handedOff = result as PendingWriteProcessResult.HandedOffConflict
+    // Only the initial replace tus attempt ran — ZERO keep_both copy!
+    assertEquals(1, tusCalls.size)
     assertEquals("replace", tusCalls[0].collision)
     assertEquals(TransferProcess.FILE_PROVIDER, tusCalls[0].ownerProcess)
-    assertEquals("keep_both", tusCalls[1].collision)
-    assertEquals(TransferProcess.FILE_PROVIDER, tusCalls[1].ownerProcess)
+
+    val envJson = JSONObject(handedOff.envelopeFile.readText(Charsets.UTF_8))
+    assertEquals("version_conflict", envJson.getString("conflictKind"))
+    assertEquals("Studio Desktop", envJson.getJSONObject("serverVersion").getString("lastModifiedDeviceName"))
+    assertEquals("web", envJson.getJSONObject("serverVersion").getString("lastModifiedSource"))
+    val localRel = envJson.getJSONObject("localVersion").getString("relativePath")
+    val serverRel = envJson.getJSONObject("serverVersion").getString("relativePath")
+    assertArrayEquals(ByteArray(64) { 9 }, File(handoffDir, localRel).readBytes())
+    assertArrayEquals(ByteArray(64) { 2 }, File(handoffDir, serverRel).readBytes())
+    assertTrue(envJson.getJSONObject("localVersion").isNull("contentText") || !envJson.getJSONObject("localVersion").has("contentText"))
   }
 
   // MARK: - Source Audit (ADR-0036 + zero storage permissions)
