@@ -14,6 +14,7 @@ from conftest import err_response, ok_response, run_plugin_command
 def _status_entry(
     path: str,
     *,
+    kind: str = "file",
     sync_state: str = "online_only",
     available_offline: bool = False,
     has_pending_changes: bool = False,
@@ -23,7 +24,7 @@ def _status_entry(
         "path": path,
         "rel_path": os.path.basename(path),
         "item_id": f"drv_{abs(hash(path)) % 10000}",
-        "kind": "file",
+        "kind": kind,
         "sync_state": sync_state,
         "display_label": sync_state,
         "available_offline": available_offline,
@@ -282,3 +283,208 @@ def test_action_reports_clean_error_when_daemon_unreachable(tmp_path: Path) -> N
     )
     assert res.returncode == 1
     assert json.loads(res.stdout) == {"error": "Outpost Drive daemon is not running."}
+
+
+def test_zero_and_partial_affected_counts_report_error_and_shortfall(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    mount = tmp_path / "Outpost Drive"
+    p1 = str(mount / "a.md")
+    p2 = str(mount / "b.md")
+    mode = {"affected": 0}
+
+    def handler(req: dict[str, Any]) -> dict[str, Any]:
+        if req["method"] == "get_status_batch":
+            return ok_response(
+                req,
+                {
+                    "mountpoint": str(mount),
+                    "state_token": 5,
+                    "items": [
+                        _status_entry(p, sync_state="cached", available_offline=False)
+                        for p in req["params"]["paths"]
+                    ],
+                },
+            )
+        if req["method"] == "perform_action":
+            return ok_response(
+                req,
+                {"action": req["params"]["action"], "affected": mode["affected"]},
+            )
+        raise AssertionError(f"unexpected method: {req['method']}")
+
+    _, rt = make_ipc_server(handler)
+    env = {"XDG_RUNTIME_DIR": str(rt), "OUTPOST_DRIVE_SOCKET": None}
+
+    # Zero affected -> error (exit 1), never "0 items ..." success.
+    r_zero_off = run_plugin_command(["./action", "make-available-offline", p1], env_overrides=env)
+    assert r_zero_off.returncode == 1
+    assert json.loads(r_zero_off.stdout) == {
+        "error": ["Couldn't mark %1 Available Offline.", "a.md"]
+    }
+
+    r_zero_free = run_plugin_command(["./action", "free-up-space", p1, p2], env_overrides=env)
+    assert r_zero_free.returncode == 1
+    assert json.loads(r_zero_free.stdout) == {
+        "error": "Couldn't free up space for selected items."
+    }
+
+    # Partial affected -> explicit X of Y notice.
+    mode["affected"] = 1
+    r_part_off = run_plugin_command(
+        ["./action", "make-available-offline", p1, p2], env_overrides=env
+    )
+    assert r_part_off.returncode == 0
+    assert json.loads(r_part_off.stdout) == {
+        "notice": ["Marked %1 of %2 items Available Offline.", 1, 2]
+    }
+
+    r_part_free = run_plugin_command(["./action", "free-up-space", p1, p2], env_overrides=env)
+    assert r_part_free.returncode == 0
+    assert json.loads(r_part_free.stdout) == {
+        "notice": ["Freed up space for %1 of %2 items.", 1, 2]
+    }
+
+
+def test_free_up_space_forwards_online_only_folders_and_blocks_conflicts(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    mount = tmp_path / "Outpost Drive"
+    folder = str(mount / "Project")
+    conflict_file = str(mount / "Notes.md")
+    already_online = str(mount / "Remote.zip")
+    cached_file = str(mount / "Doc.pdf")
+
+    state_map = {
+        folder: _status_entry(
+            folder, kind="folder", sync_state="online_only", available_offline=False
+        ),
+        conflict_file: _status_entry(
+            conflict_file,
+            kind="file",
+            sync_state="conflict",
+            available_offline=False,
+            has_conflict=True,
+        ),
+        already_online: _status_entry(
+            already_online, kind="file", sync_state="online_only", available_offline=False
+        ),
+        cached_file: _status_entry(
+            cached_file, kind="file", sync_state="cached", available_offline=False
+        ),
+    }
+    performed: list[dict[str, Any]] = []
+
+    def handler(req: dict[str, Any]) -> dict[str, Any]:
+        if req["method"] == "get_status_batch":
+            items = [state_map[p] for p in req["params"]["paths"]]
+            return ok_response(req, {"mountpoint": str(mount), "state_token": 6, "items": items})
+        if req["method"] == "perform_action":
+            performed.append(req["params"])
+            return ok_response(
+                req,
+                {"action": req["params"]["action"], "affected": len(req["params"]["paths"])},
+            )
+        raise AssertionError(f"unexpected method: {req['method']}")
+
+    _, rt = make_ipc_server(handler)
+    env = {"XDG_RUNTIME_DIR": str(rt), "OUTPOST_DRIVE_SOCKET": None}
+
+    # Folder reporting online_only must still be forwarded to free cached descendants.
+    r_folder = run_plugin_command(["./action", "free-up-space", folder], env_overrides=env)
+    assert r_folder.returncode == 0, r_folder.stderr
+    assert performed[-1] == {"action": "free_up_space", "paths": [folder]}
+    assert json.loads(r_folder.stdout) == {"notice": ["Freed up space for %1.", "Project"]}
+
+    # File in conflict returns conflict error, never "Already Online only.".
+    before = len(performed)
+    r_conflict = run_plugin_command(
+        ["./action", "free-up-space", conflict_file], env_overrides=env
+    )
+    assert r_conflict.returncode == 1
+    assert json.loads(r_conflict.stdout) == {
+        "error": "Resolve Sync Conflicts before freeing up space."
+    }
+    assert len(performed) == before
+
+    # Multi-select where only 1 item is freed uses singular wording ("1 item", not "1 items").
+    r_sing = run_plugin_command(
+        ["./action", "free-up-space", already_online, cached_file], env_overrides=env
+    )
+    assert r_sing.returncode == 0, r_sing.stderr
+    assert json.loads(r_sing.stdout) == {"notice": "Freed up space for 1 item."}
+
+
+def test_action_chunks_large_selections_by_byte_budget_and_handles_non_utf8(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    import subprocess
+    from conftest import PLUGIN_DIR
+
+    mount = tmp_path / "Outpost Drive"
+    long_dir = "segment-" + ("x" * 200)
+    # 1,200 paths (~320 KB of paths alone, > 700 KB with response metadata)
+    # must be chunked across multiple IPC frames without exceeding 1 MiB.
+    paths = [str(mount / long_dir / f"file-{i:04d}-{'y' * 60}.txt") for i in range(1200)]
+
+    status_batch_calls = 0
+    action_batch_calls = 0
+
+    def handler(req: dict[str, Any]) -> dict[str, Any]:
+        nonlocal status_batch_calls, action_batch_calls
+        if req["method"] == "get_status_batch":
+            status_batch_calls += 1
+            return ok_response(
+                req,
+                {
+                    "mountpoint": str(mount),
+                    "state_token": 7,
+                    "items": [
+                        _status_entry(p, sync_state="online_only", available_offline=False)
+                        for p in req["params"]["paths"]
+                    ],
+                },
+            )
+        if req["method"] == "perform_action":
+            action_batch_calls += 1
+            return ok_response(
+                req,
+                {"action": req["params"]["action"], "affected": len(req["params"]["paths"])},
+            )
+        raise AssertionError(f"unexpected method: {req['method']}")
+
+    _, rt = make_ipc_server(handler)
+    env = {"XDG_RUNTIME_DIR": str(rt), "OUTPOST_DRIVE_SOCKET": None}
+
+    r_big = run_plugin_command(["./action", "make-available-offline", *paths], env_overrides=env)
+    assert r_big.returncode == 0, r_big.stderr
+    assert json.loads(r_big.stdout) == {"notice": ["%1 items marked Available Offline.", 1200]}
+    assert status_batch_calls > 1, "large selection must be split across multiple status batches"
+    assert action_batch_calls >= 1
+
+    # Non-UTF-8 filename must return clean JSON error (not an uncaught UnicodeEncodeError).
+    raw_env = os.environ.copy()
+    raw_env["XDG_RUNTIME_DIR"] = str(rt)
+    raw_env.pop("OUTPOST_DRIVE_SOCKET", None)
+    bad_path = os.fsencode(str(mount)) + b"/caf\xe9.txt"
+    proc = subprocess.run(
+        [os.fsencode(str(PLUGIN_DIR / "action")), b"make-available-offline", bad_path],
+        cwd=str(PLUGIN_DIR),
+        env=raw_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert json.loads(proc.stdout.decode("utf-8")) == {"error": "File name isn't valid UTF-8."}
+
+    # Unknown action uses Folio translatable template array.
+    r_unk = run_plugin_command(["./action", "bogus-op", paths[0]], env_overrides=env)
+    assert r_unk.returncode == 1
+    assert json.loads(r_unk.stdout) == {"error": ["Unknown action: %1", "bogus-op"]}
+

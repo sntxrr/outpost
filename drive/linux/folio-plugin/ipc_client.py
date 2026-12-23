@@ -3,7 +3,7 @@
 Speaks the versioned `outpost-drive-ipc` v1 wire protocol
 (`drive/crates/outpost-drive-ipc/src/protocol.rs`) directly over
 `$XDG_RUNTIME_DIR/outpost-drive/ipc.sock` (or `$OUTPOST_DRIVE_SOCKET`)
-with strict frame-size and total-deadline bounds.
+with strict frame-size, UTF-8, correlation-ID, and total-deadline bounds.
 """
 
 from __future__ import annotations
@@ -37,7 +37,27 @@ CANONICAL_SYNC_LABELS: dict[str, str] = {
 
 
 class IpcClientError(Exception):
-    """Raised when the daemon socket is unreachable or returns malformed data."""
+    """Base error for local transport, encoding, timeout, or framing failures."""
+
+
+class IpcUnreachableError(IpcClientError):
+    """Raised when the daemon socket does not exist or refuses connections."""
+
+
+class IpcTimeoutError(IpcClientError):
+    """Raised when connecting, sending, or awaiting a reply exceeds the deadline."""
+
+
+class IpcFrameTooLargeError(IpcClientError):
+    """Raised when an IPC request or response exceeds MAX_FRAME_BYTES."""
+
+
+class IpcEncodingError(IpcClientError):
+    """Raised when a path or payload contains invalid UTF-8 (e.g. surrogate bytes)."""
+
+
+class IpcProtocolError(IpcClientError):
+    """Raised when the daemon closes early or returns malformed/mismatched NDJSON."""
 
 
 class IpcRemoteError(Exception):
@@ -109,10 +129,19 @@ def format_place_path(mountpoint: str) -> str:
     return norm_mp
 
 
+def validate_utf8_text(value: str) -> str:
+    """Ensures `value` contains no lone UTF-16 surrogates from surrogateescape argv."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise IpcEncodingError("File name isn't valid UTF-8.") from exc
+    return value
+
+
 def _remaining_timeout(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise IpcClientError("IPC request timed out")
+        raise IpcTimeoutError("IPC request timed out")
     return remaining
 
 
@@ -125,7 +154,7 @@ def ipc_request(
     """Sends one NDJSON request over the daemon Unix socket and returns `result`."""
     sock_path = resolve_socket_path()
     if not sock_path:
-        raise IpcClientError("XDG_RUNTIME_DIR is unset or relative")
+        raise IpcUnreachableError("XDG_RUNTIME_DIR is unset or relative")
 
     req_id = f"folio-{uuid.uuid4().hex[:12]}"
     envelope: dict[str, Any] = {
@@ -136,22 +165,29 @@ def ipc_request(
     if params is not None:
         envelope["params"] = params
 
-    encoded = (json.dumps(envelope, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
-        "utf-8"
-    )
+    try:
+        encoded = (json.dumps(envelope, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+    except UnicodeEncodeError as exc:
+        raise IpcEncodingError("File name isn't valid UTF-8.") from exc
+
     if len(encoded) > MAX_FRAME_BYTES:
-        raise IpcClientError("IPC request exceeds maximum frame size")
+        raise IpcFrameTooLargeError("IPC request exceeds maximum frame size")
 
     deadline = time.monotonic() + max(timeout, 0.05)
 
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError as exc:
-        raise IpcClientError(f"failed to create Unix socket: {exc}") from exc
+        raise IpcUnreachableError(f"failed to create Unix socket: {exc}") from exc
 
     try:
         sock.settimeout(_remaining_timeout(deadline))
-        sock.connect(sock_path)
+        try:
+            sock.connect(sock_path)
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+            raise IpcUnreachableError(f"daemon socket unreachable: {exc}") from exc
 
         view = memoryview(encoded)
         sent = 0
@@ -159,7 +195,7 @@ def ipc_request(
             sock.settimeout(_remaining_timeout(deadline))
             n = sock.send(view[sent:])
             if n <= 0:
-                raise IpcClientError("IPC socket closed during send")
+                raise IpcProtocolError("IPC socket closed during send")
             sent += n
 
         buf = bytearray()
@@ -171,16 +207,18 @@ def ipc_request(
             nl_idx = chunk.find(b"\n")
             if nl_idx != -1:
                 if len(buf) + nl_idx > MAX_FRAME_BYTES:
-                    raise IpcClientError("IPC response exceeds maximum frame size")
+                    raise IpcFrameTooLargeError("IPC response exceeds maximum frame size")
                 buf.extend(chunk[:nl_idx])
                 break
             if len(buf) + len(chunk) > MAX_FRAME_BYTES:
-                raise IpcClientError("IPC response exceeds maximum frame size")
+                raise IpcFrameTooLargeError("IPC response exceeds maximum frame size")
             buf.extend(chunk)
     except IpcClientError:
         raise
-    except (OSError, TimeoutError) as exc:
-        raise IpcClientError(f"IPC socket error: {exc}") from exc
+    except (socket.timeout, TimeoutError) as exc:
+        raise IpcTimeoutError(f"IPC request timed out: {exc}") from exc
+    except OSError as exc:
+        raise IpcProtocolError(f"IPC socket I/O error: {exc}") from exc
     finally:
         try:
             sock.close()
@@ -188,21 +226,26 @@ def ipc_request(
             pass
 
     if not buf:
-        raise IpcClientError("empty IPC response")
+        raise IpcProtocolError("empty IPC response")
 
     try:
         resp = json.loads(buf.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise IpcClientError(f"invalid JSON response from daemon: {exc}") from exc
+        raise IpcProtocolError(f"invalid JSON response from daemon: {exc}") from exc
 
     if not isinstance(resp, dict):
-        raise IpcClientError("daemon response is not a JSON object")
+        raise IpcProtocolError("daemon response is not a JSON object")
     if resp.get("v") != IPC_PROTOCOL_VERSION:
-        raise IpcClientError(f"unsupported IPC protocol version: {resp.get('v')!r}")
-    if resp.get("id") not in (None, req_id):
-        raise IpcClientError("mismatched IPC response correlation id")
+        raise IpcProtocolError(f"unsupported IPC protocol version: {resp.get('v')!r}")
 
-    if not resp.get("ok", False):
+    ok = bool(resp.get("ok", False))
+    resp_id = resp.get("id")
+    if ok:
+        if resp_id != req_id:
+            raise IpcProtocolError("mismatched IPC response correlation id")
+    else:
+        if resp_id not in (None, req_id):
+            raise IpcProtocolError("mismatched IPC error correlation id")
         err = resp.get("error") or {}
         code = str(err.get("code") or "ipc_error")
         message = str(err.get("message") or "IPC request failed")
@@ -210,5 +253,5 @@ def ipc_request(
 
     result = resp.get("result")
     if not isinstance(result, dict):
-        raise IpcClientError("daemon response missing object result")
+        raise IpcProtocolError("daemon response missing object result")
     return result

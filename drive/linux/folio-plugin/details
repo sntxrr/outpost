@@ -4,7 +4,7 @@
 Queries the resident daemon over `$XDG_RUNTIME_DIR/outpost-drive/ipc.sock`
 (`get_status_batch`) within Folio's 2-second details budget and prints
 `[["Outpost Drive", "<sync state>"]]` (or `[]` when outside the mount, ignored,
-or the daemon is unavailable).
+non-UTF-8, or the daemon is unavailable).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from ipc_client import (  # noqa: E402
     IpcClientError,
     IpcRemoteError,
     ipc_request,
+    validate_utf8_text,
 )
 
 DETAILS_IPC_TIMEOUT_SECS = 1.2
@@ -29,8 +30,8 @@ def main(argv: list[str]) -> int:
         print("[]")
         return 0
 
-    target_path = argv[1]
     try:
+        target_path = validate_utf8_text(argv[1])
         result = ipc_request(
             "get_status_batch",
             {"paths": [target_path]},

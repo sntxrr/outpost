@@ -12,6 +12,7 @@ from conftest import ok_response, run_plugin_command
 def _daemon_status(
     mountpoint: str,
     *,
+    daemon_pid: int = 4242,
     mounted: bool = True,
     signed_in: bool = True,
     locked: bool = False,
@@ -22,9 +23,12 @@ def _daemon_status(
     active_transfers: int = 0,
     conflicts_count: int = 0,
     state_token: int = 1,
+    auto_cache_bytes: int = 0,
+    available_offline_bytes: int = 0,
+    offline_items_count: int = 0,
 ) -> dict[str, Any]:
     return {
-        "daemon_pid": 4242,
+        "daemon_pid": daemon_pid,
         "version": "0.1.0",
         "mountpoint": mountpoint,
         "mounted": mounted,
@@ -46,6 +50,15 @@ def _daemon_status(
             "state_token": state_token,
             "last_error": None,
         },
+        "cache": {
+            "auto_cache_bytes": auto_cache_bytes,
+            "available_offline_bytes": available_offline_bytes,
+            "effective_cap_bytes": 1024 * 1024 * 1024,
+            "raw_cap_bytes": 1024 * 1024 * 1024,
+            "filesystem_free_bytes": 10 * 1024 * 1024 * 1024,
+            "auto_cache_paused": False,
+            "offline_items_count": offline_items_count,
+        },
         "tray_mode": {
             "configured_mode": "auto",
             "effective_show_generic_tray": False,
@@ -56,7 +69,7 @@ def _daemon_status(
     }
 
 
-def test_poll_when_daemon_stopped_returns_empty_if_mount_missing_and_marks_if_present(
+def test_poll_when_daemon_stopped_disables_actions_and_marks_if_mount_present(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
@@ -72,9 +85,14 @@ def test_poll_when_daemon_stopped_returns_empty_if_mount_missing_and_marks_if_pr
         "OUTPOST_DRIVE_CONFIG": None,
     }
 
+    # Explicit "actions": [] even when mountpoint is absent (omitting "actions"
+    # makes Folio offer every manifest action).
     res_missing = run_plugin_command(["./poll"], env_overrides=env)
     assert res_missing.returncode == 0, res_missing.stderr
-    assert json.loads(res_missing.stdout) == {}
+    missing_body = json.loads(res_missing.stdout)
+    assert "places" not in missing_body
+    assert missing_body["actions"] == []
+    assert isinstance(missing_body["state"], str) and missing_body["state"]
 
     # When ~/Outpost Drive exists on disk, keep the calm sidebar icon with actions disabled.
     (home / "Outpost Drive").mkdir()
@@ -238,3 +256,71 @@ def test_poll_locked_and_custom_mountpoint_outside_home(
         }
     ]
     assert body["actions"] == []
+
+
+def test_poll_invalidates_state_on_cache_completion_and_daemon_restart(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    home = tmp_path / "home"
+    mount = home / "Outpost Drive"
+    mount.mkdir(parents=True)
+
+    current = _daemon_status(
+        str(mount),
+        daemon_pid=1001,
+        state="idle",
+        state_token=1,
+        auto_cache_bytes=0,
+        available_offline_bytes=0,
+        offline_items_count=1,
+    )
+
+    _, rt = make_ipc_server(lambda req: ok_response(req, current))
+    env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(rt), "OUTPOST_DRIVE_SOCKET": None}
+
+    r1 = run_plugin_command(["./poll"], env_overrides=env)
+    assert r1.returncode == 0
+
+    # Download completes: available_offline_bytes grows even if state_token stayed 1.
+    current = _daemon_status(
+        str(mount),
+        daemon_pid=1001,
+        state="idle",
+        state_token=1,
+        auto_cache_bytes=0,
+        available_offline_bytes=65536,
+        offline_items_count=1,
+    )
+    r2 = run_plugin_command(["./poll"], env_overrides=env)
+    assert r2.returncode == 0
+    assert r2.stdout != r1.stdout
+
+    # Auto-cache grows when an online-only file is opened.
+    current = _daemon_status(
+        str(mount),
+        daemon_pid=1001,
+        state="idle",
+        state_token=1,
+        auto_cache_bytes=262144,
+        available_offline_bytes=65536,
+        offline_items_count=1,
+    )
+    r3 = run_plugin_command(["./poll"], env_overrides=env)
+    assert r3.returncode == 0
+    assert r3.stdout != r2.stdout
+
+    # Daemon restarts with a new PID while state_token resets to 1.
+    current = _daemon_status(
+        str(mount),
+        daemon_pid=2002,
+        state="idle",
+        state_token=1,
+        auto_cache_bytes=262144,
+        available_offline_bytes=65536,
+        offline_items_count=1,
+    )
+    r4 = run_plugin_command(["./poll"], env_overrides=env)
+    assert r4.returncode == 0
+    assert r4.stdout != r3.stdout
+

@@ -170,3 +170,32 @@ def test_details_returns_empty_array_when_daemon_unreachable_or_errors(
     )
     assert res_no_arg.returncode == 0
     assert json.loads(res_no_arg.stdout) == []
+
+
+def test_details_handles_non_utf8_filename_gracefully(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    import os
+    import subprocess
+    from conftest import PLUGIN_DIR
+
+    _, rt = make_ipc_server(lambda req: ok_response(req, {"items": []}))
+    env = os.environ.copy()
+    env["XDG_RUNTIME_DIR"] = str(rt)
+    env.pop("OUTPOST_DRIVE_SOCKET", None)
+
+    bad_path = os.fsencode(str(tmp_path / "Outpost Drive")) + b"/caf\xe9.txt"
+    proc = subprocess.run(
+        [os.fsencode(str(PLUGIN_DIR / "details")), bad_path],
+        cwd=str(PLUGIN_DIR),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert json.loads(proc.stdout.decode("utf-8")) == []
+

@@ -45,7 +45,15 @@ def _wait_for_sd_notify_ready(notify_sock: socket.socket, proc: subprocess.Popen
         readable, _, _ = select.select([notify_sock], [], [], 10.0)
         if not readable:
             rc = proc.poll()
-            stderr = proc.stderr.read() if proc.stderr else ""
+            if rc is None:
+                proc.terminate()
+                try:
+                    _, stderr = proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr = proc.communicate(timeout=5.0)
+            else:
+                stderr = proc.stderr.read() if proc.stderr else ""
             raise AssertionError(
                 f"timed out waiting for outpost-drive daemon READY=1 (rc={rc}): {stderr}"
             )
@@ -156,7 +164,8 @@ with open({str(ui_fifo)!r}, "w", encoding="utf-8") as fh:
             }
         ]
         assert poll_body["actions"] == []
-        assert poll_body["state"].startswith("1:signed_out:0:")
+        assert ":1:signed_out:0:" in poll_body["state"]
+        assert poll_body["state"].startswith(f"{proc.pid}:1:signed_out:0:")
 
         # 2. `details` against real daemon socket (in-mount, ignored, outside-mount, hostile path).
         r_in_mount = run_plugin_command(
@@ -187,7 +196,34 @@ with open({str(ui_fifo)!r}, "w", encoding="utf-8") as fh:
         assert r_hostile.returncode == 0, r_hostile.stderr
         assert json.loads(r_hostile.stdout) == [["Outpost Drive", "Online only"]]
 
-        # 3. `action resolve-conflicts` invokes the real `outpost-drive open-ui --tab conflicts`
+        # 3. `action` error/status paths against real live signed-out daemon socket.
+        r_offline_act = run_plugin_command(
+            ["./action", "make-available-offline", str(mount / "Notes" / "hello.md")],
+            env_overrides=plugin_env,
+        )
+        assert r_offline_act.returncode == 1
+        offline_err = json.loads(r_offline_act.stdout)["error"]
+        assert offline_err[0] == "Couldn't mark items Available Offline: %1"
+        assert "not signed in" in offline_err[1].lower()
+
+        r_free_act = run_plugin_command(
+            ["./action", "free-up-space", str(mount / "Notes" / "hello.md")],
+            env_overrides=plugin_env,
+        )
+        assert r_free_act.returncode == 0
+        assert json.loads(r_free_act.stdout) == {"notice": "Already Online only."}
+
+        r_share_act = run_plugin_command(
+            ["./action", "copy-share-link", str(mount / "Notes" / "hello.md")],
+            env_overrides=plugin_env,
+        )
+        assert r_share_act.returncode == 1
+        share_err = json.loads(r_share_act.stdout)["error"]
+        assert share_err[0] == "Couldn't get a Share Link for %1: %2"
+        assert share_err[1] == "hello.md"
+        assert "not signed in" in share_err[2].lower()
+
+        # 4. `action resolve-conflicts` invokes the real `outpost-drive open-ui --tab conflicts`
         #    binary which talks to the real daemon socket and spawns stub UI with `--tab conflicts`.
         ui_args_box: list[list[str]] = []
 
@@ -221,13 +257,14 @@ with open({str(ui_fifo)!r}, "w", encoding="utf-8") as fh:
     assert proc.returncode == 0, f"daemon did not exit cleanly on SIGTERM: {proc.stderr.read()}"
 
 
-def test_ipc_client_enforces_bounded_timeout_on_stalling_peer(tmp_path: Path) -> None:
+def test_ipc_client_enforces_bounded_timeout_and_strict_correlation_id(tmp_path: Path) -> None:
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
         import ipc_client
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
+    # 1. Stalling peer triggers IpcTimeoutError (distinct from IpcUnreachableError).
     rt = tmp_path / "stall-rt"
     sock_path = rt / "outpost-drive" / "ipc.sock"
     sock_path.parent.mkdir(parents=True, mode=0o700)
@@ -242,7 +279,6 @@ def test_ipc_client_enforces_bounded_timeout_on_stalling_peer(tmp_path: Path) ->
         conn, _ = srv.accept()
         accepted.set()
         with conn:
-            # Read request bytes, then hold open without replying until released.
             conn.recv(4096)
             release.wait(timeout=5.0)
 
@@ -252,13 +288,35 @@ def test_ipc_client_enforces_bounded_timeout_on_stalling_peer(tmp_path: Path) ->
     old_sock = os.environ.get("OUTPOST_DRIVE_SOCKET")
     os.environ["OUTPOST_DRIVE_SOCKET"] = str(sock_path)
     try:
-        with pytest.raises(ipc_client.IpcClientError):
-            ipc_client.ipc_request("get_status", timeout=0.15)
-        assert accepted.is_set()
+        with pytest.raises(ipc_client.IpcTimeoutError):
+            ipc_client.ipc_request("get_status", timeout=0.25)
+        assert accepted.wait(timeout=5.0), "stalling server never accepted connection"
     finally:
         release.set()
         t.join(timeout=5.0)
         srv.close()
+
+    # 2. Successful response with null/mismatched id is rejected as IpcProtocolError.
+    bad_sock = rt / "outpost-drive" / "bad-id.sock"
+    srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv2.bind(str(bad_sock))
+    srv2.listen(4)
+
+    def _bad_id_server() -> None:
+        conn, _ = srv2.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b'{"v":1,"id":null,"ok":true,"result":{}}\n')
+
+    t2 = threading.Thread(target=_bad_id_server, daemon=True)
+    t2.start()
+    os.environ["OUTPOST_DRIVE_SOCKET"] = str(bad_sock)
+    try:
+        with pytest.raises(ipc_client.IpcProtocolError):
+            ipc_client.ipc_request("get_status", timeout=2.0)
+    finally:
+        t2.join(timeout=5.0)
+        srv2.close()
         if old_sock is None:
             os.environ.pop("OUTPOST_DRIVE_SOCKET", None)
         else:
