@@ -35,7 +35,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::asynchronous::{
@@ -61,6 +61,7 @@ use crate::hooks::{
 };
 use crate::indexer::TrackerIgnoreVirtualEntryProvider;
 use crate::sleep::SleepGuard;
+use crate::status::{build_directory_status_json, is_status_metadata_name};
 use crate::trash::{is_trash_files_entry, is_trash_path};
 use crate::tree::{
     bytes_to_stat_blocks, compute_synced_st_blocks, unix_secs_to_system_time, EffectiveSyncedItem,
@@ -107,6 +108,13 @@ impl Default for FuseFsOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StatusDirScope {
+    Root,
+    SyncedDir { item_id: String },
+    LocalIgnoredDir { rel_path: String },
+}
+
 #[derive(Debug, Clone)]
 enum NodeKind {
     Root,
@@ -124,6 +132,9 @@ enum NodeKind {
     },
     VirtualFile {
         name: String,
+    },
+    VirtualStatusFile {
+        scope: StatusDirScope,
     },
     Unlinked {
         size: u64,
@@ -227,6 +238,7 @@ struct FuseState {
     ignored_path_to_ino: HashMap<String, u64>,
     trash_path_to_ino: HashMap<String, u64>,
     virtual_name_to_ino: HashMap<String, u64>,
+    status_scope_to_ino: HashMap<StatusDirScope, u64>,
     open_handles: HashMap<u64, OpenHandleEntry>,
     open_dirs: HashMap<u64, OpenDirSnapshot>,
     /// Shared active working files keyed by `item_id`.
@@ -262,6 +274,7 @@ impl FuseState {
             ignored_path_to_ino: HashMap::new(),
             trash_path_to_ino: HashMap::new(),
             virtual_name_to_ino: HashMap::new(),
+            status_scope_to_ino: HashMap::new(),
             open_handles: HashMap::new(),
             open_dirs: HashMap::new(),
             working_files: HashMap::new(),
@@ -392,6 +405,29 @@ impl FuseState {
         ino
     }
 
+    fn get_or_insert_virtual_status(&mut self, scope: StatusDirScope, add_lookup: bool) -> u64 {
+        if let Some(&ino) = self.status_scope_to_ino.get(&scope) {
+            if let Some(entry) = self.inodes.get_mut(&ino) {
+                if add_lookup {
+                    entry.nlookup = entry.nlookup.saturating_add(1);
+                }
+                return ino;
+            }
+        }
+        let ino = self.alloc_ino();
+        self.inodes.insert(
+            ino,
+            InodeEntry {
+                kind: NodeKind::VirtualStatusFile {
+                    scope: scope.clone(),
+                },
+                nlookup: u64::from(add_lookup),
+            },
+        );
+        self.status_scope_to_ino.insert(scope, ino);
+        ino
+    }
+
     fn detach_reverse_index(&mut self, ino: u64) {
         if let Some(entry) = self.inodes.get(&ino) {
             match &entry.kind {
@@ -413,6 +449,11 @@ impl FuseState {
                 NodeKind::VirtualFile { name } => {
                     if self.virtual_name_to_ino.get(name) == Some(&ino) {
                         self.virtual_name_to_ino.remove(name);
+                    }
+                }
+                NodeKind::VirtualStatusFile { scope } => {
+                    if self.status_scope_to_ino.get(scope) == Some(&ino) {
+                        self.status_scope_to_ino.remove(scope);
                     }
                 }
                 NodeKind::Root | NodeKind::Unlinked { .. } => {}
@@ -506,6 +547,9 @@ impl FuseState {
             NodeKind::VirtualFile { name } => {
                 self.virtual_name_to_ino.insert(name.clone(), ino);
             }
+            NodeKind::VirtualStatusFile { scope } => {
+                self.status_scope_to_ino.insert(scope.clone(), ino);
+            }
             NodeKind::Root | NodeKind::Unlinked { .. } => {}
         }
         if let Some(entry) = self.inodes.get_mut(&ino) {
@@ -575,6 +619,33 @@ impl FuseState {
                 }
             }
         }
+        let affected_status: Vec<(StatusDirScope, u64)> = self
+            .status_scope_to_ino
+            .iter()
+            .filter_map(|(scope, &ino)| match scope {
+                StatusDirScope::LocalIgnoredDir { rel_path }
+                    if rel_path == old_prefix || rel_path.starts_with(&old_slash) =>
+                {
+                    Some((scope.clone(), ino))
+                }
+                _ => None,
+            })
+            .collect();
+        for (old_scope, ino) in affected_status {
+            self.status_scope_to_ino.remove(&old_scope);
+            if let StatusDirScope::LocalIgnoredDir { rel_path: old_p } = old_scope {
+                let new_p = if old_p == old_prefix {
+                    new_prefix.to_string()
+                } else {
+                    format!("{new_prefix}/{}", &old_p[old_slash.len()..])
+                };
+                let new_scope = StatusDirScope::LocalIgnoredDir { rel_path: new_p };
+                self.status_scope_to_ino.insert(new_scope.clone(), ino);
+                if let Some(entry) = self.inodes.get_mut(&ino) {
+                    entry.kind = NodeKind::VirtualStatusFile { scope: new_scope };
+                }
+            }
+        }
     }
 
     pub(crate) fn ino_for_item_id(&self, item_id: &str) -> Option<u64> {
@@ -600,6 +671,7 @@ pub struct OutpostFuseFs {
     uid: u32,
     gid: u32,
     tree_invalidation_gen: Arc<AtomicU64>,
+    mount_status_override: Arc<RwLock<Option<String>>>,
     state: Arc<Mutex<FuseState>>,
 }
 
@@ -681,6 +753,7 @@ impl OutpostFuseFs {
             uid,
             gid,
             tree_invalidation_gen: Arc::new(AtomicU64::new(0)),
+            mount_status_override: Arc::new(RwLock::new(None)),
             state: Arc::new(Mutex::new(FuseState::new())),
         })
     }
@@ -698,6 +771,14 @@ impl OutpostFuseFs {
     /// Forces the cached `EffectiveTree` projection to refresh on the next request.
     pub fn invalidate_tree_cache(&self) {
         self.tree_invalidation_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Sets or clears an optional mount-status override (such as `"paused"`, `"syncing"`,
+    /// or `"error"`) reported by the virtual `.outpost-drive-status.json` metadata file.
+    pub fn set_mount_status_override(&self, status: Option<&str>) {
+        if let Ok(mut guard) = self.mount_status_override.write() {
+            *guard = status.map(ToOwned::to_owned);
+        }
     }
 
     /// Flushes any unclaimed Vim/Emacs backup-rename vacated items immediately into
@@ -947,6 +1028,132 @@ impl OutpostFuseFs {
         )
     }
 
+    fn attr_for_virtual_status(&self, ino: u64, size: u64) -> FileAttr {
+        self.make_attr(ino, FileType::RegularFile, size, 0, UNIX_EPOCH, 0o444)
+    }
+
+    fn status_scope_for_parent(
+        &self,
+        parent: INodeNo,
+        tree: &EffectiveTree,
+    ) -> FuseResult<Option<StatusDirScope>> {
+        match self.resolve_node_kind(parent.0)? {
+            NodeKind::Root => Ok(Some(StatusDirScope::Root)),
+            NodeKind::Synced { item_id, is_dir } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                if self.is_item_vacated(&item_id) || !tree.items_by_id.contains_key(&item_id) {
+                    return Err(Errno::ENOENT);
+                }
+                Ok(Some(StatusDirScope::SyncedDir { item_id }))
+            }
+            NodeKind::LocalIgnored { rel_path, is_dir } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                Ok(Some(StatusDirScope::LocalIgnoredDir { rel_path }))
+            }
+            NodeKind::LocalTrash { is_dir, .. } => {
+                if !is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                Ok(None)
+            }
+            NodeKind::VirtualFile { .. } | NodeKind::VirtualStatusFile { .. } => {
+                Err(Errno::ENOTDIR)
+            }
+            NodeKind::Unlinked { .. } => Err(Errno::ENOENT),
+        }
+    }
+
+    fn render_virtual_status_bytes(
+        &self,
+        scope: &StatusDirScope,
+        tree: &EffectiveTree,
+    ) -> FuseResult<Vec<u8>> {
+        let (dir_rel_path, synced_parent_id, local_ignored_children) = match scope {
+            StatusDirScope::Root => {
+                let ignored: Vec<(String, bool)> = self
+                    .list_local_dir_names(&self.local_ignored_dir)
+                    .into_iter()
+                    .filter(|(name, _)| is_ignored_path(name) && !is_status_metadata_name(name))
+                    .collect();
+                (String::new(), Some(String::new()), ignored)
+            }
+            StatusDirScope::SyncedDir { item_id } => {
+                let resolved_id = self.resolve_mapped_id(item_id);
+                if self.is_item_vacated(&resolved_id) {
+                    return Err(Errno::ENOENT);
+                }
+                let item = tree.items_by_id.get(&resolved_id).ok_or(Errno::ENOENT)?;
+                if !item.is_dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                let ignored: Vec<(String, bool)> = self
+                    .disk_path_for_ignored(&item.rel_path)
+                    .map(|shadow_dir| {
+                        self.list_local_dir_names(&shadow_dir)
+                            .into_iter()
+                            .filter(|(name, _)| {
+                                !is_status_metadata_name(name)
+                                    && is_ignored_path(&join_rel_path(&item.rel_path, name))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (item.rel_path.clone(), Some(item.id.clone()), ignored)
+            }
+            StatusDirScope::LocalIgnoredDir { rel_path } => {
+                let dir_path = self.disk_path_for_ignored(rel_path)?;
+                let meta = fs::symlink_metadata(&dir_path).map_err(io_err_to_errno)?;
+                if !meta.is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+                let ignored: Vec<(String, bool)> = self
+                    .list_local_dir_names(&dir_path)
+                    .into_iter()
+                    .filter(|(name, _)| !is_status_metadata_name(name))
+                    .collect();
+                (rel_path.clone(), None, ignored)
+            }
+        };
+
+        let (vacated_item_ids, active_dirty_item_ids) = {
+            let state = self.lock_state()?;
+            let dirty: HashSet<String> = state
+                .working_files
+                .iter()
+                .filter_map(|(id, wf)| {
+                    wf.lock()
+                        .ok()
+                        .filter(|g| !g.orphaned && g.is_dirty())
+                        .map(|_| id.clone())
+                })
+                .collect();
+            (state.vacated_item_ids.clone(), dirty)
+        };
+
+        let access = self.access_provider.current_access();
+        let mount_override = self
+            .mount_status_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        Ok(build_directory_status_json(
+            &self.storage,
+            &self.content_cache,
+            &access,
+            tree,
+            &dir_rel_path,
+            synced_parent_id.as_deref(),
+            &local_ignored_children,
+            &vacated_item_ids,
+            &active_dirty_item_ids,
+            mount_override.as_deref(),
+        ))
+    }
+
     fn find_virtual_root_file(&self, name: &str) -> Option<VirtualFileEntry> {
         self.virtual_entries
             .root_virtual_files()
@@ -1058,7 +1265,9 @@ impl OutpostFuseFs {
                     zone: PathZone::LocalTrash,
                 })
             }
-            NodeKind::VirtualFile { .. } => Err(Errno::ENOTDIR),
+            NodeKind::VirtualFile { .. } | NodeKind::VirtualStatusFile { .. } => {
+                Err(Errno::ENOTDIR)
+            }
             NodeKind::Unlinked { .. } => Err(Errno::ENOENT),
         }
     }
@@ -1463,7 +1672,9 @@ impl OutpostFuseFs {
                     .map(INodeNo)
                     .unwrap_or(INodeNo::ROOT)
             }
-            NodeKind::VirtualFile { .. } | NodeKind::Unlinked { .. } => INodeNo::ROOT,
+            NodeKind::VirtualFile { .. }
+            | NodeKind::VirtualStatusFile { .. }
+            | NodeKind::Unlinked { .. } => INodeNo::ROOT,
         }
     }
 
@@ -1522,7 +1733,7 @@ impl OutpostFuseFs {
                     seen_names.insert(vfile.name, (INodeNo(vino), FileType::RegularFile));
                 }
 
-                // 2. Effective synced root children (skipping ignored/trash/vacated items).
+                // 2. Effective synced root children (skipping ignored/trash/vacated/reserved status).
                 let synced_children: Vec<&EffectiveSyncedItem> = tree
                     .children_of("")
                     .into_iter()
@@ -1530,6 +1741,7 @@ impl OutpostFuseFs {
                         !is_ignored_path(&c.rel_path)
                             && !is_trash_path(&c.rel_path)
                             && !self.is_item_vacated(&c.id)
+                            && !is_status_metadata_name(&c.name)
                     })
                     .collect();
                 let remote_children = self.effective_online_remote_items(&synced_children);
@@ -1550,7 +1762,10 @@ impl OutpostFuseFs {
 
                 // 3. Local-only ignored entries at root.
                 for (name, is_dir) in self.list_local_dir_names(&self.local_ignored_dir) {
-                    if !is_ignored_path(&name) || seen_names.contains_key(&name) {
+                    if !is_ignored_path(&name)
+                        || is_status_metadata_name(&name)
+                        || seen_names.contains_key(&name)
+                    {
                         continue;
                     }
                     let cino = self
@@ -1599,6 +1814,7 @@ impl OutpostFuseFs {
                         !is_ignored_path(&c.rel_path)
                             && !is_trash_path(&c.rel_path)
                             && !self.is_item_vacated(&c.id)
+                            && !is_status_metadata_name(&c.name)
                     })
                     .collect();
                 let remote_children = self.effective_online_remote_items(&synced_children);
@@ -1620,7 +1836,10 @@ impl OutpostFuseFs {
                 if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {
                     for (name, child_is_dir) in self.list_local_dir_names(&shadow_dir) {
                         let child_rel = join_rel_path(&item.rel_path, &name);
-                        if !is_ignored_path(&child_rel) || seen_names.contains_key(&name) {
+                        if !is_ignored_path(&child_rel)
+                            || is_status_metadata_name(&name)
+                            || seen_names.contains_key(&name)
+                        {
                             continue;
                         }
                         let cino = self.lock_state()?.get_or_insert_ignored(
@@ -1647,6 +1866,9 @@ impl OutpostFuseFs {
                 }
                 let dir_path = self.disk_path_for_ignored(&rel_path)?;
                 for (name, child_is_dir) in self.list_local_dir_names(&dir_path) {
+                    if is_status_metadata_name(&name) {
+                        continue;
+                    }
                     let child_rel = join_rel_path(&rel_path, &name);
                     let cino =
                         self.lock_state()?
@@ -1677,7 +1899,9 @@ impl OutpostFuseFs {
                     entries.push((name, INodeNo(cino), ftype));
                 }
             }
-            NodeKind::VirtualFile { .. } => return Err(Errno::ENOTDIR),
+            NodeKind::VirtualFile { .. } | NodeKind::VirtualStatusFile { .. } => {
+                return Err(Errno::ENOTDIR)
+            }
             NodeKind::Unlinked { .. } => return Err(Errno::ENOENT),
         }
 
@@ -1854,6 +2078,21 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
+        if is_status_metadata_name(name_str) {
+            let Some(scope) = self.status_scope_for_parent(parent, &tree)? else {
+                return Err(Errno::ENOENT);
+            };
+            let bytes = self.render_virtual_status_bytes(&scope, &tree)?;
+            let ino = self.lock_state()?.get_or_insert_virtual_status(scope, true);
+            let attr = self.attr_for_virtual_status(ino, bytes.len() as u64);
+            return Ok(EntryResponse::new(
+                METADATA_TTL,
+                METADATA_TTL,
+                attr,
+                GENERATION_ZERO,
+            ));
+        }
+
         if parent == INodeNo::ROOT {
             if let Some(vfile) = self.find_virtual_root_file(name_str) {
                 let ino = self.lock_state()?.get_or_insert_virtual(name_str, true);
@@ -2019,6 +2258,28 @@ impl AsyncFilesystem for OutpostFuseFs {
                     self.attr_for_virtual(ino.0, &vfile),
                 ))
             }
+            NodeKind::VirtualStatusFile { scope } => {
+                if let Some(fh) = file_handle {
+                    if let Ok(state) = self.lock_state() {
+                        if let Some(OpenHandleEntry {
+                            kind: OpenHandleKind::VirtualFile { data },
+                            ..
+                        }) = state.open_handles.get(&fh.0)
+                        {
+                            return Ok(AttrResponse::new(
+                                METADATA_TTL,
+                                self.attr_for_virtual_status(ino.0, data.len() as u64),
+                            ));
+                        }
+                    }
+                }
+                let tree = self.load_tree()?;
+                let bytes = self.render_virtual_status_bytes(&scope, &tree)?;
+                Ok(AttrResponse::new(
+                    METADATA_TTL,
+                    self.attr_for_virtual_status(ino.0, bytes.len() as u64),
+                ))
+            }
             NodeKind::Unlinked {
                 size,
                 mtime,
@@ -2055,6 +2316,18 @@ impl AsyncFilesystem for OutpostFuseFs {
             NodeKind::Root => self.getattr(context, ino, file_handle).await,
             NodeKind::VirtualFile { .. } => {
                 if changes.size.is_some() {
+                    return Err(Errno::EROFS);
+                }
+                self.getattr(context, ino, file_handle).await
+            }
+            NodeKind::VirtualStatusFile { .. } => {
+                if changes.size.is_some()
+                    || changes.mode.is_some()
+                    || changes.uid.is_some()
+                    || changes.gid.is_some()
+                    || changes.mtime.is_some()
+                    || changes.atime.is_some()
+                {
                     return Err(Errno::EROFS);
                 }
                 self.getattr(context, ino, file_handle).await
@@ -2198,6 +2471,9 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
+        if is_status_metadata_name(name_str) {
+            return Err(Errno::EEXIST);
+        }
         if parent == INodeNo::ROOT && self.find_virtual_root_file(name_str).is_some() {
             return Err(Errno::EEXIST);
         }
@@ -2316,6 +2592,13 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
+        if is_status_metadata_name(name_str) {
+            return Err(if (flags.0 & libc::O_EXCL) != 0 {
+                Errno::EEXIST
+            } else {
+                Errno::EROFS
+            });
+        }
         if parent == INodeNo::ROOT && self.find_virtual_root_file(name_str).is_some() {
             return Err(if (flags.0 & libc::O_EXCL) != 0 {
                 Errno::EEXIST
@@ -2569,6 +2852,31 @@ impl AsyncFilesystem for OutpostFuseFs {
                     fh
                 };
                 Ok(OpenResponse::new(FileHandle(fh), FopenFlags::empty()))
+            }
+            NodeKind::VirtualStatusFile { scope } => {
+                if writable || trunc {
+                    return Err(Errno::EROFS);
+                }
+                let tree = self.load_tree()?;
+                let data: Arc<[u8]> = Arc::from(self.render_virtual_status_bytes(&scope, &tree)?);
+                let fh = {
+                    let mut state = self.lock_state()?;
+                    let fh = state.alloc_fh();
+                    state.open_handles.insert(
+                        fh,
+                        OpenHandleEntry {
+                            ino: ino.0,
+                            kind: OpenHandleKind::VirtualFile { data },
+                        },
+                    );
+                    fh
+                };
+                // FOPEN_DIRECT_IO ensures each open reads the fresh snapshotted JSON
+                // directly without kernel page-cache truncation or stale caching.
+                Ok(OpenResponse::new(
+                    FileHandle(fh),
+                    FopenFlags::FOPEN_DIRECT_IO,
+                ))
             }
             NodeKind::LocalIgnored { rel_path, is_dir } => {
                 if is_dir {
@@ -3242,6 +3550,9 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
+        if is_status_metadata_name(name_str) {
+            return Err(Errno::EROFS);
+        }
         if parent == INodeNo::ROOT && self.find_virtual_root_file(name_str).is_some() {
             return Err(Errno::EROFS);
         }
@@ -3329,6 +3640,10 @@ impl AsyncFilesystem for OutpostFuseFs {
         let tree = self.load_tree()?;
         let parent_info = self.parent_context(parent.0, &tree)?;
 
+        if is_status_metadata_name(name_str) {
+            return Err(Errno::ENOTDIR);
+        }
+
         let child_rel = join_rel_path(&parent_info.rel_path, name_str);
         let zone = classify_zone(&child_rel, parent_info.zone);
 
@@ -3374,10 +3689,11 @@ impl AsyncFilesystem for OutpostFuseFs {
                 if !item.is_dir {
                     return Err(Errno::ENOTDIR);
                 }
-                let has_visible_synced_children = tree
-                    .children_of(&item.id)
-                    .into_iter()
-                    .any(|c| !is_ignored_path(&c.rel_path) && !self.is_item_vacated(&c.id));
+                let has_visible_synced_children = tree.children_of(&item.id).into_iter().any(|c| {
+                    !is_ignored_path(&c.rel_path)
+                        && !is_status_metadata_name(&c.name)
+                        && !self.is_item_vacated(&c.id)
+                });
                 if has_visible_synced_children || self.has_local_ignored_children(&item.rel_path) {
                     return Err(Errno::ENOTEMPTY);
                 }
@@ -3421,6 +3737,9 @@ impl AsyncFilesystem for OutpostFuseFs {
         let src_parent = self.parent_context(parent.0, &tree)?;
         let dst_parent = self.parent_context(new_parent.0, &tree)?;
 
+        if is_status_metadata_name(src_name) || is_status_metadata_name(dst_name) {
+            return Err(Errno::EROFS);
+        }
         if (parent == INodeNo::ROOT && self.find_virtual_root_file(src_name).is_some())
             || (new_parent == INodeNo::ROOT && self.find_virtual_root_file(dst_name).is_some())
         {
@@ -3879,7 +4198,9 @@ impl AsyncFilesystem for OutpostFuseFs {
                         if src_item.is_dir && existing_dst.is_dir {
                             let has_visible =
                                 tree.children_of(&existing_dst.id).into_iter().any(|c| {
-                                    !is_ignored_path(&c.rel_path) && !self.is_item_vacated(&c.id)
+                                    !is_ignored_path(&c.rel_path)
+                                        && !is_status_metadata_name(&c.name)
+                                        && !self.is_item_vacated(&c.id)
                                 });
                             if has_visible
                                 || self.has_local_ignored_children(&existing_dst.rel_path)
@@ -4035,9 +4356,16 @@ impl AsyncFilesystem for OutpostFuseFs {
         &self,
         _context: &RequestContext,
         ino: INodeNo,
-        _mask: AccessFlags,
+        mask: AccessFlags,
     ) -> FuseResult<()> {
-        let _ = self.resolve_node_kind(ino.0)?;
+        let kind = self.resolve_node_kind(ino.0)?;
+        if matches!(
+            kind,
+            NodeKind::VirtualFile { .. } | NodeKind::VirtualStatusFile { .. }
+        ) && mask.contains(AccessFlags::W_OK)
+        {
+            return Err(Errno::EROFS);
+        }
         Ok(())
     }
 }

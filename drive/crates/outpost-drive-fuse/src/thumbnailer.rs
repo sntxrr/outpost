@@ -36,7 +36,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::cmdline::{is_thumbnailer_cmdline, ProcessCmdlineReader};
+use crate::cmdline::{is_thumbnailer_pid, ProcessCmdlineReader};
 use crate::error::{FuseError, Result};
 use crate::hooks::{AccessProvider, AccessState, ReadGuard, ReadGuardContext, ReadGuardDecision};
 use crate::png::{
@@ -1437,10 +1437,7 @@ impl ReadGuard for ThumbnailReadGuard {
             }
 
             // Identify thumbnailer readers strictly by full /proc/<pid>/cmdline.
-            let Some(argv) = self.cmdline_reader.read_cmdline(ctx.pid) else {
-                return ReadGuardDecision::Allow;
-            };
-            if !is_thumbnailer_cmdline(&argv) {
+            if !is_thumbnailer_pid(self.cmdline_reader.as_ref(), ctx.pid) {
                 return ReadGuardDecision::Allow;
             }
 

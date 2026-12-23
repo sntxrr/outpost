@@ -72,7 +72,7 @@ build() {
 }
 
 package_outpost-drive() {
-    pkgdesc='Outpost Drive CLI, FUSE3 virtual filesystem daemon, systemd user service, icons, Folio plugin, and Omarchy plugin copy'
+    pkgdesc='Outpost Drive CLI, FUSE3 virtual filesystem daemon, systemd user service, icons, Folio plugin, Strata plugin/actions, and Omarchy plugin copy'
     arch=('x86_64' 'aarch64')
     depends=(
         'fuse3'

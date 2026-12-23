@@ -95,6 +95,8 @@ required_markers = [
     "outpost-drive-nemo",
     "outpost-drive-caja",
     "/usr/share/folio/plugins/outpost-drive/",
+    "/usr/share/outpost-drive/strata/",
+    "Strata",
     "/usr/share/outpost-drive/omarchy-plugin/",
     "omarchy plugin add https://github.com/tumbleweedlabs/omarchy-outpost-drive-plugin.git --enable",
     "omarchy plugin remove com.tumbleweedlabs.outpost-drive",
@@ -318,6 +320,25 @@ EXPECTED_FOLIO_DATA = {
     "/usr/share/folio/plugins/outpost-drive/i18n/en.json",
 }
 
+EXPECTED_STRATA_EXECS = {
+    "/usr/share/outpost-drive/strata/actions/outpost-make-available-offline/run.sh",
+    "/usr/share/outpost-drive/strata/actions/outpost-free-up-space/run.sh",
+    "/usr/share/outpost-drive/strata/actions/outpost-copy-share-link/run.sh",
+    "/usr/share/outpost-drive/strata/actions/outpost-resolve-conflicts/run.sh",
+}
+
+EXPECTED_STRATA_DATA = {
+    "/usr/share/outpost-drive/strata/plugin/manifest.toml",
+    "/usr/share/outpost-drive/strata/plugin/init.luau",
+    "/usr/share/outpost-drive/strata/plugin/README.md",
+    "/usr/share/outpost-drive/strata/plugin/locales/en.json",
+    "/usr/share/outpost-drive/strata/actions/README.md",
+    "/usr/share/outpost-drive/strata/actions/outpost-make-available-offline/action.toml",
+    "/usr/share/outpost-drive/strata/actions/outpost-free-up-space/action.toml",
+    "/usr/share/outpost-drive/strata/actions/outpost-copy-share-link/action.toml",
+    "/usr/share/outpost-drive/strata/actions/outpost-resolve-conflicts/action.toml",
+}
+
 FORBIDDEN_DE_DEP_RE = re.compile(
     r"(qt6|kf6|gtk|webkit|nautilus|nemo|caja|dolphin|kio|kcoreaddons)",
     re.IGNORECASE,
@@ -440,6 +461,12 @@ for folio_exec in EXPECTED_FOLIO_EXECS:
     )
 for folio_data in EXPECTED_FOLIO_DATA:
     assert folio_data in core_deb_files, f"deb:outpost-drive missing {folio_data}"
+for strata_exec in EXPECTED_STRATA_EXECS:
+    assert core_deb_files.get(strata_exec, "").startswith("-rwxr-xr-x"), (
+        f"deb:outpost-drive Strata script {strata_exec} not 0755: {core_deb_files.get(strata_exec)}"
+    )
+for strata_data in EXPECTED_STRATA_DATA:
+    assert strata_data in core_deb_files, f"deb:outpost-drive missing {strata_data}"
 assert not any("omarchy-plugin" in p for p in core_deb_files), (
     "deb:outpost-drive should not carry Arch-only omarchy-plugin files"
 )
@@ -565,6 +592,12 @@ for folio_exec in EXPECTED_FOLIO_EXECS:
     )
 for folio_data in EXPECTED_FOLIO_DATA:
     assert folio_data in core_rpm_files, f"rpm:outpost-drive missing {folio_data}"
+for strata_exec in EXPECTED_STRATA_EXECS:
+    assert core_rpm_files.get(strata_exec, "").startswith("-rwxr-xr-x"), (
+        f"rpm:outpost-drive Strata script {strata_exec} not 0755: {core_rpm_files.get(strata_exec)}"
+    )
+for strata_data in EXPECTED_STRATA_DATA:
+    assert strata_data in core_rpm_files, f"rpm:outpost-drive missing {strata_data}"
 assert not any("omarchy-plugin" in p for p in core_rpm_files)
 
 # rpm: outpost-drive-tray
@@ -626,6 +659,8 @@ for required_omarchy in [
     "/usr/share/outpost-drive/omarchy-plugin/icons/outpost-drive.svg",
 ]:
     assert required_omarchy in omarchy_files, f"Arch stage missing {required_omarchy}"
+for required_strata in EXPECTED_STRATA_DATA | EXPECTED_STRATA_EXECS:
+    assert required_strata in omarchy_files, f"Arch stage missing {required_strata}"
 
 srcinfo_text = (aur_out / ".SRCINFO").read_text(encoding="utf-8")
 sections: dict[str, list[tuple[str, str]]] = {}

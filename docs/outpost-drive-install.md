@@ -8,14 +8,14 @@ Outpost Drive splits its Linux packages so your desktop never pulls in toolkits 
 
 | Package | What it includes | When to install it |
 | --- | --- | --- |
-| `outpost-drive` | `outpost-drive` CLI and FUSE3 daemon, `systemd --user` service, single `Outpost Drive` `.desktop` launcher, shared theme-aware icons and file emblems, Folio file-manager plugin (`/usr/share/folio/plugins/outpost-drive/`), and on Arch Linux a copy of the Omarchy plugin (`/usr/share/outpost-drive/omarchy-plugin/`). **Zero Qt, GTK, or WebKit dependencies.** | Required on every Linux install. |
+| `outpost-drive` | `outpost-drive` CLI and FUSE3 daemon, `systemd --user` service, single `Outpost Drive` `.desktop` launcher, shared theme-aware icons and file emblems, Folio file-manager plugin (`/usr/share/folio/plugins/outpost-drive/`), Strata annotation plugin and Custom Actions (`/usr/share/outpost-drive/strata/`), and on Arch Linux a copy of the Omarchy plugin (`/usr/share/outpost-drive/omarchy-plugin/`). **Zero Qt, GTK, or WebKit dependencies.** | Required on every Linux install. |
 | `outpost-drive-tray` | Optional Offline Manager window (`outpost-drive-ui`, built with WebKitGTK 4.1 / GTK3). Launches only when you click the tray icon or launcher and closes completely when dismissed. | Install on GNOME, KDE Plasma, Cinnamon, MATE, and other standard desktops. **Skip on Omarchy** (use the native Omarchy bar plugin instead) and **skip on headless servers**. |
 | `outpost-drive-dolphin` | Native Qt6 / KDE Frameworks 6 sync emblems and right-click actions for KDE Dolphin. Built per distro and CPU architecture. | Install if you use KDE Dolphin. |
 | `outpost-drive-nautilus` | Python sync emblems and right-click actions for GNOME Files (Nautilus 4.0 and Nautilus 49+ API 4.1). | Install if you use GNOME Files (Nautilus). |
 | `outpost-drive-nemo` | Python sync emblems and right-click actions for Cinnamon Nemo. | Install if you use Nemo. |
 | `outpost-drive-caja` | Python sync emblems and right-click actions for MATE Caja. | Install if you use Caja. |
 
-Folio users do not need an extra file-manager package — the Folio plugin is bundled directly inside `outpost-drive` and requires only Python 3.
+Folio and Strata users do not need an extra file-manager package — the Folio plugin and Strata files are bundled directly inside `outpost-drive` with zero extra GUI dependencies.
 
 ---
 
@@ -195,6 +195,39 @@ Each `drive-v*` release on [GitHub Releases](https://github.com/tumbleweedlabs/o
 ```bash
 sudo dnf install ./outpost-drive-<version>.<arch>.rpm ./outpost-drive-tray-<version>.<arch>.rpm ./outpost-drive-dolphin-<version>.<arch>.rpm
 ```
+
+---
+
+## Strata file manager
+
+If you use [Strata](https://github.com/lgse/strata) on Arch/Omarchy, Debian/Ubuntu, or Fedora, everything you need is already included in the core `outpost-drive` package under `/usr/share/outpost-drive/strata/` (no extra subpackage or GUI dependency required).
+
+Outpost Drive proactively pre-populates the shared XDG thumbnail cache (`~/.cache/thumbnails/large`) for standard images, videos, and PDFs as you browse folders, and guards Strata's one-shot sandboxed thumbnail helpers (including STL thumbnails and child decoders such as `ffmpeg`, `magick`, `dcraw`, and `unsquashfs`) so large **Online only** files are not downloaded unnecessarily while explicit previews still open normally. (Note: Strata's persistent `--browser-worker` pool shares one command line between folder thumbnails and explicit previews, so uncached camera RAW files or items without a pre-populated XDG thumbnail may still read through it.)
+
+1. **Install the Luau annotation plugin** (per-item sync badges, dimmed **Online only** items, sortable **Sync Status** column, and header sync/conflict badges with zero subprocesses):
+
+   ```bash
+   mkdir -p ~/.config/strata/plugins/com.tumbleweedlabs.outpost-drive
+   cp -a /usr/share/outpost-drive/strata/plugin/. ~/.config/strata/plugins/com.tumbleweedlabs.outpost-drive/
+   ```
+
+   Use a regular copy (`cp -a`) rather than symlinks, because Strata ignores symlinked `locales/` files. Then open **Settings → Plugins** in Strata and enable **Outpost Drive**.
+
+2. **Install the right-click Custom Actions** (**Make Available Offline**, **Free Up Space**, **Copy Share Link**, and **Resolve Conflict…** under the **Actions** submenu):
+
+   ```bash
+   mkdir -p ~/.config/strata/actions
+   chmod 0700 ~/.config/strata/actions
+   for action in outpost-make-available-offline outpost-free-up-space outpost-copy-share-link outpost-resolve-conflicts; do
+     rm -rf ~/.config/strata/actions/"$action"
+     cp -a /usr/share/outpost-drive/strata/actions/"$action" ~/.config/strata/actions/"$action"
+     chmod 0700 ~/.config/strata/actions/"$action"
+     chmod 0600 ~/.config/strata/actions/"$action"/action.toml
+     chmod 0700 ~/.config/strata/actions/"$action"/run.sh
+   done
+   ```
+
+   Use regular copies with owner-only permissions rather than symlinks, because Strata refuses symlinked action directories, manifests, and entrypoints. Re-run both copy commands after upgrading `outpost-drive` to pick up updated Strata plugin or action files.
 
 ---
 

@@ -10,16 +10,26 @@ use std::fs;
 use std::path::Path;
 
 const MAX_WRAPPER_DEPTH: usize = 4;
+const MAX_PARENT_PID_DEPTH: usize = 3;
 
-/// Abstraction over `/proc/<pid>/cmdline` reading so unit and live FUSE tests can
-/// inject deterministic process argv mappings without spawning real thumbnailer binaries.
+/// Abstraction over `/proc/<pid>/cmdline` (and optional `/proc/<pid>/status` parent PID)
+/// reading so unit and live FUSE tests can inject deterministic process trees without
+/// spawning real thumbnailer binaries.
 pub trait ProcessCmdlineReader: Send + Sync {
     /// Returns the full NUL-split argv of process `pid`, or `None` if unavailable
     /// (for example, short-lived process exited or permission denied).
     fn read_cmdline(&self, pid: u32) -> Option<Vec<String>>;
+
+    /// Returns the host parent PID (`PPid`) of process `pid` when available so child
+    /// decoders spawned by a guarded thumbnail worker (such as `ffmpeg`, `magick`,
+    /// `dcraw`, or `unsquashfs` under `strata --preview-helper thumbnail-*`) are also
+    /// recognized accurately.
+    fn read_parent_pid(&self, _pid: u32) -> Option<u32> {
+        None
+    }
 }
 
-/// Production [`ProcessCmdlineReader`] backed by Linux `/proc/<pid>/cmdline`.
+/// Production [`ProcessCmdlineReader`] backed by Linux `/proc/<pid>/cmdline` and `/proc/<pid>/status`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcfsCmdlineReader;
 
@@ -34,6 +44,54 @@ impl ProcessCmdlineReader for ProcfsCmdlineReader {
             Some(argv)
         }
     }
+
+    fn read_parent_pid(&self, pid: u32) -> Option<u32> {
+        let path = format!("/proc/{pid}/status");
+        let raw = fs::read_to_string(path).ok()?;
+        parse_proc_status_ppid(&raw)
+    }
+}
+
+/// Parses the `PPid:` line from Linux `/proc/<pid>/status`.
+pub fn parse_proc_status_ppid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            let pid = rest.trim().parse::<u32>().ok()?;
+            return (pid > 1).then_some(pid);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `pid` (or up to 3 ancestor processes via `PPid`) identifies a
+/// desktop thumbnailer worker.
+///
+/// Checking immediate ancestors catches child decoders spawned by a guarded sandboxed
+/// thumbnail helper (for example `ffmpeg`, `magick`/`convert`, `dcraw`, `simple_dcraw`,
+/// or `unsquashfs` launched inside `strata --preview-helper thumbnail-*`) while never
+/// matching ordinary user commands or explicit previews.
+pub fn is_thumbnailer_pid(reader: &dyn ProcessCmdlineReader, pid: u32) -> bool {
+    let mut current = pid;
+    let mut seen = [0u32; MAX_PARENT_PID_DEPTH + 1];
+    for step in 0..seen.len() {
+        if current == 0 || seen[..step].contains(&current) {
+            return false;
+        }
+        seen[step] = current;
+        if let Some(argv) = reader.read_cmdline(current) {
+            if is_thumbnailer_cmdline(&argv) {
+                return true;
+            }
+        }
+        let Some(ppid) = reader.read_parent_pid(current) else {
+            return false;
+        };
+        if ppid <= 1 {
+            return false;
+        }
+        current = ppid;
+    }
+    false
 }
 
 /// Parses raw NUL-separated `/proc/<pid>/cmdline` bytes into an argument vector.
@@ -56,11 +114,13 @@ pub fn parse_proc_cmdline(mut raw: &[u8]) -> Vec<String> {
 /// - `kioworker` / `kioslave5` / `kioslave` match **only** when argv designates the
 ///   KIO thumbnail plugin (`thumbnail.so` / `kio_thumbnail.so` / `thumbnail` protocol),
 ///   never for ordinary `file.so` copy/move/trash workers or bare binary names.
-/// - `bwrap` matches **only** when the wrapped executable after `bwrap`'s options is
-///   a thumbnailer (including `glycin-loaders`, `gdk-pixbuf-thumbnailer`,
-///   `ffmpegthumbnailer`, `evince-thumbnailer`, `totem-video-thumbnailer`,
-///   `gsf-office-thumbnailer`, `pdftoppm`, `gs`, or `*-thumbnailer`), never for
-///   bare `bwrap` or non-thumbnailer commands like `bwrap ... -- cp ...`.
+/// - `bwrap` matches **only** when the wrapped executable after `bwrap`'s options (and any
+///   inner `prlimit`/`env` wrappers) is a thumbnailer (including `glycin-loaders`,
+///   `gdk-pixbuf-thumbnailer`, `ffmpegthumbnailer`, `evince-thumbnailer`,
+///   `totem-video-thumbnailer`, `gsf-office-thumbnailer`, `pdftoppm`, `gs`,
+///   `strata --preview-helper thumbnail-*`, or `*-thumbnailer`), never for bare `bwrap`,
+///   explicit `strata --preview-helper preview-*` / `inspect-image` / `media-metadata` /
+///   `archive-list` helpers, or non-thumbnailer commands like `bwrap ... -- cp ...`.
 pub fn is_thumbnailer_cmdline(argv: &[String]) -> bool {
     classify_argv(argv, 0, false)
 }
@@ -89,7 +149,16 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
         return classify_argv(wrapped, depth + 1, true);
     }
 
-    // 3. `env` wrapper (commonly used inside desktop sandboxes): unwrap to target command.
+    // 3. `prlimit` resource-limit wrapper (used inside Strata's `bwrap` preview sandbox):
+    //    MUST inspect wrapped command past prlimit flags, NEVER bare name.
+    if base == "prlimit" {
+        let Some(wrapped) = extract_prlimit_wrapped_argv(&argv[1..]) else {
+            return false;
+        };
+        return classify_argv(wrapped, depth + 1, inside_bwrap);
+    }
+
+    // 4. `env` wrapper (commonly used inside desktop sandboxes): unwrap to target command.
     if base == "env" {
         if let Some(split_cmd) = extract_env_split_string(&argv[1..]) {
             return classify_argv(&split_cmd, depth + 1, inside_bwrap);
@@ -100,7 +169,21 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
         return classify_argv(wrapped, depth + 1, inside_bwrap);
     }
 
-    // 4. Script interpreters running an explicit thumbnailer script
+    // 5. Strata preview/thumbnail helper: match ONLY `--preview-helper thumbnail-*` operations
+    //    and STL thumbnail renders (`--preview-helper preview-model ... :transparent:...`),
+    //    never explicit previews (`preview-*` with a theme surface color), `inspect-image`,
+    //    `media-metadata`, `archive-list`, or bare `strata`.
+    if base == "strata" {
+        return is_strata_thumbnail_helper(argv);
+    }
+
+    // 5b. `ffmpeg` invoked specifically with a thumbnail video filter (such as Strata's
+    //     fallback after `ffmpegthumbnailer`: `ffmpeg ... -vf thumbnail=10,scale=...`).
+    if base == "ffmpeg" {
+        return is_ffmpeg_thumbnail_filter(argv);
+    }
+
+    // 6. Script interpreters running an explicit thumbnailer script
     //    (e.g. `python3 /usr/bin/foo-thumbnailer ...` or `sh /usr/libexec/foo-thumbnailer ...`).
     if is_script_interpreter(base) {
         if let Some(script_argv) = extract_interpreter_script_argv(&argv[1..]) {
@@ -109,7 +192,7 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
         return false;
     }
 
-    // 5. Glycin image/thumbnail loaders (GNOME 47+ / Nautilus / Loupe sandboxed loaders).
+    // 7. Glycin image/thumbnail loaders (GNOME 47+ / Nautilus / Loupe sandboxed loaders).
     if base == "glycin-loaders"
         || base.starts_with("glycin-")
         || exe.split('/').any(|seg| seg == "glycin-loaders")
@@ -117,12 +200,12 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
         return true;
     }
 
-    // 6. Ghostscript specifically when sandboxed inside `bwrap` (GNOME PostScript thumbnailer).
+    // 8. Ghostscript specifically when sandboxed inside `bwrap` (GNOME PostScript thumbnailer).
     if inside_bwrap && base == "gs" {
         return true;
     }
 
-    // 7. Dedicated thumbnailer binaries (still verified from full /proc/<pid>/cmdline).
+    // 9. Dedicated thumbnailer binaries (still verified from full /proc/<pid>/cmdline).
     matches!(
         base,
         "ffmpegthumbnailer"
@@ -160,6 +243,93 @@ fn is_kio_thumbnail_worker(argv: &[String]) -> bool {
     }
     let protocol_is_thumbnail = argv.get(2).map(String::as_str) == Some("thumbnail");
     protocol_is_thumbnail && plugin_arg.ends_with(".so") && plugin_base.contains("thumbnail")
+}
+
+/// Checks Strata's sandboxed thumbnail worker arguments:
+/// - `/app/strata --preview-helper thumbnail-<kind> <input> <output> ...`
+/// - `/app/strata --preview-helper preview-model <input> <output> <fmt>:<w>x<h>:<accent>:transparent:<view> ...`
+///   (Strata uses `preview-model` with `surface = "transparent"` for STL thumbnails,
+///   whereas explicit previews pass a 6-digit hex theme surface color.)
+///
+/// Explicitly rejects preview operations (`preview-*` with non-transparent surface),
+/// `inspect-image`, `media-metadata`, `archive-list`, and bare `strata`.
+fn is_strata_thumbnail_helper(argv: &[String]) -> bool {
+    if argv.get(1).map(String::as_str) != Some("--preview-helper") {
+        return false;
+    }
+    let Some(op) = argv.get(2).map(String::as_str) else {
+        return false;
+    };
+    if op
+        .strip_prefix("thumbnail-")
+        .is_some_and(|suffix| !suffix.is_empty())
+    {
+        return true;
+    }
+    if op == "preview-model" {
+        if let Some(model_arg) = argv.get(5).map(String::as_str) {
+            let mut parts = model_arg.split(':');
+            // Format: `<format>:<w>x<h>:<accent>:<surface>:<view>`
+            if parts.nth(3) == Some("transparent")
+                && parts.next().is_some()
+                && parts.next().is_none()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `ffmpeg` is invoked specifically with a `thumbnail` video filter
+/// (`-vf thumbnail=...` / `-filter:v thumbnail=...`), as used by Strata's video-thumbnail
+/// fallback when `ffmpegthumbnailer` fails, without matching general transcodes or playback.
+fn is_ffmpeg_thumbnail_filter(argv: &[String]) -> bool {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if matches!(arg, "-vf" | "-filter:v") {
+            if let Some(filter) = argv.get(i + 1).map(String::as_str) {
+                if filter.split(',').any(|stage| {
+                    stage.trim() == "thumbnail" || stage.trim().starts_with("thumbnail=")
+                }) {
+                    return true;
+                }
+            }
+            i = i.saturating_add(2);
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Skips util-linux `prlimit` option flags to locate the wrapped command slice.
+///
+/// In util-linux `prlimit(1)`, resource flags (`--as`, `--cpu`, `--fsize`, `-v`, `-t`, `-f`,
+/// etc.) take an optional inline argument (`--as=...` or `-v123`), while `-p`/`--pid` and
+/// `-o`/`--output` take a required argument. `--` terminates options.
+fn extract_prlimit_wrapped_argv(args: &[String]) -> Option<&[String]> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return args.get(i + 1..).filter(|s| !s.is_empty());
+        }
+        if !arg.starts_with('-') {
+            return Some(&args[i..]);
+        }
+        if arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-p" | "--pid" | "-o" | "--output") {
+            i = i.saturating_add(2);
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Skips `bwrap` option flags and their parameter tokens to locate the wrapped command slice.
@@ -498,6 +668,7 @@ mod tests {
             s(&["/usr/bin/dolphin"]),
             s(&["/usr/bin/nautilus"]),
             s(&["/usr/bin/folio"]),
+            s(&["/usr/bin/strata"]),
             s(&[]),
         ] {
             assert!(
@@ -505,5 +676,292 @@ mod tests {
                 "expected non-thumbnailer: {cmd:?}"
             );
         }
+    }
+
+    #[test]
+    fn strata_bwrap_prlimit_matches_only_thumbnail_operations() {
+        for op in [
+            "thumbnail-image",
+            "thumbnail-raw",
+            "thumbnail-pdf",
+            "thumbnail-video",
+            "thumbnail-appimage",
+            "thumbnail-model",
+            "thumbnail-cover",
+        ] {
+            // Exact argv shape emitted by lgse/strata crates/strata-preview/src/sandbox/command.rs
+            let cmd = s(&[
+                "/usr/bin/bwrap",
+                "--info-fd",
+                "2",
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--clearenv",
+                "--setenv",
+                "PATH",
+                "/usr/bin",
+                "--setenv",
+                "HOME",
+                "/nonexistent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--size",
+                "67108864",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+                "/app",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/usr/bin/strata",
+                "/app/strata",
+                "--ro-bind",
+                "/home/alice/Outpost Drive/big.png",
+                "/input.png",
+                "--bind",
+                "/tmp/out",
+                "/output",
+                "--setenv",
+                "MALLOC_ARENA_MAX",
+                "1",
+                "--",
+                "/usr/bin/prlimit",
+                "--as=2147483648",
+                "--cpu=10",
+                "--fsize=67108864",
+                "--",
+                "/app/strata",
+                "--preview-helper",
+                op,
+                "/input.png",
+                "/output/result.png",
+                "256",
+                "automatic",
+            ]);
+            assert!(
+                is_thumbnailer_cmdline(&cmd),
+                "expected Strata thumbnail helper {op} to match"
+            );
+        }
+
+        // Short prlimit flags without `--` separator also unwrap cleanly.
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "bwrap",
+            "--unshare-all",
+            "--",
+            "prlimit",
+            "-v2147483648",
+            "-t10",
+            "-f67108864",
+            "/app/strata",
+            "--preview-helper",
+            "thumbnail-image",
+            "/input.jpg",
+            "/output/result.png",
+            "256",
+            "automatic",
+        ])));
+
+        // Explicit preview, inspect, metadata, and archive-list operations MUST NEVER match.
+        for op in [
+            "preview-image",
+            "preview-image-at",
+            "preview-raw",
+            "preview-pdf",
+            "preview-pdf-text",
+            "preview-cover",
+            "preview-document",
+            "preview-workbook",
+            "preview-model",
+            "preview-media",
+            "preview-audio",
+            "inspect-image",
+            "convert-image",
+            "media-metadata",
+            "raw-metadata",
+            "archive-list",
+            "audio-peaks",
+            "video-storyboard",
+            "thumbnail-",
+        ] {
+            let cmd = s(&[
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--",
+                "/usr/bin/prlimit",
+                "--as=2147483648",
+                "--cpu=10",
+                "--fsize=67108864",
+                "--",
+                "/app/strata",
+                "--preview-helper",
+                op,
+                "/input.png",
+                "/output/result.png",
+                "800",
+                "automatic",
+            ]);
+            assert!(
+                !is_thumbnailer_cmdline(&cmd),
+                "Strata non-thumbnail helper {op} must NOT match"
+            );
+        }
+
+        // Bare strata, bare prlimit, or bwrap + prlimit wrapping cp MUST NEVER match.
+        assert!(!is_thumbnailer_cmdline(&s(&["/usr/bin/prlimit"])));
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--",
+        ])));
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/strata",
+            "/home/alice/Outpost Drive/thumbnail-image.png",
+        ])));
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "bwrap",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--",
+            "/usr/bin/cp",
+            "/home/alice/Outpost Drive/thumbnail-image.png",
+            "/tmp/copy.png",
+        ])));
+    }
+
+    #[test]
+    fn strata_stl_transparent_thumbnail_and_ffmpeg_fallback_and_parent_pid_walk() {
+        // STL thumbnail uses `preview-model` with `:transparent:` surface -> MATCH!
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--cpu=10",
+            "--fsize=67108864",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "preview-model",
+            "/input.stl",
+            "/output/result.png",
+            "stl:256x256:cccccc:transparent:isometric",
+            "software",
+        ])));
+        // Explicit STL preview uses a 6-digit hex theme surface color -> NEVER MATCH!
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "preview-model",
+            "/input.stl",
+            "/output/result.png",
+            "stl:800x600:cccccc:1e1e2e:isometric",
+            "software",
+        ])));
+
+        // Strata's ffmpeg video-thumbnail fallback -> MATCH!
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-i",
+            "/input.mp4",
+            "-an",
+            "-frames:v",
+            "1",
+            "-vf",
+            "thumbnail=10,scale=256:256:force_original_aspect_ratio=decrease",
+            "/tmp/thumbnail.png",
+        ])));
+        // Ordinary ffmpeg transcode -> NEVER MATCH!
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "ffmpeg",
+            "-i",
+            "/home/alice/Outpost Drive/movie.mp4",
+            "-c",
+            "copy",
+            "/tmp/out.mkv",
+        ])));
+
+        // /proc/<pid>/status PPid parsing
+        assert_eq!(
+            parse_proc_status_ppid("Name:\tffmpeg\nState:\tR\nPid:\t42\nPPid:\t41\n"),
+            Some(41)
+        );
+        assert_eq!(parse_proc_status_ppid("PPid:\t1\n"), None);
+        assert_eq!(parse_proc_status_ppid("PPid:\t0\n"), None);
+
+        // Parent PID ancestry walk catches child decoders (`magick`, `dcraw`, `unsquashfs`, `ffmpeg`)
+        // spawned by `strata --preview-helper thumbnail-*`, while allowing them under `preview-image`.
+        struct TreeReader(std::collections::HashMap<u32, (Vec<String>, Option<u32>)>);
+        impl ProcessCmdlineReader for TreeReader {
+            fn read_cmdline(&self, pid: u32) -> Option<Vec<String>> {
+                self.0.get(&pid).map(|(argv, _)| argv.clone())
+            }
+            fn read_parent_pid(&self, pid: u32) -> Option<u32> {
+                self.0.get(&pid).and_then(|(_, ppid)| *ppid)
+            }
+        }
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            100,
+            (
+                s(&[
+                    "/app/strata",
+                    "--preview-helper",
+                    "thumbnail-raw",
+                    "/input.dng",
+                    "/output/result.png",
+                    "256",
+                    "automatic",
+                ]),
+                Some(1),
+            ),
+        );
+        map.insert(101, (s(&["dcraw", "-c", "/input.dng"]), Some(100)));
+        map.insert(
+            200,
+            (
+                s(&[
+                    "/app/strata",
+                    "--preview-helper",
+                    "preview-raw",
+                    "/input.dng",
+                    "/output/result.png",
+                    "800",
+                    "automatic",
+                ]),
+                Some(1),
+            ),
+        );
+        map.insert(201, (s(&["dcraw", "-c", "/input.dng"]), Some(200)));
+        // Cycle guard
+        map.insert(300, (s(&["cat", "a"]), Some(301)));
+        map.insert(301, (s(&["sh", "-c", "cat a"]), Some(300)));
+
+        let reader = TreeReader(map);
+        assert!(is_thumbnailer_pid(&reader, 101));
+        assert!(!is_thumbnailer_pid(&reader, 201));
+        assert!(!is_thumbnailer_pid(&reader, 300));
     }
 }

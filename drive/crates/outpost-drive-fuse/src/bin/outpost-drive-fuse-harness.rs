@@ -1739,7 +1739,181 @@ mod linux_harness {
             Some(large_uri.as_str())
         );
 
-        // 10B. Switch to ordinary Dolphin copy `kioworker .../kio/file.so file ...`:
+        // 10B. Verify Strata's `bwrap ... -- prlimit ... -- /app/strata --preview-helper thumbnail-image`
+        //      is ALSO guarded on >10 MiB cold online_only files (returns EIO, never hydrates),
+        //      while Strata's explicit `preview-image` succeeds and reads the exact real server bytes!
+        println!("  [10B/11] Verifying Strata bwrap+prlimit thumbnail-image guard vs preview-image and .outpost-drive-status.json");
+        let strata_large_up = server
+            .web_upload_file(None, "strata-large.png", &large_payload)
+            .await;
+        let _strata_large_id = strata_large_up["id"].as_str().unwrap().to_string();
+        guarded_sync
+            .sync_delta_or_recover(&access_token)
+            .await
+            .unwrap();
+        let strata_large_path = thumb_mountpoint.join("strata-large.png");
+        assert_eq!(fs::metadata(&strata_large_path).unwrap().blocks(), 0);
+
+        cmdline_reader.set(&[
+            "/usr/bin/bwrap",
+            "--info-fd",
+            "2",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--cpu=10",
+            "--fsize=67108864",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "thumbnail-image",
+            "/input.png",
+            "/output/result.png",
+            "256",
+            "automatic",
+        ]);
+        {
+            let strata_f = fs::File::open(&strata_large_path).unwrap();
+            let mut buf = [0u8; 64];
+            let err = strata_f
+                .read_at(&mut buf, CACHE_BLOCK_SIZE)
+                .expect_err("Strata thumbnail-image past block 0 MUST return EIO");
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            assert_eq!(
+                fs::metadata(&strata_large_path).unwrap().blocks(),
+                0,
+                "Strata thumbnail-image MUST NOT hydrate >10 MiB online_only file"
+            );
+        }
+
+        // Explicit Strata `preview-image` MUST hydrate and read exact real server bytes!
+        cmdline_reader.set(&[
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--cpu=10",
+            "--fsize=67108864",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "preview-image",
+            "/input.png",
+            "/output/result.png",
+            "800",
+            "automatic",
+        ]);
+        {
+            let strata_preview_f = fs::File::open(&strata_large_path).unwrap();
+            let mut real_buf = vec![0u8; marker_at_256k.len()];
+            strata_preview_f
+                .read_exact_at(&mut real_buf, CACHE_BLOCK_SIZE)
+                .expect("Strata preview-image past block 0 MUST succeed");
+            assert_eq!(real_buf.as_slice(), marker_at_256k);
+        }
+
+        // Also verify Strata STL thumbnail (`preview-model ...:transparent:...`) is guarded
+        // while explicit STL preview (`preview-model ...:1e1e2e:...`) reads exact server bytes!
+        let strata_stl_up = server
+            .web_upload_file(None, "strata-large.stl", &large_payload)
+            .await;
+        let _strata_stl_id = strata_stl_up["id"].as_str().unwrap().to_string();
+        guarded_sync
+            .sync_delta_or_recover(&access_token)
+            .await
+            .unwrap();
+        let strata_stl_path = thumb_mountpoint.join("strata-large.stl");
+        assert_eq!(fs::metadata(&strata_stl_path).unwrap().blocks(), 0);
+        cmdline_reader.set(&[
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--cpu=10",
+            "--fsize=67108864",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "preview-model",
+            "/input.stl",
+            "/output/result.png",
+            "stl:256x256:cccccc:transparent:isometric",
+            "software",
+        ]);
+        {
+            let stl_f = fs::File::open(&strata_stl_path).unwrap();
+            let mut buf = [0u8; 64];
+            let err = stl_f
+                .read_at(&mut buf, CACHE_BLOCK_SIZE)
+                .expect_err("Strata STL transparent thumbnail past block 0 MUST return EIO");
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            assert_eq!(fs::metadata(&strata_stl_path).unwrap().blocks(), 0);
+        }
+        cmdline_reader.set(&[
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--",
+            "/usr/bin/prlimit",
+            "--as=2147483648",
+            "--cpu=10",
+            "--fsize=67108864",
+            "--",
+            "/app/strata",
+            "--preview-helper",
+            "preview-model",
+            "/input.stl",
+            "/output/result.png",
+            "stl:800x600:cccccc:1e1e2e:isometric",
+            "software",
+        ]);
+        {
+            let stl_preview_f = fs::File::open(&strata_stl_path).unwrap();
+            let mut real_buf = vec![0u8; marker_at_256k.len()];
+            stl_preview_f
+                .read_exact_at(&mut real_buf, CACHE_BLOCK_SIZE)
+                .expect("Strata explicit STL preview past block 0 MUST succeed");
+            assert_eq!(real_buf.as_slice(), marker_at_256k);
+        }
+
+        // Verify `.outpost-drive-status.json` over live /dev/fuse (root & Media subfolder).
+        let status_root_path = thumb_mountpoint.join(outpost_drive_fuse::STATUS_METADATA_FILENAME);
+        let status_media_path = thumb_mountpoint
+            .join("Media")
+            .join(outpost_drive_fuse::STATUS_METADATA_FILENAME);
+        let root_status_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&status_root_path).unwrap()).unwrap();
+        assert_eq!(root_status_val["version"], 1);
+        assert_eq!(root_status_val["dir"], "");
+        assert_eq!(root_status_val["items"]["Media"]["is_dir"], true);
+        let media_status_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&status_media_path).unwrap()).unwrap();
+        assert_eq!(media_status_val["dir"], "Media");
+        assert_eq!(
+            media_status_val["items"]["sample photo.png"]["state"],
+            "online_only"
+        );
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&status_root_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        assert_eq!(
+            fs::remove_file(&status_root_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+
+        // 10C. Switch to ordinary Dolphin copy `kioworker .../kio/file.so file ...`:
         //      reading past block 0 MUST SUCCEED and return the exact real file bytes!
         cmdline_reader.set(&[
             "/usr/lib/kf6/kioworker",
