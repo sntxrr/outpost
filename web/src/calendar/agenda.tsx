@@ -20,7 +20,7 @@ import { savePreferences } from '../settings/save-preferences';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { configuredShortcuts, shortcutBinding, type ShortcutActionId } from '../shortcuts/registry';
 import {
-  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
+  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, resolveCalendarViewTabDate, resolveNarrowSwipeDate, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
   type BirthdayOccurrence, type CalendarEvent as Event, type CalendarResource as Calendar, type CalendarSearch, type CalendarView, type ScheduledEvent,
 } from './dates';
 import { scheduleEvents } from './span-layout';
@@ -101,11 +101,15 @@ function eventFormKey({ selection, timeChange, startAction, formID }: EventForm)
   return selection === 'new' ? `new:${formID ?? 0}` : JSON.stringify([selection.id, selection.recurrence_id, timeChange, startAction]);
 }
 
-// A sideways swipe on a phone changes the period; it ignores swipes that
-// start in a field, a menu or a sheet, and mostly-vertical scrolls.
+// A sideways swipe on a phone changes the period (or steps one day inside
+// `.calendar-month-agenda`); it ignores swipes that start in a field, a menu
+// or a sheet, and mostly-vertical scrolls.
 const swipeDistance = 60;
 function swipeIgnored(target: EventTarget) {
   return target instanceof Element && !!target.closest('input, textarea, select, [role="dialog"], [role="menu"], .calendar-search-panel');
+}
+function isMonthAgendaTarget(target: EventTarget) {
+  return target instanceof Element && !!target.closest('.calendar-month-agenda');
 }
 
 // The period as the toolbar names it: "December 2026", or "Nov 29 – Dec 5"
@@ -906,6 +910,23 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   }
   const goToDate = useCallback((next: string) => onNavigate({ view: search.view, date: next }), [onNavigate, search.view]);
   const goToView = useCallback((next: CalendarView, nextDate = date) => onNavigate({ view: next, date: nextDate }), [onNavigate, date]);
+  const selectViewTab = useCallback((next: CalendarView) => {
+    const nextDate = resolveCalendarViewTabDate({
+      nextView: next,
+      currentView: view,
+      inTrash: Boolean(search.trash),
+      currentDate: date,
+      today,
+    });
+    onNavigate({ view: next, date: nextDate });
+    if (!search.trash && next === view && next === 'agenda') {
+      const todayHeading = document.querySelector<HTMLElement>('.calendar-agenda h3[aria-current="date"]');
+      todayHeading?.scrollIntoView({
+        block: 'start',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      });
+    }
+  }, [date, onNavigate, search.trash, today, view]);
 
   function buildSeedEventTiming(seed: CreateActionSeed): EventTiming {
     const seedTitle = seed.title?.trim();
@@ -1569,22 +1590,29 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     });
   }, [date]);
 
-  const swipe = useRef<{ x: number; y: number } | undefined>(undefined);
+  const swipe = useRef<{ x: number; y: number; inMonthAgenda: boolean } | undefined>(undefined);
   const swipeHandlers = narrow ? {
     // Capture phase runs before Base UI's ContextMenu.Trigger stops touchstart propagation.
     onTouchStartCapture(event: TouchEvent<HTMLElement>) {
       const touch = event.touches[0];
-      swipe.current = event.touches.length === 1 && touch && !swipeIgnored(event.target) ? { x: touch.clientX, y: touch.clientY } : undefined;
+      swipe.current = event.touches.length === 1 && touch && !swipeIgnored(event.target)
+        ? { x: touch.clientX, y: touch.clientY, inMonthAgenda: isMonthAgendaTarget(event.target) }
+        : undefined;
     },
     onTouchEnd(event: TouchEvent<HTMLElement>) {
       const from = swipe.current;
       const touch = event.changedTouches[0];
       swipe.current = undefined;
-      if (!from || !touch || pending || draft) return;
-      const dx = touch.clientX - from.x;
-      const dy = touch.clientY - from.y;
-      if (Math.abs(dx) < swipeDistance || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-      goToDate(stepDate(date, view, dx < 0 ? 1 : -1));
+      if (!from || !touch || pending || draft || search.trash) return;
+      const nextDate = resolveNarrowSwipeDate({
+        date,
+        view,
+        dx: touch.clientX - from.x,
+        dy: touch.clientY - from.y,
+        inMonthAgenda: from.inMonthAgenda,
+        minDistance: swipeDistance,
+      });
+      if (nextDate) goToDate(nextDate);
     },
     onTouchCancel() { swipe.current = undefined; },
   } : {};
@@ -1894,7 +1922,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       )}
       <Menu side="bottom" align="end" trigger={<MenuTrigger className="secondary-button calendar-view-menu" aria-label={'View: ' + viewNames[view]}>
         {viewNames[view]}<ChevronDown size={16} strokeWidth={1.5} aria-hidden="true" /></MenuTrigger>}>
-        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
+        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => selectViewTab(next as CalendarView)} aria-label="Calendar view">
           {phoneViews.map((option) => <MenuRadioItem key={option} value={option} className="menu-item" closeOnClick>
             <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>{viewNames[option]}
           </MenuRadioItem>)}
@@ -1930,7 +1958,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         className="calendar-view-switcher"
         value={search.trash ? undefined : view}
         allowReselect
-        onChange={(next) => goToView(next)}
+        onChange={(next) => selectViewTab(next)}
         options={desktopViews.map((option) => ({
           id: option,
           label: viewNames[option],
@@ -1939,7 +1967,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       />
       <Menu side="bottom" align="end" trigger={<MenuTrigger className="secondary-button calendar-view-menu calendar-view-dropdown" aria-label={'View: ' + viewNames[view]}>
         {viewNames[view]}<ChevronDown size={16} strokeWidth={1.5} aria-hidden="true" /></MenuTrigger>}>
-        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => goToView(next as CalendarView)} aria-label="Calendar view">
+        <MenuRadioGroup value={search.trash ? '' : view} onValueChange={(next) => selectViewTab(next as CalendarView)} aria-label="Calendar view">
           {desktopViews.map((option) => <MenuRadioItem key={option} value={option} className="menu-item" closeOnClick>
             <span className="menu-check"><MenuRadioIndicator><Check size={14} strokeWidth={1.75} aria-hidden="true" /></MenuRadioIndicator></span>{viewNames[option]}
           </MenuRadioItem>)}

@@ -775,6 +775,7 @@ function CalendarScreenInner({
   );
   const [agendaMoveEvent, setAgendaMoveEvent] = useState<ProjectedEventItem | null>(null);
   const activeGestureLockRef = useRef(false);
+  const monthDaySheetOpenRef = useRef(false);
   const [editEventState, setEditEventState] = useState<{
     readonly eventDocument: CalendarEventDocument;
     readonly recurrenceId?: string | null;
@@ -1082,6 +1083,41 @@ function CalendarScreenInner({
   }, [activeView, drawerMode, ensureAgendaCoversDate, setDrawerOpen, today]);
 
   useShellRouteReselect('calendar', handleJumpToday);
+
+  const handlePressViewTab = useCallback(
+    (tab: CalendarViewMode) => {
+      const normalized = resolveCalendarViewForLayout(tab, isTabletCalendar);
+      if (!inTrash && normalized === activeView) {
+        handleJumpToday();
+        return;
+      }
+      handleSelectView(normalized);
+    },
+    [activeView, handleJumpToday, handleSelectView, inTrash, isTabletCalendar],
+  );
+
+  const handleMonthDayAnchorChange = useCallback(
+    (nextDate: string) => {
+      if (!isValidCivilDate(nextDate)) {
+        return;
+      }
+      setPendingFocusEvent(null);
+      setAnchorDate(nextDate);
+      setVisibleAgendaDate(null);
+      ensureAgendaCoversDate(nextDate);
+    },
+    [ensureAgendaCoversDate],
+  );
+
+  const handleMonthDaySheetOpenChange = useCallback((open: boolean) => {
+    monthDaySheetOpenRef.current = open;
+  }, []);
+
+  useEffect(() => {
+    if (activeView !== 'month') {
+      monthDaySheetOpenRef.current = false;
+    }
+  }, [activeView]);
 
   const handleStepPeriod = useCallback(
     (direction: -1 | 1) => {
@@ -2895,6 +2931,11 @@ function CalendarScreenInner({
   }, []);
 
   const handleTouchStart = useCallback((evt: GestureResponderEvent) => {
+    if (activeGestureLockRef.current || monthDaySheetOpenRef.current) {
+      swipeStartRef.current = null;
+      swipeLastRef.current = null;
+      return;
+    }
     const { pageX, pageY, timestamp } = evt.nativeEvent;
     swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
     swipeLastRef.current = { x: pageX, y: pageY, time: timestamp };
@@ -2906,7 +2947,7 @@ function CalendarScreenInner({
   }, []);
 
   const handleMoveShouldSetResponder = useCallback((evt: GestureResponderEvent) => {
-    if (activeGestureLockRef.current) {
+    if (activeGestureLockRef.current || monthDaySheetOpenRef.current) {
       return false;
     }
     const { pageX, pageY, timestamp } = evt.nativeEvent;
@@ -2946,7 +2987,7 @@ function CalendarScreenInner({
       const endTime = evt.nativeEvent?.timestamp ?? swipeLastRef.current?.time ?? 0;
       swipeStartRef.current = null;
       swipeLastRef.current = null;
-      if (!start || inTrash || activeGestureLockRef.current) {
+      if (!start || inTrash || activeGestureLockRef.current || monthDaySheetOpenRef.current) {
         return;
       }
       const dx = endX - start.x;
@@ -3528,6 +3569,8 @@ function CalendarScreenInner({
           onDropTaskDay={handleDropDayToDayTask}
           onLongPressCreate={handleLongPressMonthCreate}
           onDragActiveChange={handleDragActiveChange}
+          onAnchorDateChange={handleMonthDayAnchorChange}
+          onDaySheetOpenChange={handleMonthDaySheetOpenChange}
         />
       );
     }
@@ -3782,7 +3825,7 @@ function CalendarScreenInner({
                     <Pressable
                       key={tab}
                       testID={`calendar-view-tab-${tab}`}
-                      onPress={() => handleSelectView(tab)}
+                      onPress={() => handlePressViewTab(tab)}
                       accessibilityRole="tab"
                       accessibilityState={{ selected }}
                       accessibilityLabel={CALENDAR_VIEW_LABELS[tab]}

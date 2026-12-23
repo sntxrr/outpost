@@ -623,4 +623,59 @@ describe('SwipeDismissSheet', () => {
       expect.any(Function),
     );
   });
+
+  it('invokes onSwipeHorizontal for left/right drags while preserving vertical dismiss, swipe-up, and backdrop dismiss', async () => {
+    const onDismiss = jest.fn();
+    const onSwipeUp = jest.fn();
+    const onSwipeHorizontal = jest.fn();
+
+    await renderSheet(
+      <Sheet onDismiss={onDismiss} onSwipeUp={onSwipeUp} onSwipeHorizontal={onSwipeHorizontal} />,
+    );
+
+    const horizontalPan = getMockGesture('sheet-horizontal-pan');
+    expect(horizontalPan.config.enabled).toBe(true);
+    expect(horizontalPan.config.activeOffsetX).toEqual([-20, 20]);
+    expect(horizontalPan.config.failOffsetY).toEqual([-14, 14]);
+
+    // Left swipe -> +1 (next)
+    await act(async () => {
+      horizontalPan.handlers.onEnd?.(
+        { translationX: -80, translationY: 6, velocityX: -300, velocityY: 0 },
+        true,
+      );
+    });
+    expect(onSwipeHorizontal).toHaveBeenLastCalledWith(1);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // Right swipe -> -1 (previous)
+    await act(async () => {
+      horizontalPan.handlers.onEnd?.(
+        { translationX: 72, translationY: -4, velocityX: 280, velocityY: 0 },
+        true,
+      );
+    });
+    expect(onSwipeHorizontal).toHaveBeenLastCalledWith(-1);
+
+    // Short or cancelled horizontal swipe -> ignored
+    await act(async () => {
+      horizontalPan.handlers.onEnd?.(
+        { translationX: -20, translationY: 0, velocityX: -50, velocityY: 0 },
+        true,
+      );
+      horizontalPan.handlers.onEnd?.(
+        { translationX: -120, translationY: 0, velocityX: -600, velocityY: 0 },
+        false,
+      );
+    });
+    expect(onSwipeHorizontal).toHaveBeenCalledTimes(2);
+
+    // Vertical swipe-up still fires onSwipeUp
+    await dragSheet('sheet', { updates: [-40, -100], end: -100, velocityY: -200 });
+    expect(onSwipeUp).toHaveBeenCalledTimes(1);
+
+    // Vertical swipe-down still dismisses
+    await dragSheet('sheet', { updates: [80, 200], end: 200 });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
 });

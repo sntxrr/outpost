@@ -1502,4 +1502,265 @@ describe('CalendarScreen', () => {
       await cacheStore.close();
     }
   });
+
+  it('#1329: suppresses month-level swipe while Month day sheet is open, steps selectedDay ±1 across month boundaries on day-sheet horizontal swipe, and preserves vertical/backdrop gestures and closed-sheet month swipe', async () => {
+    const apiClient = createMockCalendarApiClient({
+      events: [
+        makeEvent({
+          id: 'evt_dec30',
+          summary: 'Year-End Retro',
+          start: '2026-12-30T14:00:00Z',
+          end: '2026-12-30T15:00:00Z',
+        }),
+        makeEvent({
+          id: 'evt_dec31',
+          summary: 'New Year Eve Dinner',
+          start: '2026-12-31T19:00:00Z',
+          end: '2026-12-31T21:00:00Z',
+        }),
+        makeEvent({
+          id: 'evt_jan01',
+          summary: 'New Year Day Brunch',
+          start: '2027-01-01T11:00:00Z',
+          end: '2027-01-01T12:00:00Z',
+        }),
+      ],
+    });
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+        initialView="month"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    expect(await screen.findByText('New Year Eve Dinner')).toBeTruthy();
+
+    // Open Month day sheet on Dec 31, 2026
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-31'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-sheet-event-evt_dec31')).toBeTruthy();
+
+    // While day sheet is open, CalendarScreen's month-level horizontal swipe is suppressed
+    const viewport = screen.getByTestId('calendar-swipe-viewport');
+    let shouldSet = true;
+    await act(async () => {
+      viewport.props.onTouchStart?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      shouldSet = Boolean(
+        viewport.props.onMoveShouldSetResponder?.({
+          nativeEvent: { pageX: 200, pageY: 302, locationX: 200, locationY: 302, timestamp: 15, touches: [], changedTouches: [] },
+        }),
+      );
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 120, pageY: 304, locationX: 120, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(shouldSet).toBe(false);
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+
+    // Swipe left on the open day sheet -> steps +1 day (2026-12-31 -> 2027-01-01),
+    // advancing anchorDate & month grid behind to January 2027 seamlessly while sheet stays open
+    const getHorizontalPan = () =>
+      (
+        RNGH as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: Record<string, (...args: unknown[]) => unknown>;
+          } | undefined;
+        }
+      ).__getMockGestureByTestId('calendar-month-day-sheet-host-horizontal-pan');
+
+    const leftPan = getHorizontalPan();
+    expect(leftPan).toBeDefined();
+    await act(async () => {
+      leftPan?.handlers.onEnd?.(
+        { translationX: -90, translationY: 4, velocityX: -350, velocityY: 0 },
+        true,
+      );
+    });
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-cell-2027-01-01').props.accessibilityState?.selected).toBe(true);
+    expect(await screen.findByTestId('calendar-month-sheet-event-evt_jan01')).toBeTruthy();
+
+    // Swipe right on the open day sheet -> steps -1 day back across month boundary to 2026-12-31
+    await act(async () => {
+      getHorizontalPan()?.handlers.onEnd?.(
+        { translationX: 90, translationY: -4, velocityX: 350, velocityY: 0 },
+        true,
+      );
+    });
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    expect(await screen.findByText('December 2026')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-cell-2026-12-31').props.accessibilityState?.selected).toBe(true);
+    expect(await screen.findByTestId('calendar-month-sheet-event-evt_dec31')).toBeTruthy();
+
+    // Swipe right again within the same month -> 2026-12-30
+    await act(async () => {
+      getHorizontalPan()?.handlers.onEnd?.(
+        { translationX: 85, translationY: 0, velocityX: 320, velocityY: 0 },
+        true,
+      );
+    });
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-cell-2026-12-30').props.accessibilityState?.selected).toBe(true);
+    expect(await screen.findByTestId('calendar-month-sheet-event-evt_dec30')).toBeTruthy();
+
+    // Backdrop tap dismisses the day sheet cleanly
+    await fireEvent.press(screen.getByTestId('calendar-month-day-sheet-host-backdrop'));
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+
+    // With selectedDay === null, month-level horizontal swipe on CalendarScreen works again
+    await act(async () => {
+      viewport.props.onTouchStart?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 120, pageY: 304, locationX: 120, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+
+    // Vertical gestures on day sheet remain intact: swipe down dismisses, swipe up opens Day view
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2027-01-01'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    const getVerticalPan = () =>
+      (
+        RNGH as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: Record<string, (...args: unknown[]) => unknown>;
+          } | undefined;
+        }
+      ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    await act(async () => {
+      getVerticalPan()?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      getVerticalPan()?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      getVerticalPan()?.handlers.onUpdate?.({ translationY: 180, velocityY: 0 });
+      getVerticalPan()?.handlers.onEnd?.({ translationY: 180, velocityY: 0 }, true);
+      getVerticalPan()?.handlers.onFinalize?.({ translationY: 180, velocityY: 0 }, true);
+    });
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2027-01-01'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    await act(async () => {
+      getVerticalPan()?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      getVerticalPan()?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      getVerticalPan()?.handlers.onUpdate?.({ translationY: -120, velocityY: -200 });
+      getVerticalPan()?.handlers.onEnd?.({ translationY: -120, velocityY: -200 }, true);
+      getVerticalPan()?.handlers.onFinalize?.({ translationY: -120, velocityY: -200 }, true);
+    });
+    expect(screen.getByTestId('calendar-day-view')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+  });
+
+  it('#1329: re-tapping the active Calendar view tab snaps back to todayForCalendarView (scrolling Agenda and dismissing open Month sheet) while switching views preserves the browsing date', async () => {
+    const scrollSpy = jest
+      .spyOn(SectionList.prototype, 'scrollToLocation')
+      .mockImplementation(() => undefined);
+    const apiClient = createMockCalendarApiClient();
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+
+    // Agenda: re-tapping active Agenda tab scrolls back to today
+    scrollSpy.mockClear();
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-agenda'));
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalled();
+    });
+
+    // Switch to Month -> advance to January 2027 -> open Month day sheet -> re-tap Month tab
+    // snaps back to December 2026 and dismisses the open day sheet
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    const viewport = screen.getByTestId('calendar-swipe-viewport');
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 120, pageY: 304, locationX: 120, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2027-01-15'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
+    expect(await screen.findByText('December 2026')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+
+    // Advance Month again to January 2027, then switch to Day (different view):
+    // switching views MUST preserve January 2027 browsing date
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 120, pageY: 304, locationX: 120, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-day'));
+    expect(screen.getByTestId('calendar-day-view')).toBeTruthy();
+    expect(screen.getByText('Jan 9, 2027')).toBeTruthy();
+
+    // Re-tapping active Day tab snaps back to today (December 9, 2026)
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-day'));
+    expect(await screen.findByText('Dec 9, 2026')).toBeTruthy();
+
+    // Switch to Week -> swipe forward 1 week -> re-tap active Week tab snaps back to today's week
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-week'));
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 120, pageY: 304, locationX: 120, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByTestId('calendar-week-day-2026-12-16')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-week'));
+    expect(await screen.findByTestId('calendar-week-day-2026-12-09')).toBeTruthy();
+
+    // Tablet Work Week on a Saturday (2026-12-12): re-tapping active Work week tab lands on upcoming Monday (2026-12-14)
+    await cleanup();
+    resetCalendarViewPreferences();
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={createMockCalendarApiClient()}
+        now={new Date('2026-12-12T12:00:00Z')}
+        deviceTimeZone="UTC"
+        initialView="work-week"
+        initialDate="2026-12-23"
+      />,
+      { width: 1024, height: 768, mode: 'light' },
+    );
+
+    expect(screen.getByTestId('calendar-grid-slot-2026-12-23-12')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-work-week'));
+    expect(await screen.findByTestId('calendar-grid-slot-2026-12-14-12')).toBeTruthy();
+    expect(screen.getByTestId('calendar-grid-slot-2026-12-18-12')).toBeTruthy();
+  });
 });

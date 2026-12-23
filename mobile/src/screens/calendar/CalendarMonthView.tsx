@@ -13,6 +13,7 @@ import {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import {
+  addCivilDays,
   formatWallDate,
   getOrderedWeekdays,
   type CalendarDateTimePreferences,
@@ -72,6 +73,10 @@ export interface CalendarMonthViewProps {
   readonly onLongPressCreate?: (range: MonthCreateDateRange) => void;
   /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging. */
   readonly onDragActiveChange?: (active: boolean) => void;
+  /** Called when swiping days inside the open Month day sheet crosses a month boundary (#1329). */
+  readonly onAnchorDateChange?: (date: string) => void;
+  /** Notifies parent (`CalendarScreen`) whether the Month day sheet is open so month-level swipe is suppressed (#1329). */
+  readonly onDaySheetOpenChange?: (open: boolean) => void;
   /** Monotonic token incremented when Calendar nav re-taps Today to close any open day sheet. */
   readonly dismissSheetSeq?: number;
   readonly testID?: string;
@@ -786,6 +791,8 @@ function CalendarMonthViewInner({
   onDropTaskDay,
   onLongPressCreate,
   onDragActiveChange,
+  onAnchorDateChange,
+  onDaySheetOpenChange,
   dismissSheetSeq,
   testID = 'calendar-month-view',
 }: CalendarMonthViewProps) {
@@ -807,6 +814,14 @@ function CalendarMonthViewInner({
       setSelectedDay(null);
     }
   }, [dismissSheetSeq]);
+
+  useEffect(() => {
+    onDaySheetOpenChange?.(selectedDay !== null);
+  }, [onDaySheetOpenChange, selectedDay]);
+
+  useEffect(() => () => {
+    onDaySheetOpenChange?.(false);
+  }, [onDaySheetOpenChange]);
   const [activeDrag, setActiveDrag] = useState<ActiveMonthDrag | null>(null);
   const [activeCreateRange, setActiveCreateRange] = useState<MonthCreateDateRange | null>(null);
   const activeChipDragRef = useRef(false);
@@ -859,7 +874,10 @@ function CalendarMonthViewInner({
 
   const weeks = useMemo(() => weekRows.map((row) => row.days), [weekRows]);
 
-  const selectedCell = useMemo<MonthWeekDayCell | null>(() => {
+  const selectedCell = useMemo<{
+    readonly date: string;
+    readonly items: readonly ProjectedScheduleItem[];
+  } | null>(() => {
     if (!selectedDay) {
       return null;
     }
@@ -870,8 +888,11 @@ function CalendarMonthViewInner({
         }
       }
     }
-    return null;
-  }, [selectedDay, weeks]);
+    return {
+      date: selectedDay,
+      items: items.filter((item) => item.firstDay <= selectedDay && item.lastDay >= selectedDay),
+    };
+  }, [items, selectedDay, weeks]);
 
   const handlePressCell = useCallback((date: string) => {
     setSelectedDay(date);
@@ -880,6 +901,20 @@ function CalendarMonthViewInner({
   const handleCloseSheet = useCallback(() => {
     setSelectedDay(null);
   }, []);
+
+  const handleSwipeDaySheetHorizontal = useCallback(
+    (direction: -1 | 1) => {
+      if (!selectedDay) {
+        return;
+      }
+      const nextDay = addCivilDays(selectedDay, direction);
+      setSelectedDay(nextDay);
+      if (nextDay.slice(0, 7) !== anchorDate.slice(0, 7)) {
+        onAnchorDateChange?.(nextDay);
+      }
+    },
+    [anchorDate, onAnchorDateChange, selectedDay],
+  );
 
   const handleJumpToDay = useCallback(() => {
     if (!selectedDay) {
@@ -1238,11 +1273,12 @@ function CalendarMonthViewInner({
         })}
       </View>
 
-      {/* Day detail bottom sheet (SwipeDismissSheet: swipe up on grip to jump to Day, swipe down to dismiss) */}
+      {/* Day detail bottom sheet (SwipeDismissSheet: swipe up on grip to jump to Day, swipe down to dismiss, swipe left/right to step days) */}
       <SwipeDismissSheet
         visible={selectedCell !== null}
         onDismiss={handleCloseSheet}
         onSwipeUp={handleJumpToDay}
+        onSwipeHorizontal={handleSwipeDaySheetHorizontal}
         presentation="sheet"
         maxHeightRatio={0.55}
         backdropAccessibilityLabel="Close day events"
