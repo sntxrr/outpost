@@ -54,6 +54,11 @@ if [[ ! -x $outpost_drive_bin ]]; then
 fi
 
 echo "==> Running Nautilus 4.0/4.1, Nemo 3.0, and Caja 2.0 pytest suite"
+# Keep `-W error` strict for our extension/tests while ignoring Ubuntu 24.04
+# PyGObject's internal `gi.overrides` deprecation warning on `import GLib`.
 PYTHONDONTWRITEBYTECODE=1 \
     OUTPOST_DRIVE_BIN="$outpost_drive_bin" \
-    pytest -v -W error -o cache_dir=/tmp/outpost-nautilus-pytest-cache "$ext_dir/tests"
+    pytest -v \
+        -W error \
+        -W "ignore:GLib\.unix_signal_add_full is deprecated:Warning:gi\.overrides" \
+        -o cache_dir=/tmp/outpost-nautilus-pytest-cache "$ext_dir/tests"
