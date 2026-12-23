@@ -263,22 +263,21 @@ const SwipeableDraftRow = memo(function SwipeableDraftRow({
     if (!onDiscard) {
       return [];
     }
-    const label = item.kind === 'draft' ? 'Discard' : 'Trash';
     return [
       {
         key: 'discard',
-        label,
+        label: 'Discard',
         tone: 'danger',
         kind: isOffline ? 'in-place' : 'removing',
         disabled: isOffline,
-        accessibilityLabel: item.kind === 'draft' ? 'Discard draft' : 'Move draft to Trash',
+        accessibilityLabel: 'Discard draft',
         testID: `email-draft-swipe-discard-${item.id}`,
         commitTestID: `email-draft-swipe-commit-${item.id}`,
         icon: (fg) => <Trash2 size={16} color={fg} strokeWidth={1.9} />,
         onPress: onDiscard,
       },
     ];
-  }, [isOffline, item.id, item.kind, onDiscard]);
+  }, [isOffline, item.id, onDiscard]);
 
   const foregroundStyle = useMemo(
     () => ({ backgroundColor: colors.bgCanvas }),

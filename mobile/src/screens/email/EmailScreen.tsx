@@ -309,8 +309,19 @@ function EmailScreenInner({
     readonly targets: readonly EmailListItem[];
     readonly missingAccountIds: readonly string[];
     readonly extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string };
+    readonly clearSelection?: boolean;
   } | null>(null);
   const [createArchiveBusy, setCreateArchiveBusy] = useState(false);
+  const [permanentDeletePrompt, setPermanentDeletePrompt] = useState<{
+    readonly targets: readonly EmailListItem[];
+    readonly extra?: {
+      readonly destinationFolderId?: string;
+      readonly wakeAt?: string;
+      readonly suppressToast?: boolean;
+    };
+    readonly clearSelection?: boolean;
+  } | null>(null);
+  const [permanentDeleteBusy, setPermanentDeleteBusy] = useState(false);
   const [singleAddToTasksItem, setSingleAddToTasksItem] = useState<EmailListItem | null>(null);
   const [singleCalendarSeed, setSingleCalendarSeed] = useState<MailCalendarQuickSeed | null>(null);
 
@@ -1056,6 +1067,8 @@ function EmailScreenInner({
         readonly destinationFolderId?: string;
         readonly wakeAt?: string;
         readonly skipArchiveCheck?: boolean;
+        readonly skipDeleteConfirm?: boolean;
+        readonly clearSelectionOnConfirm?: boolean;
         readonly suppressToast?: boolean;
       },
     ): Promise<boolean> => {
@@ -1064,6 +1077,21 @@ function EmailScreenInner({
       }
 
       const targetIds = targets.map((t) => t.id);
+
+      // Require ConfirmSheet confirmation before executing permanent delete (single or bulk).
+      if (
+        actionKind === 'delete' &&
+        !extra?.skipDeleteConfirm &&
+        !isOffline &&
+        apiClient
+      ) {
+        setPermanentDeletePrompt({
+          targets,
+          extra,
+          clearSelection: Boolean(extra?.clearSelectionOnConfirm),
+        });
+        return false;
+      }
 
       // If archiving online in an account with no Archive folder, offer to create it first.
       if (
@@ -1081,14 +1109,32 @@ function EmailScreenInner({
           ),
         ];
         if (missingIds.length > 0) {
-          setCreateArchivePrompt({ targets, missingAccountIds: missingIds, extra });
+          setCreateArchivePrompt({
+            targets,
+            missingAccountIds: missingIds,
+            extra,
+            clearSelection: Boolean(extra?.clearSelectionOnConfirm),
+          });
           return false;
         }
       }
-      // Snapshot ALL thread message_ids in grouped mode (from query cache or conversation endpoint)
-      // rather than acting only on latest_message_id.
+      // For permanent delete in a grouped Trash/Spam folder, send conversation_ids +
+      // folder_id (matching Web) so the server atomically removes every message in
+      // that folder without failing when other messages of the thread live elsewhere.
+      const scopeFolderId =
+        activeSelection.kind === 'folder' ? activeSelection.id : undefined;
+      const deleteConversationIdSet = new Set<string>();
       const resolvedMessageIdSet = new Set<string>();
       for (const target of targets) {
+        if (
+          actionKind === 'delete' &&
+          target.mode === 'grouped' &&
+          target.threadId &&
+          scopeFolderId
+        ) {
+          deleteConversationIdSet.add(target.threadId);
+          continue;
+        }
         let ids: readonly string[] = target.messageIds;
         if (target.mode === 'grouped' && target.messageCount > ids.length && target.threadId) {
           const cachedConv = queryClient.getQueryData<{
@@ -1117,9 +1163,13 @@ function EmailScreenInner({
         }
       }
       const messageIds = [...resolvedMessageIdSet];
+      const conversationIds = [...deleteConversationIdSet];
       const result = await executeMailTriageAction({
         actionKind,
         messageIds,
+        ...(conversationIds.length > 0
+          ? { conversationIds, folderId: scopeFolderId }
+          : {}),
         destinationFolderId: extra?.destinationFolderId,
         wakeAt: extra?.wakeAt,
         displayLabel:
@@ -1388,12 +1438,15 @@ function EmailScreenInner({
         await ensureArchiveFolderForAccount(apiClient, accountId, folders);
       }
       await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
-      const { targets, extra } = createArchivePrompt;
+      const { targets, extra, clearSelection } = createArchivePrompt;
       setCreateArchivePrompt(null);
-      await applyTriageToItems(targets, 'archive', {
+      const ok = await applyTriageToItems(targets, 'archive', {
         ...extra,
         skipArchiveCheck: true,
       });
+      if (ok && clearSelection) {
+        setSelectedIds(new Set());
+      }
     } catch (err) {
       showToast({
         message: err instanceof Error ? err.message : 'Could not create Archive folder.',
@@ -1403,7 +1456,36 @@ function EmailScreenInner({
     } finally {
       setCreateArchiveBusy(false);
     }
-  }, [apiClient, applyTriageToItems, createArchivePrompt, folders, queryClient]);
+  }, [apiClient, applyTriageToItems, createArchivePrompt, folders, queryClient, setSelectedIds]);
+
+  const handleConfirmPermanentDelete = useCallback(async () => {
+    if (!permanentDeletePrompt) {
+      return;
+    }
+    const prompt = permanentDeletePrompt;
+    setPermanentDeleteBusy(true);
+    try {
+      const ok = await applyTriageToItems(prompt.targets, 'delete', {
+        ...prompt.extra,
+        skipDeleteConfirm: true,
+      });
+      if (ok && prompt.clearSelection) {
+        setSelectedIds(new Set());
+      }
+    } catch (err) {
+      showToast({
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not delete permanently.',
+        tone: 'error',
+      });
+      bumpRowResetVersions(prompt.targets.map((t) => t.id));
+    } finally {
+      setPermanentDeleteBusy(false);
+      setPermanentDeletePrompt(null);
+    }
+  }, [applyTriageToItems, bumpRowResetVersions, permanentDeletePrompt, setSelectedIds]);
 
   const handleDiscardDraftItem = useCallback(
     async (draftItem: MailDraftsViewItem): Promise<boolean> => {
@@ -1423,23 +1505,17 @@ function EmailScreenInner({
           }
           showToast({ message: 'Discarded draft' });
         } else {
-          const res = await executeMailTriageAction({
-            actionKind: 'trash',
-            messageIds: [draftItem.id],
-            displayLabel: draftItem.subject || '(No subject)',
-            isOffline,
-            queueEngine,
-            apiClient,
+          const res = await apiClient.POST('/api/v1/mail/drafts/discard', {
+            body: { message_ids: [draftItem.id] },
           });
-          if (res.status === 'error' || res.status === 'offline_blocked') {
-            showToast({ message: res.message, tone: 'error' });
-            bumpRowResetVersions([draftKey]);
-            return false;
+          if (!res.response.ok) {
+            if (res.response.status === 404) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            }
+            const detail = (res.error as { detail?: string } | undefined)?.detail;
+            throw new Error(detail || `Could not discard draft (${res.response.status}).`);
           }
-          showTrashToast({
-            title: draftItem.subject || '(No subject)',
-            singularLabel: 'draft',
-          });
+          showToast({ message: 'Discarded draft' });
         }
         void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
         return true;
@@ -1452,7 +1528,7 @@ function EmailScreenInner({
         return false;
       }
     },
-    [apiClient, bumpRowResetVersions, isOffline, queryClient, queueEngine],
+    [apiClient, bumpRowResetVersions, isOffline, queryClient],
   );
 
   const handleSelectItem = useCallback(
@@ -1522,8 +1598,15 @@ function EmailScreenInner({
       const targets = extra?.targetItem
         ? [extra.targetItem]
         : visibleItems.filter((item) => selectedIds.has(item.id));
-      void applyTriageToItems(targets, actionKind, extra).then(() => {
-        if (!extra?.targetItem) {
+      if (!extra?.targetItem && targets.length === 0) {
+        setSelectedIds(new Set());
+        return;
+      }
+      void applyTriageToItems(targets, actionKind, {
+        ...extra,
+        clearSelectionOnConfirm: !extra?.targetItem,
+      }).then((executed) => {
+        if (executed && !extra?.targetItem) {
           setSelectedIds(new Set());
         }
       });
@@ -2235,6 +2318,7 @@ function EmailScreenInner({
             messageId={selectedItem.latestMessageId}
             item={selectedItem}
             senderPhotos={safeSenderPhotos}
+            folderId={activeSelection.kind === 'folder' ? activeSelection.id : undefined}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -2271,6 +2355,7 @@ function EmailScreenInner({
             threadId={explicitDetailTarget.threadId}
             messageId={explicitDetailTarget.messageId}
             senderPhotos={safeSenderPhotos}
+            folderId={activeSelection.kind === 'folder' ? activeSelection.id : undefined}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -2285,6 +2370,12 @@ function EmailScreenInner({
             cacheStore={cacheStore}
             instanceUrl={instanceUrl}
             isOffline={isOffline}
+            onClose={() => {
+              setExplicitDetailTarget(null);
+              if (isPhoneLayout) {
+                setDetailOpen(false);
+              }
+            }}
             onApplyViewOverride={(viewId, action, msgIds) =>
               handleApplyViewOverride(viewId, action, msgIds)
             }
@@ -2305,6 +2396,27 @@ function EmailScreenInner({
       })
       .join(', ');
   }, [accounts, createArchivePrompt]);
+
+  const permanentDeleteCopy = useMemo(() => {
+    if (!permanentDeletePrompt || permanentDeletePrompt.targets.length === 0) {
+      return { title: 'Delete permanently?', message: '' };
+    }
+    const count = permanentDeletePrompt.targets.length;
+    const noun =
+      permanentDeletePrompt.targets[0]?.mode === 'grouped'
+        ? 'conversation'
+        : 'message';
+    if (count === 1) {
+      return {
+        title: `Delete ${noun} permanently?`,
+        message: `This ${noun} will be permanently deleted. This cannot be undone.`,
+      };
+    }
+    return {
+      title: `Delete ${count} ${noun}s permanently?`,
+      message: `These ${count} ${noun}s will be permanently deleted. This cannot be undone.`,
+    };
+  }, [permanentDeletePrompt]);
 
   return (
     <View style={styles.root}>
@@ -2347,6 +2459,31 @@ function EmailScreenInner({
         testID="email-create-archive"
         sheetTestID="email-create-archive-dialog"
         backdropAccessibilityLabel="Close create archive prompt"
+        tabletMaxWidth={380}
+      />
+
+      <ConfirmSheet
+        visible={permanentDeletePrompt !== null}
+        destructive
+        title={permanentDeleteCopy.title}
+        message={permanentDeleteCopy.message}
+        confirmLabel="Delete permanently"
+        cancelLabel="Cancel"
+        busy={permanentDeleteBusy}
+        confirmDisabled={isOffline}
+        onConfirm={() => void handleConfirmPermanentDelete()}
+        onDismiss={() => {
+          if (permanentDeleteBusy) {
+            return;
+          }
+          if (permanentDeletePrompt) {
+            bumpRowResetVersions(permanentDeletePrompt.targets.map((t) => t.id));
+          }
+          setPermanentDeletePrompt(null);
+        }}
+        testID="email-permanent-delete-confirm"
+        sheetTestID="email-permanent-delete-confirm-dialog"
+        backdropAccessibilityLabel="Close permanent delete confirmation"
         tabletMaxWidth={380}
       />
 

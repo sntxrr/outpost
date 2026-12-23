@@ -2007,6 +2007,8 @@ export interface FetchMailConversationOptions {
   readonly signal?: AbortSignal;
   readonly cacheStore?: CacheStore | null;
   readonly isOffline?: boolean;
+  /** Also return messages whose only copies are in Trash or Spam. */
+  readonly includeTrash?: boolean;
   readonly onNotFound?: () => void;
 }
 
@@ -2019,7 +2021,7 @@ export async function fetchMailConversation(
   apiClient: OutpostApiClient | null | undefined,
   options: FetchMailConversationOptions,
 ): Promise<MailConversation | null> {
-  const { threadId, signal, cacheStore, isOffline, onNotFound } = options;
+  const { threadId, signal, cacheStore, isOffline, includeTrash, onNotFound } = options;
   if (!threadId.trim()) {
     return null;
   }
@@ -2029,7 +2031,10 @@ export async function fetchMailConversation(
   try {
     const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
       signal,
-      params: { path: { id: threadId } },
+      params: {
+        path: { id: threadId },
+        ...(includeTrash ? { query: { include_trash: true } } : {}),
+      },
     });
     if (!res.response.ok) {
       if (res.response.status === 404) {
@@ -2430,8 +2435,12 @@ export async function fetchMailListPage(
 
 export interface ExecuteMailTriageInput {
   readonly actionKind: MailTriageActionKind;
-  /** Explicit snapshotted `msg_...` IDs. Never `conversation_ids`. */
+  /** Explicit snapshotted `msg_...` IDs (used for offline-safe actions and flat-mode deletes). */
   readonly messageIds: readonly string[];
+  /** Optional `thr_...` conversation IDs scoped by `folderId` for online-only `delete`. */
+  readonly conversationIds?: readonly string[];
+  /** Optional folder ID (`mfl_...`) scoping `conversationIds` for online-only `delete`. */
+  readonly folderId?: string;
   readonly destinationFolderId?: string;
   readonly wakeAt?: string;
   readonly displayLabel?: string;
@@ -2451,7 +2460,10 @@ export type ExecuteMailTriageResult =
  * absolute read/pin/star states.
  * - Offline-safe actions enqueue into `#1088`'s `PendingChangesEngine` when
  *   available (triggering an immediate flush when online).
- * - `delete` (Delete forever) is strictly online-only and refuses offline.
+ * - `delete` (Delete forever) is strictly online-only and refuses offline; in
+ *   grouped Trash/Spam views it sends `conversation_ids` + `folder_id` so the
+ *   server permanently deletes every copy in that folder without failing on
+ *   copies in other folders.
  */
 export async function executeMailTriageAction(
   input: ExecuteMailTriageInput,
@@ -2459,11 +2471,15 @@ export async function executeMailTriageAction(
   const uniqueIds = Array.from(
     new Set(input.messageIds.map((id) => id.trim()).filter((id) => id.length > 0)),
   );
-  if (uniqueIds.length === 0) {
-    return { status: 'error', message: 'No messages selected.' };
-  }
+  const uniqueConversationIds = Array.from(
+    new Set((input.conversationIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0)),
+  );
+  const scopedFolderId = input.folderId?.trim() || undefined;
 
   if (input.actionKind === 'delete') {
+    if (uniqueIds.length === 0 && uniqueConversationIds.length === 0) {
+      return { status: 'error', message: 'No messages selected.' };
+    }
     if (input.isOffline) {
       return {
         status: 'offline_blocked',
@@ -2473,19 +2489,37 @@ export async function executeMailTriageAction(
     if (!input.apiClient) {
       return { status: 'error', message: 'Not connected to Instance.' };
     }
-    const res = await input.apiClient.POST('/api/v1/mail/messages/actions', {
-      body: {
-        action: 'delete',
-        message_ids: uniqueIds,
-      },
-    });
-    if (!res.response.ok) {
+    try {
+      const res = await input.apiClient.POST('/api/v1/mail/messages/actions', {
+        body: {
+          action: 'delete',
+          ...(uniqueIds.length > 0 ? { message_ids: uniqueIds } : {}),
+          ...(uniqueConversationIds.length > 0
+            ? { conversation_ids: uniqueConversationIds }
+            : {}),
+          ...(scopedFolderId ? { folder_id: scopedFolderId } : {}),
+        },
+      });
+      if (!res.response.ok) {
+        return {
+          status: 'error',
+          message: `Could not delete permanently (${res.response.status}).`,
+        };
+      }
+      return { status: 'sent' };
+    } catch (err) {
       return {
         status: 'error',
-        message: `Could not delete permanently (${res.response.status}).`,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not delete permanently.',
       };
     }
-    return { status: 'sent' };
+  }
+
+  if (uniqueIds.length === 0) {
+    return { status: 'error', message: 'No messages selected.' };
   }
 
   if (input.actionKind === 'move_to_inbox' || input.actionKind === 'not_spam') {

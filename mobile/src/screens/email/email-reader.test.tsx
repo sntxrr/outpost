@@ -63,12 +63,13 @@ import {
   resetSessionDismissedUnsubscribes,
 } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
-import type {
-  MailAttachmentMeta,
-  MailInvitation,
-  MailMessageDetail,
-  SenderPhoto,
-  SenderPhotoRecord,
+import {
+  MAIL_QUERY_KEYS,
+  type MailAttachmentMeta,
+  type MailInvitation,
+  type MailMessageDetail,
+  type SenderPhoto,
+  type SenderPhotoRecord,
 } from './mail-queries';
 
 jest.mock('expo-clipboard', () => ({
@@ -2606,6 +2607,180 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       qc.clear();
       await cacheStore.close();
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires ConfirmSheet before standalone EmailThreadView executes permanent delete in Trash and snapshots targets when opened (#1330)', async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const actionPosts: unknown[] = [];
+    const conversationQueries: unknown[] = [];
+    const onClose = jest.fn();
+
+    const apiClient = {
+      GET: jest.fn(async (path: string, init?: { params?: { query?: unknown } }) => {
+        if (path === '/api/v1/mail/conversations/{id}') {
+          conversationQueries.push(init?.params?.query);
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'thr_standalone_trash',
+              subject: 'Trashed Conversation',
+              messages: [
+                makeMessageDetail({
+                  id: 'msg_standalone_trash',
+                  thread_id: 'thr_standalone_trash',
+                  folder_id: 'mfl_trash_1',
+                  subject: 'Trashed Conversation',
+                  is_read: true,
+                }),
+              ],
+              drafts: [],
+            },
+          };
+        }
+        if (path === '/api/v1/mail/messages/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: makeMessageDetail({
+              id: 'msg_flat_trash_1',
+              thread_id: 'thr_flat_trash',
+              folder_id: 'mfl_trash_1',
+              subject: 'Flat Trashed Message',
+              is_read: true,
+            }),
+          };
+        }
+        if (path === '/api/v1/mail/vips') {
+          return { response: new Response(null, { status: 200 }), data: { items: [] } };
+        }
+        if (path === '/api/v1/mail/folders/suggestions') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { suggested: [], recent: [] },
+          };
+        }
+        return { response: new Response(null, { status: 200 }), data: {} };
+      }),
+      POST: jest.fn(async (path: string, init?: { body?: unknown }) => {
+        if (path === '/api/v1/mail/messages/actions') {
+          actionPosts.push(init?.body);
+        }
+        return {
+          response: new Response(null, { status: 200 }),
+          data: { message_ids: ['msg_standalone_trash'], moved: [] },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_standalone_trash"
+              folderId="mfl_trash_1"
+              folderRole="trash"
+              apiClient={apiClient}
+              isOffline={false}
+              markReadDelay="manual"
+              onClose={onClose}
+              instanceUrl="https://mail.outpost.test"
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText('Trashed Conversation')).toBeTruthy();
+      });
+      // Grouped Trash reader fetches conversation with include_trash=true.
+      expect(conversationQueries).toContainEqual({ include_trash: true });
+
+      const deleteBtn = screen.getByTestId('email-reader-slot-trash');
+      await fireEvent.press(deleteBtn);
+
+      expect(await screen.findByTestId('email-reader-permanent-delete-confirm')).toBeTruthy();
+      expect(screen.getByTestId('email-reader-permanent-delete-confirm-grab-handle')).toBeTruthy();
+      expect(actionPosts).toHaveLength(0);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByTestId('email-reader-permanent-delete-confirm-cancel'));
+      expect(screen.queryByTestId('email-reader-permanent-delete-confirm')).toBeNull();
+      expect(actionPosts).toHaveLength(0);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await fireEvent.press(deleteBtn);
+      await fireEvent.press(await screen.findByTestId('email-reader-permanent-delete-confirm-confirm'));
+      await waitFor(() => {
+        expect(actionPosts).toEqual([
+          {
+            action: 'delete',
+            conversation_ids: ['thr_standalone_trash'],
+            folder_id: 'mfl_trash_1',
+          },
+        ]);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+
+      // Flat-mode standalone reader snapshots message_ids when ConfirmSheet opens
+      // so a later message arrival/prop update cannot change what gets deleted.
+      await view.rerender(
+        <QueryClientProvider client={qc}>
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <ThemeProvider initialMode="light">
+              <EmailThreadView
+                mode="flat"
+                messageId="msg_flat_trash_1"
+                folderId="mfl_trash_1"
+                folderRole="trash"
+                apiClient={apiClient}
+                isOffline={false}
+                markReadDelay="manual"
+                onClose={onClose}
+                instanceUrl="https://mail.outpost.test"
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Flat Trashed Message')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('email-reader-slot-trash'));
+      expect(await screen.findByTestId('email-reader-permanent-delete-confirm')).toBeTruthy();
+
+      // Simulate a new message replacing the query cache while ConfirmSheet is still open
+      await act(async () => {
+        qc.setQueryData(
+          MAIL_QUERY_KEYS.message('msg_flat_trash_1'),
+          makeMessageDetail({
+            id: 'msg_arrived_later',
+            thread_id: 'thr_flat_trash',
+            folder_id: 'mfl_trash_1',
+            subject: 'Flat Trashed Message',
+            is_read: true,
+          }),
+        );
+      });
+
+      await fireEvent.press(screen.getByTestId('email-reader-permanent-delete-confirm-confirm'));
+      await waitFor(() => {
+        expect(actionPosts).toHaveLength(2);
+        expect(actionPosts[1]).toEqual({
+          action: 'delete',
+          message_ids: ['msg_flat_trash_1'],
+        });
+      });
+    } finally {
+      qc.clear();
+      await view.unmount();
     }
   });
 });

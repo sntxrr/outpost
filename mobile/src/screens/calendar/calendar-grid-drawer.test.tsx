@@ -837,12 +837,22 @@ describe('Slice 5: CalendarTrashView & CalendarSyncConflictBanner', () => {
 
     await fireEvent.press(screen.getByTestId('calendar-trash-delete-evt_trash_42'));
     expect(screen.getByTestId('calendar-trash-delete-confirm')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    expect(screen.getByTestId('calendar-trash-delete-confirm-grab-handle')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-confirm-cancel'));
+    expect(onPermanentDelete).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-evt_trash_42'));
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-confirm-confirm'));
     expect(onPermanentDelete).toHaveBeenCalledWith(trashItem);
 
     await fireEvent.press(screen.getByTestId('calendar-trash-empty-button'));
     expect(screen.getByTestId('calendar-trash-empty-confirm')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    expect(screen.getByTestId('calendar-trash-empty-confirm-grab-handle')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-trash-empty-confirm-cancel'));
+    expect(onEmptyTrash).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByTestId('calendar-trash-empty-button'));
+    await fireEvent.press(screen.getByTestId('calendar-trash-empty-confirm-confirm'));
     expect(onEmptyTrash).toHaveBeenCalledTimes(1);
 
     await fireEvent.press(screen.getByTestId('calendar-trash-back'));
@@ -921,8 +931,9 @@ describe('Slice 5: CalendarTrashView & CalendarSyncConflictBanner', () => {
 
     await fireEvent.press(screen.getByTestId('calendar-trash-delete-calendar-cal_bundle_1'));
     expect(screen.getByTestId('calendar-trash-delete-confirm')).toBeTruthy();
+    expect(screen.getByTestId('calendar-trash-delete-confirm-grab-handle')).toBeTruthy();
     expect(screen.getByText('Delete Calendar permanently?')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-confirm-confirm'));
     expect(onPermanentDeleteCalendar).toHaveBeenCalledWith(trashedCal);
   });
 
@@ -932,7 +943,7 @@ describe('Slice 5: CalendarTrashView & CalendarSyncConflictBanner', () => {
       events: [],
     });
     const origGet = mockWithCap.client.GET;
-    const calTrashBundles: Array<Record<string, unknown>> = [];
+    const calTrashBundles: Record<string, unknown>[] = [];
     mockWithCap.client.GET = jest.fn(async (path: string, opts?: unknown) => {
       if (path === '/api/v1/calendar/trash/calendars') {
         return {
@@ -2336,10 +2347,10 @@ describe('Calendar pull-to-refresh upstream sync and SSE job.updated sequencing 
       expect(restoredBundleIds).toContain('cal_old');
     });
 
-    // 3. Permanently delete Temp Plan bundle via confirmation -> calls permanent delete endpoint.
+    // 3. Permanently delete Temp Plan bundle via shared ConfirmSheet -> calls permanent delete endpoint.
     await screen.findByTestId('calendar-trash-calendar-row-cal_purge');
     await fireEvent.press(screen.getByTestId('calendar-trash-delete-calendar-cal_purge'));
-    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-confirm-confirm'));
     await waitFor(() => {
       expect(permanentlyDeletedBundleIds).toEqual(['cal_purge']);
     });
