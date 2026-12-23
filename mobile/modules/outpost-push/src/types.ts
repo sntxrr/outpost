@@ -67,6 +67,44 @@ export interface PushTokenInfo {
   readonly apnsEnvironment: ApnsEnvironment | null;
 }
 
+export type PushTokenUnavailableReason =
+  | 'native_module_unavailable'
+  | 'firebase_not_configured'
+  | 'token_fetch_failed'
+  | 'apns_environment_unsupported'
+  | 'apns_registration_failed'
+  | 'apns_token_pending';
+
+export interface PushTokenError {
+  readonly reason: PushTokenUnavailableReason;
+  /**
+   * True when this build or runtime environment cannot obtain a remote push
+   * token (e.g. Android without `google-services.json`, iOS Simulator, missing
+   * `aps-environment` entitlement, or unlinked native module).
+   */
+  readonly permanent: boolean;
+  /** Optional platform error detail for transient failures. */
+  readonly message?: string;
+}
+
+export type PushTokenStatus =
+  | {
+      readonly status: 'ok';
+      readonly info: PushTokenInfo;
+    }
+  | ({
+      readonly status: 'unavailable';
+    } & PushTokenError);
+
+export interface PushChallengeVerifiedEvent {
+  readonly deviceId: string;
+  readonly verifiedAt: string;
+}
+
+export type PushTokenEvent = PushTokenInfo;
+
+export type PushTokenErrorEvent = PushTokenError;
+
 export type SweepDeliveredStatus = 'ok' | 'unavailable' | 'unauthenticated' | 'error';
 
 export interface SweepDeliveredResult {
@@ -116,6 +154,7 @@ export interface OutpostPushBridge {
   signChallenge(input: SignPushChallengeInput): Promise<SignPushChallengeResult>;
   setPendingChallengeContext(context: PendingChallengeContext | null): Promise<void>;
   getPushTokenInfo(): Promise<PushTokenInfo | null>;
+  getPushTokenStatus(options?: { readonly refresh?: boolean }): Promise<PushTokenStatus>;
   getApnsEnvironment(): Promise<ApnsEnvironment | null>;
   sweepDelivered(): Promise<SweepDeliveredResult>;
   setBadgeCount(count: number): Promise<boolean>;
@@ -128,5 +167,12 @@ export interface OutpostPushBridge {
   ): PushEventSubscription;
   addNotificationTapListener(
     listener: (event: PushNotificationTapEvent) => void,
+  ): PushEventSubscription;
+  addChallengeVerifiedListener(
+    listener: (event: PushChallengeVerifiedEvent) => void,
+  ): PushEventSubscription;
+  addPushTokenListener(listener: (event: PushTokenEvent) => void): PushEventSubscription;
+  addPushTokenErrorListener(
+    listener: (event: PushTokenErrorEvent) => void,
   ): PushEventSubscription;
 }

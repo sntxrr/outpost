@@ -35,7 +35,8 @@ class OutpostFirebaseMessagingService : FirebaseMessagingService() {
       crypto = crypto,
       stateStorage = stateStorage,
       foregroundState = OutpostPushEventBus.shared,
-      eventSink = OutpostPushEventBus.shared
+      eventSink = OutpostPushEventBus.shared,
+      challengeBuffer = OutpostPushProvider.challengeBuffer
     )
     return Triple(processor, sweeper, stateStorage)
   }
@@ -67,5 +68,12 @@ class OutpostFirebaseMessagingService : FirebaseMessagingService() {
     runCatching {
       OutpostPushProvider.stateStorage(applicationContext).writeCachedFcmToken(trimmed)
     }
+    OutpostPushEventBus.shared.emitPushToken(
+      PushTokenEvent(
+        platform = "android",
+        token = trimmed,
+        apnsEnvironment = null
+      )
+    )
   }
 }

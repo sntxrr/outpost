@@ -45,12 +45,40 @@ class OutpostPushModule : Module() {
     )
   }
 
+  private fun messageProcessor(): OutpostPushMessageProcessor {
+    val appCtx = context.applicationContext
+    val authBridge = OutpostPushProvider.authBridge(appCtx)
+    val httpClient = HttpUrlConnectionPushHttpClient()
+    val presenter = AndroidPushNotificationPresenter(appCtx)
+    val scheduler = WorkManagerHydrationScheduler(appCtx)
+    val sweeper = OutpostPushSweeper(
+      authBridge = authBridge,
+      httpClient = httpClient,
+      presenter = presenter,
+      hydrationScheduler = scheduler
+    )
+    return OutpostPushMessageProcessor(
+      authBridge = authBridge,
+      httpClient = httpClient,
+      presenter = presenter,
+      hydrationScheduler = scheduler,
+      sweeper = sweeper,
+      crypto = OutpostPushProvider.crypto(appCtx),
+      stateStorage = OutpostPushProvider.stateStorage(appCtx),
+      foregroundState = OutpostPushEventBus.shared,
+      eventSink = OutpostPushEventBus.shared,
+      challengeBuffer = OutpostPushProvider.challengeBuffer
+    )
+  }
+
   override fun definition() = ModuleDefinition {
     Name("OutpostPush")
 
     Events(
       OutpostPushEventBus.EVENT_FOREGROUND_PUSH_ALERT,
-      OutpostPushEventBus.EVENT_NOTIFICATION_TAP
+      OutpostPushEventBus.EVENT_NOTIFICATION_TAP,
+      OutpostPushEventBus.EVENT_CHALLENGE_VERIFIED,
+      OutpostPushEventBus.EVENT_PUSH_TOKEN
     )
 
     OnCreate {
@@ -129,8 +157,27 @@ class OutpostPushModule : Module() {
             promise.reject("INVALID_CHALLENGE_CONTEXT", "PendingChallengeContext is missing required fields", null)
             return@execute
           }
+          if (parsed == null) {
+            OutpostPushProvider.challengeBuffer.clear()
+            stateStorage().writePendingChallengeContext(null)
+            promise.resolve(null)
+            return@execute
+          }
           stateStorage().writePendingChallengeContext(parsed)
           promise.resolve(null)
+          // Replay any silent challenge that arrived before the registration HTTP
+          // response persisted PendingChallengeContext without blocking JS.
+          // Guard separately so executor shutdown during module teardown never
+          // rejects an already-resolved promise.
+          runCatching {
+            executor.execute {
+              runCatching {
+                runBlocking {
+                  messageProcessor().replayBufferedChallengeIfMatched()
+                }
+              }
+            }
+          }
         } catch (t: Throwable) {
           promise.reject("SET_PENDING_CHALLENGE_FAILED", t.message ?: "Failed to store challenge context", t)
         }
@@ -155,6 +202,24 @@ class OutpostPushModule : Module() {
         } catch (_: Throwable) {
           // Clean no-op when google-services.json is absent or Firebase is unavailable.
           promise.resolve(null)
+        }
+      }
+    }
+
+    AsyncFunction("getPushTokenStatus") { forceRefresh: Boolean?, promise: Promise ->
+      executor.execute {
+        try {
+          val result = OutpostFirebaseTokenProvider(context, stateStorage())
+            .getFcmTokenStatus(forceRefresh = forceRefresh == true)
+          promise.resolve(result.toMap())
+        } catch (t: Throwable) {
+          promise.resolve(
+            PushTokenFetchResult.Unavailable(
+              reason = OutpostPushExtras.REASON_TOKEN_FETCH_FAILED,
+              permanent = false,
+              message = t.message ?: "Could not fetch a push token from Google Play Services."
+            ).toMap()
+          )
         }
       }
     }
@@ -209,6 +274,7 @@ class OutpostPushModule : Module() {
       executor.execute {
         try {
           crypto().wipeDevicePushKey()
+          OutpostPushProvider.challengeBuffer.clear()
           OutpostPushEventBus.shared.clearPendingTaps()
           promise.resolve(null)
         } catch (t: Throwable) {

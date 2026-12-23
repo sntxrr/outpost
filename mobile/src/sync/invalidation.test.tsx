@@ -25,10 +25,12 @@ import {
   composeInvalidationRegistries,
   createInactiveTabInvalidationRegistry,
   createMailCacheInvalidationRegistry,
+  createPushDeviceInvalidationRegistry,
   defaultQueryKeysForChange,
   invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
+  isPushDeviceSyncChange,
   isTabFocused,
   resetTabFocusState,
   setTabFocused,
@@ -552,5 +554,51 @@ describe('Contacts SSE invalidation & AuthorizedImage cache busting (#1205)', ()
       resetTabFocusState();
       queryClient.clear();
     }
+  });
+});
+
+describe('push_device SSE invalidation (#1328)', () => {
+  it('maps settings/push_device changes strictly to ["push", "devices"] without over-invalidating unrelated settings queries', async () => {
+    const pushChange = {
+      seq: 101,
+      pillar: 'settings',
+      resource_type: 'push_device',
+      resource_id: 'mpd_123',
+      op: 'upsert' as const,
+    };
+    const prefsChange = {
+      seq: 102,
+      pillar: 'settings',
+      resource_type: 'preferences',
+      resource_id: 'prefs',
+      op: 'upsert' as const,
+    };
+
+    expect(defaultQueryKeysForChange(pushChange)).toEqual([['push', 'devices']]);
+    expect(isPushDeviceSyncChange(pushChange)).toBe(true);
+    expect(isPushDeviceSyncChange(prefsChange)).toBe(false);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    const notified: string[] = [];
+    const registry = createPushDeviceInvalidationRegistry((change) => {
+      notified.push(change.resource_id);
+    });
+
+    await invalidateQueriesForChanges(queryClient, [pushChange], registry);
+
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['push', 'devices'] });
+    expect(notified).toEqual(['mpd_123']);
+
+    invalidateSpy.mockClear();
+    notified.length = 0;
+
+    await invalidateQueriesForChanges(queryClient, [prefsChange], registry);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['settings'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['me', 'preferences'] });
+    expect(notified).toEqual([]);
+
+    queryClient.clear();
   });
 });

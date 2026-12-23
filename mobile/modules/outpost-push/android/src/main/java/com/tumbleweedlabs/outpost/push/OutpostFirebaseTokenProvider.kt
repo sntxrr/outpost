@@ -8,12 +8,14 @@ import java.util.concurrent.TimeUnit
 
 interface PushTokenProvider {
   fun getFcmToken(): String?
+  fun getFcmTokenStatus(forceRefresh: Boolean = false): PushTokenFetchResult
 }
 
 /**
- * Safe Firebase Messaging token lookup that degrades to a clean `null` no-op
- * when `google-services.json` is absent in local OSS dev builds (so FirebaseApp
- * is uninitialized or Firebase classes are unavailable).
+ * Safe Firebase Messaging token lookup that exposes structured unavailability
+ * reasons (`firebase_not_configured` vs. transient `token_fetch_failed`)
+ * instead of collapsing failures to `null`, while degrading cleanly when
+ * `google-services.json` is absent in local OSS dev builds.
  */
 class OutpostFirebaseTokenProvider(
   private val context: Context,
@@ -23,15 +25,43 @@ class OutpostFirebaseTokenProvider(
 ) : PushTokenProvider {
 
   override fun getFcmToken(): String? {
+    return (getFcmTokenStatus(forceRefresh = false) as? PushTokenFetchResult.Ok)?.token
+  }
+
+  override fun getFcmTokenStatus(forceRefresh: Boolean): PushTokenFetchResult {
     if (!firebaseReadyCheck()) {
-      return null
+      return PushTokenFetchResult.Unavailable(
+        reason = OutpostPushExtras.REASON_FIREBASE_NOT_CONFIGURED,
+        permanent = true,
+        message = "Firebase Cloud Messaging is not configured in this build."
+      )
     }
-    val live = runCatching { liveTokenFetcher() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+    var fetchErrorMessage: String? = null
+    val live = try {
+      liveTokenFetcher()?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (t: Throwable) {
+      fetchErrorMessage = extractFailureMessage(t)
+      null
+    }
+
     if (live != null) {
       runCatching { stateStorage.writeCachedFcmToken(live) }
-      return live
+      return PushTokenFetchResult.Ok(live)
     }
-    return stateStorage.readCachedFcmToken()
+
+    if (!forceRefresh) {
+      val cached = runCatching { stateStorage.readCachedFcmToken() }.getOrNull()
+      if (!cached.isNullOrEmpty()) {
+        return PushTokenFetchResult.Ok(cached)
+      }
+    }
+
+    return PushTokenFetchResult.Unavailable(
+      reason = OutpostPushExtras.REASON_TOKEN_FETCH_FAILED,
+      permanent = false,
+      message = fetchErrorMessage ?: "Could not fetch a push token from Google Play Services."
+    )
   }
 
   companion object {
@@ -46,11 +76,18 @@ class OutpostFirebaseTokenProvider(
     }
 
     private fun fetchLiveFirebaseToken(): String? {
-      return try {
-        Tasks.await(FirebaseMessaging.getInstance().token, TOKEN_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-      } catch (_: Throwable) {
-        null
-      }
+      return Tasks.await(
+        FirebaseMessaging.getInstance().token,
+        TOKEN_FETCH_TIMEOUT_SECONDS,
+        TimeUnit.SECONDS
+      )
+    }
+
+    private fun extractFailureMessage(t: Throwable): String? {
+      val root = generateSequence(t) { it.cause }.lastOrNull() ?: t
+      return root.message?.trim()?.takeIf { it.isNotEmpty() }
+        ?: t.message?.trim()?.takeIf { it.isNotEmpty() }
+        ?: root.javaClass.simpleName.takeIf { it.isNotEmpty() }
     }
   }
 }

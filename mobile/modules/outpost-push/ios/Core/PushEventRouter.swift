@@ -72,19 +72,50 @@ public enum PushAPNsEnvironmentDetector {
   }
 }
 
+private final class OnceTokenCompletion: @unchecked Sendable {
+  private let lock = NSLock()
+  private var done = false
+  private let completion: @Sendable (PushTokenStatus) -> Void
+
+  init(_ completion: @escaping @Sendable (PushTokenStatus) -> Void) {
+    self.completion = completion
+  }
+
+  func resolve(_ status: PushTokenStatus) {
+    lock.lock()
+    if done {
+      lock.unlock()
+      return
+    }
+    done = true
+    lock.unlock()
+    completion(status)
+  }
+}
+
 /// Thread-safe coordinator between `OutpostPushAppDelegateSubscriber` (APNs token,
-/// foreground suppression, cold-launch & warm notification taps) and
-/// `OutpostPushModule` (Expo JS bridge).
+/// registration errors, foreground suppression, cold-launch & warm notification
+/// taps) and `OutpostPushModule` (Expo JS bridge).
 public final class PushEventRouter: @unchecked Sendable {
   public typealias EventSink = @Sendable ([String: Any]) -> Void
+
+  private struct PendingTokenWaiter {
+    let id: UUID
+    let resolve: @Sendable (PushTokenStatus) -> Void
+  }
 
   private let lock = NSLock()
   private let clock: @Sendable () -> Date
   private var apnsToken: String?
   private var apnsEnvironment: ApnsEnvironment
+  private var lastApnsFailure: PushTokenFailure?
   private var initialTap: [String: Any]?
   private var onForegroundAlert: EventSink?
   private var onNotificationTap: EventSink?
+  private var onChallengeVerified: EventSink?
+  private var onPushToken: EventSink?
+  private var onPushTokenError: EventSink?
+  private var pendingTokenWaiters: [PendingTokenWaiter] = []
 
   public init(
     apnsEnvironment: ApnsEnvironment = PushAPNsEnvironmentDetector.detect(),
@@ -96,28 +127,85 @@ public final class PushEventRouter: @unchecked Sendable {
 
   public func setEventSink(
     onForegroundAlert: EventSink?,
-    onNotificationTap: EventSink?
+    onNotificationTap: EventSink?,
+    onChallengeVerified: EventSink? = nil,
+    onPushToken: EventSink? = nil,
+    onPushTokenError: EventSink? = nil
   ) {
     lock.lock()
     self.onForegroundAlert = onForegroundAlert
     self.onNotificationTap = onNotificationTap
+    self.onChallengeVerified = onChallengeVerified
+    self.onPushToken = onPushToken
+    self.onPushTokenError = onPushTokenError
     lock.unlock()
   }
 
   public func updateApnsToken(_ tokenData: Data) {
     let hex = PushAPNsEnvironmentDetector.hexEncodeToken(tokenData)
-    guard !hex.isEmpty else { return }
-    lock.lock()
-    apnsToken = hex
-    lock.unlock()
+    updateApnsTokenHex(hex)
   }
 
   public func updateApnsTokenHex(_ tokenHex: String) {
     let trimmed = tokenHex.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+
+    let info: PushTokenInfo
+    let tokenSink: EventSink?
+    let waiters: [PendingTokenWaiter]
     lock.lock()
     apnsToken = trimmed
+    lastApnsFailure = nil
+    info = PushTokenInfo(
+      platform: .ios,
+      token: trimmed,
+      apnsEnvironment: apnsEnvironment
+    )
+    tokenSink = onPushToken
+    waiters = pendingTokenWaiters
+    pendingTokenWaiters.removeAll()
     lock.unlock()
+
+    let status = PushTokenStatus.ok(info)
+    for waiter in waiters {
+      waiter.resolve(status)
+    }
+    tokenSink?(info.toDictionary())
+  }
+
+  public func recordApnsRegistrationError(_ error: Error) {
+    let failure = PushAPNsErrorClassifier.classify(error)
+
+    let errorSink: EventSink?
+    let waiters: [PendingTokenWaiter]
+    lock.lock()
+    if apnsToken == nil {
+      lastApnsFailure = failure
+    }
+    errorSink = onPushTokenError
+    waiters = pendingTokenWaiters
+    pendingTokenWaiters.removeAll()
+    lock.unlock()
+
+    let status = PushTokenStatus.unavailable(failure)
+    for waiter in waiters {
+      waiter.resolve(status)
+    }
+    errorSink?(failure.toDictionary())
+  }
+
+  public func handleChallengeVerified(deviceId: String) {
+    let trimmed = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    lock.lock()
+    let sink = onChallengeVerified
+    lock.unlock()
+
+    sink?([
+      "deviceId": trimmed,
+      "verifiedAt": OutpostAuthStoreCore.formatISO8601(clock()),
+    ])
   }
 
   public func getApnsEnvironment() -> ApnsEnvironment {
@@ -137,6 +225,98 @@ public final class PushEventRouter: @unchecked Sendable {
       token: apnsToken,
       apnsEnvironment: apnsEnvironment
     )
+  }
+
+  public func getPushTokenStatus() -> PushTokenStatus {
+    lock.lock()
+    defer { lock.unlock() }
+    if let apnsToken, !apnsToken.isEmpty {
+      return .ok(
+        PushTokenInfo(
+          platform: .ios,
+          token: apnsToken,
+          apnsEnvironment: apnsEnvironment
+        )
+      )
+    }
+    if let lastApnsFailure {
+      return .unavailable(lastApnsFailure)
+    }
+    return .unavailable(
+      PushTokenFailure(
+        reason: .apnsTokenPending,
+        permanent: false,
+        message: "Waiting for Apple Push Notification service token."
+      )
+    )
+  }
+
+  /// Re-invokes APNs registration (`UIApplication.shared.registerForRemoteNotifications()`)
+  /// on manual retry when no token is cached yet, resolving as soon as APNs answers
+  /// or falling back cleanly after `timeoutSeconds`.
+  public func requestApnsTokenRegistration(
+    timeoutSeconds: TimeInterval = 5,
+    triggerRegistration: @escaping @Sendable () -> Void,
+    completion: @escaping @Sendable (PushTokenStatus) -> Void
+  ) {
+    let waiterId = UUID()
+    let once = OnceTokenCompletion(completion)
+    let previousFailure: PushTokenFailure?
+
+    lock.lock()
+    if let apnsToken, !apnsToken.isEmpty {
+      let info = PushTokenInfo(
+        platform: .ios,
+        token: apnsToken,
+        apnsEnvironment: apnsEnvironment
+      )
+      lock.unlock()
+      once.resolve(.ok(info))
+      return
+    }
+    previousFailure = lastApnsFailure
+    pendingTokenWaiters.append(
+      PendingTokenWaiter(id: waiterId, resolve: { status in
+        once.resolve(status)
+      })
+    )
+    lock.unlock()
+
+    let clampedTimeout = max(0.05, timeoutSeconds)
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + clampedTimeout) { [weak self] in
+      if let self {
+        self.lock.lock()
+        self.pendingTokenWaiters.removeAll { $0.id == waiterId }
+        if let apnsToken = self.apnsToken, !apnsToken.isEmpty {
+          let info = PushTokenInfo(
+            platform: .ios,
+            token: apnsToken,
+            apnsEnvironment: self.apnsEnvironment
+          )
+          self.lock.unlock()
+          once.resolve(.ok(info))
+          return
+        }
+        let currentFailure = self.lastApnsFailure ?? previousFailure
+        self.lock.unlock()
+
+        if let currentFailure {
+          once.resolve(.unavailable(currentFailure))
+          return
+        }
+      }
+      once.resolve(
+        .unavailable(
+          PushTokenFailure(
+            reason: .apnsRegistrationFailed,
+            permanent: false,
+            message: "Timed out waiting for Apple Push Notification service."
+          )
+        )
+      )
+    }
+
+    triggerRegistration()
   }
 
   public static func silentOperation(from userInfo: [AnyHashable: Any]) -> String? {

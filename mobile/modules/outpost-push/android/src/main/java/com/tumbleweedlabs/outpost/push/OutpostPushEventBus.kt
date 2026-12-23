@@ -10,6 +10,8 @@ interface PushForegroundState {
 interface PushEventSink {
   fun emitForegroundPushAlert(event: ForegroundPushAlertEvent)
   fun emitNotificationTap(event: NotificationTapEvent)
+  fun emitChallengeVerified(event: ChallengeVerifiedEvent) {}
+  fun emitPushToken(event: PushTokenEvent) {}
 }
 
 /**
@@ -65,6 +67,16 @@ class OutpostPushEventBus(
   override fun emitForegroundPushAlert(event: ForegroundPushAlertEvent) {
     val emitter = synchronized(lock) { jsEventEmitter }
     emitter?.invoke(EVENT_FOREGROUND_PUSH_ALERT, event.toMap())
+  }
+
+  override fun emitChallengeVerified(event: ChallengeVerifiedEvent) {
+    val emitter = synchronized(lock) { jsEventEmitter }
+    emitter?.invoke(EVENT_CHALLENGE_VERIFIED, event.toMap())
+  }
+
+  override fun emitPushToken(event: PushTokenEvent) {
+    val emitter = synchronized(lock) { jsEventEmitter }
+    emitter?.invoke(EVENT_PUSH_TOKEN, event.toMap())
   }
 
   override fun emitNotificationTap(event: NotificationTapEvent) {
@@ -215,6 +227,8 @@ class OutpostPushEventBus(
   companion object {
     const val EVENT_FOREGROUND_PUSH_ALERT = "onForegroundPushAlert"
     const val EVENT_NOTIFICATION_TAP = "onNotificationTap"
+    const val EVENT_CHALLENGE_VERIFIED = "onChallengeVerified"
+    const val EVENT_PUSH_TOKEN = "onPushToken"
     const val LAUNCH_MODE_COLD = "cold_launch"
     const val LAUNCH_MODE_WARM = "warm_tap"
 

@@ -50,6 +50,9 @@ public final class OutpostPushCore: @unchecked Sendable {
       keyStore: keyStore,
       pendingStore: pendingChallengeStore,
       httpClient: httpClient,
+      onChallengeVerified: { deviceId in
+        eventRouter.handleChallengeVerified(deviceId: deviceId)
+      },
       clock: clock
     )
     self.deliveredSweeper = PushDeliveredSweeper(
@@ -121,6 +124,22 @@ public final class OutpostPushCore: @unchecked Sendable {
 
   public func getPushTokenInfo() -> PushTokenInfo? {
     eventRouter.getPushTokenInfo()
+  }
+
+  public func getPushTokenStatus() -> PushTokenStatus {
+    eventRouter.getPushTokenStatus()
+  }
+
+  public func requestPushTokenRegistration(
+    timeoutSeconds: TimeInterval = 5,
+    triggerRegistration: @escaping @Sendable () -> Void,
+    completion: @escaping @Sendable (PushTokenStatus) -> Void
+  ) {
+    eventRouter.requestApnsTokenRegistration(
+      timeoutSeconds: timeoutSeconds,
+      triggerRegistration: triggerRegistration,
+      completion: completion
+    )
   }
 
   public func getApnsEnvironment() -> ApnsEnvironment {

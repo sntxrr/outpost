@@ -3194,28 +3194,33 @@ export function createLocalRemindersController(
     }
     let relevant = false;
     for (const change of changes) {
-      if (change.pillar === 'calendar') {
+      const pillar = change.pillar.trim().toLowerCase();
+      const resourceType = change.resource_type.trim().toLowerCase();
+      if (pillar === 'calendar') {
         relevant = true;
         dirtyCalendar = true;
         if (change.op === 'delete' && change.resource_id) {
           deletedCalendarEventIds.add(change.resource_id);
         }
-      } else if (change.pillar === 'tasks') {
+      } else if (pillar === 'tasks') {
         relevant = true;
         dirtyTasks = true;
         if (change.op === 'delete' && change.resource_id) {
           deletedTaskIds.add(change.resource_id);
         }
-      } else if (change.pillar === 'mail' && change.resource_type === 'mail_follow_up') {
+      } else if (pillar === 'mail' && resourceType === 'mail_follow_up') {
         relevant = true;
         dirtyFollowUps = true;
       } else if (
-        change.pillar === 'notifications' ||
-        change.resource_type === 'notification_dismissal'
+        pillar === 'notifications' ||
+        resourceType === 'notification_dismissal'
       ) {
         relevant = true;
         dirtyDismissals = true;
-      } else if (change.pillar === 'settings' || change.resource_type === 'preferences') {
+      } else if (
+        resourceType === 'preferences' ||
+        (pillar === 'settings' && resourceType !== 'push_device')
+      ) {
         relevant = true;
         dirtyPreferences = true;
       }
