@@ -56,9 +56,10 @@ use outpost_drive_core::storage::{AccountStorage, RemoteDriveItem};
 use outpost_drive_core::DriveError;
 
 use crate::hooks::{
-    AccessProvider, AccessState, AllowAllReadGuard, NoopVirtualEntryProvider, ReadGuard,
-    ReadGuardContext, ReadGuardDecision, VirtualEntryProvider, VirtualFileEntry,
+    AccessProvider, AccessState, AllowAllReadGuard, ReadGuard, ReadGuardContext, ReadGuardDecision,
+    VirtualEntryProvider, VirtualFileEntry,
 };
+use crate::indexer::TrackerIgnoreVirtualEntryProvider;
 use crate::sleep::SleepGuard;
 use crate::trash::{is_trash_files_entry, is_trash_path};
 use crate::tree::{
@@ -603,8 +604,8 @@ pub struct OutpostFuseFs {
 }
 
 impl OutpostFuseFs {
-    /// Constructs a new [`OutpostFuseFs`] with default no-op hooks (`AllowAllReadGuard`
-    /// and `NoopVirtualEntryProvider`).
+    /// Constructs a new [`OutpostFuseFs`] with default hooks (`AllowAllReadGuard` and
+    /// [`TrackerIgnoreVirtualEntryProvider`] synthesizing `.trackerignore` at mount root).
     pub fn new(
         storage: Arc<AccountStorage>,
         content_cache: Arc<ContentCache>,
@@ -620,7 +621,7 @@ impl OutpostFuseFs {
             access_provider,
             sleep_guard,
             Arc::new(AllowAllReadGuard),
-            Arc::new(NoopVirtualEntryProvider),
+            Arc::new(TrackerIgnoreVirtualEntryProvider),
             options,
         )
     }
@@ -1466,6 +1467,41 @@ impl OutpostFuseFs {
         }
     }
 
+    /// Builds effective [`RemoteDriveItem`] snapshots for `ReadGuard::on_readdir` reflecting
+    /// pending renames/moves and `mtime_overrides`, while skipping files with locally staged
+    /// payloads (since staged files already live locally and are not `online_only`).
+    fn effective_online_remote_items(
+        &self,
+        synced_children: &[&EffectiveSyncedItem],
+    ) -> Vec<RemoteDriveItem> {
+        let overrides = self
+            .lock_state()
+            .ok()
+            .map(|s| s.mtime_overrides.clone())
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(synced_children.len());
+        for child in synced_children {
+            if child.staged_payload_path.is_some() {
+                continue;
+            }
+            let Some(mut remote) = child.remote.clone() else {
+                continue;
+            };
+            remote.name = child.name.clone();
+            remote.path = child.rel_path.clone();
+            remote.size_bytes = i64::try_from(child.size_bytes).unwrap_or(i64::MAX);
+            if let Some(&override_time) = overrides.get(&child.id) {
+                let secs = match override_time.duration_since(UNIX_EPOCH) {
+                    Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                    Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(0),
+                };
+                remote.modified_at = Some(format_unix_secs_rfc3339(secs));
+            }
+            out.push(remote);
+        }
+        out
+    }
+
     fn build_dir_snapshot(&self, ino: INodeNo) -> FuseResult<Vec<(String, INodeNo, FileType)>> {
         let kind = self.resolve_node_kind(ino.0)?;
         let tree = self.load_tree()?;
@@ -1496,10 +1532,7 @@ impl OutpostFuseFs {
                             && !self.is_item_vacated(&c.id)
                     })
                     .collect();
-                let remote_children: Vec<RemoteDriveItem> = synced_children
-                    .iter()
-                    .filter_map(|c| c.remote.clone())
-                    .collect();
+                let remote_children = self.effective_online_remote_items(&synced_children);
                 self.read_guard.on_readdir("", &remote_children);
 
                 for child in synced_children {
@@ -1568,10 +1601,7 @@ impl OutpostFuseFs {
                             && !self.is_item_vacated(&c.id)
                     })
                     .collect();
-                let remote_children: Vec<RemoteDriveItem> = synced_children
-                    .iter()
-                    .filter_map(|c| c.remote.clone())
-                    .collect();
+                let remote_children = self.effective_online_remote_items(&synced_children);
                 self.read_guard.on_readdir(&item.rel_path, &remote_children);
 
                 for child in synced_children {
@@ -2844,6 +2874,20 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .or_else(|| opened_cache.as_ref().map(|o| o.size_bytes))
                         .unwrap_or(0);
                     let mime_type = item.and_then(|i| i.mime_type.as_deref());
+                    let mtime_override = self
+                        .lock_state()
+                        .ok()
+                        .and_then(|s| s.mtime_overrides.get(&resolved_id).copied());
+                    let mtime = mtime_override
+                        .or_else(|| item.map(|i| i.modified_at))
+                        .unwrap_or(UNIX_EPOCH);
+                    let modified_at_secs = match mtime.duration_since(UNIX_EPOCH) {
+                        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(0),
+                    };
+                    let hidden = item
+                        .and_then(|i| i.remote.as_ref())
+                        .is_some_and(|r| r.hidden);
 
                     let decision = self
                         .run_interruptible(context, async {
@@ -2857,6 +2901,8 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 len: size,
                                 hydration_state,
                                 mime_type,
+                                modified_at_secs,
+                                hidden,
                             };
                             Ok(self.read_guard.check_read(guard_ctx).await)
                         })
@@ -4170,6 +4216,27 @@ fn clean_dir_entries(path: &Path) {
             }
         }
     }
+}
+
+fn format_unix_secs_rfc3339(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn io_err_to_errno(err: io::Error) -> Errno {

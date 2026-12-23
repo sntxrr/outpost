@@ -32,6 +32,9 @@ const DEFAULT_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-read idle timeout for SSE streams (server sends `: ping` every 25s, so
 /// 75s catches dead/half-open connections after sleep or network changes).
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
+/// Maximum allowed byte size for a single `/api/v1/drive/items/{id}/thumbnail` response
+/// (matches the server's 16 MiB derived preview cap so a faulty server cannot OOM the daemon).
+const MAX_THUMBNAIL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// OAuth discovery endpoints advertised in `GET /api/v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +235,22 @@ pub struct FullDownloadResponse {
     pub http_etag: Option<String>,
     pub write_etag: Option<String>,
     pub bytes: Vec<u8>,
+}
+
+/// Response from `GET /api/v1/drive/items/{id}/thumbnail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbnailFetchResponse {
+    /// Server returned thumbnail image bytes (`200 OK`).
+    Ready {
+        bytes: Vec<u8>,
+        media_type: String,
+        etag: Option<String>,
+    },
+    /// Thumbnail generation is still running (`202 Accepted`) or the thumbnail
+    /// worker queue is temporarily full (`503 Service Unavailable`).
+    Pending { retry_after: Duration },
+    /// Server cannot generate a thumbnail for this file (`415` or `413`).
+    Unsupported,
 }
 
 /// Metadata returned after streaming `GET /api/v1/drive/items/{id}/download` directly
@@ -959,6 +978,145 @@ impl DriveHttpClient {
         url.query_pairs_mut()
             .append_pair("show_hidden", &show_hidden.to_string());
         Ok(url)
+    }
+
+    fn drive_item_thumbnail_url(
+        &self,
+        item_id: &str,
+        show_hidden: bool,
+        version: Option<&str>,
+    ) -> Result<url::Url> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/drive/items"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid Drive item URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(item_id);
+            segments.push("thumbnail");
+        }
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("show_hidden", &show_hidden.to_string());
+            if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
+                q.append_pair("version", ver);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Fetches a Drive item's server-generated thumbnail via
+    /// `GET /api/v1/drive/items/{id}/thumbnail?show_hidden=<bool>`.
+    ///
+    /// Maps:
+    /// - `200 OK` -> [`ThumbnailFetchResponse::Ready`]
+    /// - `202 Accepted` or `503 Service Unavailable` -> [`ThumbnailFetchResponse::Pending`]
+    /// - `415 Unsupported Media Type` or `413 Payload Too Large` -> [`ThumbnailFetchResponse::Unsupported`]
+    /// - `412 Precondition Failed` -> [`DriveError::PreconditionFailed`]
+    /// - `404 code="not_found"` -> [`DriveError::ItemNotFound`]
+    pub async fn fetch_item_thumbnail(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        show_hidden: bool,
+        version: Option<&str>,
+    ) -> Result<ThumbnailFetchResponse> {
+        let url = self.drive_item_thumbnail_url(item_id, show_hidden, version)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let resp = self
+            .http
+            .request(Method::GET, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer)
+            .header(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "image/png, image/jpeg, image/webp, application/json;q=0.9",
+                ),
+            )
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status == StatusCode::ACCEPTED || status == StatusCode::SERVICE_UNAVAILABLE {
+            let secs = header_string_name(&resp, "retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 30);
+            return Ok(ThumbnailFetchResponse::Pending {
+                retry_after: Duration::from_secs(secs),
+            });
+        }
+        if status == StatusCode::UNSUPPORTED_MEDIA_TYPE || status == StatusCode::PAYLOAD_TOO_LARGE {
+            return Ok(ThumbnailFetchResponse::Unsupported);
+        }
+        if status == StatusCode::PRECONDITION_FAILED {
+            let body = resp.bytes().await.unwrap_or_default();
+            let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+            let message = parsed
+                .detail
+                .or(parsed.title)
+                .unwrap_or_else(|| "thumbnail version changed".to_string());
+            return Err(DriveError::PreconditionFailed {
+                item_id: item_id.to_string(),
+                message,
+            });
+        }
+
+        let resp = match ensure_success_status(resp, false).await {
+            Ok(r) => r,
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => {
+                return Err(DriveError::ItemNotFound {
+                    item_id: item_id.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        if status != StatusCode::OK {
+            return Err(DriveError::InvalidResponse(format!(
+                "unexpected HTTP status {} for Drive thumbnail fetch",
+                status.as_u16()
+            )));
+        }
+
+        let media_type = header_string(&resp, CONTENT_TYPE)
+            .and_then(|ct| ct.split(';').next().map(|s| s.trim().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let etag = header_string(&resp, ETAG);
+
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_THUMBNAIL_RESPONSE_BYTES as u64 {
+                return Err(DriveError::InvalidResponse(format!(
+                    "thumbnail response Content-Length ({cl} bytes) exceeds {} byte limit",
+                    MAX_THUMBNAIL_RESPONSE_BYTES
+                )));
+            }
+        }
+
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_RESPONSE_BYTES {
+                return Err(DriveError::InvalidResponse(format!(
+                    "thumbnail response body exceeds {} byte limit",
+                    MAX_THUMBNAIL_RESPONSE_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(ThumbnailFetchResponse::Ready {
+            bytes,
+            media_type,
+            etag,
+        })
     }
 
     /// Fetches Drive delta changes strictly after `since` via
@@ -2299,5 +2457,141 @@ mod tests {
                 server_offset: 4096,
             } if upload_id == "upl_abc"
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_item_thumbnail_handles_200_202_503_415_413_412_and_404() {
+        let png_sig = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let (addr, req_rx) = spawn_raw_http_server(
+            "200 OK",
+            vec![("Content-Type", "image/png"), ("ETag", "\"thumb-etag-1\"")],
+            png_sig.clone(),
+        )
+        .await;
+        let client = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr}")).unwrap(),
+        ))
+        .unwrap();
+        let resp = client
+            .fetch_item_thumbnail("tok", "itm_img", true, Some("v1"))
+            .await
+            .unwrap();
+        let raw_req = req_rx.await.unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains("/api/v1/drive/items/itm_img/thumbnail?show_hidden=true&version=v1")
+        );
+        assert_eq!(
+            resp,
+            ThumbnailFetchResponse::Ready {
+                bytes: png_sig,
+                media_type: "image/png".to_string(),
+                etag: Some("\"thumb-etag-1\"".to_string()),
+            }
+        );
+
+        let (addr2, _) =
+            spawn_raw_http_server("202 Accepted", vec![("Retry-After", "3")], Vec::new()).await;
+        let client2 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr2}")).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            client2
+                .fetch_item_thumbnail("tok", "itm_vid", false, None)
+                .await
+                .unwrap(),
+            ThumbnailFetchResponse::Pending {
+                retry_after: Duration::from_secs(3),
+            }
+        );
+
+        let (addr3, _) = spawn_raw_http_server(
+            "503 Service Unavailable",
+            vec![("Retry-After", "2")],
+            br#"{"code":"thumbnail_busy"}"#.to_vec(),
+        )
+        .await;
+        let client3 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr3}")).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            client3
+                .fetch_item_thumbnail("tok", "itm_vid", false, None)
+                .await
+                .unwrap(),
+            ThumbnailFetchResponse::Pending {
+                retry_after: Duration::from_secs(2),
+            }
+        );
+
+        for status in ["415 Unsupported Media Type", "413 Payload Too Large"] {
+            let (addr_u, _) = spawn_raw_http_server(
+                status,
+                vec![("Content-Type", "application/problem+json")],
+                br#"{"code":"thumbnail_unsupported"}"#.to_vec(),
+            )
+            .await;
+            let client_u = DriveHttpClient::new(DriveClientConfig::new(
+                InstanceUrl::parse(&format!("http://{addr_u}")).unwrap(),
+            ))
+            .unwrap();
+            assert_eq!(
+                client_u
+                    .fetch_item_thumbnail("tok", "itm_bin", false, None)
+                    .await
+                    .unwrap(),
+                ThumbnailFetchResponse::Unsupported
+            );
+        }
+
+        let (addr4, _) = spawn_raw_http_server(
+            "412 Precondition Failed",
+            vec![("Content-Type", "application/problem+json")],
+            br#"{"code":"version_conflict","detail":"newer version"}"#.to_vec(),
+        )
+        .await;
+        let client4 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr4}")).unwrap(),
+        ))
+        .unwrap();
+        let err4 = client4
+            .fetch_item_thumbnail("tok", "itm_img", false, Some("stale"))
+            .await
+            .expect_err("412 must map to PreconditionFailed");
+        assert!(matches!(err4, DriveError::PreconditionFailed { .. }));
+
+        let (addr5, _) = spawn_raw_http_server(
+            "404 Not Found",
+            vec![("Content-Type", "application/problem+json")],
+            br#"{"code":"not_found","detail":"missing"}"#.to_vec(),
+        )
+        .await;
+        let client5 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr5}")).unwrap(),
+        ))
+        .unwrap();
+        let err5 = client5
+            .fetch_item_thumbnail("tok", "itm_missing", false, None)
+            .await
+            .expect_err("404 not_found must map to ItemNotFound");
+        assert!(matches!(err5, DriveError::ItemNotFound { .. }));
+
+        // Oversized thumbnail Content-Length must be rejected before buffering into memory.
+        let (addr6, _) = spawn_raw_http_server(
+            "200 OK",
+            vec![("Content-Type", "image/png")],
+            vec![0u8; MAX_THUMBNAIL_RESPONSE_BYTES + 1],
+        )
+        .await;
+        let client6 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr6}")).unwrap(),
+        ))
+        .unwrap();
+        let err6 = client6
+            .fetch_item_thumbnail("tok", "itm_huge", false, None)
+            .await
+            .expect_err("oversized thumbnail response must fail");
+        assert!(matches!(err6, DriveError::InvalidResponse(_)));
     }
 }
