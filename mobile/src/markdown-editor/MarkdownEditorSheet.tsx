@@ -204,7 +204,7 @@ export interface MarkdownEditorSheetProps {
   readonly extraBottomOffset?: number;
   readonly showFormattingBar?: boolean;
   readonly autocompleteSuggestions?: MarkdownAutocompleteSuggestions;
-  readonly onChangeMarkdown?: (markdown: string) => void;
+  readonly onChangeMarkdown?: (markdown: string, sourceRevision?: number) => void;
   readonly onDone?: (markdown: string) => void;
   readonly onClose?: () => void;
   readonly onFormatStateChange?: (state: MarkdownFormatState) => void;
@@ -1301,7 +1301,7 @@ export const MarkdownEditorSheet = forwardRef<
   ]);
 
   const handleDocChange = useCallback(
-    (doc: string, localRevision: number, changedDocKey?: string | null) => {
+    (doc: string, localRevision: number, changedDocKey?: string | null, sourceRevision?: number) => {
       // A late edit from the document this warm editor just left must never
       // be saved over the one now open.
       if (changedDocKey && changedDocKey !== latestPayloadRef.current.docKey) return;
@@ -1309,7 +1309,7 @@ export const MarkdownEditorSheet = forwardRef<
       if (localRevision > lastLocalRevisionRef.current) {
         lastLocalRevisionRef.current = localRevision;
       }
-      onChangeMarkdown?.(doc);
+      onChangeMarkdown?.(doc, sourceRevision);
     },
     [onChangeMarkdown],
   );

@@ -387,6 +387,12 @@ export {
   type TagSuggestion,
 } from './tag-autocomplete';
 export {
+  threeWayMergeLines,
+  type ThreeWayMergeConflict,
+  type ThreeWayMergeResult,
+  type ThreeWayMergeSuccess,
+} from './three-way-merge';
+export {
   completeWikilink,
   filterTaskWikilinkSuggestions,
   isPlainLinkClick,

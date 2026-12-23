@@ -514,6 +514,7 @@ function StandaloneMarkdownEditor({
   const positionControllerRef = useRef<EditorPositionController | null>(null);
   const scopeCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
+  const standalonePendingLiveSyncRef = useRef<{ current: string | null }>({ current: null });
   const currentKey = useRef(docKey);
   const resumeKey = surface === 'scratchpad'
     ? editorPositionKey('scratchpad')
@@ -711,11 +712,28 @@ function StandaloneMarkdownEditor({
       controller.restore(remembered.scrollTop, remembered.scrollLeft, anchor);
     }
 
+    const pendingLiveSync = { current: null as string | null };
+    standalonePendingLiveSyncRef.current = pendingLiveSync;
+    const onCompositionEnd = () => {
+      queueMicrotask(() => {
+        const pending = pendingLiveSync.current;
+        if (pending === null || viewRef.current !== view || view.composing) return;
+        pendingLiveSync.current = null;
+        if (syncEditorDoc(view, pending, buildStandaloneState, { deferIfComposing: true }) && trackFormatBarRef.current) {
+          const next = readFormatState(view.state);
+          setFormatState((current) => (sameFormatState(current, next) ? current : next));
+        }
+      });
+    };
+    view.contentDOM.addEventListener('compositionend', onCompositionEnd);
+
     if (trackFormatBarRef.current) {
       const next = readFormatState(view.state);
       setFormatState((current) => (sameFormatState(current, next) ? current : next));
     }
     return () => {
+      view.contentDOM.removeEventListener('compositionend', onCompositionEnd);
+      pendingLiveSync.current = null;
       positionControllerRef.current?.dispose();
       positionControllerRef.current = null;
       view.destroy();
@@ -728,6 +746,7 @@ function StandaloneMarkdownEditor({
     const view = viewRef.current;
     if (!view) return;
     if (currentKey.current !== docKey) {
+      standalonePendingLiveSyncRef.current.current = null;
       const sameDocument = currentKey.current.split(':', 1)[0] === docKey.split(':', 1)[0];
       currentKey.current = docKey;
       if (sameDocument) {
@@ -769,7 +788,11 @@ function StandaloneMarkdownEditor({
     }
     if (liveContent !== undefined) {
       if (!editorOrigin || liveOrigin !== editorOrigin) {
-        syncEditorDoc(view, liveContent, buildStandaloneState);
+        if (syncEditorDoc(view, liveContent, buildStandaloneState, { deferIfComposing: true })) {
+          standalonePendingLiveSyncRef.current.current = null;
+        } else if (view.composing) {
+          standalonePendingLiveSyncRef.current.current = liveContent;
+        }
       }
       return;
     }
@@ -868,6 +891,7 @@ function NoteMarkdownEditor({
   const viewRef = useRef<EditorView | null>(null);
   const positionControllerRef = useRef<EditorPositionController | null>(null);
   const modeCompartmentRef = useRef<Compartment | null>(null);
+  const notePendingLiveSyncRef = useRef<{ current: string | null }>({ current: null });
   const configuredModeRef = useRef<{ mode: EditorMode; openTemplate: OpenTemplatePicker | undefined } | null>(null);
   const resumeKey = editorPositionKey(surface, note.id);
   const userIDRef = useRef(userID);
@@ -1053,7 +1077,23 @@ function NoteMarkdownEditor({
       controller.restore(plan.scrollTop, plan.scrollLeft, anchor);
     }
 
+    const pendingLiveSync = { current: null as string | null };
+    notePendingLiveSyncRef.current = pendingLiveSync;
+    const onCompositionEnd = () => {
+      queueMicrotask(() => {
+        const pending = pendingLiveSync.current;
+        if (pending === null || viewRef.current !== view || view.composing) return;
+        pendingLiveSync.current = null;
+        if (syncEditorDoc(view, pending, (doc) => buildState(doc, initialModeRef.current, modeCompartment), { deferIfComposing: true })) {
+          setSource(pending);
+        }
+      });
+    };
+    view.contentDOM.addEventListener('compositionend', onCompositionEnd);
+
     return () => {
+      view.contentDOM.removeEventListener('compositionend', onCompositionEnd);
+      pendingLiveSync.current = null;
       positionControllerRef.current?.dispose();
       positionControllerRef.current = null;
       configuredModeRef.current = null;
@@ -1069,6 +1109,7 @@ function NoteMarkdownEditor({
     const compartment = modeCompartmentRef.current;
     if (!view || !compartment) return;
     if (currentKey.current !== docKey) {
+      notePendingLiveSyncRef.current.current = null;
       const sameDocument = currentKey.current.split(':', 1)[0] === docKey.split(':', 1)[0];
       currentKey.current = docKey;
 
@@ -1107,8 +1148,11 @@ function NoteMarkdownEditor({
       return;
     }
     if (liveContent !== undefined && (!editorOrigin || liveOrigin !== editorOrigin)) {
-      if (syncEditorDoc(view, liveContent, (doc) => buildState(doc, initialModeRef.current, compartment))) {
+      if (syncEditorDoc(view, liveContent, (doc) => buildState(doc, initialModeRef.current, compartment), { deferIfComposing: true })) {
+        notePendingLiveSyncRef.current.current = null;
         setSource(liveContent);
+      } else if (view.composing) {
+        notePendingLiveSyncRef.current.current = liveContent;
       }
     }
   }, [docKey, editorOrigin, initialContent, liveContent, liveOrigin]);

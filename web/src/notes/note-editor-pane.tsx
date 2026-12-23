@@ -687,7 +687,7 @@ export function NoteEditorPane({
             surface={surface}
             note={doc}
             userID={userID}
-            docKey={`${doc.id}:${session.source.revision}`}
+            docKey={`${doc.id}:${session.resetRevision}`}
             initialContent={session.draftContent}
             liveContent={session.draftContent}
             liveOrigin={session.draftOrigin}

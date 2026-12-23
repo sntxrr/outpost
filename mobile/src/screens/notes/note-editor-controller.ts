@@ -318,7 +318,7 @@ export interface NoteEditorController {
   /** Saves what it can (queues offline), then stops. */
   readonly dispose: () => Promise<void>;
   readonly setOffline: (offline: boolean) => void;
-  readonly setContent: (content: string) => void;
+  readonly setContent: (content: string, sourceRevision?: number) => void;
   /** Replaces the text (template insert) and reloads the editor with it. */
   readonly replaceContent: (content: string) => void;
   /** Title typing (creates a new Note on its first character). */
@@ -410,6 +410,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
   // ---------------------------------------------------------------------------
 
   let lastSessionRevision = 0;
+  const sourceToSessionRevision = new Map<number, number>();
   // Text typed before the live session has loaded (a `+ New` Note just created, or a
   // queued draft handed back online). The session takes it once it is ready, and the
   // editor keeps showing it meanwhile instead of reloading the server copy over it.
@@ -450,6 +451,11 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
     const sourceChanged = next.source.revision !== lastSessionRevision;
     lastSessionRevision = next.source.revision;
     const doc = next.doc ?? snapshot.doc;
+    const shouldPushSource = sourceChanged && heldLiveDraft === null && next.source.content !== snapshot.draft;
+    const nextSnapshotSourceRev = shouldPushSource ? snapshot.source.revision + 1 : snapshot.source.revision;
+    if (sourceChanged) {
+      sourceToSessionRevision.set(nextSnapshotSourceRev, next.source.revision);
+    }
     emit({
       phase:
         next.problem?.kind === 'missing'
@@ -463,8 +469,8 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
                 : 'loading',
       doc,
       title: doc && pendingTitle === null ? shownNoteTitle(doc.title) : snapshot.title,
-      ...(sourceChanged && heldLiveDraft === null && next.source.content !== snapshot.draft
-        ? { source: { content: next.source.content, revision: snapshot.source.revision + 1 } }
+      ...(shouldPushSource
+        ? { source: { content: next.source.content, revision: nextSnapshotSourceRev } }
         : {}),
       draft: heldLiveDraft ?? next.draftContent,
       status: next.error && !next.problem ? 'failed' : LIVE_STATUS[next.status],
@@ -501,6 +507,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
       newIdempotencyKey,
     });
     lastSessionRevision = 0;
+    sourceToSessionRevision.clear();
     unsubscribeSession = session.subscribe(() => {
       if (session) mapSession(session.getSnapshot());
     });
@@ -870,7 +877,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
   // Editing
   // ---------------------------------------------------------------------------
 
-  function setContent(content: string) {
+  function setContent(content: string, sourceRevision?: number) {
     if (disposed) return;
     if ((snapshot.phase === 'blank' || snapshot.phase === 'creating') && snapshot.mode === 'none') {
       // Before the Note exists: the create (or the live session it starts) carries this text.
@@ -881,7 +888,10 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
     if (snapshot.mode === 'live' && session) {
       const live = session.getSnapshot();
       if (heldLiveDraft === null && live.loading === 'ready' && live.doc) {
-        session.onChange(content);
+        const mappedRevision = sourceRevision !== undefined
+          ? sourceToSessionRevision.get(sourceRevision)
+          : undefined;
+        session.onChange(content, null, mappedRevision);
       } else {
         holdLiveDraft(content);
       }
@@ -895,7 +905,9 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
 
   function replaceContent(content: string) {
     setContent(content);
-    emit({ draft: content, source: { content, revision: snapshot.source.revision + 1 } });
+    const nextRev = snapshot.source.revision + 1;
+    if (session) sourceToSessionRevision.set(nextRev, session.getSnapshot().source.revision);
+    emit({ draft: content, source: { content, revision: nextRev } });
   }
 
   function setTitleDraft(title: string) {

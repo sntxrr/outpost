@@ -743,6 +743,16 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
       expect(handle.getRevision()).toBe(3);
     });
 
+    // Multi-hunk syncEditorDoc maps the cursor cleanly across edits both above and below it.
+    const multiDoc = 'Line 1\nLine 2\nMiddle caret here\nLine 4\nLine 5\n';
+    const caretWord = 'caret';
+    const caretOffset = multiDoc.indexOf(caretWord) + caretWord.length;
+    view.setState(EditorState.create({ doc: multiDoc, selection: { anchor: caretOffset, head: caretOffset } }));
+    const mergedDoc = 'Line 1 (longer remote prefix)\nLine 2\nMiddle caret here\nLine 4\nLine 5 (remote suffix)\n';
+    expect(syncEditorDoc(view, mergedDoc, (doc) => EditorState.create({ doc }))).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(mergedDoc);
+    expect(view.state.selection.main.head).toBe(mergedDoc.indexOf(caretWord) + caretWord.length);
+
     handle.dispose();
   });
 });
