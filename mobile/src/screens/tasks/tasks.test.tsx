@@ -959,6 +959,65 @@ describe('Tasks Slice 4: TasksArchiveView & TasksTrashView', () => {
       screen.getByTestId('tasks-trash-empty-button').props.accessibilityState?.disabled,
     ).toBe(true);
   });
+
+  it('displays API retention_days in TasksTrashView (populated and empty) and falls back to 30 days', async () => {
+    const trashedTask = makeTask({
+      id: 'tsk_tr_ret',
+      ref: 'T-62',
+      title: 'Retention note task',
+      deleted_at: '2026-12-18T10:00:00Z',
+    });
+
+    const populatedCustom = await renderUi(
+      <TasksTrashView
+        tasks={[trashedTask]}
+        retentionDays={45}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        onRestore={jest.fn()}
+        onPermanentDelete={jest.fn()}
+        onEmptyTrash={jest.fn()}
+      />,
+    );
+    expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+      'Items in Trash are permanently deleted after 45 days.',
+    );
+    await populatedCustom.unmount();
+
+    const emptyCustom = await renderUi(
+      <TasksTrashView
+        tasks={[]}
+        retentionDays={14}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        onRestore={jest.fn()}
+        onPermanentDelete={jest.fn()}
+        onEmptyTrash={jest.fn()}
+      />,
+    );
+    expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+      'Deleted tasks stay in Trash for 14 days before permanent removal.',
+    );
+    await emptyCustom.unmount();
+
+    const emptyFallback = await renderUi(
+      <TasksTrashView
+        tasks={[]}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        onRestore={jest.fn()}
+        onPermanentDelete={jest.fn()}
+        onEmptyTrash={jest.fn()}
+      />,
+    );
+    expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+      'Deleted tasks stay in Trash for 30 days before permanent removal.',
+    );
+    await emptyFallback.unmount();
+  });
 });
 
 interface MockTasksServerOptions {
@@ -968,6 +1027,8 @@ interface MockTasksServerOptions {
   readonly upcomingTasks?: readonly TaskResource[];
   readonly archivePages?: readonly (readonly TaskResource[])[];
   readonly trashPages?: readonly (readonly TaskResource[])[];
+  /** Override `retention_days` on `view=trash`; pass `null` to omit (older Instance). */
+  readonly trashRetentionDays?: number | null;
   readonly tags?: readonly { readonly path: string; readonly count: number }[];
   readonly counts?: { readonly today_count: number; readonly upcoming_count: number };
 }
@@ -1030,10 +1091,12 @@ function createMockTasksApi(opts: MockTasksServerOptions = {}) {
         const pageIdx = q.after ? Number(String(q.after).replace('page_', '')) : 0;
         const pageItems = trashPages[pageIdx] ?? [];
         const hasMore = pageIdx + 1 < trashPages.length;
+        const retention = opts.trashRetentionDays === undefined ? 30 : opts.trashRetentionDays;
         return okResponse({
           items: pageItems,
           has_more: hasMore,
           next_cursor: hasMore ? `page_${pageIdx + 1}` : null,
+          ...(retention !== null ? { retention_days: retention } : {}),
         });
       }
       // board / all
@@ -1519,10 +1582,13 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       );
     });
 
-    // Switch to Trash -> Restore.
+    // Switch to Trash -> displays API retention_days and Restore works.
     await fireEvent.press(screen.getByTestId('tasks-drawer-nav-trash'));
     await waitFor(() => {
       expect(screen.getByTestId('tasks-trash-restore-tsk_tr')).toBeTruthy();
+      expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+        'Items in Trash are permanently deleted after 30 days.',
+      );
     });
     await fireEvent.press(screen.getByTestId('tasks-trash-restore-tsk_tr'));
     await waitFor(() => {
@@ -2109,5 +2175,58 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       expect(apiNoDone.POST).toHaveBeenCalledWith('/api/v1/tasks/{id}/uncomplete', expect.anything());
     });
     await noDoneView.view.unmount();
+  });
+
+  it('TasksScreen Trash view renders API retention_days and falls back to 30 days on older Instances', async () => {
+    const trashedTask = makeTask({
+      id: 'tsk_tr_screen_ret',
+      ref: 'T-77',
+      title: 'Trashed screen retention task',
+      deleted_at: '2026-12-18T10:00:00Z',
+    });
+
+    // 1. Custom retention_days from API (e.g. 45) propagates through fetchPagedTasksPage -> TasksScreen -> TasksTrashView.
+    const customApi = createMockTasksApi({
+      trashPages: [[trashedTask]],
+      trashRetentionDays: 45,
+    });
+    const customRendered = await renderTasksScreen(
+      {
+        apiClient: customApi.apiClient,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 1024, height: 768 },
+    );
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-trash'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-trash-row-tsk_tr_screen_ret')).toBeTruthy();
+      expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+        'Items in Trash are permanently deleted after 45 days.',
+      );
+    });
+    await customRendered.view.unmount();
+
+    // 2. Older Instance omitting retention_days falls back safely to 30 days (ADR-0037).
+    const legacyApi = createMockTasksApi({
+      trashPages: [[trashedTask]],
+      trashRetentionDays: null,
+    });
+    const legacyRendered = await renderTasksScreen(
+      {
+        apiClient: legacyApi.apiClient,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 1024, height: 768 },
+    );
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-trash'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-trash-row-tsk_tr_screen_ret')).toBeTruthy();
+      expect(screen.getByTestId('tasks-trash-retention-note').props.children).toBe(
+        'Items in Trash are permanently deleted after 30 days.',
+      );
+    });
+    await legacyRendered.view.unmount();
   });
 });

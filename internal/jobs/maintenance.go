@@ -33,8 +33,9 @@ const (
 	// KindAutoArchiveTasks archives non-recurring tasks completed in Done longer
 	// than each User's tasks_auto_archive preference (1w, 2w default, 1m, never).
 	KindAutoArchiveTasks = "maintenance.auto_archive_tasks"
-	// KindPurgeTrashedTasks permanently deletes trashed tasks older than 30 days,
-	// cleaning tasks_fts via ON DELETE CASCADE triggers.
+	// KindPurgeTrashedTasks permanently deletes trashed tasks at or past the
+	// 30-day retention cutoff (deleted_at <= cutoff), cleaning tasks_fts via
+	// ON DELETE CASCADE triggers.
 	KindPurgeTrashedTasks = "maintenance.purge_trashed_tasks"
 	// KindPurgeTrashedCalendarEvents permanently deletes trashed Calendar events
 	// older than 30 days, cleaning calendar_trash_fts via AFTER DELETE triggers.

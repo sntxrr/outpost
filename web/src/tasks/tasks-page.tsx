@@ -138,6 +138,12 @@ export function TasksPage({
     () => trashQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
     [trashQuery.data],
   );
+  const trashRetentionDays = useMemo(() => {
+    const apiDays = trashQuery.data?.pages.find(
+      (page) => typeof page.retention_days === 'number' && page.retention_days > 0,
+    )?.retention_days;
+    return apiDays ?? 30;
+  }, [trashQuery.data]);
   const { data: counts } = useTaskCounts(userID);
 
   const [addingColumnID, setAddingColumnID] = useState<string | null>(null);
@@ -492,6 +498,7 @@ export function TasksPage({
         archivePagination={archiveQuery}
         trashTasks={trashTasks}
         trashPageCount={trashPageCount}
+        trashRetentionDays={trashRetentionDays}
         trashLoading={trashQuery.isLoading}
         trashError={trashQuery.error}
         trashPagination={trashQuery}

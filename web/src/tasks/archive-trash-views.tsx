@@ -259,6 +259,7 @@ export function ArchiveView({
 export interface TrashViewProps {
   tasks: readonly Task[];
   pageCount: number;
+  retentionDays?: number;
   today: string;
   timezone: string;
   loading: boolean;
@@ -278,6 +279,7 @@ type TrashConfirmAction = { kind: 'item'; task: Task } | { kind: 'all' };
 export function TrashView({
   tasks,
   pageCount,
+  retentionDays,
   today,
   timezone,
   loading,
@@ -298,6 +300,9 @@ export function TrashView({
   );
   const [confirmAction, setConfirmAction] = useState<TrashConfirmAction | null>(null);
   const busy = pendingRestore || pendingPermanentDelete || pendingEmptyTrash;
+  const effectiveRetentionDays =
+    typeof retentionDays === 'number' && retentionDays > 0 ? retentionDays : 30;
+  const retentionUnit = effectiveRetentionDays === 1 ? 'day' : 'days';
 
   if (loading) return <p className="tasks-empty" role="status">Loading Trash…</p>;
   if (error && pageCount === 0) {
@@ -317,8 +322,8 @@ export function TrashView({
   return (
     <div className="tasks-list" data-testid="tasks-trash">
       <div className="tasks-trash-header">
-        <p className="tasks-trash-note">
-          Items in Trash are permanently deleted after 30 days.
+        <p className="tasks-trash-note" data-testid="tasks-trash-retention-note">
+          Items in Trash are permanently deleted after {effectiveRetentionDays} {retentionUnit}.
         </p>
         <button
           type="button"

@@ -16397,38 +16397,6 @@
         ],
         "type": "object"
       },
-      "PageTaskResource": {
-        "additionalProperties": false,
-        "properties": {
-          "has_more": {
-            "description": "True when additional items exist beyond this page.",
-            "type": "boolean"
-          },
-          "items": {
-            "description": "Items in this page.",
-            "items": {
-              "$ref": "#/components/schemas/TaskResource"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "next_cursor": {
-            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items",
-          "next_cursor",
-          "has_more"
-        ],
-        "type": "object"
-      },
       "PatchMobilePushDeviceInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -22449,6 +22417,43 @@
           "target_id",
           "status",
           "title"
+        ],
+        "type": "object"
+      },
+      "TaskPageResult": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "description": "True when additional items exist beyond this page.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Items in this page.",
+            "items": {
+              "$ref": "#/components/schemas/TaskResource"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Opaque cursor for fetching the next page, or null when no more items exist.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "description": "Days trashed Tasks are kept before automatic permanent deletion (returned on view=trash).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "has_more"
         ],
         "type": "object"
       },
@@ -81831,7 +81836,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageTaskResource"
+                  "$ref": "#/components/schemas/TaskPageResult"
                 }
               }
             },

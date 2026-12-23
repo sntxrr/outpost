@@ -270,7 +270,7 @@ func (q *Queries) DeleteAllTrashedTasksInWorkspace(ctx context.Context, workspac
 const deleteExpiredTrashedTasks = `-- name: DeleteExpiredTrashedTasks :execrows
 DELETE FROM tasks
 WHERE deleted_at IS NOT NULL
-  AND deleted_at < ?
+  AND deleted_at <= ?
 `
 
 func (q *Queries) DeleteExpiredTrashedTasks(ctx context.Context, deletedAt sql.NullString) (int64, error) {
@@ -294,9 +294,9 @@ SET parent_id = NULL,
     updated_at = ?1,
     version = version + 1
 WHERE tasks.parent_id IN (
-    SELECT p.id FROM tasks p WHERE p.deleted_at IS NOT NULL AND p.deleted_at < ?2
+    SELECT p.id FROM tasks p WHERE p.deleted_at IS NOT NULL AND p.deleted_at <= ?2
 )
-  AND (tasks.deleted_at IS NULL OR tasks.deleted_at >= ?2)
+  AND (tasks.deleted_at IS NULL OR tasks.deleted_at > ?2)
 RETURNING id, workspace_id, parent_id, version
 `
 
@@ -383,7 +383,7 @@ const listExpiredTrashedTasks = `-- name: ListExpiredTrashedTasks :many
 SELECT id, workspace_id, parent_id, version
 FROM tasks
 WHERE deleted_at IS NOT NULL
-  AND deleted_at < ?
+  AND deleted_at <= ?
 ORDER BY workspace_id ASC, id ASC
 `
 
@@ -423,7 +423,7 @@ func (q *Queries) ListExpiredTrashedTasks(ctx context.Context, deletedAt sql.Nul
 }
 
 const listTrashedTaskIDsForEmpty = `-- name: ListTrashedTaskIDsForEmpty :many
-SELECT id, parent_id, version
+SELECT id, parent_id, version, deleted_at
 FROM tasks
 WHERE workspace_id = ?
   AND deleted_at IS NOT NULL
@@ -431,9 +431,10 @@ ORDER BY id ASC
 `
 
 type ListTrashedTaskIDsForEmptyRow struct {
-	ID       string         `json:"id"`
-	ParentID sql.NullString `json:"parent_id"`
-	Version  int64          `json:"version"`
+	ID        string         `json:"id"`
+	ParentID  sql.NullString `json:"parent_id"`
+	Version   int64          `json:"version"`
+	DeletedAt sql.NullString `json:"deleted_at"`
 }
 
 func (q *Queries) ListTrashedTaskIDsForEmpty(ctx context.Context, workspaceID string) ([]ListTrashedTaskIDsForEmptyRow, error) {
@@ -445,7 +446,12 @@ func (q *Queries) ListTrashedTaskIDsForEmpty(ctx context.Context, workspaceID st
 	items := []ListTrashedTaskIDsForEmptyRow{}
 	for rows.Next() {
 		var i ListTrashedTaskIDsForEmptyRow
-		if err := rows.Scan(&i.ID, &i.ParentID, &i.Version); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ParentID,
+			&i.Version,
+			&i.DeletedAt,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -585,6 +591,7 @@ SET parent_id = ?,
 WHERE workspace_id = ?
   AND id = ?
   AND deleted_at IS NOT NULL
+  AND deleted_at > ?9
 RETURNING id, workspace_id, task_number, parent_id, column_id, previous_column_id, position, title, description, priority, due_date, due_time, scheduled_due_date, scheduled_due_time, start_date, recurrence_freq, recurrence_interval, recurrence_weekdays, show_days_before_due, return_date, reminder_kind, reminder_offset_minutes, reminder_time, follow_kind, follow_event_id, follow_event_uid, follow_contact_id, follow_show_days_before, follow_event_deleted, completed_at, archived_at, deleted_at, version, created_at, updated_at, recurrence_anchor_date, follow_timezone
 `
 
@@ -597,6 +604,7 @@ type RestoreTaskParams struct {
 	UpdatedAt        string         `json:"updated_at"`
 	WorkspaceID      string         `json:"workspace_id"`
 	ID               string         `json:"id"`
+	Cutoff           sql.NullString `json:"cutoff"`
 }
 
 func (q *Queries) RestoreTask(ctx context.Context, arg RestoreTaskParams) (Task, error) {
@@ -609,6 +617,7 @@ func (q *Queries) RestoreTask(ctx context.Context, arg RestoreTaskParams) (Task,
 		arg.UpdatedAt,
 		arg.WorkspaceID,
 		arg.ID,
+		arg.Cutoff,
 	)
 	var i Task
 	err := row.Scan(

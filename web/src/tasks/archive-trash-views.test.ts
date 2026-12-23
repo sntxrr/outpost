@@ -311,4 +311,41 @@ describe('ArchiveView & TrashView ListEnd pagination states', () => {
     );
     expect(multiPageDoneHtml).toContain('No more trashed tasks');
   });
+
+  it('displays API retention_days in TrashView and falls back to 30 days for older Instances', () => {
+    const baseProps = {
+      tasks: [trashedTask],
+      pageCount: 1,
+      today: '2026-12-05',
+      timezone: 'UTC',
+      loading: false,
+      error: null as Error | null,
+      pagination: makePagination(),
+      pendingRestore: false,
+      pendingPermanentDelete: false,
+      pendingEmptyTrash: false,
+      onRetry: vi.fn(),
+      onRestore: vi.fn(),
+      onPermanentDelete: vi.fn(async () => {}),
+      onEmptyTrash: vi.fn(async () => {}),
+    };
+
+    const customHtml = renderToStaticMarkup(
+      createElement(TrashView, { ...baseProps, retentionDays: 45 }),
+    );
+    expect(customHtml).toContain('Items in Trash are permanently deleted after 45 days.');
+
+    const singularHtml = renderToStaticMarkup(
+      createElement(TrashView, { ...baseProps, retentionDays: 1 }),
+    );
+    expect(singularHtml).toContain('Items in Trash are permanently deleted after 1 day.');
+
+    const fallbackUndefinedHtml = renderToStaticMarkup(createElement(TrashView, baseProps));
+    expect(fallbackUndefinedHtml).toContain('Items in Trash are permanently deleted after 30 days.');
+
+    const fallbackZeroHtml = renderToStaticMarkup(
+      createElement(TrashView, { ...baseProps, retentionDays: 0 }),
+    );
+    expect(fallbackZeroHtml).toContain('Items in Trash are permanently deleted after 30 days.');
+  });
 });

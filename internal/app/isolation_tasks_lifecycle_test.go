@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
 
@@ -126,9 +125,16 @@ func TestTasksLifecycleCrossWorkspaceIsolation(t *testing.T) {
 		for _, view := range []string{"archive", "trash"} {
 			resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view="+view, nil, cookie, nil)
 			assertAccountStatus(t, resp, body, http.StatusOK, "")
-			page := decodeIsolation[pagination.Page[tasks.TaskResource]](t, body)
+			page := decodeIsolation[tasks.TaskPageResult](t, body)
 			if len(page.Items) != 0 {
 				t.Fatalf("view=%s leaked items to other workspace: %+v", view, page.Items)
+			}
+			wantRetention := 0
+			if view == "trash" {
+				wantRetention = tasks.TrashRetentionDays
+			}
+			if page.RetentionDays != wantRetention {
+				t.Fatalf("view=%s retention_days = %d, want %d", view, page.RetentionDays, wantRetention)
 			}
 		}
 	}

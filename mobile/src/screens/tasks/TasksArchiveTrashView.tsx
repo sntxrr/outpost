@@ -361,6 +361,7 @@ export const TasksArchiveView = memo(function TasksArchiveView({
 
 export interface TasksTrashViewProps {
   readonly tasks: readonly TaskResource[];
+  readonly retentionDays?: number;
   readonly today: string;
   readonly timezone: string;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
@@ -386,7 +387,7 @@ type TrashConfirmState =
 
 /**
  * Virtualized Tasks Trash view (#1121):
- * - 30-day retention note + `"Empty Trash"` button with confirmation modal
+ * - API-driven retention note (30-day fallback) + `"Empty Trash"` button with confirmation modal
  * - Per-row `"Restore"` and `"Delete permanently"` (with confirmation modal)
  * - Cursor pagination past 50 items
  * - Clear offline guard for online-only Trash actions
@@ -394,6 +395,7 @@ type TrashConfirmState =
  */
 export const TasksTrashView = memo(function TasksTrashView({
   tasks,
+  retentionDays,
   today,
   timezone,
   dateTimePrefs,
@@ -417,6 +419,9 @@ export const TasksTrashView = memo(function TasksTrashView({
   const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
   const actionsDisabled = isOffline || busy;
+  const effectiveRetentionDays =
+    typeof retentionDays === 'number' && retentionDays > 0 ? retentionDays : 30;
+  const retentionUnit = effectiveRetentionDays === 1 ? 'day' : 'days';
 
   const [confirmState, setConfirmState] = useState<TrashConfirmState | null>(null);
   const [lastConfirmState, setLastConfirmState] = useState<TrashConfirmState | null>(null);
@@ -635,8 +640,11 @@ export const TasksTrashView = memo(function TasksTrashView({
         <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
           Trash is empty
         </Text>
-        <Text style={[typography.secondary, styles.centerCopy, { color: colors.textSecondary }]}>
-          Deleted tasks stay in Trash for 30 days before permanent removal.
+        <Text
+          testID="tasks-trash-retention-note"
+          style={[typography.secondary, styles.centerCopy, { color: colors.textSecondary }]}
+        >
+          {`Deleted tasks stay in Trash for ${effectiveRetentionDays} ${retentionUnit} before permanent removal.`}
         </Text>
       </View>
     );
@@ -682,13 +690,14 @@ export const TasksTrashView = memo(function TasksTrashView({
             ]}
           >
             <Text
+              testID="tasks-trash-retention-note"
               style={[
                 typography.caption,
                 styles.trashNote,
                 { color: colors.textSecondary },
               ]}
             >
-              Items in Trash are permanently deleted after 30 days.
+              {`Items in Trash are permanently deleted after ${effectiveRetentionDays} ${retentionUnit}.`}
             </Text>
             <Pressable
               testID="tasks-trash-empty-button"

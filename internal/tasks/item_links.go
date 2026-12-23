@@ -112,7 +112,7 @@ func ResolveItemLink(
 		case LinkKindContact:
 			out, rErr = resolveItemLinkContactTx(ctx, q, workspaceID, targetID)
 		case LinkKindTask:
-			out, rErr = resolveItemLinkTaskTx(ctx, q, workspaceID, targetID)
+			out, rErr = resolveItemLinkTaskTx(ctx, q, workspaceID, targetID, now)
 		default:
 			return fmt.Errorf("%w: unsupported link kind %q", ErrValidation, kind)
 		}
@@ -423,8 +423,9 @@ func resolveItemLinkTaskTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,
 	workspaceID, targetID string,
+	now time.Time,
 ) (ItemLinkResolution, error) {
-	resolved, err := resolveTaskTargetTx(ctx, q, workspaceID, targetID, true)
+	resolved, err := resolveTaskTargetTx(ctx, q, workspaceID, targetID, true, trashCutoffAt(now))
 	if err != nil {
 		return ItemLinkResolution{}, err
 	}

@@ -703,13 +703,15 @@ func TestDailyTasksAutoArchiveAndTrashPurgeJobs(t *testing.T) {
 	t1wExact := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws1w, TaskNumber: 3, ColumnID: done1w, Title: "1w exact", CompletedAt: &exact1w, Now: t0})
 	t1wRec := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws1w, TaskNumber: 4, ColumnID: done1w, Title: "1w recurring", RecurrenceFreq: "weekly", ReturnDate: "2026-12-10", CompletedAt: &veryOld, Now: t0})
 
-	// Default 2w workspace: >14d archived, <14d kept, plus Trash purge cases (>30d purged, exact 30d kept).
+	// Default 2w workspace: >14d archived, <14d kept, plus Trash purge cases (>=30d purged under <= cutoff, <30d kept).
 	t2wOld := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 1, ColumnID: done2w, Title: "2w old", CompletedAt: &over2w, Now: t0})
 	t2wFresh := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 2, ColumnID: done2w, Title: "2w fresh", CompletedAt: &under2w, Now: t0})
 	exact30d := run1.Add(-30 * 24 * time.Hour)
+	justUnder30d := run1.Add(-(30*24*time.Hour - time.Second))
 	tTrashOld := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 3, ColumnID: inbox2w, Title: "Trash old", DeletedAt: &over1m, Now: t0})
 	tTrashOldSub := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 4, ParentID: tTrashOld, ColumnID: inbox2w, Title: "Trash old sub", DeletedAt: &over1m, Now: t0})
 	tTrashExact := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 5, ColumnID: inbox2w, Title: "Trash exact 30d", DeletedAt: &exact30d, Now: t0})
+	tTrashJustUnder := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws2w, TaskNumber: 6, ColumnID: inbox2w, Title: "Trash just under 30d", DeletedAt: &justUnder30d, Now: t0})
 
 	// 1m workspace: >30d archived, <30d kept.
 	t1mOld := insertMaintTask(t, store, seedMaintTask{WorkspaceID: ws1m, TaskNumber: 1, ColumnID: done1m, Title: "1m old", CompletedAt: &over1m, Now: t0})
@@ -779,7 +781,8 @@ func TestDailyTasksAutoArchiveAndTrashPurgeJobs(t *testing.T) {
 
 	assertTaskExists(tTrashOld, "trash >30d", false)
 	assertTaskExists(tTrashOldSub, "trash >30d sub", false)
-	assertTaskExists(tTrashExact, "trash exact 30d", true)
+	assertTaskExists(tTrashExact, "trash exact 30d (<= cutoff)", false)
+	assertTaskExists(tTrashJustUnder, "trash just under 30d (> cutoff)", true)
 
 	// Verify workspace_changes recorded task upserts (auto-archive) and deletes (purge).
 	changes1w, err := syncSvc.ListChanges(ctx, wsync.ListParams{WorkspaceID: ws1w, Pillars: []string{"tasks"}, Limit: 20})
@@ -793,8 +796,8 @@ func TestDailyTasksAutoArchiveAndTrashPurgeJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListChanges(ws2w): %v", err)
 	}
-	// Expect 1 upsert (t2wOld) + 2 deletes (tTrashOld + tTrashOldSub).
-	if len(changes2w.Items) != 3 {
-		t.Fatalf("ws2w task changes = %+v, want 3 (1 auto-archive + 2 purge)", changes2w.Items)
+	// Expect 1 upsert (t2wOld) + 3 deletes (tTrashOld + tTrashOldSub + tTrashExact).
+	if len(changes2w.Items) != 4 {
+		t.Fatalf("ws2w task changes = %+v, want 4 (1 auto-archive + 3 purge)", changes2w.Items)
 	}
 }

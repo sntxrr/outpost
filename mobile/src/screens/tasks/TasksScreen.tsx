@@ -545,6 +545,13 @@ function TasksScreenInner({
     [trashQuery.data],
   );
 
+  const trashRetentionDays = useMemo(() => {
+    const apiDays = trashQuery.data?.pages.find(
+      (page) => typeof page.retention_days === 'number' && page.retention_days > 0,
+    )?.retention_days;
+    return apiDays ?? 30;
+  }, [trashQuery.data]);
+
   const sections = useMemo<readonly TaskListSection[]>(() => {
     if (activeView === 'today') {
       return buildTodaySections(filteredTasks, today);
@@ -2928,6 +2935,7 @@ function TasksScreenInner({
             ) : activeView === 'trash' ? (
               <TasksTrashView
                 tasks={trashTasks}
+                retentionDays={trashRetentionDays}
                 today={today}
                 timezone={timezone}
                 dateTimePrefs={dateTimePrefs}
