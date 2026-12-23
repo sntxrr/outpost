@@ -136,6 +136,85 @@ function formatSenderHeadline(item: EmailListItem): string {
   return item.from?.name?.trim() || item.from?.address || '(Unknown sender)';
 }
 
+function areAvatarsEqual(a: ResolvedRowAvatar, b: ResolvedRowAvatar): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === 'initials' && b.kind === 'initials') {
+    return (
+      a.initials === b.initials &&
+      a.backgroundColor === b.backgroundColor &&
+      a.textColor === b.textColor
+    );
+  }
+  if ((a.kind === 'contact' && b.kind === 'contact') || (a.kind === 'bimi' && b.kind === 'bimi')) {
+    return a.url === b.url;
+  }
+  return false;
+}
+
+function areMailAddressesEqual(
+  a?: MailAddress | null,
+  b?: MailAddress | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return a.address === b.address && a.name === b.name;
+}
+
+function areSelectionsEqual(a?: MailSelection, b?: MailSelection): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.kind !== b.kind) {
+    return false;
+  }
+  if ('id' in a && 'id' in b) {
+    return a.id === b.id;
+  }
+  return true;
+}
+
+function areEmailRowPropsEqual(prev: EmailRowProps, next: EmailRowProps): boolean {
+  return (
+    prev.item === next.item &&
+    prev.selected === next.selected &&
+    prev.checked === next.checked &&
+    prev.selectionMode === next.selectionMode &&
+    prev.isLast === next.isLast &&
+    prev.rowDensity === next.rowDensity &&
+    prev.showAvatar === next.showAvatar &&
+    areAvatarsEqual(prev.avatar, next.avatar) &&
+    areMailAddressesEqual(prev.avatarSender, next.avatarSender) &&
+    prev.instanceUrl === next.instanceUrl &&
+    prev.getAccessToken === next.getAccessToken &&
+    prev.fetchImpl === next.fetchImpl &&
+    prev.showAccountColorBar === next.showAccountColorBar &&
+    prev.accountColor === next.accountColor &&
+    areSelectionsEqual(prev.selection, next.selection) &&
+    prev.folderRole === next.folderRole &&
+    prev.swipeLeftConfig === next.swipeLeftConfig &&
+    prev.swipeRightConfig === next.swipeRightConfig &&
+    prev.isOffline === next.isOffline &&
+    prev.openSwipeSide === next.openSwipeSide &&
+    prev.resetKey === next.resetKey &&
+    prev.onOpenSwipeChange === next.onOpenSwipeChange &&
+    prev.onPress === next.onPress &&
+    prev.onLongPress === next.onLongPress &&
+    prev.onToggleCheck === next.onToggleCheck &&
+    prev.onOpenDraft === next.onOpenDraft &&
+    prev.onExecuteSwipeAction === next.onExecuteSwipeAction &&
+    prev.now === next.now
+  );
+}
+
 /**
  * High-performance memoized virtualized Email list row:
  * - Zero per-row `PanResponder` or RN `Animated.Value` allocations — swipes run on the
@@ -367,14 +446,23 @@ export const EmailRow = memo(function EmailRow({
     );
   };
 
-  const outerCardStyle = isCard
-    ? {
-        marginHorizontal: spacing.md,
-        marginBottom: isLast ? 0 : surfaceMetrics.itemGap,
-        borderRadius: surfaceMetrics.itemRadius,
-        overflow: 'hidden' as const,
-      }
-    : undefined;
+  const outerCardStyle = useMemo(
+    () =>
+      isCard
+        ? {
+            marginHorizontal: spacing.md,
+            marginBottom: isLast ? 0 : surfaceMetrics.itemGap,
+            borderRadius: surfaceMetrics.itemRadius,
+            overflow: 'hidden' as const,
+          }
+        : undefined,
+    [isCard, isLast, spacing.md, surfaceMetrics.itemGap, surfaceMetrics.itemRadius],
+  );
+
+  const foregroundStyle = useMemo(
+    () => ({ backgroundColor: colors.bgCanvas }),
+    [colors.bgCanvas],
+  );
 
   return (
     <SwipeableRow
@@ -390,7 +478,7 @@ export const EmailRow = memo(function EmailRow({
       enabled={!selectionMode}
       resetKey={resetKey ?? item.id}
       containerStyle={outerCardStyle}
-      foregroundStyle={{ backgroundColor: colors.bgCanvas }}
+      foregroundStyle={foregroundStyle}
     >
         {showAccountColorBar && accountColor ? (
           <View
@@ -586,7 +674,7 @@ export const EmailRow = memo(function EmailRow({
         </SurfaceRow>
     </SwipeableRow>
   );
-});
+}, areEmailRowPropsEqual);
 
 const styles = StyleSheet.create({
   accountColorBar: {
