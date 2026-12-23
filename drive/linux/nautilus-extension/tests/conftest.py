@@ -21,6 +21,7 @@ import socket
 import sys
 import threading
 import types
+import warnings
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
@@ -30,7 +31,15 @@ import pytest
 
 gi.require_version("GLib", "2.0")
 gi.require_version("GObject", "2.0")
-from gi.repository import GLib, GObject  # noqa: E402
+with warnings.catch_warnings():
+    # Ubuntu 24.04's PyGObject triggers an internal deprecation warning inside
+    # gi/overrides/GLib.py while loading GLib itself under `pytest -W error`.
+    warnings.filterwarnings(
+        "ignore",
+        message=r"GLib\.unix_signal_add_full is deprecated",
+        category=Warning,
+    )
+    from gi.repository import GLib, GObject  # noqa: E402
 
 EXTENSION_DIR = Path(__file__).resolve().parent.parent
 
