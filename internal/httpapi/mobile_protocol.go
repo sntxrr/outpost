@@ -334,6 +334,7 @@ func instanceCapabilities() []string {
 		"drive_device_attribution",
 		"drive_folder_summary",
 		"drive_oauth",
+		"drive_recursive_list",
 		"drive_write_etag",
 		"external_lookups_preference",
 		"mail_draft_idempotency",

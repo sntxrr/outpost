@@ -3,10 +3,16 @@ package app_test
 import (
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	"github.com/tumbleweedlabs/outpost/internal/testutil/apiclient"
 )
 
 // Cross-Workspace isolation cases for Drive items, Trash and uploads.
@@ -254,4 +260,101 @@ func init() {
 			allowed: http.StatusNoContent,
 		},
 	})
+}
+
+func TestDriveRecursiveListingWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	createOrdinaryDriveFolders(t, f)
+
+	aliceRoot := f.ti.WorkspaceStoragePath(t, f.alice.WorkspaceID)
+	bobRoot := f.ti.WorkspaceStoragePath(t, f.bob.WorkspaceID)
+	apiclient.WriteFixtureFile(t, filepath.Join(aliceRoot, "Files", "AliceSecret.txt"), []byte("alice-only"))
+	apiclient.WriteFixtureFile(t, filepath.Join(aliceRoot, "Notes", ".obsidian", "alice-vault.json"), []byte(`{"owner":"alice"}`))
+	apiclient.WriteFixtureFile(t, filepath.Join(bobRoot, "Notes", "BobOwn.md"), []byte("# Bob"))
+	apiclient.WriteFixtureFile(t, filepath.Join(bobRoot, "Notes", ".obsidian", "bob-vault.json"), []byte(`{"owner":"bob"}`))
+	if err := f.ti.Instance.Drive().ScanExisting(t.Context()); err != nil {
+		t.Fatalf("ScanExisting: %v", err)
+	}
+
+	aliceFiles := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")
+
+	// Issue least-privilege Outpost Drive tokens (drive:read and drive:read drive:write)
+	// plus workspace:read tokens to verify recursive listing works cleanly under all of them.
+	aliceDriveRead, _ := issueDriveOAuthTokens(t, f.ti, f.aliceCookie, driveIPv4Redirect, auth.ScopeDriveRead)
+	aliceDriveRW, _ := issueDriveOAuthTokens(t, f.ti, f.aliceCookie, driveIPv6Redirect, auth.ScopeDriveRead+" "+auth.ScopeDriveWrite)
+	bobDriveRead, _ := issueDriveOAuthTokens(t, f.ti, f.bobCookie, driveIPv4Redirect, auth.ScopeDriveRead)
+	status, bobWSRead := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, auth.ScopeRead))
+	if status != http.StatusOK || bobWSRead.Access == "" {
+		t.Fatalf("Bob workspace:read token exchange = %d", status)
+	}
+
+	// Alice paginates recursive listing with limit=1 to obtain a Workspace-scoped cursor.
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, driveItemsPath+"?recursive=true&limit=1", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	alicePage1 := decodeIsolation[drive.Listing](t, body)
+	if !alicePage1.HasMore || alicePage1.NextCursor == nil {
+		t.Fatalf("expected Alice recursive page 1 cursor: %+v", alicePage1)
+	}
+
+	// Alice succeeds with session cookie, drive:read Bearer, and drive:read drive:write Bearer,
+	// never seeing Bob's files.
+	for _, actor := range []struct {
+		name    string
+		cookie  *http.Cookie
+		headers map[string]string
+	}{
+		{"Alice cookie", f.aliceCookie, nil},
+		{"Alice drive:read", nil, driveBearerHeaders(aliceDriveRead.Access)},
+		{"Alice drive:read+write", nil, driveBearerHeaders(aliceDriveRW.Access)},
+	} {
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, driveItemsPath+"?recursive=true&show_hidden=true&limit=500", nil, actor.cookie, actor.headers)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		if resp.Header.Get("X-Outpost-Latest-Seq") == "" {
+			t.Fatalf("%s missing X-Outpost-Latest-Seq", actor.name)
+		}
+		listing := decodeIsolation[drive.Listing](t, raw)
+		if !slices.ContainsFunc(listing.Items, func(i drive.Item) bool { return i.Path == "Files/AliceSecret.txt" }) {
+			t.Fatalf("%s missing AliceSecret.txt: %+v", actor.name, listing.Items)
+		}
+		if !slices.ContainsFunc(listing.Items, func(i drive.Item) bool { return i.Path == "Notes/.obsidian/alice-vault.json" }) {
+			t.Fatalf("%s missing alice-vault.json: %+v", actor.name, listing.Items)
+		}
+		if strings.Contains(string(raw), "BobOwn.md") || strings.Contains(string(raw), "bob-vault.json") {
+			t.Fatalf("%s leaked Bob's Drive items: %s", actor.name, raw)
+		}
+	}
+
+	// Bob and Admin never see Alice's items, cannot replay Alice's recursive cursor (400),
+	// and cannot probe Alice's folder ID via recursive=true&parent_id= (422).
+	for _, actor := range []struct {
+		name    string
+		cookie  *http.Cookie
+		headers map[string]string
+		wantBob bool
+	}{
+		{"Bob cookie", f.bobCookie, nil, true},
+		{"Bob drive:read", nil, driveBearerHeaders(bobDriveRead.Access), true},
+		{"Bob workspace:read", nil, bearer(bobWSRead.Access), true},
+		{"Admin cookie", f.adminCookie, nil, false},
+	} {
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, driveItemsPath+"?recursive=true&show_hidden=true&limit=500", nil, actor.cookie, actor.headers)
+		assertAccountStatus(t, resp, raw, http.StatusOK, "")
+		if strings.Contains(string(raw), "AliceSecret.txt") || strings.Contains(string(raw), "alice-vault.json") || strings.Contains(string(raw), aliceFiles.ID) {
+			t.Fatalf("%s leaked Alice's Drive items: %s", actor.name, raw)
+		}
+		if actor.wantBob && !strings.Contains(string(raw), "BobOwn.md") {
+			t.Fatalf("%s missing BobOwn.md: %s", actor.name, raw)
+		}
+
+		// Cross-workspace cursor replay returns 400 invalid_cursor.
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet,
+			driveItemsPath+"?recursive=true&limit=1&cursor="+url.QueryEscape(*alicePage1.NextCursor), nil, actor.cookie, actor.headers)
+		assertAccountStatus(t, resp, raw, http.StatusBadRequest, "invalid_cursor")
+
+		// Passing Alice's folder ID on recursive=true fails validation with 422 without revealing existence.
+		resp, raw = doJSONReq(t, f.ti, http.MethodGet,
+			driveItemsPath+"?recursive=true&parent_id="+url.QueryEscape(aliceFiles.ID), nil, actor.cookie, actor.headers)
+		assertAccountStatus(t, resp, raw, http.StatusUnprocessableEntity, "invalid_drive_view")
+	}
 }

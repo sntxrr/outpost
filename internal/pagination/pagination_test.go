@@ -30,6 +30,37 @@ func TestNormalizeLimit(t *testing.T) {
 	}
 }
 
+func TestNormalizeLimitBoundsAndBuildPageWithLimit(t *testing.T) {
+	t.Parallel()
+
+	if got, err := pagination.NormalizeLimitBounds(0, 500, 1000); err != nil || got != 500 {
+		t.Fatalf("NormalizeLimitBounds(0, 500, 1000) = (%d, %v), want (500, nil)", got, err)
+	}
+	if got, err := pagination.NormalizeLimitBounds(1000, 500, 1000); err != nil || got != 1000 {
+		t.Fatalf("NormalizeLimitBounds(1000, 500, 1000) = (%d, %v), want (1000, nil)", got, err)
+	}
+	if _, err := pagination.NormalizeLimitBounds(-1, 500, 1000); !errors.Is(err, pagination.ErrInvalidLimit) {
+		t.Fatalf("NormalizeLimitBounds(-1, 500, 1000) err = %v, want ErrInvalidLimit", err)
+	}
+	if _, err := pagination.NormalizeLimitBounds(1001, 500, 1000); !errors.Is(err, pagination.ErrInvalidLimit) {
+		t.Fatalf("NormalizeLimitBounds(1001, 500, 1000) err = %v, want ErrInvalidLimit", err)
+	}
+
+	rows := make([]sampleRow, 501)
+	for i := range rows {
+		rows[i] = sampleRow{ID: "itm_" + string(rune('a'+i%26)), CreatedAt: "scope"}
+	}
+	page, err := pagination.BuildPageWithLimit(rows, 500, 500, 1000, func(r sampleRow) pagination.Cursor {
+		return pagination.Cursor{Timestamp: r.CreatedAt, ID: r.ID}
+	})
+	if err != nil {
+		t.Fatalf("BuildPageWithLimit(500): %v", err)
+	}
+	if len(page.Items) != 500 || !page.HasMore || page.NextCursor == nil {
+		t.Fatalf("BuildPageWithLimit(500) = len=%d hasMore=%v cursor=%v, want 500/true/non-nil", len(page.Items), page.HasMore, page.NextCursor)
+	}
+}
+
 func TestCursorRoundTripAndRejection(t *testing.T) {
 	t.Parallel()
 

@@ -26,8 +26,9 @@ type driveListInput struct {
 	ShowHidden  bool   `query:"show_hidden" doc:"Include discovered dotfiles and tool folders. Internal Trash and transient files are always excluded."`
 	ParentID    string `query:"parent_id" doc:"Parent folder ID. Omit to list the Workspace root."`
 	FoldersOnly bool   `query:"folders_only" doc:"Return folders only for folder tree navigation."`
+	Recursive   bool   `query:"recursive" doc:"Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID."`
 	Cursor      string `query:"cursor" maxLength:"4096" doc:"Opaque cursor returned by this listing."`
-	Limit       int    `query:"limit" default:"50" minimum:"1" maximum:"200"`
+	Limit       int    `query:"limit" minimum:"1" maximum:"1000" doc:"Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true."`
 }
 
 type driveListOutput struct {
@@ -94,14 +95,14 @@ type transferDriveItemsInput struct {
 
 func registerDrive(api huma.API, deps Dependencies) {
 	list := accountOperation("listDriveItems", http.MethodGet, driveItemsPath, "List a folder in the authenticated Workspace", "Drive")
-	list.Errors = append(list.Errors, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
+	list.Errors = append(list.Errors, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
 	huma.Register(api, list, func(ctx context.Context, input *driveListInput) (*driveListOutput, error) {
 		svc, principal, err := driveRequest(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
 		listing, err := svc.ListView(ctx, principal.WorkspaceID, drive.ListOptions{
-			ParentID: input.ParentID, FoldersOnly: input.FoldersOnly, Cursor: input.Cursor, Limit: input.Limit,
+			ParentID: input.ParentID, FoldersOnly: input.FoldersOnly, Recursive: input.Recursive, Cursor: input.Cursor, Limit: input.Limit,
 			View: input.View, Sort: input.Sort, Order: input.Order, ShowHidden: input.ShowHidden,
 		})
 		if err != nil {
@@ -254,6 +255,8 @@ func mapDriveError(ctx context.Context, deps Dependencies, err error) error {
 		return mapAuthError(ctx, deps.Logger, err)
 	case errors.Is(err, drive.ErrReadOnly):
 		problem = NewProblem(http.StatusForbidden, "storage_read_only", "Drive storage for this Workspace is read-only")
+	case errors.Is(err, drive.ErrInvalidRecursiveOptions):
+		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_drive_view", "Recursive Drive listing cannot be combined with parent_id, non-folder views, folders_only, or custom sort/order")
 	case errors.Is(err, drive.ErrInvalidView):
 		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_drive_view", "Recent and Starred cannot be restricted to a folder or folders only")
 	case errors.Is(err, drive.ErrInvalidTrashFolder):
@@ -306,7 +309,10 @@ func mapDriveError(ctx context.Context, deps Dependencies, err error) error {
 			WithHeader("Retry-After", "1")
 	case errors.Is(err, drive.ErrUnavailable):
 		problem = NewProblem(http.StatusServiceUnavailable, "storage_unavailable", "Drive storage is unavailable")
-	case errors.Is(err, pagination.ErrInvalidCursor):
+	case errors.Is(err, drive.ErrInvalidRecursiveCursor):
+		problem = NewProblem(http.StatusBadRequest, "invalid_cursor", "Invalid recursive listing cursor")
+		problem.Errors = []FieldError{{Location: "query.cursor", Message: "invalid recursive listing cursor", Code: "invalid_cursor"}}
+	case errors.Is(err, pagination.ErrInvalidCursor), errors.Is(err, pagination.ErrInvalidLimit):
 		return mapAuthError(ctx, deps.Logger, err)
 	default:
 		if deps.Logger != nil {
