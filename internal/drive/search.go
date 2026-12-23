@@ -784,7 +784,7 @@ AND di.classification <> 'external_tool'`)
 		args = append(args, workspaceID, matchExpr, workspaceID, workspaceID, nowUnix)
 		pathExpr = "dt.original_path"
 		// Never surface external tool directories even if present in trash metadata.
-		for _, tool := range []string{".git", ".obsidian", ".stfolder"} {
+		for _, tool := range []string{".git", ".stfolder"} {
 			b.WriteString(" AND lower(dt.original_path) <> ? AND substr(lower(dt.original_path), 1, ?) <> ? AND instr(lower(dt.original_path), ?) = 0 AND instr(lower(dt.original_path), ?) = 0")
 			prefix := tool + "/"
 			args = append(args, tool, len(prefix), prefix, "/"+tool+"/", "/"+tool)

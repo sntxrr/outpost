@@ -204,7 +204,7 @@ describe('SignedInDevices Outpost Drive support', () => {
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/browsers and mobile/i);
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/Outpost Drive/i);
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/lock/i);
-    expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/unsent/i);
+    expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toContain('Pending Changes');
 
     expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/90 days/i);
     expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/Outpost Drive/i);

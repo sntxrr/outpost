@@ -329,9 +329,10 @@ jobs:
           (cd mobile/android && ./gradlew --no-daemon :outpost-auth-store:testDebugUnitTest :outpost-push:testDebugUnitTest :outpost-tus:testDebugUnitTest :outpost-share:testDebugUnitTest :outpost-documents-provider:testDebugUnitTest)
 
   # Always-running PR Outpost Drive gate integrated into all-contract (ADR-0039).
-  # Exits early cleanly when nothing under drive/ changed; otherwise installs
-  # Linux FUSE3/Qt6/Python/Tauri build deps and runs every executable drive/ci/*.sh
-  # script so later Drive tickets add checks under drive/ci/ without touching ci.yml.
+  # Exits early cleanly when neither drive/ nor Drive-facing server files changed;
+  # otherwise installs Linux FUSE3/Qt6/Python/Tauri build deps and runs every
+  # executable drive/ci/*.sh script so later Drive tickets add checks under
+  # drive/ci/ without touching ci.yml.
   drive-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -370,23 +371,32 @@ jobs:
           changed="$(git diff --name-only "$base" HEAD -- \
             drive/ \
             docs/outpost-drive-install.md \
+            api/openapi.json \
+            cmd/outpost-fakes3/ \
             internal/auth/ \
-            internal/httpapi/drive_protocol.go \
-            internal/httpapi/drive_scope.go \
+            internal/db/migrations/ \
+            internal/db/queries/ \
+            internal/drive/ \
+            'internal/httpapi/drive*.go' \
+            'internal/httpapi/devices*.go' \
+            'internal/httpapi/oauth*.go' \
+            internal/httpapi/mobile_protocol.go \
+            'internal/httpapi/shares*.go' \
             internal/httpapi/meta.go \
-            internal/httpapi/oauth.go \
-            internal/httpapi/oauth_consent.go \
-            internal/httpapi/oauth_discovery.go \
+            internal/httpapi/preferences.go \
+            internal/httpx/idempotency.go \
+            internal/sse/ \
+            internal/sync/ \
             internal/version/ \
             .github/workflows/ci.yml \
             Makefile)"
           if [ -n "$changed" ]; then
             echo "run_drive=true" >> "$GITHUB_OUTPUT"
-            echo "Detected Outpost Drive or Drive-facing auth/protocol changes:"
+            echo "Detected Outpost Drive or Drive-facing server/protocol changes:"
             printf '%s\n' "$changed"
           else
             echo "run_drive=false" >> "$GITHUB_OUTPUT"
-            echo "No Outpost Drive or Drive-facing auth/protocol changes; exiting early."
+            echo "No Outpost Drive or Drive-facing server/protocol changes; exiting early."
           fi
       - uses: actions/setup-go@v6
         if: steps.changes.outputs.run_drive == 'true'

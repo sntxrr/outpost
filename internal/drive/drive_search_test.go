@@ -164,18 +164,18 @@ func TestDriveSearchMetadataMatchingFiltersSortingPaginationAndHighlights(t *tes
 	}
 	withHidden := searchDrive(t, f.TI, f.AliceCookie, nil, url.Values{"q": {"budget"}, "include_hidden": {"true"}})
 	hiddenNames := searchHitNames(withHidden.Items)
-	if withHidden.TotalCount != 6 || !slices.Contains(hiddenNames, ".secret-budget.txt") || !slices.Contains(hiddenNames, "nested-budget.txt") {
-		t.Fatalf("include_hidden search = %v (total=%d), want 6 including dotfiles", hiddenNames, withHidden.TotalCount)
+	if withHidden.TotalCount != 7 || !slices.Contains(hiddenNames, ".secret-budget.txt") || !slices.Contains(hiddenNames, "nested-budget.txt") || !slices.Contains(hiddenNames, "budget-workspace.json") {
+		t.Fatalf("include_hidden search = %v (total=%d), want 7 including dotfiles and .obsidian", hiddenNames, withHidden.TotalCount)
 	}
 	for _, item := range withHidden.Items {
-		if strings.Contains(item.Path, ".git") || strings.Contains(item.Path, ".obsidian") || strings.Contains(item.Path, ".stfolder") {
+		if strings.Contains(item.Path, ".git") || strings.Contains(item.Path, ".stfolder") {
 			t.Fatalf("include_hidden leaked external tool item: %+v", item)
 		}
 	}
 	// Verify tool directories have zero rows in drive_fts at all.
 	var toolFTSCount int
 	if err := f.TI.DB.Reader().QueryRowContext(t.Context(),
-		`SELECT COUNT(*) FROM drive_fts WHERE rel_path LIKE '%.git%' OR rel_path LIKE '%.obsidian%' OR rel_path LIKE '%.stfolder%'`,
+		`SELECT COUNT(*) FROM drive_fts WHERE rel_path LIKE '%.git%' OR rel_path LIKE '%.stfolder%'`,
 	).Scan(&toolFTSCount); err != nil {
 		t.Fatal(err)
 	}

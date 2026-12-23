@@ -710,7 +710,7 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
       await sessions.getByRole('button', { name: 'Sign out of other devices' }).click();
       const bulkDialog = page.getByRole('dialog', { name: 'Sign out of other devices?' });
       await expect(bulkDialog).toContainText('Other browsers and mobile devices will sign out');
-      await expect(bulkDialog).toContainText('Outpost Drive computers will lock while preserving unsent edits');
+      await expect(bulkDialog).toContainText('Outpost Drive computers will lock while preserving Pending Changes');
       await bulkDialog.getByRole('button', { name: 'Sign out of other devices' }).click();
       await bulkRequestPromise;
 

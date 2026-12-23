@@ -113,7 +113,7 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 				return err
 			}
 		}
-		row, err := findVisibleItem(ctx, m.queries, workspaceID, itemID)
+		row, err := findActiveItem(ctx, m.queries, workspaceID, itemID)
 		if err != nil {
 			return err
 		}
@@ -356,7 +356,7 @@ func (m *storageMutation) planTransfer(ctx context.Context, dest *os.Root, destP
 	paths := make(map[string]bool, len(ids))
 	names := make(map[string]bool, len(ids))
 	for _, itemID := range ids {
-		row, err := findVisibleItem(ctx, m.queries, m.workspaceID, itemID)
+		row, err := findActiveItem(ctx, m.queries, m.workspaceID, itemID)
 		if err != nil {
 			return nil, err
 		}
@@ -473,7 +473,7 @@ func (m *storageMutation) moveObservedItem(ctx context.Context, source, dest *os
 }
 
 func (m *storageMutation) recordMove(row sqlcgen.DriveItem, target string, info fs.FileInfo, localID, trashTransition string) {
-	class := classify(path.Base(target), info.IsDir(), visible)
+	class := classifyPath(target, info.IsDir())
 	if trashTransition == trashMoving {
 		class = hidden
 	}

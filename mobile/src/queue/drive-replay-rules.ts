@@ -2458,7 +2458,7 @@ export function registerDriveReplayRules(
           jsonBody: {
             name: payload.name.trim(),
             ...(parentResolved.parentId ? { parent_id: parentResolved.parentId } : {}),
-            ...(payload.reuseExisting || wasDispatched ? { reuse_existing: true } : {}),
+            ...(payload.reuseExisting ? { reuse_existing: true } : {}),
           },
         });
       } catch (error) {
@@ -2704,7 +2704,7 @@ export function registerDriveReplayRules(
   const fileEditRule: PendingActionReplayRule<DriveFileEditPayload> = {
     action: DRIVE_PENDING_ACTIONS.FILE_EDIT,
     description:
-      'Saves offline edits to an existing Drive file with If-Match (chained write_etag) and Idempotency-Key.',
+      'Saves Pending Changes to an existing Drive file with If-Match (chained write_etag) and Idempotency-Key.',
     lateReplayPolicy:
       'Chains the latest write_etag from prior queued steps on the same item. On 412 version_conflict, compares content_sha256 (or remote bytes) to self-heal identical edits.',
     conflictPolicy:

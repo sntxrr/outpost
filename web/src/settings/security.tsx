@@ -480,7 +480,7 @@ function LinkedIdentities({ userID }: { userID: string }) {
 }
 
 export const SIGN_OUT_OTHER_DEVICES_DESCRIPTION =
-  'Other browsers and mobile devices will sign out and need to sign in again. Outpost Drive computers will lock while preserving unsent edits until you sign in again or remotely wipe them.';
+  'Other browsers and mobile devices will sign out and need to sign in again. Outpost Drive computers will lock while preserving Pending Changes until you sign in again or remotely wipe them.';
 
 export const REMOTE_WIPE_DRIVE_DESCRIPTION =
   'The next time this computer connects within 90 days, Outpost Drive will permanently erase its local data, including any unsent Pending Changes and unresolved conflicts. This cannot be undone.';

@@ -20,6 +20,14 @@ SELECT * FROM drive_items WHERE workspace_id = ? AND rel_path = ?;
 -- name: GetVisibleDriveItem :one
 SELECT * FROM drive_items WHERE workspace_id = ? AND id = ? AND classification = 'visible' AND missing_since = 0;
 
+-- name: GetActiveDriveItem :one
+SELECT * FROM drive_items
+WHERE workspace_id = ? AND id = ?
+AND classification IN ('visible', 'hidden')
+AND missing_since = 0
+AND rel_path <> '.trash'
+AND (rel_path < '.trash/' OR rel_path >= '.trash0');
+
 -- name: ListDriveChildren :many
 SELECT * FROM drive_items
 WHERE workspace_id = ? AND parent_id = ? AND classification = 'visible' AND missing_since = 0
