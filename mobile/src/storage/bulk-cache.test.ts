@@ -14,6 +14,7 @@ import {
   deleteCachedDriveItems,
   deleteCachedDriveSubtree,
   deleteCachedMailConversations,
+  deleteCachedMailConversationsByFolder,
   deleteCachedMailMessages,
   getCachedCalendarEvent,
   getCachedContact,
@@ -856,6 +857,122 @@ describe('Indexed on-demand bulk cache tables & disk-full guards (cache.db v5, #
       expect(await getCachedDriveItem(store, 'fil_old_keep')).toBeNull();
       expect(await getCachedDriveItem(store, 'fil_new_1')).not.toBeNull();
       expect(await getCachedDriveItem(store, 'fil_new_2')).not.toBeNull();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('merges multi-folder thread links, filters cached Mail by folderIds/excludeFolderIds/isFlagged, deletes by folder, and rejects forged remote-image proxy URLs', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'mail-filters.db'),
+      driver,
+    });
+
+    try {
+      await upsertCachedMailConversations(store, [
+        {
+          threadId: 'thr_multi',
+          accountId: 'acc_1',
+          primaryFolderId: 'fld_inbox',
+          folderIds: ['fld_inbox'],
+          subject: 'Multi-folder thread',
+          latestAt: '2026-12-20T12:00:00.000Z',
+          isRead: false,
+          isFlagged: true,
+          summary: { id: 'thr_multi' },
+        },
+        {
+          threadId: 'thr_trash',
+          accountId: 'acc_1',
+          primaryFolderId: 'fld_trash',
+          folderIds: ['fld_trash'],
+          subject: 'Trashed thread',
+          latestAt: '2026-12-20T11:00:00.000Z',
+          isRead: true,
+          isFlagged: true,
+          summary: { id: 'thr_trash' },
+        },
+      ]);
+
+      // Merging folderIds preserves fld_inbox while adding fld_archive.
+      await upsertCachedMailConversations(store, [
+        {
+          threadId: 'thr_multi',
+          accountId: 'acc_1',
+          folderIds: ['fld_archive'],
+          mergeFolderIds: true,
+        },
+      ]);
+
+      const merged = await getCachedMailConversation(store, 'thr_multi');
+      expect(merged?.folderIds).toEqual(expect.arrayContaining(['fld_inbox', 'fld_archive']));
+      expect(
+        (await listCachedMailConversations(store, { folderIds: ['fld_inbox', 'fld_other'] })).map(
+          (c) => c.threadId,
+        ),
+      ).toEqual(['thr_multi']);
+      expect(
+        (await listCachedMailConversations(store, { folderIds: ['fld_archive'] })).map(
+          (c) => c.threadId,
+        ),
+      ).toEqual(['thr_multi']);
+
+      // Unified Starred / All Mail filters exclude Trash/Spam folders.
+      expect(
+        (
+          await listCachedMailConversations(store, {
+            isFlagged: true,
+            excludeFolderIds: ['fld_trash'],
+          })
+        ).map((c) => c.threadId),
+      ).toEqual(['thr_multi']);
+
+      await upsertCachedMailMessages(store, [
+        {
+          messageId: 'msg_inbox_1',
+          threadId: 'thr_multi',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          dateIso: '2026-12-20T12:00:00.000Z',
+          isFlagged: true,
+        },
+        {
+          messageId: 'msg_trash_1',
+          threadId: 'thr_trash',
+          accountId: 'acc_1',
+          folderId: 'fld_trash',
+          dateIso: '2026-12-20T11:00:00.000Z',
+          isFlagged: true,
+        },
+      ]);
+
+      expect(
+        (
+          await listCachedMailMessages(store, {
+            isFlagged: true,
+            excludeFolderIds: ['fld_trash'],
+          })
+        ).map((m) => m.messageId),
+      ).toEqual(['msg_inbox_1']);
+
+      // Forged blocked doc with signed remote-image proxy URL is strictly rejected.
+      const forgedProxyDoc = {
+        messageId: 'msg_inbox_1',
+        html: '<img src="/api/v1/mail/remote-image?u=abc&sig=deadbeef" />',
+        remoteImagesLoaded: false as const,
+        securityPolicy: { mode: 'blocked' as const },
+      };
+      expect(isSafeBlockedMailHtmlDocument(forgedProxyDoc)).toBe(false);
+      expect(await saveCachedMailSafeHtml(store, 'msg_inbox_1', forgedProxyDoc)).toBe(false);
+
+      // Deleting by folder removes folder-only conversations while keeping multi-folder ones intact.
+      expect(await deleteCachedMailConversationsByFolder(store, 'fld_trash')).toBe(1);
+      expect(await getCachedMailConversation(store, 'thr_trash')).toBeNull();
+      expect(await deleteCachedMailConversationsByFolder(store, 'fld_archive')).toBe(0);
+      expect((await getCachedMailConversation(store, 'thr_multi'))?.folderIds).toEqual([
+        'fld_inbox',
+      ]);
     } finally {
       await store.close();
     }

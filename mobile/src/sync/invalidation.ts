@@ -1,6 +1,20 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 
 import { evictAuthorizedImageCache } from '../core/authorized-image-cache';
+import {
+  deleteCachedMailConversations,
+  deleteCachedMailConversationsByAccount,
+  deleteCachedMailConversationsByFolder,
+  deleteCachedMailMessages,
+  deleteCachedMailMessagesByAccount,
+  deleteCachedMailMessagesByFolder,
+  deleteCachedMailMessagesByThread,
+  getCachedMailConversation,
+  getCachedMailMessage,
+  listCachedMailMessages,
+  runWithDiskFullGuard,
+  upsertCachedMailConversations,
+} from '../storage/bulk-cache';
 import type { CacheStore } from '../storage/cache-db';
 import type { OfflineNotesHydrator } from '../storage/notes-offline-hydrator';
 import { reconcileSearchIndexForSyncChanges } from '../storage/search-index';
@@ -160,6 +174,370 @@ export function createNotesHydratorInvalidationRegistry(
   return {
     notes: handleChange,
     drive: handleChange,
+  };
+}
+
+let mailTabFocusedState = false;
+
+/**
+ * Tracks whether the Mail screen is currently focused (distinct from mounted-but-hidden
+ * Expo Router tab screens, which keep React Query observers active while another tab is open).
+ */
+export function setMailTabFocused(active: boolean): void {
+  mailTabFocusedState = active;
+}
+
+export function isMailTabFocused(): boolean {
+  return mailTabFocusedState;
+}
+
+function isMailMessageResourceType(resourceType: string, id: string): boolean {
+  return (
+    resourceType === 'mail_message' ||
+    resourceType === 'message' ||
+    id.startsWith('msg_')
+  );
+}
+
+function isMailConversationResourceType(resourceType: string, id: string): boolean {
+  return (
+    resourceType === 'mail_conversation' ||
+    resourceType === 'conversation' ||
+    resourceType === 'thread' ||
+    id.startsWith('thr_')
+  );
+}
+
+function isMailFolderResourceType(resourceType: string, id: string): boolean {
+  return (
+    resourceType === 'mail_folder' ||
+    resourceType === 'folder' ||
+    id.startsWith('mfl_') ||
+    id.startsWith('fld_')
+  );
+}
+
+function isMailAccountResourceType(resourceType: string, id: string): boolean {
+  return (
+    resourceType === 'mail_account' ||
+    resourceType === 'account' ||
+    id.startsWith('mac_') ||
+    id.startsWith('acc_')
+  );
+}
+
+export interface ReconcileMailBulkCacheResult {
+  /** Multi-message threads that still have remaining messages and should be refetched. */
+  readonly affectedThreadIds: readonly string[];
+}
+
+/**
+ * Reconciles `mail` delete tombstones from `/api/v1/sync/changes` or SSE
+ * `item.changed` against `cache.db`'s indexed `mail_cached_conversations` and
+ * `mail_cached_messages` tables. Stops cleanly on disk-full errors without throwing.
+ */
+export async function reconcileMailBulkCacheForSyncChanges(
+  cacheStore: CacheStore,
+  changes: readonly SyncChangeItem[],
+): Promise<ReconcileMailBulkCacheResult> {
+  if (typeof cacheStore.withTransaction !== 'function') {
+    return { affectedThreadIds: [] };
+  }
+  const messageIdsToDelete: string[] = [];
+  const threadIdsToDelete: string[] = [];
+  const folderIdsToDelete: string[] = [];
+  const accountIdsToDelete: string[] = [];
+  const affectedThreadIds = new Set<string>();
+
+  for (const change of changes) {
+    if (change.pillar.trim().toLowerCase() !== 'mail') {
+      continue;
+    }
+    const op = change.op.trim().toLowerCase();
+    if (op !== 'delete') {
+      continue;
+    }
+    const id = change.resource_id.trim();
+    if (!id) {
+      continue;
+    }
+    const resourceType = change.resource_type.trim().toLowerCase();
+    if (isMailMessageResourceType(resourceType, id)) {
+      messageIdsToDelete.push(id);
+    } else if (isMailConversationResourceType(resourceType, id)) {
+      threadIdsToDelete.push(id);
+    } else if (isMailFolderResourceType(resourceType, id)) {
+      folderIdsToDelete.push(id);
+    } else if (isMailAccountResourceType(resourceType, id)) {
+      accountIdsToDelete.push(id);
+    }
+  }
+
+  if (messageIdsToDelete.length > 0) {
+    // Capture parent thread IDs BEFORE deleting the message rows so empty threads
+    // disappear immediately offline and multi-message threads reconcile cleanly.
+    const touchedThreads = new Set<string>();
+    const deletedMsgSet = new Set(messageIdsToDelete);
+    for (const msgId of messageIdsToDelete) {
+      const cachedMsg = await getCachedMailMessage(cacheStore, msgId).catch(() => null);
+      if (cachedMsg?.threadId) {
+        touchedThreads.add(cachedMsg.threadId);
+      }
+    }
+
+    await runWithDiskFullGuard(() => deleteCachedMailMessages(cacheStore, messageIdsToDelete)).catch(
+      () => undefined,
+    );
+
+    for (const threadId of touchedThreads) {
+      const remainingMsgs = await listCachedMailMessages(cacheStore, {
+        threadId,
+        limit: 50,
+      }).catch(() => []);
+      if (remainingMsgs.length === 0) {
+        await runWithDiskFullGuard(() =>
+          deleteCachedMailConversations(cacheStore, [threadId]),
+        ).catch(() => undefined);
+      } else {
+        affectedThreadIds.add(threadId);
+        // Prune deleted message(s) from cached conversation detail immediately so
+        // offline readers never show a deleted message while waiting to refetch.
+        const cachedConv = await getCachedMailConversation<
+          unknown,
+          {
+            readonly id: string;
+            readonly account_id: string;
+            readonly messages?: readonly { readonly id: string; readonly folder_id?: string }[] | null;
+            readonly [key: string]: unknown;
+          }
+        >(cacheStore, threadId).catch(() => null);
+        if (cachedConv?.detail && Array.isArray(cachedConv.detail.messages)) {
+          const filtered = cachedConv.detail.messages.filter((m) => !deletedMsgSet.has(m.id));
+          if (filtered.length === 0) {
+            await runWithDiskFullGuard(() =>
+              deleteCachedMailConversations(cacheStore, [threadId]),
+            ).catch(() => undefined);
+          } else if (filtered.length !== cachedConv.detail.messages.length) {
+            const folderIds = Array.from(
+              new Set(
+                filtered
+                  .map((m) => m.folder_id)
+                  .filter((fid): fid is string => Boolean(fid && fid.trim())),
+              ),
+            );
+            await runWithDiskFullGuard(() =>
+              upsertCachedMailConversations(cacheStore, [
+                {
+                  threadId,
+                  accountId: cachedConv.accountId,
+                  primaryFolderId: folderIds[0] ?? '',
+                  folderIds,
+                  mergeFolderIds: false,
+                  detail: { ...cachedConv.detail, messages: filtered },
+                },
+              ]),
+            ).catch(() => undefined);
+          }
+        }
+      }
+    }
+  }
+  if (threadIdsToDelete.length > 0) {
+    await runWithDiskFullGuard(() =>
+      deleteCachedMailConversations(cacheStore, threadIdsToDelete),
+    ).catch(() => undefined);
+    for (const threadId of threadIdsToDelete) {
+      affectedThreadIds.delete(threadId);
+      await runWithDiskFullGuard(() =>
+        deleteCachedMailMessagesByThread(cacheStore, threadId),
+      ).catch(() => undefined);
+    }
+  }
+  for (const folderId of folderIdsToDelete) {
+    await runWithDiskFullGuard(() =>
+      deleteCachedMailConversationsByFolder(cacheStore, folderId),
+    ).catch(() => undefined);
+    await runWithDiskFullGuard(() =>
+      deleteCachedMailMessagesByFolder(cacheStore, folderId),
+    ).catch(() => undefined);
+  }
+  for (const accountId of accountIdsToDelete) {
+    await runWithDiskFullGuard(() =>
+      deleteCachedMailConversationsByAccount(cacheStore, accountId),
+    ).catch(() => undefined);
+    await runWithDiskFullGuard(() =>
+      deleteCachedMailMessagesByAccount(cacheStore, accountId),
+    ).catch(() => undefined);
+  }
+
+  return { affectedThreadIds: [...affectedThreadIds] };
+}
+
+export interface QuietInactiveMailRefreshInput {
+  readonly threadIds: readonly string[];
+  readonly messageIds: readonly string[];
+  readonly signal: AbortSignal;
+}
+
+export interface CreateMailCacheInvalidationRegistryOptions {
+  readonly cacheStore: CacheStore;
+  /**
+   * Returns `true` when the Mail screen is currently focused, in which case active
+   * TanStack Query invalidation already refreshes the visible Mail view and quiet
+   * inactive refresh skips. Defaults to `isMailTabFocused()`.
+   */
+  readonly isMailTabActive?: (queryClient: QueryClient) => boolean;
+  /**
+   * Optional gate to skip quiet foreground refresh while app is backgrounded
+   * (where background refresh's own `read_prefetch` step handles Mail prefetch).
+   */
+  readonly shouldRunQuietRefresh?: () => boolean;
+  readonly onInactiveMailRefresh: (input: QuietInactiveMailRefreshInput) => Promise<void>;
+}
+
+export interface MailCacheInvalidationHandle {
+  readonly registry: SyncPillarInvalidationRegistry;
+  /** Awaits all currently queued/running quiet inactive Mail cache refreshes. */
+  waitForIdle(): Promise<void>;
+  /** Aborts any in-flight quiet Mail cache refresh and ignores further deltas. */
+  dispose(): void;
+}
+
+function defaultIsMailTabActive(): boolean {
+  return isMailTabFocused();
+}
+
+/**
+ * Builds a Mail `SyncPillarInvalidationRegistry` that:
+ * 1. Preserves default `['mail']` query invalidation,
+ * 2. Immediately reconciles `mail` delete tombstones in `mail_cached_conversations`
+ *    and `mail_cached_messages` (including parent thread cleanup), and
+ * 3. Coalesces Mail deltas arriving while Mail is inactive into at most one active
+ *    plus one pending quiet refresh of folders, counts, Inbox, and changed threads/messages (#1322).
+ */
+export function createMailCacheInvalidationRegistry(
+  options: CreateMailCacheInvalidationRegistryOptions,
+): MailCacheInvalidationHandle {
+  const { cacheStore, onInactiveMailRefresh } = options;
+  const isMailTabActive = options.isMailTabActive ?? defaultIsMailTabActive;
+  const shouldRunQuietRefresh = options.shouldRunQuietRefresh ?? (() => true);
+
+  let disposed = false;
+  let scheduled = false;
+  let inFlight = false;
+  let pendingQueryClient: QueryClient | null = null;
+  let pendingRefresh = false;
+  let pendingReconcileCount = 0;
+  const pendingThreadIds = new Set<string>();
+  const pendingMessageIds = new Set<string>();
+  let activeController: AbortController | null = null;
+  let activeRun: Promise<void> = Promise.resolve();
+
+  const drainPending = async (): Promise<void> => {
+    if (inFlight || disposed) {
+      return;
+    }
+    inFlight = true;
+    try {
+      while (!disposed && pendingRefresh && pendingReconcileCount === 0 && pendingQueryClient) {
+        const qc = pendingQueryClient;
+        const threadIds = [...pendingThreadIds];
+        const messageIds = [...pendingMessageIds];
+        pendingRefresh = false;
+        pendingThreadIds.clear();
+        pendingMessageIds.clear();
+
+        if (!shouldRunQuietRefresh() || isMailTabActive(qc)) {
+          continue;
+        }
+
+        const controller = new AbortController();
+        activeController = controller;
+        try {
+          await onInactiveMailRefresh({
+            threadIds,
+            messageIds,
+            signal: controller.signal,
+          });
+        } catch {
+          // Quiet inactive-tab cache refresh is best-effort and never breaks catch-up.
+        } finally {
+          if (activeController === controller) {
+            activeController = null;
+          }
+        }
+      }
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const scheduleFlush = () => {
+    if (scheduled || disposed) {
+      return;
+    }
+    scheduled = true;
+    activeRun = activeRun.then(async () => {
+      scheduled = false;
+      if (pendingReconcileCount > 0) {
+        return;
+      }
+      await drainPending();
+    });
+  };
+
+  const handleMailChange: SyncPillarInvalidator = async (queryClient, change) => {
+    invalidateDefaultQueriesForChange(queryClient, change);
+    if (disposed) {
+      return;
+    }
+
+    const op = change.op.trim().toLowerCase();
+    const id = change.resource_id.trim();
+    const resourceType = change.resource_type.trim().toLowerCase();
+    if (op !== 'delete' && id) {
+      if (isMailMessageResourceType(resourceType, id)) {
+        pendingMessageIds.add(id);
+      } else if (isMailConversationResourceType(resourceType, id)) {
+        pendingThreadIds.add(id);
+      }
+    }
+
+    pendingQueryClient = queryClient;
+    pendingRefresh = true;
+    pendingReconcileCount += 1;
+    try {
+      const reconciled = await reconcileMailBulkCacheForSyncChanges(cacheStore, [change]);
+      for (const threadId of reconciled.affectedThreadIds) {
+        pendingThreadIds.add(threadId);
+      }
+    } finally {
+      pendingReconcileCount -= 1;
+      if (pendingReconcileCount === 0 && pendingRefresh && !disposed) {
+        scheduleFlush();
+      }
+    }
+  };
+
+  return {
+    registry: {
+      mail: handleMailChange,
+    },
+    async waitForIdle(): Promise<void> {
+      let previous: Promise<void> | null = null;
+      while (previous !== activeRun) {
+        previous = activeRun;
+        await activeRun;
+      }
+    },
+    dispose(): void {
+      disposed = true;
+      pendingRefresh = false;
+      pendingThreadIds.clear();
+      pendingMessageIds.clear();
+      activeController?.abort();
+      activeController = null;
+    },
   };
 }
 

@@ -74,6 +74,8 @@ import {
   buildSnoozePresets,
   canOverrideMailView,
   executeMailTriageAction,
+  fetchMailConversation,
+  fetchMailMessageDetail,
   folderDisplayLabel,
   formatMailActionToastLabel,
   invalidateMailSenderPhotos,
@@ -299,49 +301,73 @@ export function EmailThreadView({
   const targetMessageId = messageId ?? item?.latestMessageId ?? (mode === 'flat' ? (item?.id ?? '') : '');
   const selectionScopeKey = `${mode}:${targetThreadId || targetMessageId}`;
 
-  // Fetch conversation in grouped mode
+  // Fetch conversation in grouped mode (reads indexed cache.db offline so unvisited threads open instantaneously)
   const conversationQuery = useQuery<MailConversation | null>({
     queryKey: MAIL_QUERY_KEYS.conversation(targetThreadId),
-    enabled: mode === 'grouped' && Boolean(targetThreadId) && Boolean(apiClient),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled:
+      mode === 'grouped' &&
+      Boolean(targetThreadId) &&
+      (Boolean(apiClient) || Boolean(cacheStore)),
     staleTime: 20_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient || !targetThreadId) {
+      if (!targetThreadId) {
         return null;
       }
-      const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
+      const result = await fetchMailConversation(apiClient, {
+        threadId: targetThreadId,
         signal,
-        params: { path: { id: targetThreadId } },
+        cacheStore,
+        isOffline,
+        onNotFound: () => {
+          onOverlayStatus?.({
+            status: 'deleted',
+            message: 'This conversation is no longer available.',
+          });
+        },
       });
-      if (!res.response.ok) {
-        if (res.response.status === 404) {
-          onOverlayStatus?.({ status: 'deleted', message: 'This conversation is no longer available.' });
-        }
-        return null;
+      if (!result && isOffline) {
+        return queryClient.getQueryData<MailConversation | null>(
+          MAIL_QUERY_KEYS.conversation(targetThreadId),
+        ) ?? null;
       }
-      return res.data ?? null;
+      return result;
     },
   });
 
-  // Fetch single message in flat mode
+  // Fetch single message in flat mode (reads indexed cache.db offline)
   const flatMessageQuery = useQuery<MailMessageDetail | null>({
     queryKey: MAIL_QUERY_KEYS.message(targetMessageId),
-    enabled: mode === 'flat' && Boolean(targetMessageId) && Boolean(apiClient),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled:
+      mode === 'flat' &&
+      Boolean(targetMessageId) &&
+      (Boolean(apiClient) || Boolean(cacheStore)),
     staleTime: 20_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient || !targetMessageId) {
+      if (!targetMessageId) {
         return null;
       }
-      const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
+      const result = await fetchMailMessageDetail(apiClient, {
+        messageId: targetMessageId,
         signal,
-        params: { path: { id: targetMessageId } },
+        cacheStore,
+        isOffline,
+        onNotFound: () => {
+          onOverlayStatus?.({
+            status: 'deleted',
+            message: 'This message is no longer available.',
+          });
+        },
       });
-      if (!res.response.ok) {
-        if (res.response.status === 404) {
-          onOverlayStatus?.({ status: 'deleted', message: 'This message is no longer available.' });
-        }
-        return null;
+      if (!result && isOffline) {
+        return queryClient.getQueryData<MailMessageDetail | null>(
+          MAIL_QUERY_KEYS.message(targetMessageId),
+        ) ?? null;
       }
-      return res.data ?? null;
+      return result;
     },
   });
 

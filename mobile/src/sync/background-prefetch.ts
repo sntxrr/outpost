@@ -1,17 +1,26 @@
 import type { Query, QueryClient, QueryKey } from '@tanstack/react-query';
 
+import {
+  createDiskFullGuard,
+  isDiskFullError,
+  type DiskFullGuard,
+} from '../storage/bulk-cache';
+
 /**
- * Text-only read prefetch for the periodic background refresh (Spec #1132, #1158).
+ * Background read prefetch runner (Spec #1132, #1158, #1276, #1322).
  *
- * It refreshes what the User sees first when they open the app, in each screen's
- * own query (same key, same data shape, saved to `cache.db` like any query):
- * - Mail: the default Inbox list (`unified:all_inboxes`), first page only.
- * - Calendar: loaded ranges that overlap today ±7 days.
+ * Refreshes cached data across mobile Apps during OS background wakeups:
+ * - Mail: delegates to `prefetchMail` (covering unvisited Mail tabs, folder
+ *   lists/counts, Local-Copy Window capped at 1y, JSON + strictly `load_remote=false`
+ *   safe HTML, scoped to `'short'` daytime vs `'full'` overnight/WorkManager budgets),
+ *   falling back to Inbox page-1 refresh when `prefetchMail` is not provided.
+ * - Calendar: loaded ranges that overlap today ±7 days (expanded in #1326).
  * - Tasks: the open-task lists (Today, Upcoming, All).
  * - Scratchpad: through its own session and `cache.db` copy (`refreshScratchpad`).
  * Changed Note text arrives separately through the offline Notes hydrator
- * (500 MiB cap), which the caller waits on. Attachments, images and HTML bodies
- * are never fetched here.
+ * (500 MiB cap), which the caller waits on.
+ *
+ * Stops cleanly on disk-full errors without crashing or breaking the app.
  */
 
 export const BACKGROUND_PREFETCH_DAYS = 7;
@@ -65,10 +74,34 @@ function isInfiniteData(data: unknown): data is InfiniteLike {
 /** Fetches fresh data for one target query, in the exact shape its screen stores. */
 export type BackgroundPrefetchFetcher = (signal: AbortSignal | undefined) => Promise<unknown>;
 
+export type BackgroundPrefetchBudget = 'short' | 'full';
+
+export interface PrefetchMailContext {
+  readonly signal?: AbortSignal;
+  readonly budget: BackgroundPrefetchBudget;
+  readonly diskFullGuard: DiskFullGuard;
+  readonly nowMs: number;
+}
+
+export interface PrefetchMailOutcome {
+  readonly stoppedOnDiskFull?: boolean;
+  readonly failedSteps?: readonly string[];
+}
+
 export interface RunBackgroundReadPrefetchOptions {
   readonly queryClient: QueryClient;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
+  readonly budget?: BackgroundPrefetchBudget;
+  readonly diskFullGuard?: DiskFullGuard;
+  /**
+   * All-account Mail background prefetch (folders, counts, newest Inbox, and
+   * up to 1-year JSON + `load_remote=false` safe HTML in `cache.db`), running
+   * even when the Mail tab was never visited in this session (#1322).
+   */
+  readonly prefetchMail?: (
+    ctx: PrefetchMailContext,
+  ) => Promise<PrefetchMailOutcome | void>;
   /**
    * Fetch code for a target query by key. Used for screens restored from
    * `cache.db` that have not been opened in this run (no fetch function yet), and
@@ -88,22 +121,43 @@ export interface BackgroundReadPrefetchResult {
   readonly refreshedKeys: readonly QueryKey[];
   /** Targets whose fetch failed; the rest still refreshed. `['scratchpad']` for the Scratchpad. */
   readonly failedKeys: readonly QueryKey[];
+  /** `true` when prefetch halted early because the device ran out of storage (`SQLITE_FULL` / `ENOSPC`). */
+  readonly stoppedOnDiskFull: boolean;
 }
 
 export async function runBackgroundReadPrefetch(
   options: RunBackgroundReadPrefetchOptions,
 ): Promise<BackgroundReadPrefetchResult> {
   const nowMs = (options.now ?? Date.now)();
+  const budget: BackgroundPrefetchBudget = options.budget ?? 'full';
+  const diskFullGuard: DiskFullGuard = options.diskFullGuard ?? createDiskFullGuard();
   const { queryClient, signal } = options;
-
-  const targets = queryClient
-    .getQueryCache()
-    .findAll({ predicate: (query: Query) => isBackgroundPrefetchTarget(query.queryKey, nowMs) });
 
   const refreshedKeys: QueryKey[] = [];
   const failedKeys: QueryKey[] = [];
+  let stoppedOnDiskFull = diskFullGuard.isDiskFull();
+
+  if (signal?.aborted || stoppedOnDiskFull) {
+    return { refreshedKeys, failedKeys, stoppedOnDiskFull };
+  }
+
+  // Run fast non-Mail targets (Calendar, Tasks, Scratchpad, Notes text) BEFORE
+  // multi-month Mail backfill so a long Mail backfill can never starve other Apps
+  // when the OS ends the background wakeup.
+  const targets = queryClient
+    .getQueryCache()
+    .findAll({
+      predicate: (query: Query) => {
+        if (options.prefetchMail && query.queryKey[0] === 'mail') {
+          return false;
+        }
+        return isBackgroundPrefetchTarget(query.queryKey, nowMs);
+      },
+    });
+
   for (const query of targets) {
-    if (signal?.aborted) {
+    if (signal?.aborted || stoppedOnDiskFull || diskFullGuard.isDiskFull()) {
+      stoppedOnDiskFull = stoppedOnDiskFull || diskFullGuard.isDiskFull();
       break;
     }
     const fetcher = options.fetcherFor?.(query.queryKey) ?? null;
@@ -127,8 +181,18 @@ export async function runBackgroundReadPrefetch(
         continue;
       }
       refreshedKeys.push(query.queryKey);
-      await options.onRefreshed?.(query.queryKey);
-    } catch {
+      if (options.onRefreshed) {
+        const saved = await diskFullGuard.run(() => options.onRefreshed!(query.queryKey));
+        if (!saved.ok) {
+          stoppedOnDiskFull = true;
+          break;
+        }
+      }
+    } catch (error) {
+      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+        break;
+      }
       if (signal?.aborted) {
         break;
       }
@@ -136,15 +200,52 @@ export async function runBackgroundReadPrefetch(
     }
   }
 
-  if (!signal?.aborted && options.refreshScratchpad) {
+  if (!signal?.aborted && !stoppedOnDiskFull && options.refreshScratchpad) {
     try {
       await options.refreshScratchpad(signal);
-    } catch {
-      failedKeys.push(['scratchpad']);
+    } catch (error) {
+      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else {
+        failedKeys.push(['scratchpad']);
+      }
     }
   }
-  if (!signal?.aborted && options.waitForNotesText) {
-    await options.waitForNotesText();
+  if (!signal?.aborted && !stoppedOnDiskFull && options.waitForNotesText) {
+    try {
+      await options.waitForNotesText();
+    } catch (error) {
+      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else {
+        throw error;
+      }
+    }
   }
-  return { refreshedKeys, failedKeys };
+
+  if (!signal?.aborted && !stoppedOnDiskFull && options.prefetchMail) {
+    try {
+      const mailOutcome = await options.prefetchMail({
+        signal,
+        budget,
+        diskFullGuard,
+        nowMs,
+      });
+      if (mailOutcome?.stoppedOnDiskFull || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else if (mailOutcome?.failedSteps && mailOutcome.failedSteps.length > 0) {
+        failedKeys.push(['mail']);
+      } else if (!signal?.aborted) {
+        refreshedKeys.push(['mail']);
+      }
+    } catch (error) {
+      if (isDiskFullError(error) || diskFullGuard.isDiskFull()) {
+        stoppedOnDiskFull = true;
+      } else if (!signal?.aborted) {
+        failedKeys.push(['mail']);
+      }
+    }
+  }
+
+  return { refreshedKeys, failedKeys, stoppedOnDiskFull };
 }

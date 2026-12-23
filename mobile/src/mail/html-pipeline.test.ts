@@ -1,7 +1,19 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import {
+  createDiskFullGuard,
+  getCachedMailSafeHtml,
+  openCacheDatabase,
+  upsertCachedMailMessages,
+} from '../storage';
+import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import {
   ALLOWED_LINK_SCHEMES,
   MAX_INLINE_IMAGE_BUDGET_BYTES,
   classifyLinkUrl,
+  containsRemoteImageProxyUrl,
   createMailHtmlOfflineCache,
   createMailHtmlSecurityPolicy,
   evaluateFirewallRequest,
@@ -563,5 +575,80 @@ describe('mail html-pipeline: load_remote=false-only offline cache helper', () =
     // Also refuses to return a corrupted remote-loaded entry if found in storage.
     await storage.setValue('mail:html:ws_1:msg_corrupt', remoteDoc);
     expect(await cache.read('ws_1', 'msg_corrupt')).toBeNull();
+
+    // Even if metadata claims blocked/remoteImagesLoaded=false, any signed remote-image
+    // proxy URL in the HTML body is strictly rejected on both save and read (ADR-0034).
+    const forgedProxyDoc = {
+      ...blockedDoc,
+      messageId: 'msg_forged_proxy',
+      html: '<!DOCTYPE html><html><body><img src="https://mail.outpost.test/api/v1/mail/remote-image?u=a&amp;sig=expiring"/></body></html>',
+    };
+    expect(containsRemoteImageProxyUrl(forgedProxyDoc.html)).toBe(true);
+    expect(containsRemoteImageProxyUrl(blockedDoc.html)).toBe(false);
+    expect(await cache.save('ws_1', forgedProxyDoc)).toBe(false);
+    await storage.setValue('mail:html:ws_1:msg_forged_proxy', forgedProxyDoc);
+    expect(await cache.read('ws_1', 'msg_forged_proxy')).toBeNull();
+  });
+
+  it('reads and writes safe HTML through indexed mail_cached_messages when given a CacheStore, falling back to key_value and stopping cleanly on disk-full', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-html-cache-'));
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+
+    try {
+      await upsertCachedMailMessages(store, [
+        {
+          messageId: 'msg_indexed_1',
+          threadId: 'thr_1',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          dateIso: '2026-12-20T10:00:00.000Z',
+        },
+      ]);
+
+      const blockedDoc = prepareMailHtmlDocument(
+        {
+          id: 'msg_indexed_1',
+          html: '<!DOCTYPE html><html><head></head><body><p>Indexed safe HTML</p></body></html>',
+          content_security_policy: "default-src 'none'; img-src data:; script-src 'none'",
+          remote_content_blocked: true,
+          blocked_remote_count: 1,
+          inline_images: [],
+          remote_images_loaded: false,
+          remote_image_count: 1,
+          sender_address: 'a@example.com',
+          sender_always_loads: false,
+        },
+        { instanceUrl: 'https://mail.outpost.test' },
+      );
+
+      const cache = createMailHtmlOfflineCache(store);
+      expect(await cache.save('ws_1', blockedDoc)).toBe(true);
+
+      // Saved directly in indexed mail_cached_messages.safe_html_json (not only key_value).
+      expect(await getCachedMailSafeHtml(store, 'msg_indexed_1')).toEqual(blockedDoc);
+      expect(await cache.read('ws_1', 'msg_indexed_1')).toEqual(blockedDoc);
+
+      // Disk-full errors return false cleanly without throwing and trip the shared guard.
+      const diskFullGuard = createDiskFullGuard();
+      const failingStore: MailHtmlCacheStorage = {
+        getValue: () => store.getValue('missing'),
+        setValue: async () => {
+          throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), {
+            code: 'SQLITE_FULL',
+          });
+        },
+        deleteValue: async () => undefined,
+      };
+      const guardedCache = createMailHtmlOfflineCache(failingStore, { diskFullGuard });
+      await expect(guardedCache.save('ws_1', blockedDoc)).resolves.toBe(false);
+      expect(diskFullGuard.isDiskFull()).toBe(true);
+    } finally {
+      await store.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 
+import { createDiskFullGuard } from '../storage/bulk-cache';
 import {
   DEFAULT_INBOX_SELECTION_KEY,
   isBackgroundPrefetchTarget,
@@ -184,6 +185,68 @@ describe('runBackgroundReadPrefetch', () => {
       });
       expect(calls).toEqual([]);
       expect(notesWaited).not.toHaveBeenCalled();
+    } finally {
+      queryClient.clear();
+    }
+  });
+
+  it('runs lightweight non-Mail targets before prefetchMail (even when Mail was never visited) and stops cleanly on disk-full', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+    const order: string[] = [];
+    const observedBudgets: string[] = [];
+    try {
+      // Unvisited Mail tab: QueryClient has zero mail queries, only a tasks query.
+      queryClient.setQueryData(['tasks', 'list', 'today', 'UTC'], ['old']);
+
+      const shortResult = await runBackgroundReadPrefetch({
+        queryClient,
+        now: () => NOW,
+        budget: 'short',
+        prefetchMail: async ({ budget }) => {
+          order.push('mail');
+          observedBudgets.push(budget);
+          return { stoppedOnDiskFull: false };
+        },
+        fetcherFor: () => async () => {
+          order.push('tasks');
+          return ['fresh'];
+        },
+        refreshScratchpad: async () => {
+          order.push('scratchpad');
+        },
+      });
+      expect(order).toEqual(['tasks', 'scratchpad', 'mail']);
+      expect(observedBudgets).toEqual(['short']);
+      expect(shortResult.stoppedOnDiskFull).toBe(false);
+      expect(shortResult.failedKeys).toEqual([]);
+
+      // Disk-full tripped on a cache save halts remaining steps (including prefetchMail) cleanly without failing.
+      const mailSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
+      const scratchpadSpy = jest.fn(async () => undefined);
+      const notesSpy = jest.fn(async () => undefined);
+      const diskFullGuard = createDiskFullGuard();
+
+      const fullResult = await runBackgroundReadPrefetch({
+        queryClient,
+        now: () => NOW,
+        budget: 'full',
+        diskFullGuard,
+        fetcherFor: () => async () => ['fresh'],
+        onRefreshed: async () => {
+          throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), {
+            code: 'SQLITE_FULL',
+          });
+        },
+        prefetchMail: mailSpy,
+        refreshScratchpad: scratchpadSpy,
+        waitForNotesText: notesSpy,
+      });
+
+      expect(fullResult.stoppedOnDiskFull).toBe(true);
+      expect(fullResult.failedKeys).toEqual([]);
+      expect(mailSpy).not.toHaveBeenCalled();
+      expect(scratchpadSpy).not.toHaveBeenCalled();
+      expect(notesSpy).not.toHaveBeenCalled();
     } finally {
       queryClient.clear();
     }

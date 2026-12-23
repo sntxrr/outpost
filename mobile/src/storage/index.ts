@@ -41,7 +41,9 @@ export {
 } from './notes-offline-list';
 export {
   DEFAULT_BULK_CACHE_CHUNK_SIZE,
+  REMOTE_IMAGE_PROXY_URL_RE,
   buildCalendarOccurrenceCacheKey,
+  containsRemoteImageProxyUrl,
   countCachedContacts,
   createDiskFullGuard,
   deleteCachedCalendarEvent,
@@ -54,6 +56,7 @@ export {
   deleteCachedDriveSubtree,
   deleteCachedMailConversations,
   deleteCachedMailConversationsByAccount,
+  deleteCachedMailConversationsByFolder,
   deleteCachedMailMessages,
   deleteCachedMailMessagesByAccount,
   deleteCachedMailMessagesByFolder,
@@ -76,6 +79,7 @@ export {
   listCachedMailConversations,
   listCachedMailMessages,
   pruneCachedMailBefore,
+  reconcileCachedMailFolderLinks,
   replaceCachedCalendarOccurrencesInRange,
   replaceCachedDriveTree,
   runWithDiskFullGuard,

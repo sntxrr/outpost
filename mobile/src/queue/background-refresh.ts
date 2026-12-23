@@ -18,13 +18,15 @@ import type { BackgroundAuthSession } from './background-mail-send';
  *
  * One OS background wakeup runs, in order:
  * 1. `delta_catch_up`: `GET /api/v1/sync/changes` from the saved cursor.
- * 2. `read_prefetch`: passes `trigger` and `budget` (`short` for daytime ~30s
+ * 2. `pending_flush`: safe, non-sending Pending Changes (Notes, Scratchpad, Tasks,
+ *    Mail triage, personal single Calendar events).
+ * 3. `mail_send`: the existing 24-hour queued-mail send pass. Running writes before
+ *    `read_prefetch` guarantees a long 1-year Mail backfill can never starve queued
+ *    email or offline edits when the OS ends the background wakeup (`ADR-0036`).
+ * 4. `read_prefetch`: passes `trigger` and `budget` (`short` for daytime ~30s
  *    `BGAppRefreshTask` bursts vs `full` for overnight `BGProcessingTask` /
  *    Android `PeriodicWorkRequest` backfill) to the configured prefetch handler
  *    so prefetch implementations (e.g. #1322) can scope reads to the budget.
- * 3. `pending_flush`: safe, non-sending Pending Changes (Notes, Scratchpad, Tasks,
- *    Mail triage, personal single Calendar events).
- * 4. `mail_send`: the existing 24-hour queued-mail send pass.
  *
  * Guards: when the app is already open in the foreground (or becomes active
  * between steps), defers immediately to the active foreground sync engine
@@ -65,9 +67,9 @@ export type BackgroundRefreshStepName =
 
 export const BACKGROUND_REFRESH_STEP_ORDER: readonly BackgroundRefreshStepName[] = [
   'delta_catch_up',
-  'read_prefetch',
   'pending_flush',
   'mail_send',
+  'read_prefetch',
 ];
 
 export interface BackgroundRefreshConditions {

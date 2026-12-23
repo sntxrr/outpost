@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { QueryClient } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
@@ -6,10 +10,19 @@ import { Text } from 'react-native';
 import { AuthorizedImage, clearAuthorizedImageCache } from '@/core';
 import { MAIL_QUERY_KEYS } from '@/screens/email/mail-queries';
 import { SEARCH_QUERY_KEYS } from '@/screens/search/search-query';
+import {
+  getCachedMailConversation,
+  getCachedMailMessage,
+  openCacheDatabase,
+  upsertCachedMailConversations,
+  upsertCachedMailMessages,
+} from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { PersonAvatar } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import {
+  createMailCacheInvalidationRegistry,
   defaultQueryKeysForChange,
   invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
@@ -263,6 +276,131 @@ describe('Contacts SSE invalidation & AuthorizedImage cache busting (#1205)', ()
     } finally {
       invalidateSpy.mockRestore();
       queryClient.clear();
+    }
+  });
+
+  it('reconciles Mail bulk cache tombstones and quietly refreshes inactive Mail caches on foreground delta catch-up (#1322)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-mail-invalidation-'));
+    const driver = createNodeSqliteDriver();
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    try {
+      await upsertCachedMailConversations(cacheStore, [
+        {
+          threadId: 'thr_single_del',
+          accountId: 'acc_1',
+          primaryFolderId: 'fld_inbox',
+          folderIds: ['fld_inbox'],
+          subject: 'Single message to delete',
+          latestAt: '2026-12-20T10:00:00.000Z',
+        },
+        {
+          threadId: 'thr_multi_del',
+          accountId: 'acc_1',
+          primaryFolderId: 'fld_inbox',
+          folderIds: ['fld_inbox'],
+          subject: 'Multi-message thread',
+          latestAt: '2026-12-20T10:05:00.000Z',
+          detail: {
+            id: 'thr_multi_del',
+            account_id: 'acc_1',
+            messages: [
+              { id: 'msg_keep', folder_id: 'fld_inbox' },
+              { id: 'msg_drop', folder_id: 'fld_inbox' },
+            ],
+          },
+        },
+      ]);
+      await upsertCachedMailMessages(cacheStore, [
+        {
+          messageId: 'msg_single_del',
+          threadId: 'thr_single_del',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          dateIso: '2026-12-20T10:00:00.000Z',
+        },
+        {
+          messageId: 'msg_keep',
+          threadId: 'thr_multi_del',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          dateIso: '2026-12-20T10:05:00.000Z',
+        },
+        {
+          messageId: 'msg_drop',
+          threadId: 'thr_multi_del',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          dateIso: '2026-12-20T10:02:00.000Z',
+        },
+      ]);
+
+      let mailTabActive = false;
+      const refreshes: {
+        readonly threadIds: readonly string[];
+        readonly messageIds: readonly string[];
+      }[] = [];
+
+      const mailCache = createMailCacheInvalidationRegistry({
+        cacheStore,
+        isMailTabActive: () => mailTabActive,
+        onInactiveMailRefresh: async ({ threadIds, messageIds }) => {
+          refreshes.push({ threadIds: [...threadIds], messageIds: [...messageIds] });
+        },
+      });
+
+      // 1. Inactive Mail tab receives server `mail_message` delete tombstones + upserts.
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 1, pillar: 'mail', resource_type: 'mail_message', resource_id: 'msg_single_del', op: 'delete' },
+          { seq: 2, pillar: 'mail', resource_type: 'mail_message', resource_id: 'msg_drop', op: 'delete' },
+          { seq: 3, pillar: 'mail', resource_type: 'mail_message', resource_id: 'msg_new_1', op: 'upsert' },
+          { seq: 4, pillar: 'mail', resource_type: 'mail_message', resource_id: 'msg_new_1', op: 'upsert' },
+        ],
+        mailCache.registry,
+      );
+      await mailCache.waitForIdle();
+
+      // Single-message thread disappears completely when its only message is deleted!
+      expect(await getCachedMailMessage(cacheStore, 'msg_single_del')).toBeNull();
+      expect(await getCachedMailConversation(cacheStore, 'thr_single_del')).toBeNull();
+      // Multi-message thread immediately prunes deleted msg_drop and queues thr_multi_del for refetch!
+      expect(await getCachedMailMessage(cacheStore, 'msg_drop')).toBeNull();
+      const keptConv = await getCachedMailConversation<unknown, { messages: { id: string }[] }>(
+        cacheStore,
+        'thr_multi_del',
+      );
+      expect(keptConv?.detail?.messages.map((m) => m.id)).toEqual(['msg_keep']);
+
+      // Coalesced to one quiet inactive refresh with deduplicated IDs.
+      expect(refreshes).toEqual([
+        { threadIds: ['thr_multi_del'], messageIds: ['msg_new_1'] },
+      ]);
+
+      // 2. When Mail tab IS active, quiet inactive refresher does NOT run (active queries handle it).
+      mailTabActive = true;
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 6, pillar: 'mail', resource_type: 'mail_message', resource_id: 'msg_active_1', op: 'upsert' },
+        ],
+        mailCache.registry,
+      );
+      await mailCache.waitForIdle();
+      expect(refreshes).toHaveLength(1);
+
+      mailCache.dispose();
+    } finally {
+      queryClient.clear();
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

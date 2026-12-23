@@ -32,10 +32,13 @@ import {
   MAIL_PENDING_ACTIONS,
   registerMailReplayRules,
 } from '@/queue';
+import { prepareMailHtmlDocument } from '@/mail';
 import {
   createDurableMailStagingStore,
   openCacheDatabase,
   openDurableDatabase,
+  upsertCachedMailConversations,
+  upsertCachedMailMessages,
   type CacheStore,
 } from '@/storage';
 import {
@@ -2471,6 +2474,138 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       await view.unmount();
       resetToastStore();
       qc.clear();
+    }
+  });
+
+  it('opens an unvisited conversation and its indexed safe HTML instantaneously while offline', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-reader-offline-'));
+    const driver = createNodeSqliteDriver();
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    const qc = createTestQueryClient();
+
+    try {
+      const cachedHtml = prepareMailHtmlDocument(
+        {
+          id: 'msg_offline_1',
+          html: '<!DOCTYPE html><html><head></head><body><p>Prefetched safe offline body</p></body></html>',
+          content_security_policy: "default-src 'none'; img-src data:; script-src 'none'",
+          remote_content_blocked: true,
+          blocked_remote_count: 1,
+          inline_images: [],
+          remote_images_loaded: false,
+          remote_image_count: 1,
+          sender_address: 'alice@example.com',
+          sender_always_loads: false,
+        },
+        { instanceUrl: 'https://mail.outpost.test' },
+      );
+
+      await upsertCachedMailConversations(cacheStore, [
+        {
+          threadId: 'thr_offline_1',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_inbox',
+          folderIds: ['mfl_inbox'],
+          subject: 'Offline Thread Subject',
+          latestAt: '2026-12-20T10:00:00.000Z',
+          detail: {
+            id: 'thr_offline_1',
+            account_id: 'mac_1',
+            subject: 'Offline Thread Subject',
+            drafts: [],
+            messages: [
+              {
+                id: 'msg_offline_1',
+                thread_id: 'thr_offline_1',
+                account_id: 'mac_1',
+                folder_id: 'mfl_inbox',
+                etag: 'etag_off_1',
+                subject: 'Offline Thread Subject',
+                snippet: 'Prefetched snippet',
+                from: { name: 'Alice Chen', address: 'alice@example.com' },
+                to: [{ name: 'Alex', address: 'alex@example.com' }],
+                received_at: '2026-12-20T10:00:00.000Z',
+                sort_at: '2026-12-20T10:00:00.000Z',
+                size_bytes: 1200,
+                uid: 1,
+                is_read: false,
+                is_flagged: false,
+                is_pinned: false,
+                is_answered: false,
+                is_draft: false,
+                is_sent: false,
+                has_attachments: false,
+                has_html: true,
+                copy_ids: ['msg_offline_1'],
+              },
+            ],
+          },
+        },
+      ]);
+
+      await upsertCachedMailMessages(cacheStore, [
+        {
+          messageId: 'msg_offline_1',
+          threadId: 'thr_offline_1',
+          accountId: 'mac_1',
+          folderId: 'mfl_inbox',
+          dateIso: '2026-12-20T10:00:00.000Z',
+          detail: makeMessageDetail({
+            id: 'msg_offline_1',
+            thread_id: 'thr_offline_1',
+            subject: 'Offline Thread Subject',
+            has_html: true,
+          }),
+          safeHtml: cachedHtml as unknown as Parameters<typeof upsertCachedMailMessages>[1][number]['safeHtml'],
+        },
+      ]);
+
+      const networkSpy = jest.fn(async () => {
+        throw new Error('Must not hit network offline');
+      });
+      const offlineApi = { GET: networkSpy } as unknown as OutpostApiClient;
+
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+
+      const view = await render(
+        <QueryClientProvider client={qc}>
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <ThemeProvider initialMode="light">
+              <EmailThreadView
+                mode="grouped"
+                threadId="thr_offline_1"
+                apiClient={offlineApi}
+                cacheStore={cacheStore}
+                isOffline
+                markReadDelay="manual"
+                instanceUrl="https://mail.outpost.test"
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        await waitFor(() => {
+          expect(screen.getByText('Offline Thread Subject')).toBeTruthy();
+          expect(screen.getByTestId('mail-html-webview')).toBeTruthy();
+        });
+        expect(networkSpy).not.toHaveBeenCalled();
+      } finally {
+        await view.unmount();
+        await act(async () => {
+          onlineManager.setOnline(true);
+        });
+      }
+    } finally {
+      qc.clear();
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

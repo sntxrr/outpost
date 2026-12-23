@@ -2,6 +2,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { createOutpostClient } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
+
 import {
   createAuthStore,
   createMemoryAuthStoreBridge,
@@ -12,11 +15,14 @@ import type { AuthCredentialRecord, TerminalWipeEvent } from '../core/contracts'
 import {
   buildStorageLayout,
   createDurableMailStagingStore,
+  openCacheDatabase,
   openDurableDatabase,
   type DurableMailStagingStore,
   type DurableStore,
 } from '../storage';
 import { createNodeBinaryFileStore, createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
+import { runBackgroundReadPrefetch } from '../sync/background-prefetch';
+import { createMailBackgroundPrefetchRunner } from '../sync/background-prefetch-fetchers';
 import type { SyncClock, SyncTimerHandle } from '../sync/types';
 import {
   BACKGROUND_MAIL_SEND_TASK_NAME,
@@ -25,6 +31,7 @@ import {
   defineBackgroundMailSendTask,
   registerBackgroundMailSendTask,
   runBackgroundMailSendPass,
+  runUnifiedBackgroundRefresh,
   setActiveBackgroundMailSendProvider,
   setActiveBackgroundRefreshProvider,
   setBackgroundForegroundStateReader,
@@ -1505,5 +1512,138 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
     expect(observedAbortedAfterOtherExpiry).toBe(false);
     expect(observedAbortedAfterMatchingExpiry).toBe(true);
     expect(result).toBe(BACKGROUND_TASK_RESULT.Failed);
+  });
+
+  it('keeps background Mail prefetch strictly silent (never schedules local new-mail notifications when mobile push is off)', async () => {
+    const fakeClock = createFakeClock('2026-12-20T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const cacheDbPath = path.join(tempDir, 'silent-prefetch-cache.db');
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: cacheDbPath,
+      driver: createNodeSqliteDriver(),
+    });
+    const notifications = createFakeNotificationsAdapter();
+
+    const fetchImpl = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/v1/mail/accounts')) {
+        return jsonResponse({
+          items: [
+            {
+              id: 'acc_1',
+              email: 'alex@example.com',
+              include_in_all_inboxes: true,
+              local_copy_window: '90d',
+              state: 'connected',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/mail/folders')) {
+        return jsonResponse({
+          items: [
+            {
+              id: 'fld_inbox',
+              account_id: 'acc_1',
+              role: 'inbox',
+              display_name: 'Inbox',
+              selectable: true,
+              unread_count: 5,
+              total_count: 5,
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/v1/mail/conversations')) {
+        return jsonResponse({
+          items: [
+            {
+              id: 'thr_unread_bg',
+              account_id: 'acc_1',
+              latest_message_id: 'msg_unread_bg',
+              subject: 'New unread mail during background refresh',
+              snippet: 'Should stay silent',
+              latest_at: '2026-12-20T11:55:00.000Z',
+              sort_at: '2026-12-20T11:55:00.000Z',
+              is_read: false,
+              is_flagged: false,
+              is_pinned: false,
+              has_attachments: false,
+              message_count: 1,
+              unread_count: 1,
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return jsonResponse({ items: [] });
+    }) as unknown as typeof fetch;
+
+    const bridge = createMemoryAuthStoreBridge({
+      initialRecord: makeAuthRecord(fakeClock.now(), {
+        accessExpiresAt: new Date(fakeClock.now() + 15 * 60_000).toISOString(),
+      }),
+      initialInstallMarker: true,
+      fetchImpl,
+      now: fakeClock.now,
+    });
+    const authStore = createAuthStore({ bridge, fetchImpl, now: fakeClock.now });
+    await authStore.initialize();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://mail.example.test',
+      auth: { mode: 'bearer', getAccessToken: () => authStore.getAccessToken() },
+      fetch: fetchImpl,
+    });
+
+    try {
+      const refreshResult = await runUnifiedBackgroundRefresh({
+        trigger: 'app_refresh',
+        isForeground: () => false,
+        readConditions: async () => ({
+          networkConnected: true,
+          batteryLevel: 0.85,
+          charging: false,
+          lowPowerMode: false,
+        }),
+        mailSendOptions: {
+          instanceUrl: 'https://mail.example.test',
+          durableStore,
+          stagingStore,
+          authSession: authStore,
+          fetchImpl,
+          clock: fakeClock.clock,
+          notificationsAdapter: notifications.adapter,
+        },
+        extraSteps: {
+          read_prefetch: async ({ signal, budget }) => {
+            await runBackgroundReadPrefetch({
+              queryClient,
+              signal,
+              budget,
+              now: () => fakeClock.now(),
+              prefetchMail: createMailBackgroundPrefetchRunner({
+                apiClient,
+                cacheStore,
+                queryClient,
+                instanceUrl: 'https://mail.example.test',
+              }),
+            });
+          },
+        },
+      });
+
+      expect(refreshResult.taskResult).toBe('success');
+      expect(refreshResult.budget).toBe('short');
+      // Strictly silent: ZERO local new-mail notifications scheduled!
+      expect(notifications.scheduled.size).toBe(0);
+    } finally {
+      queryClient.clear();
+      await cacheStore.close();
+    }
   });
 });
