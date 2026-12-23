@@ -9596,6 +9596,11 @@
             "maximum": 3650,
             "minimum": 1,
             "type": "integer"
+          },
+          "trash_usage": {
+            "$ref": "#/components/schemas/MailPOP3TrashUsage",
+            "description": "Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap.",
+            "readOnly": true
           }
         },
         "required": [
@@ -10810,6 +10815,11 @@
           "parent_id": {
             "description": "Parent folder (mfl_...) in the account's folder tree, if any.",
             "type": "string"
+          },
+          "pop3_trash_usage": {
+            "$ref": "#/components/schemas/MailPOP3TrashUsage",
+            "description": "Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap, set on Trash and Spam folders of POP3 Mail Accounts.",
+            "readOnly": true
           },
           "role": {
             "type": "string"
@@ -12440,6 +12450,52 @@
           "etag",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "MailPOP3TrashUsage": {
+        "additionalProperties": false,
+        "properties": {
+          "cap_bytes": {
+            "description": "Combined Trash and Spam warning threshold in bytes (500 MiB default). Reaching or exceeding this cap never auto-deletes mail or blocks moves.",
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "level": {
+            "description": "normal below 75% of cap_bytes, warning from 75% to under 100% (375 MiB+), exceeded at 100% or above (500 MiB+).",
+            "enum": [
+              "normal",
+              "warning",
+              "exceeded"
+            ],
+            "type": "string"
+          },
+          "spam_bytes": {
+            "description": "Size in bytes of messages currently in the local Spam folder.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "trash_bytes": {
+            "description": "Size in bytes of messages currently in the local Trash folder.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "used_bytes": {
+            "description": "Combined size in bytes of messages currently in local Trash and Spam folders for this POP3 Mail Account.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used_bytes",
+          "trash_bytes",
+          "spam_bytes",
+          "cap_bytes",
+          "level"
         ],
         "type": "object"
       },

@@ -609,6 +609,9 @@ func (s *Service) ResetAccountAuthFilter(ctx context.Context, workspaceID, userI
 			return err
 		}
 		res = accountFromRow(row)
+		if err := attachPOP3TrashUsageTx(ctx, q, workspaceID, &res); err != nil {
+			return err
+		}
 		if row.Protocol == protocolIMAP {
 			if st, serr := q.GetMailSearchArchiveState(ctx, sqlcgen.GetMailSearchArchiveStateParams{
 				WorkspaceID:   workspaceID,

@@ -2,6 +2,7 @@ import { useMutation, useQueryClient, type InfiniteData, type QueryClient } from
 import { apiClient } from '../api/client';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
+import { mailAccountsKey, type MailAccount } from './accounts-query';
 import { mailFoldersKey, type MailFolder, type MailView } from './api';
 import { invalidateMoveSuggestions, recordCachedRecentMoveFolder } from './move-suggestions-api';
 import type { MovedMessage } from './undo';
@@ -136,6 +137,8 @@ export async function cancelMailListQueries(queryClient: QueryClient, userID: st
 
 /** Invalidates mail lists, details, search, views, and folder counts after triage actions settle. */
 export async function invalidateMailTriageQueries(queryClient: QueryClient, userID: string) {
+  const hasPOP3Account =
+    queryClient.getQueryData<MailAccount[]>(mailAccountsKey(userID))?.some((a) => a.protocol === 'pop3') ?? false;
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversations'] }),
     queryClient.invalidateQueries({ queryKey: ['mail', userID, 'conversation'] }),
@@ -144,6 +147,7 @@ export async function invalidateMailTriageQueries(queryClient: QueryClient, user
     queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] }),
     queryClient.invalidateQueries({ queryKey: mailViewsPrefixKey(userID) }),
     queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) }),
+    ...(hasPOP3Account ? [queryClient.invalidateQueries({ queryKey: mailAccountsKey(userID) })] : []),
   ]);
 }
 

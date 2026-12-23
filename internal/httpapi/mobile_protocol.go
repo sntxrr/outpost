@@ -344,6 +344,7 @@ func instanceCapabilities() []string {
 		"mobile_refresh_retry_72h",
 		"notes_batch_content",
 		"notes_recent_view",
+		"pop3_trash_usage",
 		"scratchpad_append",
 		"task_waiting_on_email",
 		"unified_contacts",

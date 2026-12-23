@@ -499,6 +499,7 @@ describe('named capability gating (ADR-0037)', () => {
       MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
       MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
       MOBILE_CAPABILITIES.CALENDAR_TRASH,
+      MOBILE_CAPABILITIES.POP3_TRASH_USAGE,
     ]);
     for (const cap of Object.values(MOBILE_CAPABILITIES)) {
       if (postFloorCapabilities.has(cap)) {
@@ -573,5 +574,23 @@ describe('named capability gating (ADR-0037)', () => {
       MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS,
     ]);
     expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_TRASH)).toBe(false);
+  });
+
+  it('registers Spec #1276 pop3_trash_usage mapped to Outpost 1.0.5', () => {
+    expect(MOBILE_CAPABILITIES.POP3_TRASH_USAGE).toBe('pop3_trash_usage');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.POP3_TRASH_USAGE]).toBe('1.0.5');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe('1.0.5');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(
+      'Needs Outpost server 1.0.5 or later',
+    );
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.POP3_TRASH_USAGE]);
+    expect(withCap.has(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(true);
+
+    const withoutCap = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES,
+    ]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(false);
   });
 });

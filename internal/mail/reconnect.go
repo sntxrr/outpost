@@ -346,6 +346,9 @@ func (s *Service) saveReconnectedCredentials(ctx context.Context, workspaceID, u
 			}
 		}
 		resource = accountFromRow(updated)
+		if err := attachPOP3TrashUsageTx(ctx, q, workspaceID, &resource); err != nil {
+			return err
+		}
 		change, err = wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
 			Pillar:       "mail",
