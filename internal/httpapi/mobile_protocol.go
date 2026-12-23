@@ -328,6 +328,7 @@ func redirectMobileProtocolOAuthError(w http.ResponseWriter, r *http.Request, is
 func instanceCapabilities() []string {
 	return []string{
 		"address_book_colors",
+		"address_book_trash",
 		"calendar_guest_status",
 		"calendar_response_idempotency",
 		"drive_folder_summary",

@@ -778,3 +778,102 @@ func TestCardDAViOS2721GroupFixturesHTTP(t *testing.T) {
 	changedUID := strings.Replace(editedKeptBack, "UID:urn:uuid:imp-person-1", "UID:completely-different", 1)
 	dav.put(t, keptBackPath, changedUID, map[string]string{"If-Match": putResp.Header.Get("ETag")}, 403)
 }
+
+func TestCardDAVLocalAddressBookBundleTrashAndRestore(t *testing.T) {
+	t.Parallel()
+	f := newDAVFixture(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+	book := createAddressBookFor(t, f, f.AliceCookie, "DAV Bundle")
+	dav := newCardDAVClient(t, f, f.AliceCookie, "")
+	collection := dav.contacts + book.Slug + "/"
+
+	// Upload two contacts and one group via CardDAV.
+	adaPath := collection + "ada.vcf"
+	gracePath := collection + "grace.vcf"
+	groupPath := collection + "team.vcf"
+	dav.put(t, adaPath, appleAda, map[string]string{"If-None-Match": "*"}, 201)
+	gracePut := dav.put(t, gracePath, davx5Grace, map[string]string{"If-None-Match": "*"}, 201)
+	dav.put(t, groupPath, appleEngineers, map[string]string{"If-None-Match": "*"}, 201)
+
+	// Capture initial CardDAV sync token and CTag BEFORE delete/restore.
+	beforeSync := dav.sync(t, collection, "", "")
+	beforeCTag := dav.collection(t, collection).CTag
+
+	// Delete Grace individually via CardDAV DELETE -> moves Grace to Trash.
+	dav.call(t, http.MethodDelete, gracePath, "", map[string]string{"If-Match": gracePut.Header.Get("ETag")}, 204)
+
+	// Move the entire local Address Book to Trash via HTTP API.
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodDelete, addressBooksPath+"/"+book.ID, nil, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusNoContent, "")
+
+	// CardDAV collection and cards are gone (404) while trashed.
+	dav.call(t, http.MethodGet, adaPath, "", nil, 404)
+	dav.call(t, http.MethodGet, groupPath, "", nil, 404)
+
+	// Individually CardDAV-deleted Grace stays independent in Trash; DAV Bundle is in address-books trash.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, "/api/v1/contacts/trash", nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	indTrash := apiclient.Decode[struct {
+		Items []struct {
+			DisplayName     string `json:"display_name"`
+			AddressBookName string `json:"address_book_name"`
+		}
+	}](t, body)
+	if len(indTrash.Items) != 1 || indTrash.Items[0].DisplayName != "Grace Hopper" || indTrash.Items[0].AddressBookName != "DAV Bundle" {
+		t.Fatalf("unexpected independent trash after book delete: %s", body)
+	}
+
+	// Restore the Address Book bundle atomically -> CardDAV collection, Ada, and Team group return cleanly.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/contacts/trash/address-books/"+book.ID+"/restore", nil, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	restored := apiclient.Decode[struct {
+		AddressBook struct {
+			ID         string `json:"id"`
+			Slug       string `json:"slug"`
+			DAVExposed bool   `json:"dav_exposed"`
+		} `json:"address_book"`
+		RestoredContacts int `json:"restored_contacts"`
+		RestoredGroups   int `json:"restored_groups"`
+	}](t, body)
+	if restored.AddressBook.ID == book.ID || restored.AddressBook.Slug != book.Slug || !restored.AddressBook.DAVExposed || restored.RestoredContacts != 1 || restored.RestoredGroups != 1 {
+		t.Fatalf("unexpected restore response: %s", body)
+	}
+
+	// Add a new contact after restore so dav_revision advances past the pre-delete token revision.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath+"/"+restored.AddressBook.ID+"/contacts", map[string]string{
+		"first_name": "Linus",
+		"last_name":  "New",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+
+	// Pre-delete CardDAV sync token MUST be rejected with 403 valid-sync-token and CTag must differ.
+	_, invalidRaw := dav.call(t, "REPORT", collection, cardSyncReport(beforeSync.Token, cardSyncProps, ""), nil, 403)
+	if !strings.Contains(invalidRaw, `<valid-sync-token xmlns="DAV:">`) {
+		t.Fatalf("expected valid-sync-token error for pre-delete token, got: %s", invalidRaw)
+	}
+	if afterCTag := dav.collection(t, collection).CTag; afterCTag == beforeCTag {
+		t.Fatalf("expected CTag to change after delete+restore, still %q", afterCTag)
+	}
+
+	// Fresh sync returns Ada, Engineers group, and the new contact, and omits deleted Grace.
+	afterSync := dav.sync(t, collection, "", "")
+	if len(afterSync.Responses) != 3 {
+		t.Fatalf("expected 3 items in fresh CardDAV sync after restore, got %+v", afterSync.Responses)
+	}
+	for _, r := range afterSync.Responses {
+		if r.Href == gracePath {
+			t.Fatalf("deleted Grace unexpectedly reappeared in CardDAV sync: %+v", afterSync.Responses)
+		}
+	}
+
+	// Restored Ada and Team group (including Ada's member UID!) are readable over CardDAV at their original paths; Grace remains gone.
+	_, gotAda := dav.call(t, http.MethodGet, adaPath, "", nil, 200)
+	if !strings.Contains(gotAda, "Ada Lovelace") {
+		t.Fatalf("restored Ada missing from CardDAV: %s", gotAda)
+	}
+	_, gotGroup := dav.call(t, http.MethodGet, groupPath, "", nil, 200)
+	if !strings.Contains(gotGroup, "Engineers") || !strings.Contains(gotGroup, "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:6F1A0B2C-3D4E-4F50-8A6B-7C8D9E0F1A2B") {
+		t.Fatalf("restored group missing name or member UID in CardDAV:\n%s", gotGroup)
+	}
+	dav.call(t, http.MethodGet, gracePath, "", nil, 404)
+}

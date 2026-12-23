@@ -2,6 +2,7 @@ package jobs_test
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -54,6 +55,10 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 	newEvtID := id.MustNew(id.PrefixEvent)
 	oldCntID := id.MustNew(id.PrefixContact)
 	newCntID := id.MustNew(id.PrefixContact)
+	oldBookTrashID := id.MustNew(id.PrefixAddressBook)
+	newBookTrashID := id.MustNew(id.PrefixAddressBook)
+	oldBundledCntID := id.MustNew(id.PrefixContact)
+	newBundledCntID := id.MustNew(id.PrefixContact)
 
 	run1 := t0.Add(jobs.DailyPruningInterval)
 	expiredAt := db.FormatTime(run1.Add(-31 * 24 * time.Hour))
@@ -100,15 +105,45 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 			return err
 		}
 		if _, err := q.InsertContactTrash(ctx, sqlcgen.InsertContactTrashParams{
-			ID: oldCntID, WorkspaceID: wsID, AddressBookID: bookID, Uid: oldCntID,
+			ID: oldCntID, WorkspaceID: wsID, AddressBookID: sql.NullString{String: bookID, Valid: true},
+			AddressBookName: "Personal", Uid: oldCntID,
 			FirstName: "Expired", Card: sampleCard(oldCntID, "Expired Contact"),
 			GroupsJson: "[]", DeletedAt: expiredAt,
 		}); err != nil {
 			return err
 		}
 		if _, err := q.InsertContactTrash(ctx, sqlcgen.InsertContactTrashParams{
-			ID: newCntID, WorkspaceID: wsID, AddressBookID: bookID, Uid: newCntID,
+			ID: newCntID, WorkspaceID: wsID, AddressBookID: sql.NullString{String: bookID, Valid: true},
+			AddressBookName: "Personal", Uid: newCntID,
 			FirstName: "Recent", Card: sampleCard(newCntID, "Recent Contact"),
+			GroupsJson: "[]", DeletedAt: recentAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertAddressBookTrash(ctx, sqlcgen.InsertAddressBookTrashParams{
+			ID: oldBookTrashID, WorkspaceID: wsID, Name: "Expired Book", Slug: "expired-book",
+			Color: "#3b82f6", DavExposed: true, GroupsJson: "[]", DeletedAt: expiredAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertContactTrash(ctx, sqlcgen.InsertContactTrashParams{
+			ID: oldBundledCntID, WorkspaceID: wsID, AddressBookName: "Expired Book",
+			AddressBookTrashID: sql.NullString{String: oldBookTrashID, Valid: true},
+			Uid:                oldBundledCntID, FirstName: "ExpiredBundle", Card: sampleCard(oldBundledCntID, "Expired Bundled Contact"),
+			GroupsJson: "[]", DeletedAt: expiredAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertAddressBookTrash(ctx, sqlcgen.InsertAddressBookTrashParams{
+			ID: newBookTrashID, WorkspaceID: wsID, Name: "Recent Book", Slug: "recent-book",
+			Color: "#10b981", DavExposed: true, GroupsJson: "[]", DeletedAt: recentAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertContactTrash(ctx, sqlcgen.InsertContactTrashParams{
+			ID: newBundledCntID, WorkspaceID: wsID, AddressBookName: "Recent Book",
+			AddressBookTrashID: sql.NullString{String: newBookTrashID, Valid: true},
+			Uid:                newBundledCntID, FirstName: "RecentBundle", Card: sampleCard(newBundledCntID, "Recent Bundled Contact"),
 			GroupsJson: "[]", DeletedAt: recentAt,
 		}); err != nil {
 			return err
@@ -138,12 +173,15 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 		}
 	}
 
-	var evtCount, cntCount, evtFTSCount, cntFTSCount int
+	var evtCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM calendar_event_trash WHERE workspace_id = ?`, wsID).Scan(&evtCount); err != nil {
 		t.Fatalf("count evt trash: %v", err)
 	}
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM contact_trash WHERE workspace_id = ?`, wsID).Scan(&cntCount); err != nil {
 		t.Fatalf("count cnt trash: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM address_book_trash WHERE workspace_id = ?`, wsID).Scan(&bookTrashCount); err != nil {
+		t.Fatalf("count address_book_trash: %v", err)
 	}
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM calendar_trash_fts WHERE calendar_trash_fts MATCH 'Expired'`).Scan(&evtFTSCount); err != nil {
 		t.Fatalf("count evt fts: %v", err)
@@ -151,8 +189,8 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM contact_trash_fts WHERE contact_trash_fts MATCH 'Expired'`).Scan(&cntFTSCount); err != nil {
 		t.Fatalf("count cnt fts: %v", err)
 	}
-	if evtCount != 1 || cntCount != 1 || evtFTSCount != 0 || cntFTSCount != 0 {
-		t.Fatalf("unexpected post-purge counts: evt=%d cnt=%d evtFTS=%d cntFTS=%d", evtCount, cntCount, evtFTSCount, cntFTSCount)
+	if evtCount != 1 || cntCount != 2 || bookTrashCount != 1 || evtFTSCount != 0 || cntFTSCount != 0 {
+		t.Fatalf("unexpected post-purge counts: evt=%d cnt=%d bookTrash=%d evtFTS=%d cntFTS=%d", evtCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount)
 	}
 
 	calChanges, err := syncSvc.ListChanges(ctx, wsync.ListParams{WorkspaceID: wsID, Pillars: []string{"calendar"}, Limit: 20})
@@ -160,7 +198,24 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 		t.Fatalf("unexpected calendar workspace_changes: %+v err=%v", calChanges.Items, err)
 	}
 	cntChanges, err := syncSvc.ListChanges(ctx, wsync.ListParams{WorkspaceID: wsID, Pillars: []string{"contacts"}, Limit: 20})
-	if err != nil || len(cntChanges.Items) != 1 || cntChanges.Items[0].ResourceType != "contact_trash" || cntChanges.Items[0].Op != wsync.OpDelete {
+	if err != nil || len(cntChanges.Items) != 3 {
 		t.Fatalf("unexpected contacts workspace_changes: %+v err=%v", cntChanges.Items, err)
+	}
+	sawOldCnt, sawOldBundled, sawOldBook := false, false, false
+	for _, ch := range cntChanges.Items {
+		if ch.Op != wsync.OpDelete {
+			t.Fatalf("unexpected op in contacts workspace_changes: %+v", ch)
+		}
+		switch {
+		case ch.ResourceType == "contact_trash" && ch.ResourceID == oldCntID:
+			sawOldCnt = true
+		case ch.ResourceType == "contact_trash" && ch.ResourceID == oldBundledCntID:
+			sawOldBundled = true
+		case ch.ResourceType == "address_book_trash" && ch.ResourceID == oldBookTrashID:
+			sawOldBook = true
+		}
+	}
+	if !sawOldCnt || !sawOldBundled || !sawOldBook {
+		t.Fatalf("missing expected contacts delete changes: oldCnt=%v oldBundled=%v oldBook=%v (%+v)", sawOldCnt, sawOldBundled, sawOldBook, cntChanges.Items)
 	}
 }

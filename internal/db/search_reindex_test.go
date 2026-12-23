@@ -222,10 +222,22 @@ func TestReindexCalendarAndContactsTrashSearch(t *testing.T) {
 	exec(`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, uid, ical, summary, starts_at, deleted_at)
 		VALUES (?, ?, ?, 'uid-trashed-1', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'Trashed Standup', '2027-03-16T09:00:00Z', ?)`,
 		evtID, wsID, calID, now)
+	bookTrashID := "abk_01965f00-0000-7000-8000-00000000009a"
+	bundledCntID := "cnt_01965f00-0000-7000-8000-00000000009a"
+	orphanBookCntID := "cnt_01965f00-0000-7000-8000-00000000009b"
+
 	exec(`INSERT INTO address_books (id, workspace_id, name, slug) VALUES (?, ?, 'Personal', 'personal')`, bookID, wsID)
-	exec(`INSERT INTO contact_trash (id, workspace_id, address_book_id, uid, first_name, last_name, card, groups_json, groups_text, deleted_at)
-		VALUES (?, ?, ?, 'uid-cnt-1', 'Ada', 'Lovelace', 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n', '[]', 'Family', ?)`,
+	exec(`INSERT INTO address_book_trash (id, workspace_id, name, slug, color, dav_exposed, groups_json, deleted_at)
+		VALUES (?, ?, 'Deleted Book', 'deleted-book', '#3b82f6', 1, '[]', ?)`, bookTrashID, wsID, now)
+	exec(`INSERT INTO contact_trash (id, workspace_id, address_book_id, address_book_name, address_book_trash_id, uid, first_name, last_name, card, groups_json, groups_text, deleted_at)
+		VALUES (?, ?, ?, 'Personal', NULL, 'uid-cnt-1', 'Ada', 'Lovelace', 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n', '[]', 'Family', ?)`,
 		cntID, wsID, bookID, now)
+	exec(`INSERT INTO contact_trash (id, workspace_id, address_book_id, address_book_name, address_book_trash_id, uid, first_name, last_name, card, groups_json, groups_text, deleted_at)
+		VALUES (?, ?, NULL, 'Deleted Book', ?, 'uid-cnt-2', 'Grace', 'Hopper', 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Grace Hopper\r\nEND:VCARD\r\n', '[]', 'Pioneers', ?)`,
+		bundledCntID, wsID, bookTrashID, now)
+	exec(`INSERT INTO contact_trash (id, workspace_id, address_book_id, address_book_name, address_book_trash_id, uid, first_name, last_name, card, groups_json, groups_text, deleted_at)
+		VALUES (?, ?, NULL, 'Former Book', NULL, 'uid-cnt-3', 'Alan', 'Turing', 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alan Turing\r\nEND:VCARD\r\n', '[]', '', ?)`,
+		orphanBookCntID, wsID, now)
 
 	// Wipe both trash FTS tables and plant orphan rows to verify full rebuild + orphan sweep.
 	exec(`DELETE FROM calendar_trash_fts`)
@@ -255,12 +267,20 @@ func TestReindexCalendarAndContactsTrashSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReindexContactsSearch: %v", err)
 	}
-	if cntIndexed != 1 {
-		t.Fatalf("ReindexContactsSearch count = %d, want 1", cntIndexed)
+	if cntIndexed != 3 {
+		t.Fatalf("ReindexContactsSearch count = %d, want 3", cntIndexed)
 	}
 	var cntTrashFTS int64
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ? AND "groups" = 'Family'`, cntID).Scan(&cntTrashFTS); err != nil || cntTrashFTS != 1 {
 		t.Fatalf("contact_trash_fts count for %s = %d (err=%v), want 1", cntID, cntTrashFTS, err)
+	}
+	var bundledFTS int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ? AND "groups" = 'Pioneers'`, bundledCntID).Scan(&bundledFTS); err != nil || bundledFTS != 1 {
+		t.Fatalf("contact_trash_fts count for bundled %s = %d (err=%v), want 1", bundledCntID, bundledFTS, err)
+	}
+	var orphanBookFTS int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ?`, orphanBookCntID).Scan(&orphanBookFTS); err != nil || orphanBookFTS != 1 {
+		t.Fatalf("contact_trash_fts count for null-book %s = %d (err=%v), want 1", orphanBookCntID, orphanBookFTS, err)
 	}
 	var cntTrashOrphan int64
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = 'cnt_orphan'`).Scan(&cntTrashOrphan); err != nil || cntTrashOrphan != 0 {

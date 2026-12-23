@@ -3,11 +3,13 @@ package contacts
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
@@ -443,8 +445,18 @@ func (s *Service) DeleteAddressBook(ctx context.Context, p *authctx.Principal, o
 }
 
 // DeleteAddressBookTx removes each Contact Group and Contact in bookID (so
-// native CardDAV clients and the Birthdays calendar see them go), then deletes
-// the Address Book itself and records the Workspace change.
+// native CardDAV clients, live FTS5, and the Birthdays calendar see them go),
+// then deletes the Address Book itself and records the Workspace change.
+//
+// For local Address Books deleted by a User (origin.TrashesOnDelete()), the
+// book, its snapshotted Contact Groups and memberships, and its live Contacts
+// move atomically into recoverable 30-day Trash (address_book_trash + linked
+// contact_trash rows), preserving mail_vips and leaving previously individually-
+// trashed Contacts unlinked and independent in Trash.
+//
+// For synced Address Book disconnects (OriginProviderMirror), all live Contacts,
+// Contact Groups, and that book's contact_trash rows are explicitly purged so
+// disconnecting a synced account leaves zero orphaned data.
 func (s *Service) DeleteAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID string) error {
 	if err := origin.Validate(); err != nil {
 		return err
@@ -452,11 +464,29 @@ func (s *Service) DeleteAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 	if origin.Kind() == OriginKindMCP {
 		return mcpForbidden("Address Book deletion is not allowed")
 	}
+	var book sqlcgen.AddressBook
 	if origin.Kind() != OriginKindProviderMirror {
-		if _, err := localAddressBookForEditTx(ctx, q, workspaceID, bookID); err != nil {
+		var err error
+		book, err = localAddressBookForEditTx(ctx, q, workspaceID, bookID)
+		if err != nil {
 			return err
 		}
+	} else {
+		row, err := GetAddressBookTx(ctx, q, workspaceID, bookID)
+		if err == nil {
+			book = row
+		} else {
+			var prob *httpx.Problem
+			if !errors.As(err, &prob) || prob.Status != 404 {
+				return err
+			}
+		}
 	}
+
+	if origin.TrashesOnDelete() && !book.SyncConnectionID.Valid {
+		return s.trashLocalAddressBookTx(ctx, q, workspaceID, book)
+	}
+
 	groups, err := q.ListAddressBookGroupIDs(ctx, sqlcgen.ListAddressBookGroupIDsParams{
 		WorkspaceID:   workspaceID,
 		AddressBookID: bookID,
@@ -481,6 +511,38 @@ func (s *Service) DeleteAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 			return err
 		}
 	}
+
+	// Explicitly purge this Address Book's contact_trash rows so disconnecting a
+	// synced account ("Remove synced data") leaves zero orphaned Trash, FTS, or
+	// mail_vips rows now that contact_trash.address_book_id is ON DELETE SET NULL.
+	bookIDNull := sql.NullString{String: bookID, Valid: true}
+	purgedTrashIDs, err := q.ListContactTrashIDsByAddressBook(ctx, sqlcgen.ListContactTrashIDsByAddressBookParams{
+		WorkspaceID:   workspaceID,
+		AddressBookID: bookIDNull,
+	})
+	if err != nil {
+		return err
+	}
+	if len(purgedTrashIDs) > 0 {
+		if _, err := q.DeleteContactTrashByAddressBook(ctx, sqlcgen.DeleteContactTrashByAddressBookParams{
+			WorkspaceID:   workspaceID,
+			AddressBookID: bookIDNull,
+		}); err != nil {
+			return err
+		}
+		for _, trashID := range purgedTrashIDs {
+			if err := s.RecordChangeTx(ctx, q, wsync.AppendInput{
+				WorkspaceID:  workspaceID,
+				Pillar:       "contacts",
+				ResourceType: "contact_trash",
+				ResourceID:   trashID,
+				Op:           wsync.OpDelete,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := q.DeleteAddressBook(ctx, sqlcgen.DeleteAddressBookParams{
 		WorkspaceID: workspaceID,
 		ID:          bookID,
@@ -488,6 +550,134 @@ func (s *Service) DeleteAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 		return err
 	}
 	return s.RecordAddressBookChangeTx(ctx, q, workspaceID, bookID, wsync.OpDelete)
+}
+
+func (s *Service) trashLocalAddressBookTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, book sqlcgen.AddressBook) error {
+	// 1. Snapshot all Contact Groups and their memberships BEFORE removing groups.
+	groups, err := q.ListAddressBookGroupsForTrash(ctx, sqlcgen.ListAddressBookGroupsForTrashParams{
+		WorkspaceID:   workspaceID,
+		AddressBookID: book.ID,
+	})
+	if err != nil {
+		return err
+	}
+	memberRows, err := q.ListAddressBookGroupMembersForTrash(ctx, sqlcgen.ListAddressBookGroupMembersForTrashParams{
+		WorkspaceID:   workspaceID,
+		AddressBookID: book.ID,
+	})
+	if err != nil {
+		return err
+	}
+	membersByGroup := make(map[string][]string, len(groups))
+	groupsByUID := make(map[string][]TrashGroupRef)
+	for _, m := range memberRows {
+		membersByGroup[m.GroupID] = append(membersByGroup[m.GroupID], m.MemberUid)
+		groupsByUID[m.MemberUid] = append(groupsByUID[m.MemberUid], TrashGroupRef{
+			ID:   m.GroupID,
+			Name: m.GroupName,
+		})
+	}
+	groupSnapshots := make([]TrashAddressBookGroup, 0, len(groups))
+	for _, g := range groups {
+		memberUIDs := membersByGroup[g.ID]
+		if memberUIDs == nil {
+			memberUIDs = []string{}
+		}
+		groupSnapshots = append(groupSnapshots, TrashAddressBookGroup{
+			ID:         g.ID,
+			UID:        g.Uid,
+			Name:       g.Name,
+			Card:       g.Card,
+			DAVName:    g.DavName.String,
+			MemberUIDs: memberUIDs,
+		})
+	}
+	groupsJSON, err := json.Marshal(groupSnapshots)
+	if err != nil {
+		return err
+	}
+
+	// 2. Insert the Address Book snapshot into address_book_trash.
+	deletedAt := db.FormatTime(s.clock.Now())
+	if _, err := q.InsertAddressBookTrash(ctx, sqlcgen.InsertAddressBookTrashParams{
+		ID:          book.ID,
+		WorkspaceID: workspaceID,
+		Name:        book.Name,
+		Slug:        book.Slug,
+		Color:       book.Color,
+		DavExposed:  book.DavExposed,
+		GroupsJson:  string(groupsJSON),
+		DeletedAt:   deletedAt,
+	}); err != nil {
+		return err
+	}
+
+	// 3. Keep any previously individually-trashed Contacts unlinked and
+	// independent, refreshing their snapshotted address_book_name before
+	// deleting address_books sets address_book_id to NULL.
+	if err := q.SyncContactTrashAddressBookName(ctx, sqlcgen.SyncContactTrashAddressBookNameParams{
+		AddressBookName: book.Name,
+		WorkspaceID:     workspaceID,
+		AddressBookID:   sql.NullString{String: book.ID, Valid: true},
+	}); err != nil {
+		return err
+	}
+
+	// 4. Remove live Contact Groups (CardDAV + workspace changes + FTS).
+	for _, g := range groups {
+		if err := s.DeleteContactGroupTx(ctx, q, OriginProviderMirror(), g); err != nil {
+			return err
+		}
+	}
+
+	// 5. Snapshot every live Contact into contact_trash linked to
+	// address_book_trash_id BEFORE deleting from contacts so mail_vips
+	// triggers preserve VIP links and in:trash FTS5 indexes them.
+	people, err := q.ListAddressBookContactsForTrash(ctx, sqlcgen.ListAddressBookContactsForTrashParams{
+		WorkspaceID:   workspaceID,
+		AddressBookID: book.ID,
+	})
+	if err != nil {
+		return err
+	}
+	bookTrashID := sql.NullString{String: book.ID, Valid: true}
+	for _, person := range people {
+		if err := s.insertContactTrashRowTx(
+			ctx,
+			q,
+			person,
+			sql.NullString{},
+			"",
+			book.Name,
+			bookTrashID,
+			groupsByUID[person.Uid],
+			deletedAt,
+		); err != nil {
+			return err
+		}
+		if err := s.deleteContactRowTx(ctx, q, OriginProviderMirror(), person, ContactFollowActionDefault, false, nil); err != nil {
+			return err
+		}
+	}
+
+	// 6. Delete the live Address Book row (frees slug uniqueness and sets
+	// address_book_id = NULL on pre-existing independent contact_trash rows).
+	if err := q.DeleteAddressBook(ctx, sqlcgen.DeleteAddressBookParams{
+		WorkspaceID: workspaceID,
+		ID:          book.ID,
+	}); err != nil {
+		return err
+	}
+	if err := s.RecordAddressBookChangeTx(ctx, q, workspaceID, book.ID, wsync.OpDelete); err != nil {
+		return err
+	}
+	return s.RecordChangeTx(ctx, q, wsync.AppendInput{
+		WorkspaceID:  workspaceID,
+		Pillar:       "contacts",
+		ResourceType: "address_book_trash",
+		ResourceID:   book.ID,
+		Op:           wsync.OpUpsert,
+	})
 }
 
 // SetAddressBookDAVExposedTx toggles native CardDAV exposure for bookID and

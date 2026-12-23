@@ -586,17 +586,26 @@ func runPurgeTrashedContacts(
 	cutoff := db.FormatTime(clk.Now().UTC().Add(-ContactTrashRetentionWindow))
 	var purged int64
 	err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		expired, err := q.ListExpiredContactTrash(ctx, cutoff)
+		expiredContacts, err := q.ListExpiredContactTrash(ctx, cutoff)
 		if err != nil {
 			return err
 		}
-		if len(expired) == 0 {
+		expiredBooks, err := q.ListExpiredAddressBookTrash(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		if len(expiredContacts) == 0 && len(expiredBooks) == 0 {
 			return nil
+		}
+		if len(expiredBooks) > 0 {
+			if _, err := q.DeleteExpiredAddressBookTrash(ctx, cutoff); err != nil {
+				return err
+			}
 		}
 		if _, err := q.DeleteExpiredContactTrash(ctx, cutoff); err != nil {
 			return err
 		}
-		for _, item := range expired {
+		for _, item := range expiredContacts {
 			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
 				WorkspaceID:  item.WorkspaceID,
 				Pillar:       "contacts",
@@ -611,7 +620,22 @@ func runPurgeTrashedContacts(
 				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
 			}
 		}
-		purged = int64(len(expired))
+		for _, item := range expiredBooks {
+			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
+				WorkspaceID:  item.WorkspaceID,
+				Pillar:       "contacts",
+				ResourceType: "address_book_trash",
+				ResourceID:   item.ID,
+				Op:           wsync.OpDelete,
+			})
+			if err != nil {
+				return err
+			}
+			if syncSvc != nil {
+				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
+			}
+		}
+		purged = int64(len(expiredContacts) + len(expiredBooks))
 		return nil
 	})
 	return purged, err

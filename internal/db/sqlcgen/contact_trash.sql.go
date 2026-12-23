@@ -35,6 +35,75 @@ func (q *Queries) ContactDAVNameInUse(ctx context.Context, arg ContactDAVNameInU
 	return column_1, err
 }
 
+const countIndependentContactTrashInWorkspace = `-- name: CountIndependentContactTrashInWorkspace :one
+SELECT count(*) FROM contact_trash
+WHERE workspace_id = ? AND address_book_trash_id IS NULL
+`
+
+func (q *Queries) CountIndependentContactTrashInWorkspace(ctx context.Context, workspaceID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countIndependentContactTrashInWorkspace, workspaceID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createRestoredAddressBook = `-- name: CreateRestoredAddressBook :one
+INSERT INTO address_books (id, workspace_id, name, slug, color, dav_exposed)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (workspace_id, slug) DO NOTHING
+RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color
+`
+
+type CreateRestoredAddressBookParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+	Color       string `json:"color"`
+	DavExposed  bool   `json:"dav_exposed"`
+}
+
+func (q *Queries) CreateRestoredAddressBook(ctx context.Context, arg CreateRestoredAddressBookParams) (AddressBook, error) {
+	row := q.db.QueryRowContext(ctx, createRestoredAddressBook,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Slug,
+		arg.Color,
+		arg.DavExposed,
+	)
+	var i AddressBook
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.DavRevision,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+		&i.Color,
+	)
+	return i, err
+}
+
+const deleteAddressBookTrash = `-- name: DeleteAddressBookTrash :execrows
+DELETE FROM address_book_trash WHERE workspace_id = ? AND id = ?
+`
+
+type DeleteAddressBookTrashParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) DeleteAddressBookTrash(ctx context.Context, arg DeleteAddressBookTrashParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteAddressBookTrash, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteContactTrash = `-- name: DeleteContactTrash :execrows
 DELETE FROM contact_trash WHERE workspace_id = ? AND id = ?
 `
@@ -46,6 +115,36 @@ type DeleteContactTrashParams struct {
 
 func (q *Queries) DeleteContactTrash(ctx context.Context, arg DeleteContactTrashParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteContactTrash, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteContactTrashByAddressBook = `-- name: DeleteContactTrashByAddressBook :execrows
+DELETE FROM contact_trash
+WHERE workspace_id = ? AND address_book_id = ?
+`
+
+type DeleteContactTrashByAddressBookParams struct {
+	WorkspaceID   string         `json:"workspace_id"`
+	AddressBookID sql.NullString `json:"address_book_id"`
+}
+
+func (q *Queries) DeleteContactTrashByAddressBook(ctx context.Context, arg DeleteContactTrashByAddressBookParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteContactTrashByAddressBook, arg.WorkspaceID, arg.AddressBookID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteExpiredAddressBookTrash = `-- name: DeleteExpiredAddressBookTrash :execrows
+DELETE FROM address_book_trash WHERE deleted_at <= ?
+`
+
+func (q *Queries) DeleteExpiredAddressBookTrash(ctx context.Context, deletedAt string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredAddressBookTrash, deletedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -64,6 +163,18 @@ func (q *Queries) DeleteExpiredContactTrash(ctx context.Context, deletedAt strin
 	return result.RowsAffected()
 }
 
+const emptyAddressBookTrash = `-- name: EmptyAddressBookTrash :execrows
+DELETE FROM address_book_trash WHERE workspace_id = ?
+`
+
+func (q *Queries) EmptyAddressBookTrash(ctx context.Context, workspaceID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, emptyAddressBookTrash, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const emptyContactTrash = `-- name: EmptyContactTrash :execrows
 DELETE FROM contact_trash WHERE workspace_id = ?
 `
@@ -76,25 +187,108 @@ func (q *Queries) EmptyContactTrash(ctx context.Context, workspaceID string) (in
 	return result.RowsAffected()
 }
 
+const findFallbackWritableAddressBook = `-- name: FindFallbackWritableAddressBook :one
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed, color FROM address_books
+WHERE workspace_id = ?
+  AND read_only = FALSE
+  AND sync_connection_id IS NULL
+ORDER BY
+    CASE WHEN slug = 'contacts' THEN 0 ELSE 1 END ASC,
+    id ASC
+LIMIT 1
+`
+
+func (q *Queries) FindFallbackWritableAddressBook(ctx context.Context, workspaceID string) (AddressBook, error) {
+	row := q.db.QueryRowContext(ctx, findFallbackWritableAddressBook, workspaceID)
+	var i AddressBook
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.DavRevision,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+		&i.Color,
+	)
+	return i, err
+}
+
+const getAddressBookTrash = `-- name: GetAddressBookTrash :one
+SELECT b.id, b.workspace_id, b.name, b.slug, b.color, b.dav_exposed, b.groups_json, b.deleted_at,
+    (SELECT count(*) FROM contact_trash t
+     WHERE t.workspace_id = b.workspace_id
+       AND t.address_book_trash_id = b.id
+       AND t.deleted_at > ?1) AS contact_count
+FROM address_book_trash b
+WHERE b.workspace_id = ?2
+  AND b.id = ?3
+  AND b.deleted_at > ?1
+`
+
+type GetAddressBookTrashParams struct {
+	Cutoff      string `json:"cutoff"`
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+type GetAddressBookTrashRow struct {
+	ID           string `json:"id"`
+	WorkspaceID  string `json:"workspace_id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	Color        string `json:"color"`
+	DavExposed   bool   `json:"dav_exposed"`
+	GroupsJson   string `json:"groups_json"`
+	DeletedAt    string `json:"deleted_at"`
+	ContactCount int64  `json:"contact_count"`
+}
+
+func (q *Queries) GetAddressBookTrash(ctx context.Context, arg GetAddressBookTrashParams) (GetAddressBookTrashRow, error) {
+	row := q.db.QueryRowContext(ctx, getAddressBookTrash, arg.Cutoff, arg.WorkspaceID, arg.ID)
+	var i GetAddressBookTrashRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.Color,
+		&i.DavExposed,
+		&i.GroupsJson,
+		&i.DeletedAt,
+		&i.ContactCount,
+	)
+	return i, err
+}
+
 const getContactTrash = `-- name: GetContactTrash :one
-SELECT t.id, t.workspace_id, t.address_book_id, t.uid, t.dav_name, t.first_name, t.last_name, t.organization, t.card, t.groups_json, t.groups_text, t.deleted_at,
-    b.name AS address_book_name,
-    b.read_only AS address_book_read_only,
+SELECT t.id, t.workspace_id, t.address_book_id,
+    CAST(COALESCE(b.name, t.address_book_name) AS TEXT) AS resolved_address_book_name,
+    t.address_book_trash_id, t.uid, t.dav_name,
+    t.first_name, t.last_name, t.organization, t.card,
+    t.groups_json, t.groups_text, t.deleted_at,
+    CAST(COALESCE(b.read_only, 0) AS BOOLEAN) AS address_book_read_only,
     b.sync_connection_id AS address_book_sync_connection_id
 FROM contact_trash t
-JOIN address_books b ON b.workspace_id = t.workspace_id AND b.id = t.address_book_id
-WHERE t.workspace_id = ? AND t.id = ?
+LEFT JOIN address_books b ON b.workspace_id = t.workspace_id AND b.id = t.address_book_id
+WHERE t.workspace_id = ?1
+  AND t.id = ?2
+  AND t.deleted_at > ?3
 `
 
 type GetContactTrashParams struct {
 	WorkspaceID string `json:"workspace_id"`
 	ID          string `json:"id"`
+	Cutoff      string `json:"cutoff"`
 }
 
 type GetContactTrashRow struct {
 	ID                          string         `json:"id"`
 	WorkspaceID                 string         `json:"workspace_id"`
-	AddressBookID               string         `json:"address_book_id"`
+	AddressBookID               sql.NullString `json:"address_book_id"`
+	ResolvedAddressBookName     string         `json:"resolved_address_book_name"`
+	AddressBookTrashID          sql.NullString `json:"address_book_trash_id"`
 	Uid                         string         `json:"uid"`
 	DavName                     sql.NullString `json:"dav_name"`
 	FirstName                   string         `json:"first_name"`
@@ -104,18 +298,19 @@ type GetContactTrashRow struct {
 	GroupsJson                  string         `json:"groups_json"`
 	GroupsText                  string         `json:"groups_text"`
 	DeletedAt                   string         `json:"deleted_at"`
-	AddressBookName             string         `json:"address_book_name"`
 	AddressBookReadOnly         bool           `json:"address_book_read_only"`
 	AddressBookSyncConnectionID sql.NullString `json:"address_book_sync_connection_id"`
 }
 
 func (q *Queries) GetContactTrash(ctx context.Context, arg GetContactTrashParams) (GetContactTrashRow, error) {
-	row := q.db.QueryRowContext(ctx, getContactTrash, arg.WorkspaceID, arg.ID)
+	row := q.db.QueryRowContext(ctx, getContactTrash, arg.WorkspaceID, arg.ID, arg.Cutoff)
 	var i GetContactTrashRow
 	err := row.Scan(
 		&i.ID,
 		&i.WorkspaceID,
 		&i.AddressBookID,
+		&i.ResolvedAddressBookName,
+		&i.AddressBookTrashID,
 		&i.Uid,
 		&i.DavName,
 		&i.FirstName,
@@ -125,35 +320,80 @@ func (q *Queries) GetContactTrash(ctx context.Context, arg GetContactTrashParams
 		&i.GroupsJson,
 		&i.GroupsText,
 		&i.DeletedAt,
-		&i.AddressBookName,
 		&i.AddressBookReadOnly,
 		&i.AddressBookSyncConnectionID,
 	)
 	return i, err
 }
 
+const insertAddressBookTrash = `-- name: InsertAddressBookTrash :one
+INSERT INTO address_book_trash (
+    id, workspace_id, name, slug, color, dav_exposed, groups_json, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, workspace_id, name, slug, color, dav_exposed, groups_json, deleted_at
+`
+
+type InsertAddressBookTrashParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+	Color       string `json:"color"`
+	DavExposed  bool   `json:"dav_exposed"`
+	GroupsJson  string `json:"groups_json"`
+	DeletedAt   string `json:"deleted_at"`
+}
+
+func (q *Queries) InsertAddressBookTrash(ctx context.Context, arg InsertAddressBookTrashParams) (AddressBookTrash, error) {
+	row := q.db.QueryRowContext(ctx, insertAddressBookTrash,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Slug,
+		arg.Color,
+		arg.DavExposed,
+		arg.GroupsJson,
+		arg.DeletedAt,
+	)
+	var i AddressBookTrash
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.Color,
+		&i.DavExposed,
+		&i.GroupsJson,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
 const insertContactTrash = `-- name: InsertContactTrash :one
 INSERT INTO contact_trash (
-    id, workspace_id, address_book_id, uid, dav_name,
-    first_name, last_name, organization, card,
+    id, workspace_id, address_book_id, original_address_book_id, address_book_name, address_book_trash_id,
+    uid, dav_name, first_name, last_name, organization, card,
     groups_json, groups_text, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, workspace_id, address_book_id, uid, dav_name, first_name, last_name, organization, card, groups_json, groups_text, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, workspace_id, address_book_id, original_address_book_id, address_book_name, address_book_trash_id, uid, dav_name, first_name, last_name, organization, card, groups_json, groups_text, deleted_at
 `
 
 type InsertContactTrashParams struct {
-	ID            string         `json:"id"`
-	WorkspaceID   string         `json:"workspace_id"`
-	AddressBookID string         `json:"address_book_id"`
-	Uid           string         `json:"uid"`
-	DavName       sql.NullString `json:"dav_name"`
-	FirstName     string         `json:"first_name"`
-	LastName      string         `json:"last_name"`
-	Organization  string         `json:"organization"`
-	Card          string         `json:"card"`
-	GroupsJson    string         `json:"groups_json"`
-	GroupsText    string         `json:"groups_text"`
-	DeletedAt     string         `json:"deleted_at"`
+	ID                    string         `json:"id"`
+	WorkspaceID           string         `json:"workspace_id"`
+	AddressBookID         sql.NullString `json:"address_book_id"`
+	OriginalAddressBookID string         `json:"original_address_book_id"`
+	AddressBookName       string         `json:"address_book_name"`
+	AddressBookTrashID    sql.NullString `json:"address_book_trash_id"`
+	Uid                   string         `json:"uid"`
+	DavName               sql.NullString `json:"dav_name"`
+	FirstName             string         `json:"first_name"`
+	LastName              string         `json:"last_name"`
+	Organization          string         `json:"organization"`
+	Card                  string         `json:"card"`
+	GroupsJson            string         `json:"groups_json"`
+	GroupsText            string         `json:"groups_text"`
+	DeletedAt             string         `json:"deleted_at"`
 }
 
 func (q *Queries) InsertContactTrash(ctx context.Context, arg InsertContactTrashParams) (ContactTrash, error) {
@@ -161,6 +401,9 @@ func (q *Queries) InsertContactTrash(ctx context.Context, arg InsertContactTrash
 		arg.ID,
 		arg.WorkspaceID,
 		arg.AddressBookID,
+		arg.OriginalAddressBookID,
+		arg.AddressBookName,
+		arg.AddressBookTrashID,
 		arg.Uid,
 		arg.DavName,
 		arg.FirstName,
@@ -176,6 +419,9 @@ func (q *Queries) InsertContactTrash(ctx context.Context, arg InsertContactTrash
 		&i.ID,
 		&i.WorkspaceID,
 		&i.AddressBookID,
+		&i.OriginalAddressBookID,
+		&i.AddressBookName,
+		&i.AddressBookTrashID,
 		&i.Uid,
 		&i.DavName,
 		&i.FirstName,
@@ -189,49 +435,293 @@ func (q *Queries) InsertContactTrash(ctx context.Context, arg InsertContactTrash
 	return i, err
 }
 
-const listContactTrash = `-- name: ListContactTrash :many
-SELECT t.id, t.workspace_id, t.address_book_id, t.uid, t.dav_name, t.first_name, t.last_name, t.organization, t.card, t.groups_json, t.groups_text, t.deleted_at,
-    b.name AS address_book_name,
-    b.read_only AS address_book_read_only
-FROM contact_trash t
-JOIN address_books b ON b.workspace_id = t.workspace_id AND b.id = t.address_book_id
-WHERE t.workspace_id = ?1
-  AND (
-      ?2 = ''
-      OR t.deleted_at < ?2
-      OR (t.deleted_at = ?2 AND t.id < ?3)
-  )
-ORDER BY t.deleted_at DESC, t.id DESC
-LIMIT ?4
+const listAddressBookContactsForTrash = `-- name: ListAddressBookContactsForTrash :many
+SELECT id, workspace_id, address_book_id, first_name, last_name, organization, card, version, uid, dav_name, sort_first, sort_last FROM contacts
+WHERE workspace_id = ? AND address_book_id = ?
+ORDER BY id ASC
 `
 
-type ListContactTrashParams struct {
+type ListAddressBookContactsForTrashParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	AddressBookID string `json:"address_book_id"`
+}
+
+func (q *Queries) ListAddressBookContactsForTrash(ctx context.Context, arg ListAddressBookContactsForTrashParams) ([]Contact, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBookContactsForTrash, arg.WorkspaceID, arg.AddressBookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Contact{}
+	for rows.Next() {
+		var i Contact
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.AddressBookID,
+			&i.FirstName,
+			&i.LastName,
+			&i.Organization,
+			&i.Card,
+			&i.Version,
+			&i.Uid,
+			&i.DavName,
+			&i.SortFirst,
+			&i.SortLast,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAddressBookGroupMembersForTrash = `-- name: ListAddressBookGroupMembersForTrash :many
+SELECT m.group_id, g.name AS group_name, m.member_uid
+FROM contact_group_members m
+JOIN contact_groups g ON g.id = m.group_id
+WHERE g.workspace_id = ? AND g.address_book_id = ?
+ORDER BY m.group_id ASC, m.member_uid ASC
+`
+
+type ListAddressBookGroupMembersForTrashParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	AddressBookID string `json:"address_book_id"`
+}
+
+type ListAddressBookGroupMembersForTrashRow struct {
+	GroupID   string `json:"group_id"`
+	GroupName string `json:"group_name"`
+	MemberUid string `json:"member_uid"`
+}
+
+func (q *Queries) ListAddressBookGroupMembersForTrash(ctx context.Context, arg ListAddressBookGroupMembersForTrashParams) ([]ListAddressBookGroupMembersForTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBookGroupMembersForTrash, arg.WorkspaceID, arg.AddressBookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAddressBookGroupMembersForTrashRow{}
+	for rows.Next() {
+		var i ListAddressBookGroupMembersForTrashRow
+		if err := rows.Scan(&i.GroupID, &i.GroupName, &i.MemberUid); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAddressBookGroupsForTrash = `-- name: ListAddressBookGroupsForTrash :many
+SELECT id, workspace_id, address_book_id, uid, name, card, version, dav_name FROM contact_groups
+WHERE workspace_id = ? AND address_book_id = ?
+ORDER BY id ASC
+`
+
+type ListAddressBookGroupsForTrashParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	AddressBookID string `json:"address_book_id"`
+}
+
+func (q *Queries) ListAddressBookGroupsForTrash(ctx context.Context, arg ListAddressBookGroupsForTrashParams) ([]ContactGroup, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBookGroupsForTrash, arg.WorkspaceID, arg.AddressBookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContactGroup{}
+	for rows.Next() {
+		var i ContactGroup
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.AddressBookID,
+			&i.Uid,
+			&i.Name,
+			&i.Card,
+			&i.Version,
+			&i.DavName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAddressBookTrash = `-- name: ListAddressBookTrash :many
+SELECT b.id, b.workspace_id, b.name, b.slug, b.color, b.dav_exposed, b.groups_json, b.deleted_at,
+    (SELECT count(*) FROM contact_trash t
+     WHERE t.workspace_id = b.workspace_id
+       AND t.address_book_trash_id = b.id
+       AND t.deleted_at > ?1) AS contact_count
+FROM address_book_trash b
+WHERE b.workspace_id = ?2
+  AND b.deleted_at > ?1
+  AND (
+      ?3 = ''
+      OR b.deleted_at < ?3
+      OR (b.deleted_at = ?3 AND b.id < ?4)
+  )
+ORDER BY b.deleted_at DESC, b.id DESC
+LIMIT ?5
+`
+
+type ListAddressBookTrashParams struct {
+	Cutoff         string      `json:"cutoff"`
 	WorkspaceID    string      `json:"workspace_id"`
 	AfterDeletedAt interface{} `json:"after_deleted_at"`
 	AfterID        string      `json:"after_id"`
 	PageLimit      int64       `json:"page_limit"`
 }
 
+type ListAddressBookTrashRow struct {
+	ID           string `json:"id"`
+	WorkspaceID  string `json:"workspace_id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	Color        string `json:"color"`
+	DavExposed   bool   `json:"dav_exposed"`
+	GroupsJson   string `json:"groups_json"`
+	DeletedAt    string `json:"deleted_at"`
+	ContactCount int64  `json:"contact_count"`
+}
+
+func (q *Queries) ListAddressBookTrash(ctx context.Context, arg ListAddressBookTrashParams) ([]ListAddressBookTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBookTrash,
+		arg.Cutoff,
+		arg.WorkspaceID,
+		arg.AfterDeletedAt,
+		arg.AfterID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAddressBookTrashRow{}
+	for rows.Next() {
+		var i ListAddressBookTrashRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Name,
+			&i.Slug,
+			&i.Color,
+			&i.DavExposed,
+			&i.GroupsJson,
+			&i.DeletedAt,
+			&i.ContactCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAddressBookTrashIDsInWorkspace = `-- name: ListAddressBookTrashIDsInWorkspace :many
+SELECT id FROM address_book_trash WHERE workspace_id = ? ORDER BY id ASC
+`
+
+func (q *Queries) ListAddressBookTrashIDsInWorkspace(ctx context.Context, workspaceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBookTrashIDsInWorkspace, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContactTrash = `-- name: ListContactTrash :many
+SELECT t.id, t.workspace_id, t.address_book_id,
+    CAST(COALESCE(b.name, t.address_book_name) AS TEXT) AS resolved_address_book_name,
+    t.address_book_trash_id, t.uid, t.dav_name,
+    t.first_name, t.last_name, t.organization, t.card,
+    t.groups_json, t.groups_text, t.deleted_at,
+    CAST(COALESCE(b.read_only, 0) AS BOOLEAN) AS address_book_read_only
+FROM contact_trash t
+LEFT JOIN address_books b ON b.workspace_id = t.workspace_id AND b.id = t.address_book_id
+WHERE t.workspace_id = ?1
+  AND t.address_book_trash_id IS NULL
+  AND t.deleted_at > ?2
+  AND (
+      ?3 = ''
+      OR t.deleted_at < ?3
+      OR (t.deleted_at = ?3 AND t.id < ?4)
+  )
+ORDER BY t.deleted_at DESC, t.id DESC
+LIMIT ?5
+`
+
+type ListContactTrashParams struct {
+	WorkspaceID    string      `json:"workspace_id"`
+	Cutoff         string      `json:"cutoff"`
+	AfterDeletedAt interface{} `json:"after_deleted_at"`
+	AfterID        string      `json:"after_id"`
+	PageLimit      int64       `json:"page_limit"`
+}
+
 type ListContactTrashRow struct {
-	ID                  string         `json:"id"`
-	WorkspaceID         string         `json:"workspace_id"`
-	AddressBookID       string         `json:"address_book_id"`
-	Uid                 string         `json:"uid"`
-	DavName             sql.NullString `json:"dav_name"`
-	FirstName           string         `json:"first_name"`
-	LastName            string         `json:"last_name"`
-	Organization        string         `json:"organization"`
-	Card                string         `json:"card"`
-	GroupsJson          string         `json:"groups_json"`
-	GroupsText          string         `json:"groups_text"`
-	DeletedAt           string         `json:"deleted_at"`
-	AddressBookName     string         `json:"address_book_name"`
-	AddressBookReadOnly bool           `json:"address_book_read_only"`
+	ID                      string         `json:"id"`
+	WorkspaceID             string         `json:"workspace_id"`
+	AddressBookID           sql.NullString `json:"address_book_id"`
+	ResolvedAddressBookName string         `json:"resolved_address_book_name"`
+	AddressBookTrashID      sql.NullString `json:"address_book_trash_id"`
+	Uid                     string         `json:"uid"`
+	DavName                 sql.NullString `json:"dav_name"`
+	FirstName               string         `json:"first_name"`
+	LastName                string         `json:"last_name"`
+	Organization            string         `json:"organization"`
+	Card                    string         `json:"card"`
+	GroupsJson              string         `json:"groups_json"`
+	GroupsText              string         `json:"groups_text"`
+	DeletedAt               string         `json:"deleted_at"`
+	AddressBookReadOnly     bool           `json:"address_book_read_only"`
 }
 
 func (q *Queries) ListContactTrash(ctx context.Context, arg ListContactTrashParams) ([]ListContactTrashRow, error) {
 	rows, err := q.db.QueryContext(ctx, listContactTrash,
 		arg.WorkspaceID,
+		arg.Cutoff,
 		arg.AfterDeletedAt,
 		arg.AfterID,
 		arg.PageLimit,
@@ -247,6 +737,8 @@ func (q *Queries) ListContactTrash(ctx context.Context, arg ListContactTrashPara
 			&i.ID,
 			&i.WorkspaceID,
 			&i.AddressBookID,
+			&i.ResolvedAddressBookName,
+			&i.AddressBookTrashID,
 			&i.Uid,
 			&i.DavName,
 			&i.FirstName,
@@ -256,12 +748,133 @@ func (q *Queries) ListContactTrash(ctx context.Context, arg ListContactTrashPara
 			&i.GroupsJson,
 			&i.GroupsText,
 			&i.DeletedAt,
-			&i.AddressBookName,
 			&i.AddressBookReadOnly,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContactTrashByAddressBookTrash = `-- name: ListContactTrashByAddressBookTrash :many
+SELECT id, workspace_id, address_book_id, original_address_book_id, address_book_name, address_book_trash_id, uid, dav_name, first_name, last_name, organization, card, groups_json, groups_text, deleted_at
+FROM contact_trash
+WHERE workspace_id = ?1
+  AND address_book_trash_id = ?2
+  AND deleted_at > ?3
+ORDER BY id ASC
+`
+
+type ListContactTrashByAddressBookTrashParams struct {
+	WorkspaceID        string         `json:"workspace_id"`
+	AddressBookTrashID sql.NullString `json:"address_book_trash_id"`
+	Cutoff             string         `json:"cutoff"`
+}
+
+func (q *Queries) ListContactTrashByAddressBookTrash(ctx context.Context, arg ListContactTrashByAddressBookTrashParams) ([]ContactTrash, error) {
+	rows, err := q.db.QueryContext(ctx, listContactTrashByAddressBookTrash, arg.WorkspaceID, arg.AddressBookTrashID, arg.Cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContactTrash{}
+	for rows.Next() {
+		var i ContactTrash
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.AddressBookID,
+			&i.OriginalAddressBookID,
+			&i.AddressBookName,
+			&i.AddressBookTrashID,
+			&i.Uid,
+			&i.DavName,
+			&i.FirstName,
+			&i.LastName,
+			&i.Organization,
+			&i.Card,
+			&i.GroupsJson,
+			&i.GroupsText,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContactTrashIDsByAddressBook = `-- name: ListContactTrashIDsByAddressBook :many
+SELECT id FROM contact_trash
+WHERE workspace_id = ? AND address_book_id = ?
+ORDER BY id ASC
+`
+
+type ListContactTrashIDsByAddressBookParams struct {
+	WorkspaceID   string         `json:"workspace_id"`
+	AddressBookID sql.NullString `json:"address_book_id"`
+}
+
+func (q *Queries) ListContactTrashIDsByAddressBook(ctx context.Context, arg ListContactTrashIDsByAddressBookParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listContactTrashIDsByAddressBook, arg.WorkspaceID, arg.AddressBookID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContactTrashIDsByAddressBookTrash = `-- name: ListContactTrashIDsByAddressBookTrash :many
+SELECT id FROM contact_trash
+WHERE workspace_id = ? AND address_book_trash_id = ?
+ORDER BY id ASC
+`
+
+type ListContactTrashIDsByAddressBookTrashParams struct {
+	WorkspaceID        string         `json:"workspace_id"`
+	AddressBookTrashID sql.NullString `json:"address_book_trash_id"`
+}
+
+func (q *Queries) ListContactTrashIDsByAddressBookTrash(ctx context.Context, arg ListContactTrashIDsByAddressBookTrashParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listContactTrashIDsByAddressBookTrash, arg.WorkspaceID, arg.AddressBookTrashID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -299,10 +912,108 @@ func (q *Queries) ListContactTrashIDsInWorkspace(ctx context.Context, workspaceI
 	return items, nil
 }
 
-const listExpiredContactTrash = `-- name: ListExpiredContactTrash :many
-SELECT id, workspace_id FROM contact_trash
+const listContactTrashPreviewByAddressBookTrash = `-- name: ListContactTrashPreviewByAddressBookTrash :many
+SELECT id, workspace_id, address_book_id, original_address_book_id, address_book_name, address_book_trash_id, uid, dav_name, first_name, last_name, organization, card, groups_json, groups_text, deleted_at
+FROM contact_trash
+WHERE workspace_id = ?1
+  AND address_book_trash_id = ?2
+  AND deleted_at > ?3
+ORDER BY coalesce(nullif(first_name, ''), nullif(last_name, ''), organization) COLLATE NOCASE ASC, id ASC
+LIMIT ?4
+`
+
+type ListContactTrashPreviewByAddressBookTrashParams struct {
+	WorkspaceID        string         `json:"workspace_id"`
+	AddressBookTrashID sql.NullString `json:"address_book_trash_id"`
+	Cutoff             string         `json:"cutoff"`
+	PageLimit          int64          `json:"page_limit"`
+}
+
+func (q *Queries) ListContactTrashPreviewByAddressBookTrash(ctx context.Context, arg ListContactTrashPreviewByAddressBookTrashParams) ([]ContactTrash, error) {
+	rows, err := q.db.QueryContext(ctx, listContactTrashPreviewByAddressBookTrash,
+		arg.WorkspaceID,
+		arg.AddressBookTrashID,
+		arg.Cutoff,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContactTrash{}
+	for rows.Next() {
+		var i ContactTrash
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.AddressBookID,
+			&i.OriginalAddressBookID,
+			&i.AddressBookName,
+			&i.AddressBookTrashID,
+			&i.Uid,
+			&i.DavName,
+			&i.FirstName,
+			&i.LastName,
+			&i.Organization,
+			&i.Card,
+			&i.GroupsJson,
+			&i.GroupsText,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredAddressBookTrash = `-- name: ListExpiredAddressBookTrash :many
+SELECT id, workspace_id FROM address_book_trash
 WHERE deleted_at <= ?
 ORDER BY deleted_at ASC, id ASC
+`
+
+type ListExpiredAddressBookTrashRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) ListExpiredAddressBookTrash(ctx context.Context, deletedAt string) ([]ListExpiredAddressBookTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listExpiredAddressBookTrash, deletedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListExpiredAddressBookTrashRow{}
+	for rows.Next() {
+		var i ListExpiredAddressBookTrashRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredContactTrash = `-- name: ListExpiredContactTrash :many
+SELECT t.id, t.workspace_id FROM contact_trash t
+WHERE t.deleted_at <= ?1
+   OR t.address_book_trash_id IN (
+       SELECT b.id FROM address_book_trash b WHERE b.deleted_at <= ?1
+   )
+ORDER BY t.deleted_at ASC, t.id ASC
 `
 
 type ListExpiredContactTrashRow struct {
@@ -310,8 +1021,8 @@ type ListExpiredContactTrashRow struct {
 	WorkspaceID string `json:"workspace_id"`
 }
 
-func (q *Queries) ListExpiredContactTrash(ctx context.Context, deletedAt string) ([]ListExpiredContactTrashRow, error) {
-	rows, err := q.db.QueryContext(ctx, listExpiredContactTrash, deletedAt)
+func (q *Queries) ListExpiredContactTrash(ctx context.Context, cutoff string) ([]ListExpiredContactTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listExpiredContactTrash, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -388,4 +1099,70 @@ func (q *Queries) ListGroupDetailsForContacts(ctx context.Context, arg ListGroup
 		return nil, err
 	}
 	return items, nil
+}
+
+const relinkIndependentContactTrashOnBookRestore = `-- name: RelinkIndependentContactTrashOnBookRestore :many
+UPDATE contact_trash
+SET address_book_id = ?1,
+    original_address_book_id = ?1,
+    address_book_name = ?2
+WHERE workspace_id = ?3
+  AND address_book_trash_id IS NULL
+  AND address_book_id IS NULL
+  AND original_address_book_id = ?4
+RETURNING id
+`
+
+type RelinkIndependentContactTrashOnBookRestoreParams struct {
+	NewAddressBookID sql.NullString `json:"new_address_book_id"`
+	AddressBookName  string         `json:"address_book_name"`
+	WorkspaceID      string         `json:"workspace_id"`
+	OldAddressBookID string         `json:"old_address_book_id"`
+}
+
+func (q *Queries) RelinkIndependentContactTrashOnBookRestore(ctx context.Context, arg RelinkIndependentContactTrashOnBookRestoreParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, relinkIndependentContactTrashOnBookRestore,
+		arg.NewAddressBookID,
+		arg.AddressBookName,
+		arg.WorkspaceID,
+		arg.OldAddressBookID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const syncContactTrashAddressBookName = `-- name: SyncContactTrashAddressBookName :exec
+UPDATE contact_trash
+SET address_book_name = ?1
+WHERE workspace_id = ?2
+  AND address_book_id = ?3
+  AND address_book_trash_id IS NULL
+`
+
+type SyncContactTrashAddressBookNameParams struct {
+	AddressBookName string         `json:"address_book_name"`
+	WorkspaceID     string         `json:"workspace_id"`
+	AddressBookID   sql.NullString `json:"address_book_id"`
+}
+
+func (q *Queries) SyncContactTrashAddressBookName(ctx context.Context, arg SyncContactTrashAddressBookNameParams) error {
+	_, err := q.db.ExecContext(ctx, syncContactTrashAddressBookName, arg.AddressBookName, arg.WorkspaceID, arg.AddressBookID)
+	return err
 }

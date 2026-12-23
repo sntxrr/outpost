@@ -30,16 +30,17 @@ type SearchParams struct {
 
 // SearchHit is one relevance-ranked Contact match with highlight spans.
 type SearchHit struct {
-	ID            string
-	AddressBookID string
-	AddressBook   string
-	Organization  string
-	NameHighlight fts.HighlightedText
-	Snippet       *fts.HighlightedText
-	Emails        []string
-	Trashed       bool
-	DeletedAt     string
-	PhotoURL      string
+	ID                 string
+	AddressBookID      string
+	AddressBook        string
+	AddressBookTrashID string
+	Organization       string
+	NameHighlight      fts.HighlightedText
+	Snippet            *fts.HighlightedText
+	Emails             []string
+	Trashed            bool
+	DeletedAt          string
+	PhotoURL           string
 }
 
 // SearchResults is a paginated Contact FTS5 search response.
@@ -107,7 +108,11 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 		if !inTrash && len(positive)+len(excluded) == 0 && book == "" {
 			return nil
 		}
-		fromWhere, baseArgs := buildSearchFromWhere(match, workspaceID, book, params.HasEmail, params.GroupID, inTrash)
+		trashCutoff := ""
+		if inTrash {
+			trashCutoff = s.trashCutoff()
+		}
+		fromWhere, baseArgs := buildSearchFromWhere(match, workspaceID, book, params.HasEmail, params.GroupID, inTrash, trashCutoff)
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) "+fromWhere, baseArgs...).Scan(&result.TotalCount); err != nil {
 			return err
 		}
@@ -127,7 +132,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 		for rows.Next() {
 			var row rankedHit
 			var name, emailList, marked, aliases, emails, phones, orgTitle, groups, categories, notes, deletedAt string
-			if err := rows.Scan(&row.hit.ID, &row.hit.AddressBookID, &row.hit.AddressBook, &row.hit.Organization, &name, &emailList, &row.rank, &marked, &aliases, &emails, &phones, &orgTitle, &groups, &categories, &notes, &deletedAt); err != nil {
+			if err := rows.Scan(&row.hit.ID, &row.hit.AddressBookID, &row.hit.AddressBook, &row.hit.AddressBookTrashID, &row.hit.Organization, &name, &emailList, &row.rank, &marked, &aliases, &emails, &phones, &orgTitle, &groups, &categories, &notes, &deletedAt); err != nil {
 				return err
 			}
 			row.hit.Trashed = inTrash
@@ -207,14 +212,14 @@ WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))`, workspaceID,
 	return nil
 }
 
-func buildSearchFromWhere(match, workspaceID, bookID string, hasEmail bool, groupID string, inTrash bool) (string, []any) {
+func buildSearchFromWhere(match, workspaceID, bookID string, hasEmail bool, groupID string, inTrash bool, trashCutoff string) (string, []any) {
 	if inTrash {
 		fromWhere := `
 FROM contact_trash_fts
 JOIN contact_trash c ON c.id = contact_trash_fts.contact_id
-JOIN address_books b ON b.workspace_id = c.workspace_id AND b.id = c.address_book_id
-WHERE contact_trash_fts MATCH ? AND c.workspace_id = ?`
-		args := []any{match, workspaceID}
+LEFT JOIN address_books b ON b.workspace_id = c.workspace_id AND b.id = c.address_book_id
+WHERE contact_trash_fts MATCH ? AND c.workspace_id = ? AND c.deleted_at > ?`
+		args := []any{match, workspaceID, trashCutoff}
 		if bookID != "" {
 			fromWhere += " AND c.address_book_id = ?"
 			args = append(args, bookID)
@@ -257,7 +262,7 @@ func buildSearchPageQuery(fromWhere string, baseArgs []any, hasTerms, inTrash, h
 		// contact_trash_fts columns: 0 ws_token, 1 contact_token, 2 contact_id, 3 display_name,
 		// 4 aliases, 5 emails, 6 phones, 7 org_title, 8 groups, 9 categories, 10 notes.
 		query = `WITH matched AS (
-SELECT c.id, b.id AS book_id, b.name AS book_name, c.organization, contact_trash_fts.display_name, contact_trash_fts.emails AS email_list,
+SELECT c.id, COALESCE(c.address_book_id, '') AS book_id, COALESCE(b.name, c.address_book_name) AS book_name, COALESCE(c.address_book_trash_id, '') AS book_trash_id, c.organization, contact_trash_fts.display_name, contact_trash_fts.emails AS email_list,
     CASE WHEN ?1 THEN bm25(contact_trash_fts, 0, 0, 0, 12, 5, 5, 4, 4, 3, 3, 1) ELSE 0 END AS score,
     highlight(contact_trash_fts, 3, ?2, ?3) AS name_marked,
     CASE WHEN ?1 THEN snippet(contact_trash_fts, 4, ?2, ?3, '…', 20) ELSE '' END AS aliases,
@@ -270,10 +275,10 @@ SELECT c.id, b.id AS book_id, b.name AS book_name, c.organization, contact_trash
     c.deleted_at AS deleted_at
 ` + fromWhere + `
 )
-SELECT id, book_id, book_name, organization, display_name, email_list, score, name_marked, aliases, emails, phones, org_title, groups, categories, notes, deleted_at FROM matched`
+SELECT id, book_id, book_name, book_trash_id, organization, display_name, email_list, score, name_marked, aliases, emails, phones, org_title, groups, categories, notes, deleted_at FROM matched`
 	} else {
 		query = `WITH matched AS (
-SELECT c.id, b.id AS book_id, b.name AS book_name, c.organization, contacts_fts.display_name, contacts_fts.emails AS email_list,
+SELECT c.id, b.id AS book_id, b.name AS book_name, '' AS book_trash_id, c.organization, contacts_fts.display_name, contacts_fts.emails AS email_list,
     CASE WHEN ?1 THEN bm25(contacts_fts, 0, 0, 12, 5, 5, 4, 4, 3, 3, 1) ELSE 0 END AS score,
     highlight(contacts_fts, 2, ?2, ?3) AS name_marked,
     CASE WHEN ?1 THEN snippet(contacts_fts, 3, ?2, ?3, '…', 20) ELSE '' END AS aliases,
@@ -286,7 +291,7 @@ SELECT c.id, b.id AS book_id, b.name AS book_name, c.organization, contacts_fts.
     '' AS deleted_at
 ` + fromWhere + `
 )
-SELECT id, book_id, book_name, organization, display_name, email_list, score, name_marked, aliases, emails, phones, org_title, groups, categories, notes, deleted_at FROM matched`
+SELECT id, book_id, book_name, book_trash_id, organization, display_name, email_list, score, name_marked, aliases, emails, phones, org_title, groups, categories, notes, deleted_at FROM matched`
 	}
 	args := make([]any, 0, 3+len(baseArgs)+3)
 	args = append(args, hasTerms, fts.HighlightStart, fts.HighlightEnd)

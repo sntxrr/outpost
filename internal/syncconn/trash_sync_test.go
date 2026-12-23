@@ -274,6 +274,87 @@ func TestSyncedCalendarAndContactsTrashOutboxAndDisconnect(t *testing.T) {
 	}
 }
 
+func TestSyncedAddressBookDisconnectRemoveDataPurgesContactTrash(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+	ctx := t.Context()
+	wsID := env.workspaceID
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	bookID := id.MustNew(id.PrefixAddressBook)
+	bookCollID := id.MustNew(id.PrefixSyncCollection)
+
+	var liveCnt, trashedCnt sqlcgen.Contact
+	err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateAddressBook(ctx, sqlcgen.CreateAddressBookParams{
+			ID: bookID, WorkspaceID: wsID, Name: "Synced Account Book", Slug: "synced-account-book", Color: "#3b82f6",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE address_books SET sync_connection_id = ? WHERE id = ?`, connID, bookID); err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID: bookCollID, ConnectionID: connID, WorkspaceID: wsID, Pillar: "contacts",
+			Href: "/contacts/alice/remove/", RemoteName: "Synced Account Book", RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE dav_collections SET address_book_id = ? WHERE id = ?`, bookID, bookCollID); err != nil {
+			return err
+		}
+		liveName, trashedName := "LiveSynced", "TrashedSynced"
+		var cerr error
+		liveCnt, cerr = env.contacts.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, bookID, contacts.Edit{FirstName: &liveName})
+		if cerr != nil {
+			return cerr
+		}
+		trashedCnt, cerr = env.contacts.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, bookID, contacts.Edit{FirstName: &trashedName})
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("seed synced book: %v", err)
+	}
+
+	userOrigin := contacts.OriginUser(env.userID)
+	if err := env.contacts.DeleteContact(ctx, env.principal, userOrigin, trashedCnt.ID, contacts.ContactETag(trashedCnt.ID, trashedCnt.Version)); err != nil {
+		t.Fatalf("trash synced contact: %v", err)
+	}
+
+	preview, err := env.svc.PreviewDisconnect(ctx, wsID, connID)
+	if err != nil {
+		t.Fatalf("PreviewDisconnect: %v", err)
+	}
+	if err := env.svc.DisconnectConnection(ctx, env.principal, connID, preview.Events, preview.Contacts, false); err != nil {
+		t.Fatalf("DisconnectConnection(keepCopies=false): %v", err)
+	}
+
+	// Verify zero orphaned rows across live contacts, contact_trash, address_book_trash, and contact_trash_fts.
+	for _, check := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"live contacts", `SELECT COUNT(*) FROM contacts WHERE id IN (?, ?)`, []any{liveCnt.ID, trashedCnt.ID}},
+		{"contact_trash", `SELECT COUNT(*) FROM contact_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"address_book_trash", `SELECT COUNT(*) FROM address_book_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"contact_trash_fts", `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ?`, []any{trashedCnt.ID}},
+	} {
+		var count int
+		if err := env.store.Reader().QueryRowContext(ctx, check.query, check.args...).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", check.name, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count after disconnect(keepCopies=false) = %d, want 0", check.name, count)
+		}
+	}
+}
+
 func TestSyncedTrashRestorePendingDeleteUIDClashAllocatesFreshID(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t, nil)

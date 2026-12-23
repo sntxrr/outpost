@@ -28,17 +28,17 @@ func init() {
 		{"GET", contactsPath + "/index"}: {
 			target: contactIsolationTarget(true), queryID: "contact_id", allowed: 200,
 		},
-		{"GET", contactsPath + "/{id}"}: {target: contactIsolationTarget(true), allowed: 200},
-		{"GET", contactsPath + "/{id}/vcard"}:                     {target: contactIsolationTarget(true), allowed: 200},
-		{"GET", contactsPath + "/{id}/photo"}:                     {target: contactPhotoIsolationTarget, allowed: 200},
-		{"PATCH", contactsPath + "/{id}"}:                         {target: contactIsolationTarget(true), allowed: 200},
-		{"DELETE", contactsPath + "/{id}"}:                        {target: contactIsolationTarget(true), allowed: 204},
-		{"GET", contactsPath + "/{id}/groups"}:                    {target: contactIsolationTarget(true), allowed: 200},
-		{"GET", addressBooksPath + "/{id}/groups"}:                {target: contactGroupIsolationTarget(false), allowed: 200},
-		{"POST", addressBooksPath + "/{id}/groups"}:               {target: contactGroupIsolationTarget(false), allowed: 201},
-		{"GET", contactGroupsPath + "/{id}"}:                      {target: contactGroupIsolationTarget(true), allowed: 200},
-		{"PATCH", contactGroupsPath + "/{id}"}:                    {target: contactGroupIsolationTarget(true), allowed: 200},
-		{"DELETE", contactGroupsPath + "/{id}"}:                   {target: contactGroupIsolationTarget(true), allowed: 204},
+		{"GET", contactsPath + "/{id}"}:             {target: contactIsolationTarget(true), allowed: 200},
+		{"GET", contactsPath + "/{id}/vcard"}:       {target: contactIsolationTarget(true), allowed: 200},
+		{"GET", contactsPath + "/{id}/photo"}:       {target: contactPhotoIsolationTarget, allowed: 200},
+		{"PATCH", contactsPath + "/{id}"}:           {target: contactIsolationTarget(true), allowed: 200},
+		{"DELETE", contactsPath + "/{id}"}:          {target: contactIsolationTarget(true), allowed: 204},
+		{"GET", contactsPath + "/{id}/groups"}:      {target: contactIsolationTarget(true), allowed: 200},
+		{"GET", addressBooksPath + "/{id}/groups"}:  {target: contactGroupIsolationTarget(false), allowed: 200},
+		{"POST", addressBooksPath + "/{id}/groups"}: {target: contactGroupIsolationTarget(false), allowed: 201},
+		{"GET", contactGroupsPath + "/{id}"}:        {target: contactGroupIsolationTarget(true), allowed: 200},
+		{"PATCH", contactGroupsPath + "/{id}"}:      {target: contactGroupIsolationTarget(true), allowed: 200},
+		{"DELETE", contactGroupsPath + "/{id}"}:     {target: contactGroupIsolationTarget(true), allowed: 204},
 
 		{"POST", addressBooksPath + "/{id}/contacts/bulk"}: {target: bulkContactIsolationTarget, allowed: 200},
 		{"GET", addressBooksPath + "/{id}/export"}:         {target: contactIsolationTarget(false), allowed: 200},
@@ -57,9 +57,12 @@ func init() {
 			target.payload = map[string][]string{"contact_ids": {target.id}}
 			return target
 		}, allowed: 200},
-		{"GET", contactsPath + "/trash/{id}"}:          {target: contactTrashIsolationTarget, allowed: 200},
-		{"POST", contactsPath + "/trash/{id}/restore"}: {target: contactTrashIsolationTarget, allowed: 200},
-		{"DELETE", contactsPath + "/trash/{id}"}:       {target: contactTrashIsolationTarget, allowed: 204},
+		{"GET", contactsPath + "/trash/{id}"}:                        {target: contactTrashIsolationTarget, allowed: 200},
+		{"POST", contactsPath + "/trash/{id}/restore"}:               {target: contactTrashIsolationTarget, allowed: 200},
+		{"DELETE", contactsPath + "/trash/{id}"}:                     {target: contactTrashIsolationTarget, allowed: 204},
+		{"GET", contactsPath + "/trash/address-books/{id}"}:          {target: addressBookTrashIsolationTarget, allowed: 200},
+		{"POST", contactsPath + "/trash/address-books/{id}/restore"}: {target: addressBookTrashIsolationTarget, allowed: 200},
+		{"DELETE", contactsPath + "/trash/address-books/{id}"}:       {target: addressBookTrashIsolationTarget, allowed: 204},
 	})
 }
 
@@ -167,4 +170,41 @@ func contactTrashIsolationTarget(t *testing.T, f isolationFixture) isolationTarg
 	resp, body := doJSONReq(t, f.ti, http.MethodDelete, contactsPath+"/"+target.id, nil, f.aliceCookie, headers)
 	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
 	return isolationTarget{id: target.id}
+}
+
+func addressBookTrashIsolationTarget(t *testing.T, f isolationFixture) isolationTarget {
+	t.Helper()
+	target := contactIsolationTarget(false)(t, f)
+	headers := sameOriginHeaders(f.ti)
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, addressBooksPath+"/"+target.id, nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	return isolationTarget{id: target.id}
+}
+
+func TestContactsTrashRestoreDestinationBookWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	headers := sameOriginHeaders(f.ti)
+
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, addressBooksPath, map[string]string{"name": "Alice Temp"}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	aliceBook := decodeIsolation[struct{ ID string }](t, body).ID
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, addressBooksPath+"/"+aliceBook+"/contacts", map[string]string{"first_name": "Alice", "last_name": "Trashed"}, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	aliceContact := decodeIsolation[struct{ ID string }](t, body).ID
+	etag := resp.Header.Get("ETag")
+
+	delHeaders := sameOriginHeaders(f.ti)
+	delHeaders["If-Match"] = etag
+	resp, body = doJSONReq(t, f.ti, http.MethodDelete, contactsPath+"/"+aliceContact, nil, f.aliceCookie, delHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, addressBooksPath, map[string]string{"name": "Bob Private"}, f.bobCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	bobBook := decodeIsolation[struct{ ID string }](t, body).ID
+
+	// Alice attempting to restore her trashed contact into Bob's Address Book must fail with 404.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, contactsPath+"/trash/"+aliceContact+"/restore?address_book_id="+url.QueryEscape(bobBook), nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 }
