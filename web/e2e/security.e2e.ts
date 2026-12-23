@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { admin, expect, expireStepUp, newTestContext, openUserMenu, post, test, timeStep, totp, trackCSPViolations } from './instance';
@@ -36,7 +37,7 @@ test('Security fits on one screen, with every change in a dialog', async ({ page
     await expect(sessions).not.toContainText('::1');
     await sessions.getByRole('button', { name: 'Sign out of other devices' }).click();
     await page.getByRole('dialog', { name: 'Sign out of other devices?' }).getByRole('button', { name: 'Sign out of other devices' }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: 'Signed out 1 other device' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Signed out of other devices' })).toBeVisible();
     await expect(rows).toHaveCount(1);
     await expect(sessions.getByRole('button', { name: 'Sign out of other devices' })).toHaveCount(0);
     expect((await phone.request.get(origin + '/api/v1/me')).status()).toBe(401);
@@ -486,7 +487,7 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
     await expect(rows.filter({ hasText: 'iPad Bulk Signout' })).toBeVisible();
     await sessions.getByRole('button', { name: 'Sign out of other devices' }).click();
     await page.getByRole('dialog', { name: 'Sign out of other devices?' }).getByRole('button', { name: 'Sign out of other devices' }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: 'Signed out 1 other device' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Signed out of other devices' })).toBeVisible();
     await expect(rows).toHaveCount(1);
     expect((await context.request.get(`${origin}/api/v1/me`, {
       headers: { Authorization: `Bearer ${bulkSignOutPhone.access_token}` },
@@ -547,6 +548,232 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
     await dialog.getByTestId('mobile-pairing-regenerate').click();
     await expect(dialog.getByTestId('mobile-pairing-qr')).toBeVisible();
     await expect(dialog.getByRole('status')).toContainText('New mobile pairing code generated (code 2).');
+  });
+
+  test('Outpost Drive devices show Drive metadata, single-device remote wipe, bulk lock sign-out, locked Remote wipe, and distinct Surface styles', async ({
+    page,
+    browser,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await post(context, origin, '/auth/setup', admin);
+
+    const authorizeDriveDevice = async (
+      deviceName: string,
+      devicePlatform: string,
+      appVersion: string,
+      port: number,
+    ) => {
+      const verifier = `outpost-drive-e2e-verifier-${port}-0123456789abcdef`;
+      const challenge = createHash('sha256').update(verifier).digest('base64url');
+      const redirectURI = `http://127.0.0.1:${port}/oauth/callback`;
+      const authParams = new URLSearchParams({
+        client_id: 'outpost-drive',
+        response_type: 'code',
+        redirect_uri: redirectURI,
+        state: `drive-state-${port}`,
+        code_challenge_method: 'S256',
+        code_challenge: challenge,
+        drive_protocol_revision: '1',
+        scope: 'drive:read drive:write offline_access',
+        device_name: deviceName,
+        device_platform: devicePlatform,
+        app_version: appVersion,
+      });
+      const authResp = await context.request.get(`${origin}/api/v1/oauth/authorize?${authParams.toString()}`, {
+        maxRedirects: 0,
+      });
+      expect(authResp.status()).toBe(302);
+      const location = authResp.headers()['location'];
+      expect(location).toBeTruthy();
+      const approval = new URL(location!, origin).searchParams.get('approval');
+      expect(approval).toBeTruthy();
+
+      const approveResp = await context.request.post(`${origin}/api/v1/oauth/consent/${approval}`, {
+        headers: { Origin: origin },
+        data: { decision: 'allow' },
+      });
+      expect(approveResp.status()).toBe(200);
+      const approved = (await approveResp.json()) as { redirect_to: string };
+      const code = new URL(approved.redirect_to).searchParams.get('code');
+      expect(code).toBeTruthy();
+
+      const tokenResp = await context.request.post(`${origin}/api/v1/oauth/token`, {
+        headers: { 'X-Outpost-Drive-Protocol': '1' },
+        form: {
+          grant_type: 'authorization_code',
+          client_id: 'outpost-drive',
+          redirect_uri: redirectURI,
+          code: code!,
+          code_verifier: verifier,
+        },
+      });
+      expect(tokenResp.status()).toBe(200);
+      return (await tokenResp.json()) as {
+        access_token: string;
+        refresh_token: string;
+        family_id: string;
+      };
+    };
+
+    const linuxDrive = await authorizeDriveDevice('Arch ThinkPad', 'linux', '0.1.0', 43101);
+    const macDrive = await authorizeDriveDevice('Studio MacBook', 'macos', '0.1.2', 43102);
+
+    // Seed a public client IP on Arch ThinkPad to verify IP display end-to-end.
+    const db = new DatabaseSync(join(dataDir, 'outpost.db'));
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+      const changed = db.prepare(`UPDATE oauth_families SET last_client_ip = '203.0.113.55' WHERE id = ?`).run(linuxDrive.family_id).changes;
+      expect(Number(changed)).toBe(1);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+
+    // Add a second browser session to verify bulk sign-out revokes browsers while locking Drive computers.
+    const otherBrowser = await newTestContext(browser, { baseURL: origin, userAgent: iPhone });
+    try {
+      await post(otherBrowser, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+      await page.goto('/settings/security');
+      const sessions = page.getByRole('region', { name: 'Signed-in devices' });
+      const rows = sessions.getByTestId('session-row');
+      await expect(rows).toHaveCount(4);
+
+      const linuxRow = rows.filter({ hasText: 'Arch ThinkPad' });
+      await expect(linuxRow).toHaveAttribute('data-kind', 'drive');
+      await expect(linuxRow).toHaveAttribute('data-status', 'active');
+      await expect(linuxRow.getByTestId('device-kind')).toHaveText('Outpost Drive');
+      await expect(linuxRow.locator('p')).toContainText('Linux · v0.1.0 · Last active just now · 203.0.113.55');
+
+      const macRow = rows.filter({ hasText: 'Studio MacBook' });
+      await expect(macRow).toHaveAttribute('data-kind', 'drive');
+      await expect(macRow).toHaveAttribute('data-status', 'active');
+      await expect(macRow.getByTestId('device-kind')).toHaveText('Outpost Drive');
+      await expect(macRow.locator('p')).toContainText('macOS · v0.1.2 · Last active just now');
+
+      // 1. Single-device Sign out on an active Outpost Drive computer explains remote wipe and triggers DELETE.
+      await macRow.getByRole('button', { name: 'Sign out', exact: true }).click();
+      const singleWipeDialog = page.getByRole('dialog', { name: 'Sign out Studio MacBook?' });
+      await expect(singleWipeDialog).toContainText('unmount Outpost Drive');
+      await expect(singleWipeDialog).toContainText('Pending Changes');
+      await singleWipeDialog.getByRole('button', { name: 'Sign out', exact: true }).click();
+      await expect(macRow).toHaveCount(0);
+
+      // Dead refresh token on Studio MacBook returns revocation_action: "wipe".
+      const macRefresh = await context.request.post(`${origin}/api/v1/oauth/token`, {
+        headers: { 'X-Outpost-Drive-Protocol': '1' },
+        form: {
+          grant_type: 'refresh_token',
+          client_id: 'outpost-drive',
+          refresh_token: macDrive.refresh_token,
+          attempt_id: 'e2e-mac-after-single-wipe',
+        },
+      });
+      expect(macRefresh.status()).toBe(400);
+      expect(await macRefresh.json()).toMatchObject({ error: 'invalid_grant', revocation_action: 'wipe' });
+
+      // 2. Bulk "Sign out of other devices" calls POST /api/v1/me/devices/sign-out-others,
+      // explains lock-while-preserving-unsent-edits, revokes other browser, and transitions Arch ThinkPad to locked.
+      const bulkRequestPromise = page.waitForRequest(
+        (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/me/devices/sign-out-others',
+      );
+      await sessions.getByRole('button', { name: 'Sign out of other devices' }).click();
+      const bulkDialog = page.getByRole('dialog', { name: 'Sign out of other devices?' });
+      await expect(bulkDialog).toContainText('Other browsers and mobile devices will sign out');
+      await expect(bulkDialog).toContainText('Outpost Drive computers will lock while preserving unsent edits');
+      await bulkDialog.getByRole('button', { name: 'Sign out of other devices' }).click();
+      await bulkRequestPromise;
+
+      await expect(page.getByTestId('toast').filter({ hasText: 'Signed out of other devices' })).toBeVisible();
+      expect((await otherBrowser.request.get(origin + '/api/v1/me')).status()).toBe(401);
+
+      // Arch ThinkPad stays visible as locked with "Locked — pending re-sign-in" and "Remote wipe",
+      // while "Sign out of other devices" hides because no other active devices remain.
+      await expect(rows).toHaveCount(2);
+      await expect(sessions.getByRole('button', { name: 'Sign out of other devices' })).toHaveCount(0);
+      const lockedRow = rows.filter({ hasText: 'Arch ThinkPad' });
+      await expect(lockedRow).toHaveAttribute('data-kind', 'drive');
+      await expect(lockedRow).toHaveAttribute('data-status', 'locked');
+      await expect(lockedRow.getByTestId('device-status')).toHaveText('Locked — pending re-sign-in');
+      await expect(lockedRow.getByRole('button', { name: 'Remote wipe', exact: true })).toBeVisible();
+
+      // 3. Verify locked Drive row across all 3 desktop Surface styles in Light & Dark modes (distinct styles + zero overflow).
+      const iconStyles = new Set<string>();
+      const statusRadii = new Set<string>();
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.evaluate(([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          }, [surface, mode] as const);
+          await expect(lockedRow.getByTestId('device-status')).toBeVisible();
+          await expect(lockedRow.getByRole('button', { name: 'Remote wipe', exact: true })).toBeVisible();
+          if (mode === 'light') {
+            iconStyles.add(
+              await lockedRow.locator('.security-device-icon').evaluate((el) => {
+                const cs = getComputedStyle(el);
+                return `${cs.borderRadius}|${cs.backgroundColor}`;
+              }),
+            );
+            statusRadii.add(
+              await lockedRow.getByTestId('device-status').evaluate((el) => getComputedStyle(el).borderRadius),
+            );
+          }
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `${surface}/${mode} locked Drive row overflow`).toBeLessThanOrEqual(0);
+        }
+      }
+      expect(iconStyles.size, 'inset, hybrid, and flat Drive icon styles are visually distinct').toBe(3);
+      expect(statusRadii.size, 'inset, hybrid, and flat locked status badge radii are visually distinct').toBe(3);
+
+      // Phone look (<768px) stays overflow-free with data-surface="phone".
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+      await expect(lockedRow.getByTestId('device-status')).toBeVisible();
+      await expect(lockedRow.getByRole('button', { name: 'Remote wipe', exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+      await page.setViewportSize({ width: 1280, height: 860 });
+      await expect(page.locator('html')).not.toHaveAttribute('data-surface', 'phone');
+
+      // 4. Remote wipe on locked Arch ThinkPad calls POST /api/v1/me/devices/{id}/wipe,
+      // removes the row, records human-readable Recent activity, and upgrades offline refresh to "wipe".
+      const wipeRequestPromise = page.waitForRequest(
+        (req) =>
+          req.method() === 'POST'
+          && new URL(req.url()).pathname === `/api/v1/me/devices/${linuxDrive.family_id}/wipe`,
+      );
+      await lockedRow.getByRole('button', { name: 'Remote wipe', exact: true }).click();
+      const wipeDialog = page.getByRole('dialog', { name: 'Remote wipe Arch ThinkPad?' });
+      await expect(wipeDialog).toContainText('Outpost Drive will permanently erase its local data');
+      await expect(wipeDialog).toContainText('Pending Changes');
+      await wipeDialog.getByRole('button', { name: 'Remote wipe', exact: true }).click();
+      await wipeRequestPromise;
+
+      await expect(page.getByTestId('toast').filter({ hasText: 'Remote wipe queued for Arch ThinkPad' })).toBeVisible();
+      await expect(lockedRow).toHaveCount(0);
+      await expect(rows).toHaveCount(1);
+
+      // Recent activity shows the explicit human-readable label for auth.drive_device_wipe_queued.
+      const activity = page.getByRole('region', { name: 'Recent activity' });
+      await expect(activity).toContainText('Queued a remote wipe for an Outpost Drive device');
+
+      const linuxRefresh = await context.request.post(`${origin}/api/v1/oauth/token`, {
+        headers: { 'X-Outpost-Drive-Protocol': '1' },
+        form: {
+          grant_type: 'refresh_token',
+          client_id: 'outpost-drive',
+          refresh_token: linuxDrive.refresh_token,
+          attempt_id: 'e2e-linux-after-remote-wipe',
+        },
+      });
+      expect(linuxRefresh.status()).toBe(400);
+      expect(await linuxRefresh.json()).toMatchObject({ error: 'invalid_grant', revocation_action: 'wipe' });
+    } finally {
+      await otherBrowser.close();
+    }
   });
 });
 

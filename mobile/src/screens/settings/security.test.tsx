@@ -23,8 +23,11 @@ import { createMemoryAuthStoreBridge } from '../../../modules/outpost-auth-store
 
 import {
   buildWebSecuritySettingsUrl,
+  formatDeviceKind,
   formatDeviceName,
+  formatDevicePlatform,
   isCurrentDevice,
+  isLockedDevice,
   isTabletDeviceName,
   sortDevicesWithCurrentFirst,
   type SignedInDevice,
@@ -69,6 +72,18 @@ describe('Settings -> SecurityScreen & security-service', () => {
 
     expect(formatDeviceName(current)).toBe('iPhone 16 Pro');
     expect(formatDeviceName(browser)).toBe('Chrome on Mac');
+    expect(formatDeviceKind('drive')).toBe('Outpost Drive');
+    expect(formatDevicePlatform('linux')).toBe('Linux');
+    expect(formatDevicePlatform('macos')).toBe('macOS');
+    expect(formatDevicePlatform('windows')).toBe('Windows');
+    expect(formatDeviceName({ kind: 'drive', name: 'Arch ThinkPad', platform: 'linux' })).toBe(
+      'Arch ThinkPad',
+    );
+    expect(formatDeviceName({ kind: 'drive', name: '', platform: 'linux' })).toBe(
+      'Outpost Drive on Linux',
+    );
+    expect(isLockedDevice({ status: 'locked' })).toBe(true);
+    expect(isLockedDevice({ status: 'active' })).toBe(false);
     expect(isCurrentDevice(current, 'oaf_this_phone')).toBe(true);
     expect(isCurrentDevice(browser, 'oaf_this_phone')).toBe(false);
 
@@ -274,6 +289,176 @@ describe('Settings -> SecurityScreen & security-service', () => {
     await fireEvent.press(screen.getByTestId('security-sign-out-button'));
     await fireEvent.press(screen.getByTestId('security-sign-out-confirm'));
     expect(signOutMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders Outpost Drive devices with Drive icon/label, confirms active Drive remote wipe, supports bulk lock sign-out, and confirms locked-device Remote wipe', async () => {
+    let devices: SignedInDevice[] = [
+      makeDevice({
+        id: 'oaf_current_phone',
+        kind: 'mobile',
+        status: 'active',
+        name: 'Pixel 9',
+        platform: 'android',
+        is_current: true,
+      }),
+      makeDevice({
+        id: 'oaf_drive_active',
+        kind: 'drive',
+        status: 'active',
+        name: 'Arch ThinkPad',
+        platform: 'linux',
+        app_version: '0.1.0',
+        client_ip: '203.0.113.55',
+      }),
+      makeDevice({
+        id: 'oaf_drive_keep',
+        kind: 'drive',
+        status: 'active',
+        name: 'Studio MacBook',
+        platform: 'macos',
+        app_version: '0.1.2',
+        client_ip: '',
+      }),
+      makeDevice({
+        id: 'ses_other_browser',
+        kind: 'browser',
+        status: 'active',
+        name: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36',
+        platform: '',
+        client_ip: '',
+      }),
+    ];
+
+    const revokedIds: string[] = [];
+    const wipedIds: string[] = [];
+    let bulkSignOutCalls = 0;
+
+    const mockApiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/devices') {
+          return {
+            data: { items: devices, has_more: false, next_cursor: null },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+      DELETE: jest.fn(async (_path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id;
+        if (id) {
+          revokedIds.push(id);
+          devices = devices.filter((d) => d.id !== id);
+        }
+        return { response: new Response(null, { status: 204 }) };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/me/devices/sign-out-others') {
+          bulkSignOutCalls += 1;
+          devices = devices.flatMap((d) => {
+            if (d.id === 'oaf_current_phone') return [d];
+            if (d.kind === 'drive') return [{ ...d, status: 'locked' as const, client_ip: '' }];
+            return [];
+          });
+          return { response: new Response(null, { status: 204 }) };
+        }
+        if (path === '/api/v1/me/devices/{id}/wipe') {
+          const id = opts?.params?.path?.id;
+          if (id) {
+            wipedIds.push(id);
+            devices = devices.filter((d) => d.id !== id);
+          }
+          return { response: new Response(null, { status: 204 }) };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const authSession: AuthSessionProvider = {
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_current_phone',
+        userId: 'usr_1',
+        isAdmin: false,
+        protocolStatus: 'compatible',
+        capabilities: ['mobile_oauth'],
+      },
+      getAccessToken: async () => 'tok_1',
+      refreshSession: async () => ({
+        status: 'ok',
+        accessToken: 'tok_2',
+        accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
+      }),
+      signOut: async () => undefined,
+    };
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SecurityScreen
+            authSession={authSession}
+            apiClient={mockApiClient}
+            openWebBrowser={async () => undefined}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('security-device-icon-drive-oaf_drive_active')).toBeTruthy();
+      expect(screen.getByTestId('security-device-icon-drive-oaf_drive_keep')).toBeTruthy();
+    });
+
+    expect(screen.getByText('Arch ThinkPad')).toBeTruthy();
+    expect(screen.getByText('Outpost Drive · Linux · v0.1.0 · 203.0.113.55')).toBeTruthy();
+    expect(screen.getByText('Studio MacBook')).toBeTruthy();
+    expect(screen.getByText('Outpost Drive · macOS · v0.1.2')).toBeTruthy();
+
+    // Active Drive single-device Sign out asks for confirmation before triggering terminal wipe.
+    await fireEvent.press(screen.getByTestId('security-device-revoke-oaf_drive_active'));
+    expect(revokedIds).toEqual([]);
+    expect(screen.getByTestId('security-device-action-confirm-oaf_drive_active')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('security-device-action-confirm-cancel-oaf_drive_active'));
+    expect(screen.queryByTestId('security-device-action-confirm-oaf_drive_active')).toBeNull();
+    expect(revokedIds).toEqual([]);
+
+    await fireEvent.press(screen.getByTestId('security-device-revoke-oaf_drive_active'));
+    await fireEvent.press(screen.getByTestId('security-device-action-confirm-submit-oaf_drive_active'));
+    await waitFor(() => {
+      expect(revokedIds).toEqual(['oaf_drive_active']);
+      expect(screen.queryByTestId('security-device-oaf_drive_active')).toBeNull();
+    });
+
+    // Bulk Sign out of other devices confirms lock behavior and transitions remaining Drive device to locked.
+    await fireEvent.press(screen.getByTestId('security-sign-out-others-button'));
+    expect(bulkSignOutCalls).toBe(0);
+    expect(screen.getByTestId('security-sign-out-others-confirm-card')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('security-sign-out-others-confirm'));
+
+    await waitFor(() => {
+      expect(bulkSignOutCalls).toBe(1);
+      expect(screen.queryByTestId('security-device-ses_other_browser')).toBeNull();
+      expect(screen.getByTestId('security-device-locked-badge-oaf_drive_keep')).toBeTruthy();
+    });
+
+    expect(screen.getByText('Locked — pending re-sign-in')).toBeTruthy();
+    expect(screen.queryByTestId('security-sign-out-others-button')).toBeNull();
+    expect(screen.queryByTestId('security-device-revoke-oaf_drive_keep')).toBeNull();
+    expect(screen.getByTestId('security-device-wipe-oaf_drive_keep')).toBeTruthy();
+
+    // Locked Drive Remote wipe requires confirmation and calls POST /api/v1/me/devices/{id}/wipe.
+    await fireEvent.press(screen.getByTestId('security-device-wipe-oaf_drive_keep'));
+    expect(wipedIds).toEqual([]);
+    expect(screen.getByTestId('security-device-action-confirm-oaf_drive_keep')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('security-device-action-confirm-cancel-oaf_drive_keep'));
+    expect(wipedIds).toEqual([]);
+
+    await fireEvent.press(screen.getByTestId('security-device-wipe-oaf_drive_keep'));
+    await fireEvent.press(screen.getByTestId('security-device-action-confirm-submit-oaf_drive_keep'));
+    await waitFor(() => {
+      expect(wipedIds).toEqual(['oaf_drive_keep']);
+      expect(screen.queryByTestId('security-device-oaf_drive_keep')).toBeNull();
+    });
   });
 
   describe('Allow optional external lookups', () => {
