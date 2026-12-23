@@ -6,13 +6,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use outpost_drive_core::config::{AccountKey, InstanceUrl, UpdatesConfig};
-use outpost_drive_ipc::TrayModeName;
+use outpost_drive_core::content::AutoCacheCap;
+use outpost_drive_ipc::{CacheCapSpec, TrayModeName};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
 
 /// Default canonical mount folder name inside `$HOME` (ADR-0039).
 pub const DEFAULT_MOUNT_DIR_NAME: &str = "Outpost Drive";
+
+/// Default folder inside `$HOME` for exported unsaved copies during sign-out (ADR-0039).
+pub const DEFAULT_UNSAVED_BACKUP_DIR_NAME: &str = "Outpost Drive (Unsaved Backup)";
 
 /// Default `systemd-creds` credential name for headless encrypted file keystore.
 pub const DEFAULT_SYSTEMD_CREDENTIAL_NAME: &str = "outpost-drive-keystore-key";
@@ -25,6 +29,39 @@ pub const DEFAULT_KEYSTORE_FILENAME: &str = "credentials.enc";
 pub struct TrayConfigSection {
     #[serde(default)]
     pub mode: TrayModeName,
+}
+
+/// `[cache]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CacheConfigSection {
+    #[serde(default)]
+    pub cap: AutoCacheCap,
+}
+
+impl CacheConfigSection {
+    /// Converts the persisted [`AutoCacheCap`] to the IPC [`CacheCapSpec`].
+    pub fn to_ipc_spec(&self) -> CacheCapSpec {
+        auto_cache_cap_to_ipc(self.cap)
+    }
+}
+
+/// Converts core [`AutoCacheCap`] into IPC [`CacheCapSpec`].
+pub fn auto_cache_cap_to_ipc(cap: AutoCacheCap) -> CacheCapSpec {
+    match cap {
+        AutoCacheCap::Percent(percent) => CacheCapSpec::Percent { percent },
+        AutoCacheCap::FixedBytes(bytes) => CacheCapSpec::FixedBytes { bytes },
+    }
+}
+
+/// Converts IPC [`CacheCapSpec`] into core [`AutoCacheCap`].
+pub fn ipc_cap_to_auto_cache(spec: CacheCapSpec) -> Result<AutoCacheCap> {
+    match spec {
+        CacheCapSpec::Percent { percent } if percent <= 100 => Ok(AutoCacheCap::Percent(percent)),
+        CacheCapSpec::Percent { percent } => Err(CliError::InvalidArgument(format!(
+            "cache limit percentage must be in 0..=100, got {percent}%"
+        ))),
+        CacheCapSpec::FixedBytes { bytes } => Ok(AutoCacheCap::FixedBytes(bytes)),
+    }
 }
 
 /// Persisted Outpost Drive configuration loaded from `$XDG_CONFIG_HOME/outpost-drive/config.toml`.
@@ -46,6 +83,8 @@ pub struct DriveAppConfig {
     pub systemd_credential_name: Option<String>,
     #[serde(default)]
     pub tray: TrayConfigSection,
+    #[serde(default)]
+    pub cache: CacheConfigSection,
     #[serde(default)]
     pub updates: UpdatesConfig,
 }
@@ -152,6 +191,22 @@ pub fn default_mountpoint() -> Result<PathBuf> {
             )
         })?;
     Ok(home.join(DEFAULT_MOUNT_DIR_NAME))
+}
+
+/// Resolves the canonical unsaved-backup export directory
+/// `~/Outpost Drive (Unsaved Backup)` (ADR-0039 / Ticket #1296).
+pub fn default_unsaved_backup_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| {
+            CliError::Config(
+                "cannot resolve ~/Outpost Drive (Unsaved Backup): absolute HOME is not set"
+                    .to_string(),
+            )
+        })?;
+    Ok(home.join(DEFAULT_UNSAVED_BACKUP_DIR_NAME))
 }
 
 /// Resolves `~/.config/omarchy/shell.json` (honoring `XDG_CONFIG_HOME` when absolute).

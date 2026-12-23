@@ -1,17 +1,22 @@
-//! Extensible `clap` CLI definition for `outpost-drive` (Ticket #1295 / ADR-0039).
+//! Full `clap` CLI definition for `outpost-drive` (Tickets #1295, #1296 / ADR-0039).
 //!
-//! Structured cleanly so Ticket #1296 adds `login`, `logout`, `status`, `offline`,
-//! `free-up-space`, `cache`, `conflicts`, `share`, and `sync` without refactoring
-//! the daemon, mount, unmount, or `open-ui` commands.
+//! Exposes the complete terminal verb surface (`login`, `logout`, `status`, `offline`,
+//! `free-up-space`, `cache`, `conflicts`, `share`, `sync`, `daemon`, `mount`,
+//! `unmount`, `open-ui`) with clean human output, stable `--json` machine schemas,
+//! and predictable exit codes.
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use outpost_drive_ipc::{
     default_socket_path, AsyncIpcClient, IpcRequest, MountControlCommand, MountControlParams,
     MountControlResult, TrayModeName, UiTab,
 };
 
+use crate::commands::{
+    run_cache, run_conflicts, run_free_up_space, run_login, run_logout, run_offline, run_share,
+    run_status, run_sync,
+};
 use crate::config::{default_config_path, DriveAppConfig};
 use crate::daemon::{run_daemon, DaemonOptions};
 use crate::dbus::DBUS_WELL_KNOWN_NAME;
@@ -51,6 +56,46 @@ pub struct Cli {
 /// launcher only, per ADR-0039 / Ticket #1295).
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Sign in to an Outpost Instance via OAuth 2.0 PKCE.
+    Login(LoginArgs),
+
+    /// Sign out, cleanly unmount Outpost Drive, revoke the OAuth token, and wipe local data.
+    Logout(LogoutArgs),
+
+    /// Show mount, sync, Pending Changes, conflicts, cache usage, compatibility, and update status.
+    Status(StatusArgs),
+
+    /// Mark files or folders Available Offline, or list Available Offline items.
+    Offline(OfflineArgs),
+
+    /// Free disk space (with path: unmark Available Offline and evict bytes;
+    /// without path: clear disposable auto-cache while preserving Available Offline items).
+    FreeUpSpace(FreeUpSpaceArgs),
+
+    /// Inspect or configure the local auto-cache limit.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+
+    /// Inspect, open, and resolve first-class sync conflicts.
+    Conflicts {
+        #[command(subcommand)]
+        command: ConflictsCommand,
+    },
+
+    /// Create, list, and revoke Drive Share Links.
+    Share {
+        #[command(subcommand)]
+        command: ShareCommand,
+    },
+
+    /// Control sync (pause, resume, or trigger immediate prioritized sync).
+    Sync {
+        #[command(subcommand)]
+        command: SyncCommand,
+    },
+
     /// Run the resident Outpost Drive FUSE3 + sync + NDJSON IPC daemon.
     Daemon(DaemonArgs),
 
@@ -63,6 +108,277 @@ pub enum Command {
     /// Open or focus the single Outpost Drive UI (Omarchy panel when active,
     /// otherwise the lazy-spawned Offline Manager window).
     OpenUi(OpenUiArgs),
+}
+
+/// Arguments for `outpost-drive login`.
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Outpost Instance URL (HTTPS required except loopback dev hosts).
+    #[arg(long)]
+    pub server: Option<String>,
+
+    /// Optional per-Instance PEM CA certificate path for self-hosted private PKIs.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Print the OAuth sign-in URL without launching a local browser (for headless SSH).
+    #[arg(long)]
+    pub no_browser: bool,
+
+    /// Opt in to the encrypted 0600 file keystore on headless Linux without Secret Service.
+    #[arg(long)]
+    pub allow_file_keystore: bool,
+
+    /// Explicit path for the encrypted file keystore.
+    #[arg(long)]
+    pub keystore_path: Option<PathBuf>,
+
+    /// systemd-creds credential name under $CREDENTIALS_DIRECTORY (default: outpost-drive-keystore-key).
+    #[arg(long)]
+    pub systemd_credential: Option<String>,
+
+    /// Read the file-keystore passphrase from stdin (avoids exposing secrets in argv/logs).
+    #[arg(long, conflicts_with = "passphrase_env")]
+    pub passphrase_stdin: bool,
+
+    /// Environment variable holding the file-keystore passphrase (testing/headless unlock).
+    #[arg(long, conflicts_with = "passphrase_stdin")]
+    pub passphrase_env: Option<String>,
+
+    /// Read the final OAuth redirect callback URL from stdin instead of waiting on loopback.
+    #[arg(long)]
+    pub callback_url_stdin: bool,
+
+    /// Explicit Outpost User ID for local (instance_url, user_id) storage keying.
+    #[arg(long)]
+    pub user_id: Option<String>,
+
+    /// Override default FUSE mountpoint saved to config.toml (default: ~/Outpost Drive).
+    #[arg(long)]
+    pub mountpoint: Option<PathBuf>,
+
+    /// Friendly device name reported in Outpost Signed-in devices.
+    #[arg(long)]
+    pub device_name: Option<String>,
+
+    /// Bind the RFC 8252 OAuth loopback callback listener on IPv6 [::1] instead of 127.0.0.1.
+    #[arg(long)]
+    pub ipv6: bool,
+
+    /// Maximum seconds to wait for browser OAuth callback (default: 300).
+    #[arg(long, default_value_t = 300)]
+    pub timeout_secs: u64,
+}
+
+/// Arguments for `outpost-drive logout`.
+#[derive(Debug, Args)]
+pub struct LogoutArgs {
+    /// Export unsent Pending Changes and conflicted copies to DIR (defaults to
+    /// `~/Outpost Drive (Unsaved Backup)` if omitted) before signing out.
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with = "discard"
+    )]
+    pub export_unsaved: Option<String>,
+
+    /// Discard any unsent Pending Changes and unresolved conflicts and sign out immediately.
+    #[arg(long, conflicts_with = "export_unsaved")]
+    pub discard: bool,
+
+    /// Read the file-keystore passphrase from stdin (for offline logout without a running daemon).
+    #[arg(long, conflicts_with = "passphrase_env")]
+    pub passphrase_stdin: bool,
+
+    /// Environment variable holding the file-keystore passphrase (for offline logout).
+    #[arg(long, conflicts_with = "passphrase_stdin")]
+    pub passphrase_env: Option<String>,
+}
+
+/// Arguments for `outpost-drive status`.
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Stream live status updates over the daemon IPC event subscription (NDJSON with `--json`).
+    #[arg(long)]
+    pub watch: bool,
+}
+
+/// Arguments for `outpost-drive offline`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct OfflineArgs {
+    #[command(subcommand)]
+    pub command: Option<OfflineSubcommand>,
+
+    /// One or more files or folders inside Outpost Drive to mark Available Offline.
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OfflineSubcommand {
+    /// List all files and folders currently marked Available Offline.
+    List,
+}
+
+/// Arguments for unified `outpost-drive free-up-space [path...]`.
+#[derive(Debug, Args)]
+pub struct FreeUpSpaceArgs {
+    /// Optional path(s) to unmark Available Offline and evict; omit to clear auto-cache only.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Subcommands for `outpost-drive cache`.
+#[derive(Debug, Subcommand)]
+pub enum CacheCommand {
+    /// Show current auto-cache usage, cap, Available Offline usage, and host free space.
+    Status,
+
+    /// Set the auto-cache cap (`auto`, `<percent>%` such as `20%`, or bytes such as `5GiB`).
+    Limit {
+        /// New cache limit (`auto`, `20%`, `5GiB`, `500MiB`, etc.).
+        value: String,
+    },
+}
+
+/// Subcommands for `outpost-drive conflicts`.
+#[derive(Debug, Subcommand)]
+pub enum ConflictsCommand {
+    /// List all unresolved sync conflicts.
+    List,
+
+    /// Show full details (timestamps, attribution, hashes, paths) for one conflict.
+    Show {
+        /// Conflict ID.
+        id: String,
+    },
+
+    /// Open either the local (`--mine`) or staged server (`--server`) copy of a conflict.
+    Open(ConflictOpenArgs),
+
+    /// Resolve one conflict by ID or all conflicts in bulk (`--all`).
+    Resolve(ConflictResolveArgs),
+}
+
+/// Arguments for `outpost-drive conflicts open <id> --mine|--server`.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("side")
+        .required(true)
+        .multiple(false)
+        .args(["mine", "server"])
+))]
+pub struct ConflictOpenArgs {
+    /// Conflict ID.
+    pub id: String,
+
+    /// Open your local version.
+    #[arg(long)]
+    pub mine: bool,
+
+    /// Open the read-only staged server version.
+    #[arg(long)]
+    pub server: bool,
+}
+
+/// Arguments for `outpost-drive conflicts resolve [<id> | --all] --keep-mine|--keep-server|--keep-both`.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("target")
+        .required(true)
+        .multiple(false)
+        .args(["id", "all"])
+))]
+#[command(group(
+    ArgGroup::new("strategy")
+        .required(true)
+        .multiple(false)
+        .args(["keep_mine", "keep_server", "keep_both"])
+))]
+pub struct ConflictResolveArgs {
+    /// Conflict ID to resolve (mutually exclusive with `--all`).
+    pub id: Option<String>,
+
+    /// Resolve every unresolved conflict in bulk.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Keep your local version (upload with latest server write_etag).
+    #[arg(long)]
+    pub keep_mine: bool,
+
+    /// Keep the server's version (replace local bytes with the server copy).
+    #[arg(long)]
+    pub keep_server: bool,
+
+    /// Restore the server's version and save your local version as a conflict copy.
+    #[arg(long)]
+    pub keep_both: bool,
+}
+
+/// Subcommands for `outpost-drive share`.
+#[derive(Debug, Subcommand)]
+pub enum ShareCommand {
+    /// Create a new read-only Drive Share Link for a file or folder.
+    Create(ShareCreateArgs),
+
+    /// List Drive Share Links (`current` by default, or `--archived`).
+    List {
+        /// Show archived (expired/revoked) Share Links instead of current links.
+        #[arg(long)]
+        archived: bool,
+    },
+
+    /// Revoke a Drive Share Link by ID.
+    Revoke {
+        /// Share Link ID to revoke.
+        id: String,
+    },
+}
+
+/// Arguments for `outpost-drive share create <path>`.
+#[derive(Debug, Args)]
+pub struct ShareCreateArgs {
+    /// File or folder path inside Outpost Drive.
+    pub path: PathBuf,
+
+    /// Optional expiration duration (e.g. `24h`, `7d`, `30m`) or UTC RFC 3339 timestamp.
+    #[arg(long)]
+    pub expires: Option<String>,
+
+    /// Protect the Share Link with a password (prompted securely with echo disabled, or read from stdin).
+    #[arg(long)]
+    pub password: bool,
+
+    /// Read the Share Link password from stdin without interactive prompt (for scripts/CI).
+    #[arg(long)]
+    pub password_stdin: bool,
+
+    /// Optional human-readable label for this Share Link.
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Copy the created Share Link URL to the system clipboard when available.
+    #[arg(long)]
+    pub copy: bool,
+}
+
+/// Subcommands for `outpost-drive sync`.
+#[derive(Debug, Subcommand)]
+pub enum SyncCommand {
+    /// Pause background Drive syncing (revocation protection remains active).
+    Pause,
+
+    /// Resume background Drive syncing.
+    Resume,
+
+    /// Immediately sync Pending Changes and download missing Available Offline files
+    /// (putting `[path]` at the front of the download queue when provided).
+    Now {
+        /// Optional file or folder path to prioritize at the front of the sync queue.
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -211,6 +527,17 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     };
 
     match cli.command {
+        Command::Login(args) => run_login(args, &config_path, cli.json).await,
+        Command::Logout(args) => run_logout(args, &config_path, &socket_path, cli.json).await,
+        Command::Status(args) => run_status(args, &config_path, &socket_path, cli.json).await,
+        Command::Offline(args) => run_offline(args, &socket_path, cli.json).await,
+        Command::FreeUpSpace(args) => run_free_up_space(args, &socket_path, cli.json).await,
+        Command::Cache { command } => {
+            run_cache(command, &config_path, &socket_path, cli.json).await
+        }
+        Command::Conflicts { command } => run_conflicts(command, &socket_path, cli.json).await,
+        Command::Share { command } => run_share(command, &socket_path, cli.json).await,
+        Command::Sync { command } => run_sync(command, &socket_path, cli.json).await,
         Command::Daemon(args) => {
             let mut opts = DaemonOptions::new(config_path, socket_path);
             opts.mountpoint = args.mountpoint;
@@ -346,7 +673,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_daemon_mount_unmount_and_open_ui_tabs_without_install_menu() {
+    fn cli_parses_all_verbs_and_enforces_mutual_exclusions() {
         let parsed =
             Cli::try_parse_from(["outpost-drive", "open-ui", "--tab", "conflicts"]).unwrap();
         match parsed.command {
@@ -362,6 +689,152 @@ mod tests {
                 ..
             })
         ));
+
+        // Login with headless options.
+        let login = Cli::try_parse_from([
+            "outpost-drive",
+            "--json",
+            "login",
+            "--server",
+            "https://cloud.example.test",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--no-browser",
+            "--allow-file-keystore",
+            "--passphrase-stdin",
+        ])
+        .unwrap();
+        assert!(login.json);
+        assert!(matches!(login.command, Command::Login(_)));
+
+        // Logout mutual exclusion between --export-unsaved and --discard.
+        assert!(
+            Cli::try_parse_from(["outpost-drive", "logout", "--export-unsaved", "/tmp/b"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["outpost-drive", "logout", "--export-unsaved"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "logout", "--discard"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "logout",
+            "--export-unsaved",
+            "/tmp/b",
+            "--discard"
+        ])
+        .is_err());
+
+        // Status --watch --json.
+        let st = Cli::try_parse_from(["outpost-drive", "status", "--watch", "--json"]).unwrap();
+        assert!(st.json);
+        assert!(matches!(
+            st.command,
+            Command::Status(StatusArgs { watch: true })
+        ));
+
+        // Offline list vs paths.
+        assert!(matches!(
+            Cli::try_parse_from(["outpost-drive", "offline", "list"])
+                .unwrap()
+                .command,
+            Command::Offline(OfflineArgs {
+                command: Some(OfflineSubcommand::List),
+                ..
+            })
+        ));
+        let off_paths =
+            Cli::try_parse_from(["outpost-drive", "offline", "Notes/a.md", "Docs"]).unwrap();
+        match off_paths.command {
+            Command::Offline(args) => {
+                assert!(args.command.is_none());
+                assert_eq!(args.paths.len(), 2);
+            }
+            other => panic!("expected Offline, got {other:?}"),
+        }
+
+        // Unified free-up-space with and without path.
+        assert!(Cli::try_parse_from(["outpost-drive", "free-up-space"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "free-up-space", "Notes/a.md"]).is_ok());
+
+        // Cache status & limit.
+        assert!(Cli::try_parse_from(["outpost-drive", "cache", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "cache", "limit", "5GiB"]).is_ok());
+
+        // Conflicts list/show/open/resolve (single and --all) with strict ArgGroups.
+        assert!(Cli::try_parse_from(["outpost-drive", "conflicts", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "conflicts", "show", "cnf_1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["outpost-drive", "conflicts", "open", "cnf_1", "--mine"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["outpost-drive", "conflicts", "open", "cnf_1", "--server"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["outpost-drive", "conflicts", "open", "cnf_1"]).is_err());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "open",
+            "cnf_1",
+            "--mine",
+            "--server"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_1",
+            "--keep-mine"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "--all",
+            "--keep-both"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_1",
+            "--all",
+            "--keep-mine"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_1",
+            "--keep-mine",
+            "--keep-server"
+        ])
+        .is_err());
+
+        // Share create/list/revoke (never accepting password as CLI value).
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "share",
+            "create",
+            "Notes/a.md",
+            "--expires",
+            "24h",
+            "--password",
+            "--label",
+            "Review",
+            "--copy"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "share", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "share", "revoke", "shr_1"]).is_ok());
+
+        // Sync pause/resume/now [path].
+        assert!(Cli::try_parse_from(["outpost-drive", "sync", "pause"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "sync", "resume"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "sync", "now"]).is_ok());
+        assert!(Cli::try_parse_from(["outpost-drive", "sync", "now", "Notes"]).is_ok());
 
         // Must never expose an install-menu subcommand (ADR-0039 / Ticket #1295).
         assert!(Cli::try_parse_from(["outpost-drive", "install-menu"]).is_err());

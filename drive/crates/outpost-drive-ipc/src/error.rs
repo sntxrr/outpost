@@ -50,7 +50,7 @@ pub enum IpcError {
 
 impl IpcError {
     /// Returns a stable machine-readable error code for wire responses.
-    pub fn wire_code(&self) -> &'static str {
+    pub fn wire_code(&self) -> &str {
         match self {
             Self::RuntimeDirUnavailable(_) => "runtime_dir_unavailable",
             Self::InsecurePath { .. } => "insecure_path",
@@ -58,11 +58,20 @@ impl IpcError {
             Self::FrameTooLarge { .. } => "frame_too_large",
             Self::InvalidRequest(_) => "invalid_request",
             Self::UnsupportedVersion { .. } => "unsupported_version",
-            Self::Remote { .. } => "remote_error",
+            Self::Remote { code, .. } => code.as_str(),
             Self::Disconnected => "disconnected",
             Self::Timeout => "timeout",
             Self::Io { .. } => "io_error",
             Self::Json(_) => "invalid_json",
+        }
+    }
+
+    /// Returns the human-readable error message for wire responses (avoiding
+    /// double-wrapping when returning a structured `Remote` error from a handler).
+    pub fn wire_message(&self) -> String {
+        match self {
+            Self::Remote { message, .. } => message.clone(),
+            other => other.to_string(),
         }
     }
 }

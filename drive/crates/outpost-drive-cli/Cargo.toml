@@ -28,6 +28,11 @@ name = "outpost-drive-daemon-harness"
 path = "src/bin/outpost-drive-daemon-harness.rs"
 required-features = ["test-harness"]
 
+[[bin]]
+name = "outpost-drive-cli-harness"
+path = "src/bin/outpost-drive-cli-harness.rs"
+required-features = ["test-harness"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }
 outpost-drive-core = { version = "0.1.0", path = "../outpost-drive-core" }
@@ -49,7 +54,7 @@ tempfile = { version = "3", optional = true }
 url = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process", "event", "pipe"] }
+rustix = { version = "1", features = ["fs", "process", "event", "pipe", "termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }

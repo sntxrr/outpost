@@ -17,19 +17,21 @@ pub const UI_LOCK_FILENAME: &str = "ui.lock";
 
 /// Kernel-enforced non-blocking exclusive `flock` handle.
 ///
-/// The lock is held for the lifetime of this guard and automatically released by
-/// the kernel on drop or abrupt process termination (`SIGKILL`).
+/// The lock is held for the lifetime of this guard and explicitly unlocked on
+/// drop (so a concurrently forked child that has not yet called `exec()` cannot
+/// keep the shared open file description locked), as well as opened with
+/// `O_CLOEXEC` so child processes never inherit the FD past `exec()`.
 pub struct InstanceLock {
     path: PathBuf,
-    _file: File,
+    file: File,
 }
 
 impl InstanceLock {
     /// Attempts to acquire an exclusive non-blocking lock at `path`.
     ///
     /// Ensures the parent directory is `0700` owned by the current EUID and opens
-    /// the lock file with mode `0600`. Returns [`CliError::AlreadyRunning`] if
-    /// another live process holds the lock.
+    /// the lock file with mode `0600` and `O_CLOEXEC`. Returns
+    /// [`CliError::AlreadyRunning`] if another live process holds the lock.
     pub fn acquire(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
@@ -42,6 +44,7 @@ impl InstanceLock {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(rustix::fs::OFlags::CLOEXEC.bits() as i32);
         }
         let mut file = opts.open(&path).map_err(|source| CliError::Io {
             path: Some(path.clone()),
@@ -50,6 +53,9 @@ impl InstanceLock {
 
         #[cfg(unix)]
         {
+            // Belt-and-suspenders: ensure FD_CLOEXEC is always set on the open FD.
+            let _ = rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC);
+
             use rustix::fs::{flock, FlockOperation};
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => {}
@@ -72,12 +78,24 @@ impl InstanceLock {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
 
-        Ok(Self { path, _file: file })
+        Ok(Self { path, file })
     }
 
     /// Returns the lock file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Explicitly release the flock on the open file description before closing
+            // the FD so a concurrently forked subprocess in another thread (between
+            // fork and exec) cannot keep the advisory lock held momentarily.
+            let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        }
     }
 }
 
@@ -95,6 +113,12 @@ mod tests {
         let guard = InstanceLock::acquire(&lock_path).unwrap();
         let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        let fd_flags = rustix::io::fcntl_getfd(&guard.file).unwrap();
+        assert!(
+            fd_flags.contains(rustix::io::FdFlags::CLOEXEC),
+            "lock FD must have FD_CLOEXEC set"
+        );
 
         let second = InstanceLock::acquire(&lock_path);
         assert!(matches!(second, Err(CliError::AlreadyRunning { .. })));
