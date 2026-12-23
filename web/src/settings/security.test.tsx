@@ -194,18 +194,24 @@ describe('SignedInDevices Outpost Drive support', () => {
 
   it('uses explicit remote-wipe and lock confirmation copy and labels auth.drive_device_wipe_queued', () => {
     const activeDriveCopy = deviceSignOutConfirmDescription({ kind: 'drive', is_current: false });
+    expect(activeDriveCopy).toMatch(/next time this computer connects/i);
     expect(activeDriveCopy).toMatch(/unmount/i);
     expect(activeDriveCopy).toMatch(/wipe|erase/i);
     expect(activeDriveCopy).toContain('Pending Changes');
+    expect(activeDriveCopy).toMatch(/unresolved conflicts/i);
+    expect(activeDriveCopy).toMatch(/cannot be undone/i);
 
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/browsers and mobile/i);
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/Outpost Drive/i);
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/lock/i);
     expect(SIGN_OUT_OTHER_DEVICES_DESCRIPTION).toMatch(/unsent/i);
 
+    expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/90 days/i);
     expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/Outpost Drive/i);
     expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/erase|wipe/i);
     expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toContain('Pending Changes');
+    expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/unresolved conflicts/i);
+    expect(REMOTE_WIPE_DRIVE_DESCRIPTION).toMatch(/cannot be undone/i);
 
     expect(activityLabel('auth.drive_device_wipe_queued')).toBe(
       'Queued a remote wipe for an Outpost Drive device',

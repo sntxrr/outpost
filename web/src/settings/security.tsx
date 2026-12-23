@@ -483,7 +483,7 @@ export const SIGN_OUT_OTHER_DEVICES_DESCRIPTION =
   'Other browsers and mobile devices will sign out and need to sign in again. Outpost Drive computers will lock while preserving unsent edits until you sign in again or remotely wipe them.';
 
 export const REMOTE_WIPE_DRIVE_DESCRIPTION =
-  'The next time this computer connects, Outpost Drive will permanently erase its local data, including any unsent Pending Changes and unresolved conflicts. This cannot be undone.';
+  'The next time this computer connects within 90 days, Outpost Drive will permanently erase its local data, including any unsent Pending Changes and unresolved conflicts. This cannot be undone.';
 
 export function deviceSignOutConfirmDescription(
   device: Pick<components['schemas']['DeviceResponse'], 'kind' | 'is_current'>,
@@ -492,7 +492,7 @@ export function deviceSignOutConfirmDescription(
     return 'You will go back to the sign-in page.';
   }
   if (device.kind === 'drive') {
-    return 'This computer will unmount Outpost Drive and permanently wipe its saved credentials, cached files, Available Offline copies, and any unsent Pending Changes.';
+    return 'The next time this computer connects (immediately if online), Outpost Drive will unmount and permanently erase its saved credentials, cached files, Available Offline copies, unsent Pending Changes, and unresolved conflicts. This cannot be undone.';
   }
   if (device.kind === 'mobile') {
     return 'It will need to sign in again, and it will erase its Outpost data the next time it connects.';
@@ -506,7 +506,8 @@ export function SignedInDevices({ userID }: { userID: string }) {
   const action = useAction();
   const list = useCursorList(queryKey, async (cursor, signal) =>
     requireData(await apiClient.GET('/api/v1/me/devices', { signal, params: { query: { cursor } } })));
-  const hasOtherActiveDevices = list.items.some((device) => !device.is_current && !isLockedDevice(device));
+  const hasOtherActiveDevices =
+    list.hasNextPage || list.items.some((device) => !device.is_current && !isLockedDevice(device));
 
   const signOutOthers = () => void action.run(async () => {
     checkResponse(await apiClient.POST('/api/v1/me/devices/sign-out-others'));
@@ -577,9 +578,13 @@ export function SignedInDevices({ userID }: { userID: string }) {
                 triggerTone="danger"
                 disabled={action.pending}
                 confirm={() => void action.run(async () => {
-                  checkResponse(await apiClient.POST('/api/v1/me/devices/{id}/wipe', {
+                  const res = await apiClient.POST('/api/v1/me/devices/{id}/wipe', {
                     params: { path: { id: device.id } },
-                  }));
+                  });
+                  if (res.response.status === 404) {
+                    await queryClient.invalidateQueries({ queryKey });
+                  }
+                  checkResponse(res);
                   await queryClient.invalidateQueries({ queryKey });
                   await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
                   showToast({ message: `Remote wipe queued for ${name}` });
@@ -594,7 +599,11 @@ export function SignedInDevices({ userID }: { userID: string }) {
                 tone={device.kind === 'drive' ? 'danger' : undefined}
                 disabled={action.pending}
                 confirm={() => void action.run(async () => {
-                  checkResponse(await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id: device.id } } }));
+                  const res = await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id: device.id } } });
+                  if (res.response.status === 404) {
+                    await queryClient.invalidateQueries({ queryKey });
+                  }
+                  checkResponse(res);
                   if (device.is_current) await endSession(queryClient, userID);
                   else {
                     await queryClient.invalidateQueries({ queryKey });

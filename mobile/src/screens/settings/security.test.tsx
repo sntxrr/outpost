@@ -6,6 +6,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import * as ReactNative from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
@@ -381,7 +382,7 @@ describe('Settings -> SecurityScreen & security-service', () => {
         userId: 'usr_1',
         isAdmin: false,
         protocolStatus: 'compatible',
-        capabilities: ['mobile_oauth'],
+        capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH, MOBILE_CAPABILITIES.DRIVE_OAUTH],
       },
       getAccessToken: async () => 'tok_1',
       refreshSession: async () => ({
@@ -459,6 +460,129 @@ describe('Settings -> SecurityScreen & security-service', () => {
       expect(wipedIds).toEqual(['oaf_drive_keep']);
       expect(screen.queryByTestId('security-device-oaf_drive_keep')).toBeNull();
     });
+  });
+
+  it('gates bulk Sign out of other devices on drive_oauth capability, reloads stale rows on 404, and renders Drive rows on tablet flat surface', async () => {
+    let devices: SignedInDevice[] = [
+      makeDevice({
+        id: 'oaf_current_tablet',
+        kind: 'mobile',
+        status: 'active',
+        name: 'iPad Pro',
+        platform: 'ipados',
+        is_current: true,
+      }),
+      makeDevice({
+        id: 'oaf_drive_stale',
+        kind: 'drive',
+        status: 'locked',
+        name: 'Workstation with a Very Long Hostname That Should Wrap Cleanly',
+        platform: 'linux',
+        app_version: '0.1.0',
+        client_ip: '',
+      }),
+      makeDevice({
+        id: 'ses_other_web',
+        kind: 'browser',
+        status: 'active',
+        name: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36',
+        platform: '',
+        client_ip: '',
+      }),
+    ];
+
+    let getCount = 0;
+    const mockApiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/devices') {
+          getCount += 1;
+          return {
+            data: { items: devices, has_more: false, next_cursor: null },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+      POST: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/devices/{id}/wipe') {
+          // Simulate device already re-signed in elsewhere: server returns 404 and list updates.
+          devices = devices.map((d) =>
+            d.id === 'oaf_drive_stale' ? { ...d, status: 'active' as const } : d,
+          );
+          return { response: new Response(null, { status: 404 }) };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // Older server (e.g. v1.0.4) lacks drive_oauth capability.
+    const olderServerAuthSession: AuthSessionProvider = {
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_current_tablet',
+        userId: 'usr_1',
+        isAdmin: false,
+        protocolStatus: 'compatible',
+        capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH, MOBILE_CAPABILITIES.UNIFIED_DEVICES],
+      },
+      getAccessToken: async () => 'tok_1',
+      refreshSession: async () => ({
+        status: 'ok',
+        accessToken: 'tok_2',
+        accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
+      }),
+      signOut: async () => undefined,
+    };
+
+    const tabletMetrics = {
+      frame: { x: 0, y: 0, width: 1024, height: 768 },
+      insets: { top: 20, right: 0, bottom: 20, left: 0 },
+    };
+
+    const dimensionsSpy = jest.spyOn(ReactNative, 'useWindowDimensions').mockReturnValue({
+      width: 1024,
+      height: 768,
+      scale: 2,
+      fontScale: 1,
+    });
+    try {
+      await render(
+        <SafeAreaProvider initialMetrics={tabletMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="dark">
+            <SecurityScreen
+              authSession={olderServerAuthSession}
+              apiClient={mockApiClient}
+              openWebBrowser={async () => undefined}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('security-device-icon-drive-oaf_drive_stale')).toBeTruthy();
+        expect(screen.getByTestId('security-device-locked-badge-oaf_drive_stale')).toBeTruthy();
+        expect(screen.getByTestId('security-device-icon-tablet-oaf_current_tablet')).toBeTruthy();
+      });
+
+      // Older server replaces bulk sign-out with the ADR-0037 capability gate notice.
+      expect(screen.queryByTestId('security-sign-out-others-button')).toBeNull();
+      const gateNotice = screen.getByTestId('security-sign-out-others-unsupported-note');
+      expect(gateNotice).toHaveTextContent(/Needs Outpost server 1\.1\.0 or later/);
+
+      // Stale 404 on Remote wipe reloads devices and replaces the stale locked row with the active row.
+      const callsBeforeWipe = getCount;
+      await fireEvent.press(screen.getByTestId('security-device-wipe-oaf_drive_stale'));
+      await fireEvent.press(screen.getByTestId('security-device-action-confirm-submit-oaf_drive_stale'));
+
+      await waitFor(() => {
+        expect(getCount).toBeGreaterThan(callsBeforeWipe);
+        expect(screen.queryByTestId('security-device-locked-badge-oaf_drive_stale')).toBeNull();
+        expect(screen.getByTestId('security-device-revoke-oaf_drive_stale')).toBeTruthy();
+      });
+    } finally {
+      dimensionsSpy.mockRestore();
+    }
   });
 
   describe('Allow optional external lookups', () => {

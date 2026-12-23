@@ -52,7 +52,7 @@
   }
 
   .security-device-status[data-status="locked"] {
-    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-canvas));
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
     border-color: color-mix(in oklab, var(--status-warn) 42%, var(--border-hairline));
     color: var(--status-warn);
   }
@@ -125,15 +125,15 @@
   }
 
   :root[data-surface="inset"] .security-device-status[data-status="locked"] {
-    background: color-mix(in oklab, var(--status-warn) 16%, var(--bg-elevated));
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-elevated));
   }
 
   :root[data-surface="hybrid"] .security-device-status[data-status="locked"] {
-    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-subtle));
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
   }
 
   :root[data-surface="flat"] .security-device-status[data-status="locked"] {
-    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-canvas));
+    background: color-mix(in oklab, var(--status-warn) 6%, var(--bg-canvas));
   }
 
   :root[data-surface="inset"] .mobile-pairing-stage {

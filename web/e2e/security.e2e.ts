@@ -654,11 +654,38 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
       await expect(macRow.getByTestId('device-kind')).toHaveText('Outpost Drive');
       await expect(macRow.locator('p')).toContainText('macOS · v0.1.2 · Last active just now');
 
+      // Verify active Drive row across all 3 desktop Surface styles in BOTH Light and Dark modes.
+      for (const mode of ['light', 'dark'] as const) {
+        const activeIconStyles = new Set<string>();
+        const activeKindRadii = new Set<string>();
+        for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+          await page.evaluate(([s, m]) => {
+            document.documentElement.dataset.surface = s;
+            document.documentElement.dataset.mode = m;
+          }, [surface, mode] as const);
+          await expect(linuxRow.getByTestId('device-kind')).toBeVisible();
+          activeIconStyles.add(
+            await linuxRow.locator('.security-device-icon').evaluate((el) => {
+              const cs = getComputedStyle(el);
+              return `${cs.borderRadius}|${cs.backgroundColor}`;
+            }),
+          );
+          activeKindRadii.add(
+            await linuxRow.getByTestId('device-kind').evaluate((el) => getComputedStyle(el).borderRadius),
+          );
+          const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(overflow, `${surface}/${mode} active Drive row overflow`).toBeLessThanOrEqual(0);
+        }
+        expect(activeIconStyles.size, `active Drive icon styles distinct in ${mode}`).toBe(3);
+        expect(activeKindRadii.size, `active Drive kind badge radii distinct in ${mode}`).toBe(3);
+      }
+
       // 1. Single-device Sign out on an active Outpost Drive computer explains remote wipe and triggers DELETE.
       await macRow.getByRole('button', { name: 'Sign out', exact: true }).click();
       const singleWipeDialog = page.getByRole('dialog', { name: 'Sign out Studio MacBook?' });
-      await expect(singleWipeDialog).toContainText('unmount Outpost Drive');
+      await expect(singleWipeDialog).toContainText('Outpost Drive will unmount');
       await expect(singleWipeDialog).toContainText('Pending Changes');
+      await expect(singleWipeDialog).toContainText('unresolved conflicts');
       await singleWipeDialog.getByRole('button', { name: 'Sign out', exact: true }).click();
       await expect(macRow).toHaveCount(0);
 
@@ -700,34 +727,76 @@ test.describe('Mobile Pairing QR and unified Signed-in devices', () => {
       await expect(lockedRow.getByTestId('device-status')).toHaveText('Locked — pending re-sign-in');
       await expect(lockedRow.getByRole('button', { name: 'Remote wipe', exact: true })).toBeVisible();
 
-      // 3. Verify locked Drive row across all 3 desktop Surface styles in Light & Dark modes (distinct styles + zero overflow).
-      const iconStyles = new Set<string>();
-      const statusRadii = new Set<string>();
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        for (const mode of ['light', 'dark'] as const) {
+      // 3. Verify locked Drive row across all 3 desktop Surface styles in BOTH Light & Dark modes
+      // (distinct styles + zero overflow), plus >= 4.5:1 WCAG contrast on the locked badge in tight Light themes.
+      for (const mode of ['light', 'dark'] as const) {
+        const iconStyles = new Set<string>();
+        const statusRadii = new Set<string>();
+        for (const surface of ['inset', 'hybrid', 'flat'] as const) {
           await page.evaluate(([s, m]) => {
             document.documentElement.dataset.surface = s;
             document.documentElement.dataset.mode = m;
           }, [surface, mode] as const);
           await expect(lockedRow.getByTestId('device-status')).toBeVisible();
           await expect(lockedRow.getByRole('button', { name: 'Remote wipe', exact: true })).toBeVisible();
-          if (mode === 'light') {
-            iconStyles.add(
-              await lockedRow.locator('.security-device-icon').evaluate((el) => {
-                const cs = getComputedStyle(el);
-                return `${cs.borderRadius}|${cs.backgroundColor}`;
-              }),
-            );
-            statusRadii.add(
-              await lockedRow.getByTestId('device-status').evaluate((el) => getComputedStyle(el).borderRadius),
-            );
-          }
+          iconStyles.add(
+            await lockedRow.locator('.security-device-icon').evaluate((el) => {
+              const cs = getComputedStyle(el);
+              return `${cs.borderRadius}|${cs.backgroundColor}`;
+            }),
+          );
+          statusRadii.add(
+            await lockedRow.getByTestId('device-status').evaluate((el) => getComputedStyle(el).borderRadius),
+          );
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
           expect(overflow, `${surface}/${mode} locked Drive row overflow`).toBeLessThanOrEqual(0);
         }
+        expect(iconStyles.size, `locked Drive icon styles distinct in ${mode}`).toBe(3);
+        expect(statusRadii.size, `locked Drive status badge radii distinct in ${mode}`).toBe(3);
       }
-      expect(iconStyles.size, 'inset, hybrid, and flat Drive icon styles are visually distinct').toBe(3);
-      expect(statusRadii.size, 'inset, hybrid, and flat locked status badge radii are visually distinct').toBe(3);
+
+      // Measure WCAG 2.1 contrast of the locked status badge across tight Light themes on all 3 Surface styles.
+      const savedTheme = await page.evaluate(() => document.documentElement.dataset.theme ?? 'graphite');
+      for (const theme of ['ethereal', 'retro-82', 'catppuccin', 'jade-horse', 'hackerman'] as const) {
+        for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+          const ratio = await page.evaluate(([t, s]) => {
+            document.documentElement.dataset.theme = t;
+            document.documentElement.dataset.mode = 'light';
+            document.documentElement.dataset.surface = s;
+            const badge = document.querySelector<HTMLElement>('[data-testid="device-status"]')!;
+            const cs = getComputedStyle(badge);
+            const canvas = document.createElement('canvas');
+            canvas.width = 2;
+            canvas.height = 1;
+            const ctx = canvas.getContext('2d')!;
+            const sample = (cssColor: string): [number, number, number] => {
+              ctx.clearRect(0, 0, 2, 1);
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, 1, 1);
+              ctx.fillStyle = cssColor;
+              ctx.fillRect(0, 0, 1, 1);
+              const d = ctx.getImageData(0, 0, 1, 1).data;
+              return [d[0]!, d[1]!, d[2]!];
+            };
+            const relLum = ([r, g, b]: [number, number, number]) => {
+              const lin = [r, g, b].map((c) => {
+                const v = c / 255;
+                return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+              });
+              return 0.2126 * lin[0]! + 0.7152 * lin[1]! + 0.0722 * lin[2]!;
+            };
+            const l1 = relLum(sample(cs.color));
+            const l2 = relLum(sample(cs.backgroundColor));
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          }, [theme, surface] as const);
+          expect(ratio, `${theme}/${surface}/light locked badge contrast`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      await page.evaluate((t) => {
+        document.documentElement.dataset.theme = t;
+        document.documentElement.dataset.surface = 'inset';
+        document.documentElement.dataset.mode = 'light';
+      }, savedTheme);
 
       // Phone look (<768px) stays overflow-free with data-surface="phone".
       await page.setViewportSize({ width: 390, height: 844 });
