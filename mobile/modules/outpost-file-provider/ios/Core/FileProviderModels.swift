@@ -460,17 +460,20 @@ public struct FileProviderMutationOutcome: Equatable, Sendable {
   public let item: FileProviderItemMetadata
   public let queuedOffline: Bool
   public let jobStillRunning: Bool
+  public let tusScheduledTransferId: String?
   public let conflictResolution: FileProviderConflictResolution?
 
   public init(
     item: FileProviderItemMetadata,
     queuedOffline: Bool = false,
     jobStillRunning: Bool = false,
+    tusScheduledTransferId: String? = nil,
     conflictResolution: FileProviderConflictResolution? = nil
   ) {
     self.item = item
     self.queuedOffline = queuedOffline
     self.jobStillRunning = jobStillRunning
+    self.tusScheduledTransferId = tusScheduledTransferId
     self.conflictResolution = conflictResolution
   }
 }

@@ -193,7 +193,13 @@ private enum FileProviderErrorMapper {
           code: NSFileProviderError.syncAnchorExpired.rawValue,
           userInfo: [NSLocalizedDescriptionKey: message]
         )
-      case .versionConflict, .jobFailed, .httpError:
+      case .versionConflict:
+        return NSError(
+          domain: NSCocoaErrorDomain,
+          code: NSFileWriteUnknownError,
+          userInfo: [NSLocalizedDescriptionKey: message]
+        )
+      case .jobFailed, .httpError:
         return NSError(
           domain: NSFileProviderErrorDomain,
           code: NSFileProviderError.serverUnreachable.rawValue,

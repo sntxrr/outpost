@@ -1636,6 +1636,8 @@ final class OutpostFileProviderCoreTests: XCTestCase {
     let heldMut = try XCTUnwrap(h.stateStore.pendingMutation(id: heldId))
     XCTAssertTrue(heldMut.heldForActiveShareLinks)
     XCTAssertEqual(heldMut.observedActiveShareCount, 2)
+    XCTAssertEqual(h.conflictStore.listConflictEnvelopes().count, 1, "Active Share-Link hold must also surface to the app via conflict hand-off")
+    XCTAssertEqual(h.conflictStore.listConflictEnvelopes()[0].mutationKind, .itemTrash)
 
     // Re-running replay before confirmation still holds and does NOT call /api/v1/drive/trash.
     let secondReplay = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
@@ -1911,6 +1913,337 @@ final class OutpostFileProviderCoreTests: XCTestCase {
     XCTAssertEqual(trEnv.conflictKind, .trashConflict)
     XCTAssertEqual(trEnv.serverVersion?.lastModifiedDeviceName, "Chrome on Linux")
     XCTAssertEqual(trEnv.serverVersion?.lastModifiedSource, "web")
+  }
+
+  func testCriticRegression502And429DuringReplayRetainBytesAndSucceedOnRetry() throws {
+    let h = makeHarness(signedIn: true, capabilities: ["drive_write_etag", "drive_mutation_preconditions"])
+    h.stateStore.saveWriteETag("\"etag-1\"", for: "itm_safe", name: "precious.md", parentId: "fld_1")
+
+    h.http.onUpload = { _, _ in throw URLError(.notConnectedToInternet) }
+    let bytes = Data("irreplaceable offline work".utf8)
+    let src = try writeTempFile("precious.md", contents: bytes)
+    _ = try h.service.modifyItem(
+      itemIdentifier: "itm_safe",
+      parentIdentifier: "fld_1",
+      filename: "precious.md",
+      parentChanged: false,
+      filenameChanged: false,
+      contentsChanged: true,
+      baseWriteETag: "\"etag-1\"",
+      contentsURL: src,
+      temporaryDirectoryURL: tempDir
+    )
+    let mutId = try XCTUnwrap(h.stateStore.listPendingMutations().first?.id)
+
+    // Pass 1: 502 Bad Gateway from proxy -> MUST retain mutation AND staged bytes!
+    h.http.onUpload = { _, _ in FileProviderHttpResponse(statusCode: 502, body: Data("Bad Gateway".utf8)) }
+    let pass1 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(pass1.retainedOfflineIds, [mutId])
+    XCTAssertTrue(pass1.discardedMismatchedIds.isEmpty)
+    XCTAssertEqual(try Data(contentsOf: h.stateStore.pendingSavePayloadURL(id: mutId)), bytes)
+
+    // Pass 2: 429 Too Many Requests -> still retained!
+    h.http.onUpload = { _, _ in FileProviderHttpResponse(statusCode: 429, body: Data("Rate limited".utf8)) }
+    let pass2 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(pass2.retainedOfflineIds, [mutId])
+
+    // Pass 3: Server recovers -> upload succeeds!
+    h.http.onUpload = { _, _ in
+      FileProviderHttpResponse(
+        statusCode: 200,
+        headers: ["ETag": "\"etag-2\""],
+        body: Data("{\"id\":\"itm_safe\",\"parent_id\":\"fld_1\",\"name\":\"precious.md\",\"kind\":\"file\",\"size_bytes\":26,\"write_etag\":\"\\\"etag-2\\\"\"}".utf8)
+      )
+    }
+    let pass3 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(pass3.succeededIds, [mutId])
+    XCTAssertTrue(h.stateStore.listPendingMutations().isEmpty)
+  }
+
+  func testCriticRegressionCombinedRenameConflictDoesNotDropNewContents() throws {
+    let h = makeHarness(signedIn: true, capabilities: ["drive_write_etag", "drive_mutation_preconditions"])
+    h.stateStore.saveWriteETag("\"etag-1\"", for: "itm_combo", name: "old.md", parentId: "fld_1")
+
+    let newBytes = Data("brand new prose saved alongside rename".utf8)
+    let src = try writeTempFile("combo-new.md", contents: newBytes)
+    let uploadedBytes = LockedBox<Data?>(nil)
+
+    h.http.onSend = { request in
+      if request.method == "PATCH" {
+        return FileProviderHttpResponse(statusCode: 412, body: Data("{\"code\":\"version_conflict\"}".utf8))
+      }
+      if request.method == "GET" && request.url.path == "/api/v1/drive/items/itm_combo" {
+        return FileProviderHttpResponse(
+          statusCode: 200,
+          body: Data("{\"id\":\"itm_combo\",\"parent_id\":\"fld_1\",\"name\":\"old.md\",\"kind\":\"file\",\"size_bytes\":10,\"write_etag\":\"\\\"etag-srv\\\"\"}".utf8)
+        )
+      }
+      return FileProviderHttpResponse(statusCode: 500)
+    }
+    h.http.onUpload = { _, fileURL in
+      uploadedBytes.withValue { $0 = try? Data(contentsOf: fileURL) }
+      return FileProviderHttpResponse(statusCode: 412, body: Data("{\"code\":\"version_conflict\"}".utf8))
+    }
+    h.http.onDownload = { _, destURL in
+      try Data("server bytes".utf8).write(to: destURL)
+      return FileProviderDownloadResponse(statusCode: 200, headers: ["X-Outpost-Write-ETag": "\"etag-srv\""], fileURL: destURL)
+    }
+
+    _ = try h.service.modifyItem(
+      itemIdentifier: "itm_combo",
+      parentIdentifier: "fld_1",
+      filename: "renamed.md",
+      parentChanged: false,
+      filenameChanged: true,
+      contentsChanged: true,
+      baseWriteETag: "\"etag-1\"",
+      contentsURL: src,
+      temporaryDirectoryURL: tempDir
+    )
+
+    XCTAssertEqual(uploadedBytes.get(), newBytes, "Contents must still be attempted even when rename hits 412")
+    let envelopes = h.conflictStore.listConflictEnvelopes()
+    XCTAssertEqual(envelopes.count, 2, "Both rename conflict and file_edit conflict must be handed off")
+    let editEnv = try XCTUnwrap(envelopes.first(where: { $0.mutationKind == .fileEdit }))
+    let localRel = try XCTUnwrap(editEnv.localVersion.relativePath)
+    XCTAssertEqual(try Data(contentsOf: h.conflictStore.rootDirectoryURL.appendingPathComponent(localRel)), newBytes)
+  }
+
+  func testCriticRegressionConsecutiveEditsUseDistinctFilesAndOfflineExpiredTokenStillQueues() throws {
+    // 1. Expired access token while offline (refresh fails offline) MUST still queue offline edits!
+    let h = makeHarness(
+      signedIn: true,
+      capabilities: ["drive_write_etag", "drive_mutation_preconditions"],
+      accessExpiresInSeconds: -600,
+      authHttpHandler: { _, _, _ in throw URLError(.notConnectedToInternet) }
+    )
+    h.stateStore.saveWriteETag("\"etag-1\"", for: "itm_flight", name: "draft.md", parentId: "fld_1")
+
+    let edit1 = try writeTempFile("flight-v1.md", contents: Data("edit one".utf8))
+    let edit2 = try writeTempFile("flight-v2.md", contents: Data("edit two newer".utf8))
+
+    let out1 = try h.service.modifyItem(
+      itemIdentifier: "itm_flight",
+      parentIdentifier: "fld_1",
+      filename: "draft.md",
+      parentChanged: false,
+      filenameChanged: false,
+      contentsChanged: true,
+      baseWriteETag: "\"etag-1\"",
+      contentsURL: edit1,
+      temporaryDirectoryURL: tempDir
+    )
+    XCTAssertTrue(out1.queuedOffline)
+
+    // Second edit gets its own distinct mutation ID and payload file (never overwrites edit1's .bin!).
+    let out2 = try h.service.modifyItem(
+      itemIdentifier: "itm_flight",
+      parentIdentifier: "fld_1",
+      filename: "draft.md",
+      parentChanged: false,
+      filenameChanged: false,
+      contentsChanged: true,
+      baseWriteETag: "\"etag-1\"",
+      contentsURL: edit2,
+      temporaryDirectoryURL: tempDir
+    )
+    XCTAssertTrue(out2.queuedOffline)
+    let queued = h.stateStore.listPendingMutations()
+    XCTAssertEqual(queued.count, 2)
+    XCTAssertNotEqual(queued[0].id, queued[1].id)
+    XCTAssertEqual(try Data(contentsOf: h.stateStore.pendingSavePayloadURL(id: queued[0].id)), Data("edit one".utf8))
+    XCTAssertEqual(try Data(contentsOf: h.stateStore.pendingSavePayloadURL(id: queued[1].id)), Data("edit two newer".utf8))
+  }
+
+  func testCriticRegressionFolderConflictHandsOffStrandedChildrenAndFolderBrowseWorksOffline() throws {
+    let h = makeHarness(signedIn: true, capabilities: ["drive_write_etag", "drive_mutation_preconditions"])
+    h.http.onSend = { _ in throw URLError(.notConnectedToInternet) }
+    h.http.onUpload = { _, _ in throw URLError(.notConnectedToInternet) }
+
+    // Create folder + child file offline
+    let fld = try h.service.createItem(
+      parentIdentifier: FileProviderConstants.rootIdentifier,
+      filename: "Notes",
+      isFolder: true,
+      contentsURL: nil
+    )
+    let childBytes = Data("child inside conflicted folder".utf8)
+    let childSrc = try writeTempFile("child.md", contents: childBytes)
+    _ = try h.service.createItem(
+      parentIdentifier: fld.item.itemIdentifier,
+      filename: "child.md",
+      isFolder: false,
+      contentsURL: childSrc
+    )
+
+    // Browsing the offline-created pending folder works without hitting the server!
+    let page = try h.service.enumerateItems(parentIdentifier: fld.item.itemIdentifier)
+    XCTAssertEqual(page.items.map(\.filename), ["child.md"])
+
+    // Reconnect: folder create hits 409 name_collision -> MUST hand off BOTH folder AND child file!
+    h.http.onSend = { request in
+      if request.method == "POST" && request.url.path == "/api/v1/drive/items/folders" {
+        return FileProviderHttpResponse(statusCode: 409, body: Data("{\"code\":\"already_exists\",\"existing_name\":\"Notes\"}".utf8))
+      }
+      if request.method == "GET" && request.url.path == "/api/v1/drive/items" {
+        return FileProviderHttpResponse(
+          statusCode: 200,
+          body: Data("{\"items\":[{\"id\":\"fld_existing\",\"name\":\"Notes\",\"kind\":\"folder\",\"size_bytes\":0}],\"next_cursor\":null,\"has_more\":false}".utf8)
+        )
+      }
+      return FileProviderHttpResponse(statusCode: 500)
+    }
+
+    let summary = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(summary.handedOffConflictIds.count, 2)
+    XCTAssertTrue(h.stateStore.listPendingMutations().isEmpty, "Child must NOT stay stranded in pending-saves/")
+
+    let envelopes = h.conflictStore.listConflictEnvelopes()
+    XCTAssertEqual(envelopes.count, 2)
+    let childEnv = try XCTUnwrap(envelopes.first(where: { $0.mutationKind == .fileCreate }))
+    let rel = try XCTUnwrap(childEnv.localVersion.relativePath)
+    XCTAssertEqual(try Data(contentsOf: h.conflictStore.rootDirectoryURL.appendingPathComponent(rel)), childBytes)
+  }
+
+  func testCriticRegressionLargeTusScheduledStaysQueuedWithStableTransferIdAndFolderTrashWaitsForMoveOut() throws {
+    let h = makeHarness(
+      signedIn: true,
+      capabilities: ["drive_write_etag", "drive_mutation_preconditions"],
+      simpleUploadThresholdBytes: 16
+    )
+    h.stateStore.saveWriteETag("\"etag-big-1\"", for: "itm_big", name: "clip.mov", parentId: "fld_src")
+    h.stateStore.saveWriteETags(from: [
+      FileProviderDriveItem(id: "fld_src", parentId: nil, name: "Source", kind: "folder", sizeBytes: 0),
+    ])
+
+    // Go offline: edit big file (>16 bytes), move it OUT of fld_src, then Trash fld_src!
+    h.http.onSend = { _ in throw URLError(.notConnectedToInternet) }
+    h.http.onUpload = { _, _ in throw URLError(.notConnectedToInternet) }
+    h.tus.handler = { _ in .offline("no network") }
+
+    let bigSrc = try writeTempFile("clip.mov", contents: Data(repeating: 0xCC, count: 64))
+    _ = try h.service.modifyItem(
+      itemIdentifier: "itm_big",
+      parentIdentifier: "fld_src",
+      filename: "clip.mov",
+      parentChanged: false,
+      filenameChanged: false,
+      contentsChanged: true,
+      baseWriteETag: "\"etag-big-1\"",
+      contentsURL: bigSrc,
+      temporaryDirectoryURL: tempDir
+    )
+    _ = try h.service.modifyItem(
+      itemIdentifier: "itm_big",
+      parentIdentifier: "fld_dest",
+      filename: "clip.mov",
+      parentChanged: true,
+      filenameChanged: false,
+      contentsChanged: false,
+      baseWriteETag: "\"etag-big-1\"",
+      contentsURL: nil,
+      temporaryDirectoryURL: tempDir
+    )
+    _ = try h.service.deleteItem(itemIdentifier: "fld_src")
+
+    // Verify Trash of fld_src has causal dependency on the move OUT of fld_src!
+    let queued = h.stateStore.listPendingMutations()
+    XCTAssertEqual(queued.count, 3)
+    XCTAssertTrue(queued[2].dependsOnIds.contains(queued[1].id), "Folder trash must depend on queued move out of folder")
+
+    // Reconnect pass 1: tus returns .scheduled -> MUST stay queued and block move + folder trash!
+    h.tus.requests.removeAll()
+    h.tus.handler = { req in .scheduled(transferId: req.transferId) }
+    let pass1 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertTrue(pass1.succeededIds.isEmpty)
+    XCTAssertEqual(pass1.retainedOfflineIds.count, 3)
+    XCTAssertEqual(h.tus.requests.count, 1)
+    let firstTransferId = h.tus.requests[0].transferId
+
+    // Pass 2: tus completes -> MUST reuse the exact same transferId, chain "\"etag-big-2\"" into move, then trash fld_src!
+    h.tus.handler = { req in
+      XCTAssertEqual(req.transferId, firstTransferId, "Must reuse persisted transferId across replay passes")
+      return .completed(itemId: "itm_big", etag: "\"etag-big-2\"")
+    }
+    h.http.onSend = { request in
+      if request.method == "GET" && request.url.path == "/api/v1/drive/items/itm_big" {
+        return FileProviderHttpResponse(
+          statusCode: 200,
+          body: Data("{\"id\":\"itm_big\",\"parent_id\":\"fld_src\",\"name\":\"clip.mov\",\"kind\":\"file\",\"size_bytes\":64,\"write_etag\":\"\\\"etag-big-2\\\"\"}".utf8)
+        )
+      }
+      if request.method == "POST" && request.url.path == "/api/v1/drive/items/transfer" {
+        let body = try JSONSerialization.jsonObject(with: request.body ?? Data()) as? [String: Any]
+        XCTAssertEqual(body?["expected_write_etag"] as? [String: String], ["itm_big": "\"etag-big-2\""])
+        return FileProviderHttpResponse(
+          statusCode: 200,
+          body: Data("{\"items\":[{\"id\":\"itm_big\",\"parent_id\":\"fld_dest\",\"name\":\"clip.mov\",\"kind\":\"file\",\"size_bytes\":64,\"write_etag\":\"\\\"etag-big-3\\\"\"}]}".utf8)
+        )
+      }
+      if request.method == "POST" && request.url.path == "/api/v1/drive/trash/impact" {
+        return FileProviderHttpResponse(statusCode: 200, body: Data("{\"active_share_count\":0,\"affected_item_count\":0}".utf8))
+      }
+      if request.method == "POST" && request.url.path == "/api/v1/drive/trash" {
+        return FileProviderHttpResponse(statusCode: 204)
+      }
+      return FileProviderHttpResponse(statusCode: 500)
+    }
+
+    let pass2 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(pass2.succeededIds.count, 3)
+    XCTAssertTrue(h.stateStore.listPendingMutations().isEmpty)
+  }
+
+  func testCriticRegressionMultibyteSanitizationAndMissingUserIdAndMissingETagSafety() throws {
+    // 1. Multibyte UTF-8 filename truncates within 120 UTF-8 bytes (never exceeds APFS 255-byte limit).
+    let longEmojiName = String(repeating: "🚀", count: 80) + ".md"
+    let sanitized = FileProviderConflictHandoffStore.sanitizeFileSegment(longEmojiName)
+    XCTAssertLessThanOrEqual(sanitized.utf8.count, 120)
+
+    // 2. Queued mutation with missing userId is rejected as mismatched (never silently accepted).
+    let h = makeHarness(signedIn: true, capabilities: ["drive_write_etag", "drive_mutation_preconditions"])
+    let src = try writeTempFile("orphan.txt", contents: Data("orphan".utf8))
+    let orphan = try h.stateStore.enqueuePendingSave(
+      saveId: "save_no_user",
+      itemId: nil,
+      parentId: nil,
+      fileName: "orphan.txt",
+      baseWriteETag: nil,
+      sourceFileURL: src,
+      idempotencyKey: "idem_no_user",
+      instanceUrl: "https://outpost.example.com",
+      userId: nil
+    )
+    let res1 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(res1.discardedMismatchedIds, [orphan.id])
+
+    // 3. Queued fileEdit with nil baseWriteETag is NEVER deleted — hands off conflict instead!
+    let editBytes = Data("unsaved prose without etag".utf8)
+    let editSrc = try writeTempFile("no-etag.md", contents: editBytes)
+    let noEtagMut = try h.stateStore.enqueuePendingSave(
+      saveId: "save_no_etag",
+      itemId: "itm_no_etag",
+      parentId: "fld_1",
+      fileName: "no-etag.md",
+      baseWriteETag: nil,
+      sourceFileURL: editSrc,
+      idempotencyKey: "idem_no_etag",
+      instanceUrl: "https://outpost.example.com",
+      userId: "usr_alice"
+    )
+    h.http.onSend = { _ in
+      FileProviderHttpResponse(
+        statusCode: 200,
+        body: Data("{\"id\":\"itm_no_etag\",\"parent_id\":\"fld_1\",\"name\":\"no-etag.md\",\"kind\":\"file\",\"size_bytes\":12,\"write_etag\":\"\\\"etag-srv\\\"\"}".utf8)
+      )
+    }
+    h.http.onDownload = { _, destURL in
+      try Data("server bytes".utf8).write(to: destURL)
+      return FileProviderDownloadResponse(statusCode: 200, headers: ["X-Outpost-Write-ETag": "\"etag-srv\""], fileURL: destURL)
+    }
+    let res2 = h.service.replayPendingMutations(temporaryDirectoryURL: tempDir)
+    XCTAssertEqual(res2.handedOffConflictIds, [noEtagMut.id])
+    XCTAssertEqual(h.conflictStore.listConflictEnvelopes().count, 1)
   }
 
   func test401RefreshRetryRecoversAndReplayDiscardsMismatchedAccountSaves() throws {

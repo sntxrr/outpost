@@ -90,6 +90,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
   public let userId: String?
   public let createdAt: String
   public let pendingJobId: String?
+  public let pendingTransferId: String?
   public let heldForActiveShareLinks: Bool
   public let observedActiveShareCount: Int
   public let confirmedActiveShareCount: Int
@@ -115,6 +116,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
     userId: String?,
     createdAt: String,
     pendingJobId: String? = nil,
+    pendingTransferId: String? = nil,
     heldForActiveShareLinks: Bool = false,
     observedActiveShareCount: Int = 0,
     confirmedActiveShareCount: Int = 0,
@@ -141,6 +143,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
     self.userId = userId
     self.createdAt = createdAt
     self.pendingJobId = pendingJobId
+    self.pendingTransferId = pendingTransferId
     self.heldForActiveShareLinks = heldForActiveShareLinks
     self.observedActiveShareCount = observedActiveShareCount
     self.confirmedActiveShareCount = confirmedActiveShareCount
@@ -168,6 +171,36 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
       userId: userId,
       createdAt: createdAt,
       pendingJobId: jobId,
+      pendingTransferId: pendingTransferId,
+      heldForActiveShareLinks: heldForActiveShareLinks,
+      observedActiveShareCount: observedActiveShareCount,
+      confirmedActiveShareCount: confirmedActiveShareCount,
+      dependsOnIds: dependsOnIds
+    )
+  }
+
+  public func withPendingTransferId(_ transferId: String?) -> PendingDriveMutation {
+    PendingDriveMutation(
+      id: id,
+      sequence: sequence,
+      kind: kind,
+      itemId: itemId,
+      isFolder: isFolder,
+      parentId: parentId,
+      destinationId: destinationId,
+      name: name,
+      previousName: previousName,
+      mimeType: mimeType,
+      baseWriteETag: baseWriteETag,
+      baseContentSha256: baseContentSha256,
+      byteSize: byteSize,
+      contentSha256: contentSha256,
+      idempotencyKey: idempotencyKey,
+      instanceUrl: instanceUrl,
+      userId: userId,
+      createdAt: createdAt,
+      pendingJobId: pendingJobId,
+      pendingTransferId: transferId,
       heldForActiveShareLinks: heldForActiveShareLinks,
       observedActiveShareCount: observedActiveShareCount,
       confirmedActiveShareCount: confirmedActiveShareCount,
@@ -196,6 +229,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
       userId: userId,
       createdAt: createdAt,
       pendingJobId: nil,
+      pendingTransferId: pendingTransferId,
       heldForActiveShareLinks: true,
       observedActiveShareCount: max(0, observedActiveShareCount),
       confirmedActiveShareCount: confirmedActiveShareCount,
@@ -224,6 +258,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
       userId: userId,
       createdAt: createdAt,
       pendingJobId: pendingJobId,
+      pendingTransferId: pendingTransferId,
       heldForActiveShareLinks: false,
       observedActiveShareCount: observedActiveShareCount,
       confirmedActiveShareCount: max(confirmedActiveShareCount, count),
@@ -261,6 +296,7 @@ public struct PendingDriveMutation: Codable, Equatable, Sendable {
       userId: userId,
       createdAt: createdAt,
       pendingJobId: pendingJobId,
+      pendingTransferId: pendingTransferId,
       heldForActiveShareLinks: heldForActiveShareLinks,
       observedActiveShareCount: observedActiveShareCount,
       confirmedActiveShareCount: confirmedActiveShareCount,
@@ -466,6 +502,7 @@ public final class FileProviderStateStore: @unchecked Sendable {
     for itemId: String,
     name: String? = nil,
     parentId: String? = nil,
+    clearParentIfNil: Bool = false,
     contentSha256: String? = nil,
     updatedAt: Date = Date()
   ) {
@@ -478,7 +515,7 @@ public final class FileProviderStateStore: @unchecked Sendable {
     var map = readETagMapLocked()
     let existing = map[itemId]
     let effectiveName = name ?? existing?.name
-    let effectiveParent = parentId ?? existing?.parentId
+    let effectiveParent = clearParentIfNil ? parentId : (parentId ?? existing?.parentId)
     map[itemId] = WriteETagRecord(
       writeETag: normalized,
       name: effectiveName,
@@ -492,7 +529,7 @@ public final class FileProviderStateStore: @unchecked Sendable {
     itemMap[itemId] = CachedDriveItemRecord(
       id: itemId,
       name: effectiveName ?? existingItem?.name ?? itemId,
-      parentId: effectiveParent ?? existingItem?.parentId,
+      parentId: clearParentIfNil ? parentId : (effectiveParent ?? existingItem?.parentId),
       isFolder: existingItem?.isFolder ?? false,
       writeETag: normalized,
       contentSha256: contentSha256 ?? existingItem?.contentSha256,
@@ -619,47 +656,10 @@ public final class FileProviderStateStore: @unchecked Sendable {
     let resolvedDestinationId = destinationId.map(resolveServerIdLocked)
     let ts = FileProviderDateParser.formatISO8601(now)
 
-    // Coalesce consecutive `fileEdit` mutations on the same item ONLY when no structural
-    // mutation (rename/move/trash) intervened, preserving the original `baseWriteETag`
-    // and causal dependencies.
-    if kind == .fileEdit,
-       let lastForItem = existingMutations.last(where: { $0.itemId == resolvedItemId }),
-       lastForItem.kind == .fileEdit,
-       let sourceFileURL {
-      let staged = try stagePendingPayloadLocked(from: sourceFileURL, mutationId: lastForItem.id)
-      let effectiveBaseETag = lastForItem.baseWriteETag ?? FileProviderItemMetadata.normalizedStrongETag(baseWriteETag)
-      let mergedDeps = Self.mergeUnique(lastForItem.dependsOnIds, dependsOnIds)
-      let updated = PendingDriveMutation(
-        id: lastForItem.id,
-        sequence: lastForItem.sequence,
-        kind: .fileEdit,
-        itemId: resolvedItemId,
-        isFolder: false,
-        parentId: resolvedParentId ?? lastForItem.parentId,
-        destinationId: nil,
-        name: name,
-        previousName: nil,
-        mimeType: mimeType ?? lastForItem.mimeType,
-        baseWriteETag: effectiveBaseETag,
-        baseContentSha256: lastForItem.baseContentSha256 ?? baseContentSha256,
-        byteSize: staged.byteSize,
-        contentSha256: staged.sha256Hex,
-        idempotencyKey: idempotencyKey,
-        instanceUrl: instanceUrl,
-        userId: userId,
-        createdAt: ts,
-        pendingJobId: nil,
-        heldForActiveShareLinks: false,
-        observedActiveShareCount: 0,
-        confirmedActiveShareCount: 0,
-        dependsOnIds: mergedDeps
-      )
-      try writePendingMutationLocked(updated)
-      return updated
-    }
-
-    // Automatically discover causal dependencies across existing queued mutations so
-    // dependent steps always execute in order while independent items stay unblocked.
+    // Always allocate a distinct mutation ID & staged payload file for every offline
+    // mutation (never overwriting an in-flight upload's `.bin` or reusing its ID while
+    // replay may be reading/deleting it). Causal `dependsOnIds` + `write_etag` chaining
+    // ensure consecutive edits replay strictly in order without losing newer bytes.
     var autoDeps = dependsOnIds
     for existing in existingMutations {
       if existing.itemId == resolvedItemId {
@@ -670,6 +670,13 @@ public final class FileProviderStateStore: @unchecked Sendable {
       }
       if let d = resolvedDestinationId, existing.itemId == d {
         autoDeps.append(existing.id)
+      }
+      // Trashing a folder must wait for any queued moves OUT of that folder and any
+      // queued mutations targeting items inside that folder.
+      if kind == .itemTrash && isFolder {
+        if existing.parentId == resolvedItemId || existing.destinationId == resolvedItemId {
+          autoDeps.append(existing.id)
+        }
       }
     }
     let uniqueDeps = Self.mergeUnique([], autoDeps).filter { $0 != mutationId }
@@ -803,18 +810,80 @@ public final class FileProviderStateStore: @unchecked Sendable {
     return updated
   }
 
-  public func removePendingMutation(id: String) {
+  public func hasPendingMutations(for itemId: String) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    let resolved = resolveServerIdLocked(itemId)
+    return listPendingMutationsLocked().contains { $0.itemId == resolved || $0.itemId == itemId }
+  }
+
+  public func listPendingCreates(inParent parentId: String?) -> [PendingDriveMutation] {
+    lock.lock()
+    defer { lock.unlock() }
+    let resolvedParent = parentId.map(resolveServerIdLocked)
+    let all = listPendingMutationsLocked()
+    let trashedIds = Set(all.filter { $0.kind == .itemTrash }.map(\.itemId))
+    return all.filter { mut in
+      guard (mut.kind == .folderCreate || mut.kind == .fileCreate), !trashedIds.contains(mut.itemId) else {
+        return false
+      }
+      let effectiveParent = cachedItemLocked(for: mut.itemId)?.parentId ?? mut.parentId
+      return effectiveParent == resolvedParent
+    }
+  }
+
+  public func listDependentMutations(of localItemId: String) -> [PendingDriveMutation] {
+    lock.lock()
+    defer { lock.unlock() }
+    let all = listPendingMutationsLocked()
+    var ownedIds: Set<String> = [localItemId]
+    var visitedMutIds: Set<String> = []
+    var result: [PendingDriveMutation] = []
+    var changed = true
+    while changed {
+      changed = false
+      for mut in all where !visitedMutIds.contains(mut.id) {
+        let matchesItem = ownedIds.contains(mut.itemId)
+        let matchesParent = mut.parentId.map { ownedIds.contains($0) } ?? false
+        let matchesDest = mut.destinationId.map { ownedIds.contains($0) } ?? false
+        if matchesItem || matchesParent || matchesDest {
+          visitedMutIds.insert(mut.id)
+          result.append(mut)
+          if (mut.kind == .folderCreate || mut.kind == .fileCreate) && mut.itemId.hasPrefix(FileProviderConstants.pendingItemPrefix) {
+            ownedIds.insert(mut.itemId)
+          }
+          changed = true
+        }
+      }
+    }
+    return result
+  }
+
+  private func cachedItemLocked(for itemId: String) -> CachedDriveItemRecord? {
+    let map = readItemCacheLocked()
+    let resolved = resolveServerIdLocked(itemId)
+    return map[resolved] ?? map[itemId]
+  }
+
+  public func removePendingMutation(id: String, expectedIdempotencyKey: String? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let expectedIdempotencyKey,
+       let current = readPendingMutationLocked(id: id),
+       current.idempotencyKey != expectedIdempotencyKey {
+      return
+    }
     removePendingMutationLocked(id: id)
   }
 
-  /// Atomically completes a replayed mutation, removes it from the queue, records any
-  /// temp-ID -> server-ID mapping, updates local metadata/ETag caches, and chains the
-  /// resolved server ID, updated `write_etag`, name, and parent into all remaining
-  /// queued mutations that depend on it.
+  /// Crash-safe causal completion:
+  /// 1. Persists any temp-ID -> server-ID mapping FIRST.
+  /// 2. Updates local ETag & item caches SECOND.
+  /// 3. Rewrites remaining dependent pending mutations with resolved IDs & chained `write_etag` THIRD.
+  /// 4. Removes `completedMutationId` (`.json` + `.bin`) LAST so a crash mid-completion never orphans dependents.
   public func applyCausalCompletion(
     completedMutationId: String,
+    expectedIdempotencyKey: String? = nil,
     localItemId: String,
     serverItemId: String,
     isFolder: Bool,
@@ -833,17 +902,14 @@ public final class FileProviderStateStore: @unchecked Sendable {
     let normalizedETag = isFolder ? nil : FileProviderItemMetadata.normalizedStrongETag(updatedWriteETag)
     let normalizedSha = updatedContentSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-    // 1. Remove completed mutation + payload.
-    removePendingMutationLocked(id: completedMutationId)
-
-    // 2. Persist local -> server ID mapping when remapped.
+    // 1. Persist local -> server ID mapping FIRST.
     if localItemId != serverItemId {
       var idMap = readLocalIdMapLocked()
       idMap[localItemId] = serverItemId
       try writeLocalIdMapLocked(idMap)
     }
 
-    // 3. Update ETag & item cache for serverItemId.
+    // 2. Update ETag & item cache for serverItemId SECOND.
     var itemMap = readItemCacheLocked()
     let prevItem = itemMap[serverItemId] ?? itemMap[localItemId]
     if localItemId != serverItemId {
@@ -876,9 +942,8 @@ public final class FileProviderStateStore: @unchecked Sendable {
       try? writeETagMapLocked(etagMap)
     }
 
-    // 4. Rewrite remaining pending mutations to substitute server IDs and chain updated
-    //    write_etag / name / parent across causal steps.
-    let remaining = listPendingMutationsLocked()
+    // 3. Rewrite remaining pending mutations THIRD (excluding completedMutationId).
+    let remaining = listPendingMutationsLocked().filter { $0.id != completedMutationId }
     for mutation in remaining {
       let mappedItemId = (mutation.itemId == localItemId) ? serverItemId : mutation.itemId
       let mappedParentId = (mutation.parentId == localItemId) ? serverItemId : mutation.parentId
@@ -932,6 +997,14 @@ public final class FileProviderStateStore: @unchecked Sendable {
         try writePendingMutationLocked(rewritten)
       }
     }
+
+    // 4. Remove completed mutation + payload LAST (verifying idempotencyKey if supplied).
+    if let expectedIdempotencyKey,
+       let current = readPendingMutationLocked(id: completedMutationId),
+       current.idempotencyKey != expectedIdempotencyKey {
+      return
+    }
+    removePendingMutationLocked(id: completedMutationId)
   }
 
   // MARK: - Backwards-Compatible PendingFileSave Facade

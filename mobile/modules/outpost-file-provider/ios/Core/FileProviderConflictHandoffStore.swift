@@ -333,12 +333,15 @@ public final class FileProviderConflictHandoffStore: @unchecked Sendable {
     let conflictFilesDir = filesDirectoryURL.appendingPathComponent(cleanConflictId, isDirectory: true)
     let finalURL = conflictsDirectoryURL.appendingPathComponent("\(cleanConflictId).json", isDirectory: false)
     let tmpURL = conflictsDirectoryURL.appendingPathComponent("\(cleanConflictId).json.tmp", isDirectory: false)
+    let filesDirPreExisted = FileManager.default.fileExists(atPath: conflictFilesDir.path)
 
     var committed = false
     defer {
       if !committed {
         try? FileManager.default.removeItem(at: tmpURL)
-        try? FileManager.default.removeItem(at: conflictFilesDir)
+        if !filesDirPreExisted {
+          try? FileManager.default.removeItem(at: conflictFilesDir)
+        }
       }
     }
 
@@ -584,6 +587,13 @@ public final class FileProviderConflictHandoffStore: @unchecked Sendable {
     FileProviderStateStore.excludeFromBackup(url)
   }
 
+  public static func deterministicConflictId(from idempotencyKey: String, suffix: String? = nil) -> String {
+    let raw = suffix.map { "\(idempotencyKey)|\($0)" } ?? idempotencyKey
+    let digest = SHA256.hash(data: Data(raw.utf8))
+    let hex = digest.map { String(format: "%02x", $0) }.joined()
+    return "fp_\(hex.prefix(32))"
+  }
+
   public static func sanitizeFileSegment(_ raw: String) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|")
@@ -600,8 +610,20 @@ public final class FileProviderConflictHandoffStore: @unchecked Sendable {
     while cleaned.hasPrefix(".") {
       cleaned.removeFirst()
     }
-    if cleaned.count > 120 {
-      cleaned = String(cleaned.prefix(120))
+    // Truncate by UTF-8 byte count (<= 120 bytes) so multibyte filenames with
+    // `local-`/`server-` prefix and `.tmp` suffix never exceed the 255-byte APFS limit.
+    if cleaned.utf8.count > 120 {
+      var truncated = ""
+      var byteCount = 0
+      for ch in cleaned {
+        let chBytes = ch.utf8.count
+        if byteCount + chBytes > 120 {
+          break
+        }
+        truncated.append(ch)
+        byteCount += chBytes
+      }
+      cleaned = truncated
     }
     return cleaned.isEmpty ? "file" : cleaned
   }
