@@ -137,6 +137,10 @@ pub struct ReadGuardContext<'a> {
     pub hydration_state: ItemHydrationState,
     /// Known MIME type from remote metadata, if any.
     pub mime_type: Option<&'a str>,
+    /// File modification time in Unix seconds (`stat.st_mtime`, used for `Thumb::MTime`).
+    pub modified_at_secs: i64,
+    /// Whether the target Drive item is hidden (used for `?show_hidden=true` on `/thumbnail`).
+    pub hidden: bool,
 }
 
 /// Decision returned by [`ReadGuard::check_read`].

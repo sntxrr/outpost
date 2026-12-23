@@ -34,7 +34,7 @@ mod linux_harness {
     use std::future::Future;
     use std::io::Write;
     use std::net::TcpListener as StdTcpListener;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::process::Stdio;
@@ -48,20 +48,24 @@ mod linux_harness {
     use outpost_drive_core::adapter::LocalContentStore;
     use outpost_drive_core::auth::{BrowserOpener, LoginMode, LoginOptions, PendingLogin};
     use outpost_drive_core::config::{AccountKey, DeviceMetadata, DriveClientConfig, InstanceUrl};
-    use outpost_drive_core::content::{CacheConfig, ContentCache};
-    use outpost_drive_core::http::DriveHttpClient;
+    use outpost_drive_core::content::{CacheConfig, ContentCache, CACHE_BLOCK_SIZE};
+    use outpost_drive_core::http::{DriveHttpClient, ThumbnailFetchResponse};
     use outpost_drive_core::keystore::StoredCredentials;
     use outpost_drive_core::offline::{OfflineWriteEngine, ReplayConfig};
     use outpost_drive_core::storage::{AccountStorage, StorageRoots};
     use outpost_drive_core::sync::SyncEngine;
     use outpost_drive_core::tls::build_tls_client_config;
     use outpost_drive_fuse::{
-        cleanup_stale_mount, find_mountinfo_entry, is_mountpoint_enotconn, mount_drive,
-        read_proc_mountinfo, run_prepare_for_sleep_loop, wait_for_mount_in_mountinfo,
-        FuseFsOptions, FuseMountConfig, OutpostFuseFs, ReadGuard, ReadGuardContext,
-        ReadGuardDecision, SleepGuard, StaleMountCleanup, StaticAccessProvider,
-        VirtualEntryProvider, VirtualFileEntry, FUSE_FSNAME, FUSE_SUBTYPE, LOGIN1_INTERFACE,
-        LOGIN1_PATH, PREPARE_FOR_SLEEP_SIGNAL,
+        baloofilerc_contains_excluded_folder, cleanup_stale_mount, encode_rgba_png,
+        ensure_baloo_excluded_in, file_uri_for_path, find_mountinfo_entry, is_mountpoint_enotconn,
+        mount_drive, parse_png_summary, read_proc_mountinfo, run_prepare_for_sleep_loop,
+        wait_for_mount_in_mountinfo, BalooCommandRunner, BalooCommandStatus, BalooExclusionOutcome,
+        FuseFsOptions, FuseMountConfig, HttpThumbnailFetcher, ManualGuardClock, OutpostFuseFs,
+        ProcessCmdlineReader, ReadGuard, ReadGuardContext, ReadGuardDecision, SleepGuard,
+        StaleMountCleanup, StaticAccessProvider, ThumbnailFetcher, ThumbnailGuardConfig,
+        ThumbnailJobState, ThumbnailMetadata, ThumbnailReadGuard,
+        TrackerIgnoreVirtualEntryProvider, FUSE_FSNAME, FUSE_SUBTYPE, LOGIN1_INTERFACE,
+        LOGIN1_PATH, PREPARE_FOR_SLEEP_SIGNAL, THUMB_TEXT_MTIME, THUMB_TEXT_SIZE, THUMB_TEXT_URI,
     };
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -402,11 +406,139 @@ mod linux_harness {
         }
     }
 
-    struct TrackerIgnoreProvider;
-    impl VirtualEntryProvider for TrackerIgnoreProvider {
-        fn root_virtual_files(&self) -> Vec<VirtualFileEntry> {
-            vec![VirtualFileEntry::empty_readonly(".trackerignore")]
+    struct DynamicCmdlineReader {
+        argv: Mutex<Vec<String>>,
+    }
+
+    impl DynamicCmdlineReader {
+        fn new(initial: &[&str]) -> Self {
+            Self {
+                argv: Mutex::new(initial.iter().map(|s| (*s).to_string()).collect()),
+            }
         }
+
+        fn set(&self, next: &[&str]) {
+            *self.argv.lock().unwrap() = next.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+
+    impl ProcessCmdlineReader for DynamicCmdlineReader {
+        fn read_cmdline(&self, _pid: u32) -> Option<Vec<String>> {
+            Some(self.argv.lock().unwrap().clone())
+        }
+    }
+
+    struct GatingHttpThumbnailFetcher {
+        inner: HttpThumbnailFetcher,
+        gated_item_id: String,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl ThumbnailFetcher for GatingHttpThumbnailFetcher {
+        fn fetch_thumbnail<'a>(
+            &'a self,
+            item_id: &'a str,
+            show_hidden: bool,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = outpost_drive_core::Result<ThumbnailFetchResponse>> + Send + 'a,
+            >,
+        > {
+            let rx = if item_id == self.gated_item_id {
+                self.gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.inner.fetch_thumbnail(item_id, show_hidden).await
+            })
+        }
+    }
+
+    struct MissingBalooRunner;
+    impl BalooCommandRunner for MissingBalooRunner {
+        fn add_exclude_folder(&self, _mountpoint: &Path) -> std::io::Result<BalooCommandStatus> {
+            Ok(BalooCommandStatus::NotFound)
+        }
+    }
+
+    fn build_sample_png_bytes(width: u32, height: u32, rgba_pixel: [u8; 4]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            pixels.extend_from_slice(&rgba_pixel);
+        }
+        encode_rgba_png(
+            width,
+            height,
+            &pixels,
+            &ThumbnailMetadata {
+                uri: "file:///seed".to_string(),
+                mtime_secs: 0,
+                size_bytes: 0,
+            },
+        )
+        .unwrap()
+    }
+
+    fn build_color_420_jpeg_bytes() -> Vec<u8> {
+        // Genuine 24x16 multi-block 4:2:0 YCbCr color JPEG (4 quadrants) accepted by Go's `image/jpeg.Decode`.
+        vec![
+            0xff, 0xd8, 0xff, 0xdb, 0x00, 0x84, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03,
+            0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05,
+            0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b, 0x0a, 0x0b, 0x0b, 0x0d,
+            0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10, 0x16, 0x10, 0x11, 0x13,
+            0x14, 0x15, 0x15, 0x15, 0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15,
+            0x14, 0x01, 0x03, 0x04, 0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0d,
+            0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+            0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0xff, 0xc0, 0x00, 0x11,
+            0x08, 0x00, 0x10, 0x00, 0x18, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+            0x01, 0xff, 0xc4, 0x01, 0xa2, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04,
+            0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04,
+            0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14,
+            0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24,
+            0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27,
+            0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46,
+            0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64,
+            0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+            0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+            0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+            0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+            0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3,
+            0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+            0xf8, 0xf9, 0xfa, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07,
+            0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05,
+            0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08,
+            0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72,
+            0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27,
+            0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
+            0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65,
+            0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82,
+            0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+            0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+            0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+            0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4,
+            0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+            0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f,
+            0x00, 0xf1, 0x2a, 0xee, 0xbe, 0x17, 0xff, 0x00, 0xcc, 0x4f, 0xfe, 0xd9, 0x7f, 0xec,
+            0xf5, 0xe2, 0xf5, 0xf5, 0x9f, 0xec, 0x19, 0xff, 0x00, 0x33, 0xcf, 0xfd, 0xb8, 0xff,
+            0x00, 0xed, 0xc5, 0x75, 0x78, 0x83, 0xe1, 0xb7, 0xfa, 0x9f, 0xc3, 0x58, 0xac, 0xef,
+            0xeb, 0x7e, 0xd7, 0xd9, 0x72, 0x7b, 0xbc, 0x9c, 0xb7, 0xe6, 0xa9, 0x08, 0x7c, 0x5c,
+            0xf2, 0xb5, 0xb9, 0xaf, 0xb3, 0xbd, 0xad, 0xe6, 0x7d, 0x8f, 0x12, 0xf1, 0xff, 0x00,
+            0xfa, 0xff, 0x00, 0x95, 0x56, 0xe1, 0xaf, 0xaa, 0xfb, 0x0f, 0x6f, 0xcb, 0xef, 0xf3,
+            0xf3, 0xf2, 0xf2, 0x49, 0x54, 0xf8, 0x79, 0x21, 0x7b, 0xf2, 0x5b, 0xe2, 0x56, 0xbd,
+            0xf5, 0xb5, 0x9e, 0x7d, 0x15, 0xf6, 0x1d, 0x15, 0xfc, 0x6b, 0xfe, 0xb3, 0x7f, 0xd3,
+            0x9f, 0xfc, 0x9b, 0xff, 0x00, 0xb5, 0x3f, 0x0b, 0xff, 0x00, 0x88, 0x55, 0xff, 0x00,
+            0x51, 0xbf, 0xf9, 0x4f, 0xff, 0x00, 0xb7, 0x3f, 0xff, 0xd9,
+        ]
     }
 
     #[derive(Clone)]
@@ -546,7 +678,7 @@ mod linux_harness {
             access_provider.clone(),
             Arc::clone(&sleep_guard),
             read_guard.clone(),
-            Arc::new(TrackerIgnoreProvider),
+            Arc::new(TrackerIgnoreVirtualEntryProvider),
             FuseFsOptions {
                 io_timeout: Duration::from_secs(10),
                 ..FuseFsOptions::default()
@@ -571,7 +703,7 @@ mod linux_harness {
         // ------------------------------------------------------------------
         // Scenario 1: Mount options in /proc/self/mountinfo + VirtualEntryProvider
         // ------------------------------------------------------------------
-        println!("  [1/8] Verifying mount options (subtype=outpost, fsname=outpost-drive, noatime, AutoUnmount, clone_fd) & virtual .trackerignore");
+        println!("  [1/11] Verifying mount options (subtype=outpost, fsname=outpost-drive, noatime, AutoUnmount, clone_fd) & virtual .trackerignore");
         let entries = read_proc_mountinfo().unwrap();
         let mnt = find_mountinfo_entry(&entries, &mountpoint)
             .expect("mountpoint must appear in /proc/self/mountinfo");
@@ -1230,7 +1362,7 @@ mod linux_harness {
             access_provider.clone(),
             Arc::new(SleepGuard::new()),
             short_guard,
-            Arc::new(TrackerIgnoreProvider),
+            Arc::new(TrackerIgnoreVirtualEntryProvider),
             FuseFsOptions {
                 io_timeout: Duration::from_millis(150),
                 ..FuseFsOptions::default()
@@ -1310,7 +1442,7 @@ mod linux_harness {
             Arc::clone(&storage),
             Arc::clone(&content_cache),
             Arc::clone(&offline_engine),
-            access_provider,
+            access_provider.clone(),
             Arc::new(SleepGuard::new()),
             FuseFsOptions::default(),
         )
@@ -1329,7 +1461,367 @@ mod linux_harness {
         );
         recovered_handle.unmount().unwrap();
 
-        println!("==> ALL 8 live FUSE3 integration scenarios PASSED!");
+        // ------------------------------------------------------------------
+        // Scenario 9: Proactive XDG thumbnail pre-population on `readdir`
+        // against live `outpost` `/thumbnail` (both PNG and JPEG sources!)
+        // ------------------------------------------------------------------
+        println!("  [9/11] Verifying proactive XDG thumbnail pre-population on readdir against live /thumbnail (PNG + JPEG)");
+        let media_dir_id = client
+            .create_drive_folder_typed(&access_token, "Media", None, true, None)
+            .await
+            .expect("create Media folder")
+            .id;
+        // Upload a 320x240 PNG so the live server returns a 320x240 thumbnail and we prove
+        // FreeDesktop downscaling to <= 128px in normal/ and <= 256px in large/!
+        let png_bytes = build_sample_png_bytes(320, 240, [24, 120, 210, 255]);
+        let png_up = server
+            .web_upload_file(Some(&media_dir_id), "sample photo.png", &png_bytes)
+            .await;
+        let png_id = png_up["id"].as_str().unwrap().to_string();
+
+        let jpg_bytes = build_color_420_jpeg_bytes();
+        let jpg_up = server
+            .web_upload_file(Some(&media_dir_id), "camera shot.jpg", &jpg_bytes)
+            .await;
+        let jpg_id = jpg_up["id"].as_str().unwrap().to_string();
+
+        // Build a > 10 MiB valid PNG file (16x16 PNG header + IEND + trailing bytes with a
+        // verifiable marker at offset 256 KiB so Go's image/png decodes it instantly while
+        // its logical size triggers the > 10 MiB cold thumbnailer guard!).
+        let large_base_png = build_sample_png_bytes(16, 16, [200, 40, 60, 255]);
+        let large_total_len = (10 * 1024 * 1024) + (512 * 1024);
+        let mut large_payload = vec![0u8; large_total_len];
+        large_payload[..large_base_png.len()].copy_from_slice(&large_base_png);
+        let marker_at_256k = b"OUTPOST-REAL-SERVER-BYTES-AT-256K-OFFSET-NEVER-FAKE-BYTES-1294!!";
+        let off_256k = CACHE_BLOCK_SIZE as usize;
+        large_payload[off_256k..off_256k + marker_at_256k.len()].copy_from_slice(marker_at_256k);
+        let large_up = server
+            .web_upload_file(None, "large-poster.png", &large_payload)
+            .await;
+        let large_id = large_up["id"].as_str().unwrap().to_string();
+
+        let thumb_mountpoint = work_dir.path().join("Outpost Drive Guarded");
+        let thumb_xdg_cache = work_dir.path().join("xdg-thumbnails-cache");
+        let (release_large_thumb_tx, release_large_thumb_rx) = oneshot::channel();
+        let gating_fetcher = Arc::new(GatingHttpThumbnailFetcher {
+            inner: HttpThumbnailFetcher::new(client.clone(), access_provider.clone()),
+            gated_item_id: large_id.clone(),
+            gate: Mutex::new(Some(release_large_thumb_rx)),
+        });
+        let cmdline_reader = Arc::new(DynamicCmdlineReader::new(&[
+            "/usr/lib/kf6/kioworker",
+            "/usr/lib/qt6/plugins/kf6/kio/thumbnail.so",
+            "thumbnail",
+            "local:/run/user/1000/dolphin.socket",
+        ]));
+        let guard_clock = Arc::new(ManualGuardClock::new());
+        let thumb_guard = Arc::new(ThumbnailReadGuard::new(
+            ThumbnailGuardConfig::new(&thumb_mountpoint, &thumb_xdg_cache),
+            Arc::clone(&content_cache),
+            gating_fetcher,
+            cmdline_reader.clone(),
+            guard_clock.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+
+        let guarded_fs = OutpostFuseFs::with_hooks(
+            Arc::clone(&storage),
+            Arc::clone(&content_cache),
+            Arc::clone(&offline_engine),
+            access_provider,
+            Arc::new(SleepGuard::new()),
+            thumb_guard.clone(),
+            Arc::new(TrackerIgnoreVirtualEntryProvider),
+            FuseFsOptions::default(),
+        )
+        .expect("build guarded OutpostFuseFs");
+        let mut guarded_cfg = FuseMountConfig::new(&thumb_mountpoint);
+        guarded_cfg.listen_prepare_for_sleep = false;
+        let guarded_handle =
+            mount_drive(guarded_fs, &guarded_cfg, tokio::runtime::Handle::current())
+                .expect("mount guarded Outpost Drive");
+
+        let guarded_adapter = guarded_handle.os_sync_adapter(Arc::clone(&storage));
+        let guarded_sync = SyncEngine::new(
+            client.clone(),
+            Arc::clone(&storage),
+            Arc::clone(&content_cache) as Arc<dyn outpost_drive_core::adapter::ContentStore>,
+            guarded_adapter,
+        );
+        guarded_sync
+            .sync_delta_or_recover(&access_token)
+            .await
+            .unwrap();
+
+        // Trigger real FUSE `readdir` on `Media/` -> proactively pre-populates both PNG & JPEG!
+        let media_names: Vec<String> = fs::read_dir(thumb_mountpoint.join("Media"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(media_names.contains(&"sample photo.png".to_string()));
+        assert!(media_names.contains(&"camera shot.jpg".to_string()));
+
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                thumb_guard.wait_for_item_settled(&png_id),
+            )
+            .await
+            .expect("PNG thumbnail pre-population timed out"),
+            Some(ThumbnailJobState::RealReady)
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                thumb_guard.wait_for_item_settled(&jpg_id),
+            )
+            .await
+            .expect("JPEG thumbnail pre-population timed out"),
+            Some(ThumbnailJobState::RealReady)
+        );
+
+        for rel in ["Media/sample photo.png", "Media/camera shot.jpg"] {
+            let fuse_file = thumb_mountpoint.join(rel);
+            let meta = fs::metadata(&fuse_file).unwrap();
+            assert_eq!(
+                meta.blocks(),
+                0,
+                "proactive thumbnail pre-population must NOT hydrate online_only file {rel}"
+            );
+            let uri = file_uri_for_path(&fuse_file).unwrap();
+            assert!(uri.contains("Outpost%20Drive%20Guarded/Media/"));
+            for (thumb_path, max_edge) in [
+                (
+                    thumb_guard.xdg_cache().normal_path(&uri),
+                    outpost_drive_fuse::FREEDESKTOP_NORMAL_MAX_EDGE,
+                ),
+                (
+                    thumb_guard.xdg_cache().large_path(&uri),
+                    outpost_drive_fuse::FREEDESKTOP_LARGE_MAX_EDGE,
+                ),
+            ] {
+                let raw = fs::read(&thumb_path).expect("XDG thumbnail PNG exists");
+                let summary = parse_png_summary(&raw).expect("valid PNG with valid CRC-32");
+                assert!(summary.width > 0 && summary.height > 0);
+                assert!(
+                    summary.width <= max_edge && summary.height <= max_edge,
+                    "XDG thumbnail {}x{} exceeds FreeDesktop tier limit {max_edge} for {rel}",
+                    summary.width,
+                    summary.height
+                );
+                assert!(!summary.is_fallback_icon());
+                assert!(!summary.has_compressed_thumb_chunks);
+                assert_eq!(
+                    summary.text_chunks.get(THUMB_TEXT_URI).map(String::as_str),
+                    Some(uri.as_str())
+                );
+                assert_eq!(
+                    summary
+                        .text_chunks
+                        .get(THUMB_TEXT_MTIME)
+                        .map(String::as_str),
+                    Some(meta.mtime().to_string().as_str())
+                );
+                assert_eq!(
+                    summary.text_chunks.get(THUMB_TEXT_SIZE).map(String::as_str),
+                    Some(meta.len().to_string().as_str())
+                );
+                assert_eq!(fs::metadata(&thumb_path).unwrap().mode() & 0o777, 0o600);
+                assert_eq!(
+                    fs::metadata(thumb_path.parent().unwrap()).unwrap().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Scenario 10: Cold >10 MiB full-cmdline thumbnailer guard over real /dev/fuse
+        // - kioworker thumbnail.so past block 0 -> waits 2s on controllable clock,
+        //   writes fallback icon PNG, returns EIO (zero fake bytes), upgrades atomically
+        // - kioworker file.so past block 0 -> succeeds and reads exact real file bytes!
+        // ------------------------------------------------------------------
+        println!("  [10/11] Verifying full-cmdline kioworker thumbnail.so guard (2s clock, fallback->real upgrade, EIO) vs ordinary kioworker file.so copy");
+        let large_fuse_path = thumb_mountpoint.join("large-poster.png");
+        let large_meta = fs::metadata(&large_fuse_path).unwrap();
+        assert_eq!(large_meta.len(), large_total_len as u64);
+        assert_eq!(large_meta.blocks(), 0);
+
+        // 10A. As kioworker thumbnail.so: block 0 read succeeds (header sniff).
+        {
+            let large_file = fs::File::open(&large_fuse_path).unwrap();
+            let mut head_buf = [0u8; 8];
+            large_file.read_exact_at(&mut head_buf, 0).unwrap();
+            assert_eq!(head_buf, outpost_drive_fuse::PNG_SIGNATURE);
+        }
+
+        // Reading past block 0 (offset 256 KiB) enters the 2s wait on ManualGuardClock.
+        let large_fuse_for_thread = large_fuse_path.clone();
+        let thumb_read_thread = std::thread::spawn(move || {
+            let f = fs::File::open(&large_fuse_for_thread).unwrap();
+            let mut buf = [0u8; 64];
+            f.read_at(&mut buf, CACHE_BLOCK_SIZE)
+                .map(|n| buf[..n].to_vec())
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), guard_clock.wait_until_waiters(1))
+            .await
+            .expect("thumbnailer read past block 0 must register 2s timer on GuardClock");
+
+        // Advance controllable clock by 2s (ZERO wall-clock sleep!).
+        guard_clock.advance(Duration::from_secs(2));
+
+        let guarded_read_res =
+            tokio::task::spawn_blocking(move || thumb_read_thread.join().unwrap())
+                .await
+                .unwrap();
+        let guarded_err =
+            guarded_read_res.expect_err("kioworker thumbnail.so past block 0 MUST return EIO");
+        assert_eq!(
+            guarded_err.raw_os_error(),
+            Some(libc::EIO),
+            "expected EIO (never fake bytes)"
+        );
+
+        let large_uri = file_uri_for_path(&large_fuse_path).unwrap();
+        let large_normal = thumb_guard.xdg_cache().normal_path(&large_uri);
+        let large_large = thumb_guard.xdg_cache().large_path(&large_uri);
+        let fallback_png = fs::read(&large_normal).expect("fallback PNG written to normal/");
+        assert_eq!(fallback_png, fs::read(&large_large).unwrap());
+        let fb_summary = parse_png_summary(&fallback_png).unwrap();
+        assert_eq!(fb_summary.width, 128);
+        assert_eq!(fb_summary.height, 128);
+        assert!(!fb_summary.has_compressed_thumb_chunks);
+        assert_eq!(
+            fb_summary
+                .text_chunks
+                .get(THUMB_TEXT_URI)
+                .map(String::as_str),
+            Some(large_uri.as_str())
+        );
+        assert_eq!(
+            fb_summary
+                .text_chunks
+                .get(THUMB_TEXT_MTIME)
+                .map(String::as_str),
+            Some(large_meta.mtime().to_string().as_str())
+        );
+        assert_eq!(
+            fb_summary
+                .text_chunks
+                .get(THUMB_TEXT_SIZE)
+                .map(String::as_str),
+            Some(large_meta.len().to_string().as_str())
+        );
+
+        // Release real server thumbnail fetch -> atomically replaces fallback PNG!
+        release_large_thumb_tx.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                thumb_guard.wait_for_item_settled(&large_id),
+            )
+            .await
+            .expect("real thumbnail upgrade timed out"),
+            Some(ThumbnailJobState::RealReady)
+        );
+        let upgraded_png = fs::read(&large_normal).unwrap();
+        assert_eq!(upgraded_png, fs::read(&large_large).unwrap());
+        assert_ne!(upgraded_png, fallback_png);
+        let up_summary = parse_png_summary(&upgraded_png).unwrap();
+        assert_eq!(up_summary.width, 16);
+        assert_eq!(up_summary.height, 16);
+        assert!(!up_summary.has_compressed_thumb_chunks);
+        assert_eq!(
+            up_summary
+                .text_chunks
+                .get(THUMB_TEXT_URI)
+                .map(String::as_str),
+            Some(large_uri.as_str())
+        );
+
+        // 10B. Switch to ordinary Dolphin copy `kioworker .../kio/file.so file ...`:
+        //      reading past block 0 MUST SUCCEED and return the exact real file bytes!
+        cmdline_reader.set(&[
+            "/usr/lib/kf6/kioworker",
+            "/usr/lib/qt6/plugins/kf6/kio/file.so",
+            "file",
+            "local:/run/user/1000/dolphin.socket",
+        ]);
+        {
+            let copy_file = fs::File::open(&large_fuse_path).unwrap();
+            let mut real_buf = vec![0u8; marker_at_256k.len()];
+            copy_file
+                .read_exact_at(&mut real_buf, CACHE_BLOCK_SIZE)
+                .expect("ordinary kioworker file.so copy past block 0 MUST succeed");
+            assert_eq!(real_buf.as_slice(), marker_at_256k);
+        }
+
+        // ------------------------------------------------------------------
+        // Scenario 11: Virtual `.trackerignore` (read-only, never synced) +
+        // idempotent `baloofilerc` exclusion preserving user entries
+        // ------------------------------------------------------------------
+        println!("  [11/11] Verifying .trackerignore read-only isolation and idempotent baloofilerc exclusion");
+        let ti_root_path = thumb_mountpoint.join(".trackerignore");
+        let ti_meta2 = fs::metadata(&ti_root_path).unwrap();
+        assert_eq!(ti_meta2.len(), 0);
+        assert_eq!(ti_meta2.mode() & 0o777, 0o444);
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&ti_root_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        assert_eq!(
+            fs::remove_file(&ti_root_path).unwrap_err().raw_os_error(),
+            Some(libc::EROFS)
+        );
+        assert_eq!(
+            fs::rename(&ti_root_path, thumb_mountpoint.join("renamed-ti"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        assert!(storage.list_pending_changes().unwrap().is_empty());
+
+        let baloo_cfg = work_dir.path().join("xdg-config").join("baloofilerc");
+        fs::create_dir_all(baloo_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &baloo_cfg,
+            "[Basic Settings]\nIndexing-Enabled=true\n\n[General]\nexclude folders[$e]=$HOME/Downloads/,/mnt/archive/\n",
+        )
+        .unwrap();
+        let baloo_res = ensure_baloo_excluded_in(
+            &baloo_cfg,
+            Some(work_dir.path()),
+            &thumb_mountpoint,
+            &MissingBalooRunner,
+        )
+        .unwrap();
+        assert_eq!(baloo_res, BalooExclusionOutcome::AddedViaConfigFile);
+        let baloo_text = fs::read_to_string(&baloo_cfg).unwrap();
+        assert!(baloo_text.contains("$HOME/Downloads/"));
+        assert!(baloo_text.contains("/mnt/archive/"));
+        assert!(baloofilerc_contains_excluded_folder(
+            &baloo_text,
+            &thumb_mountpoint,
+            Some(work_dir.path()),
+        ));
+        assert_eq!(
+            ensure_baloo_excluded_in(
+                &baloo_cfg,
+                Some(work_dir.path()),
+                &thumb_mountpoint,
+                &MissingBalooRunner,
+            )
+            .unwrap(),
+            BalooExclusionOutcome::AlreadyExcluded
+        );
+
+        guarded_handle.unmount().unwrap();
+
+        println!("==> ALL 11 live FUSE3 integration scenarios PASSED!");
     }
 
     /// Minimal dummy FUSE filesystem mounted WITHOUT `AutoUnmount` so parent process can
