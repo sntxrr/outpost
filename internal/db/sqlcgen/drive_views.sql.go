@@ -129,6 +129,88 @@ func (q *Queries) IsDriveItemStarred(ctx context.Context, arg IsDriveItemStarred
 	return exists, err
 }
 
+const listDriveRecursiveItems = `-- name: ListDriveRecursiveItems :many
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source,
+    EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = drive_items.workspace_id AND item_id = drive_items.id) AS starred
+FROM drive_items
+WHERE drive_items.workspace_id = ?1
+  AND drive_items.id > ?2
+  AND drive_items.missing_since = 0
+  AND drive_items.rel_path <> '.trash'
+  AND (drive_items.rel_path < '.trash/' OR drive_items.rel_path >= '.trash0')
+  AND (drive_items.classification = 'visible'
+       OR (CAST(?3 AS INTEGER) = 1
+           AND drive_items.classification IN ('hidden', 'external_tool')))
+  AND (CAST(?4 AS INTEGER) = 0
+       OR (drive_items.rel_path <> 'Notes'
+           AND (drive_items.rel_path < 'Notes/' OR drive_items.rel_path >= 'Notes0')))
+ORDER BY drive_items.id ASC
+LIMIT ?5
+`
+
+type ListDriveRecursiveItemsParams struct {
+	WorkspaceID        string `json:"workspace_id"`
+	AfterID            string `json:"after_id"`
+	ShowHidden         int64  `json:"show_hidden"`
+	ExcludeNoteFolders int64  `json:"exclude_note_folders"`
+	PageSize           int64  `json:"page_size"`
+}
+
+type ListDriveRecursiveItemsRow struct {
+	DriveItem DriveItem `json:"drive_item"`
+	Starred   bool      `json:"starred"`
+}
+
+func (q *Queries) ListDriveRecursiveItems(ctx context.Context, arg ListDriveRecursiveItemsParams) ([]ListDriveRecursiveItemsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDriveRecursiveItems,
+		arg.WorkspaceID,
+		arg.AfterID,
+		arg.ShowHidden,
+		arg.ExcludeNoteFolders,
+		arg.PageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDriveRecursiveItemsRow{}
+	for rows.Next() {
+		var i ListDriveRecursiveItemsRow
+		if err := rows.Scan(
+			&i.DriveItem.ID,
+			&i.DriveItem.WorkspaceID,
+			&i.DriveItem.RelPath,
+			&i.DriveItem.ParentID,
+			&i.DriveItem.Name,
+			&i.DriveItem.Kind,
+			&i.DriveItem.SizeBytes,
+			&i.DriveItem.ModifiedNs,
+			&i.DriveItem.Classification,
+			&i.DriveItem.ScanGeneration,
+			&i.DriveItem.SelfWrite,
+			&i.DriveItem.SortKey,
+			&i.DriveItem.LocalIdentity,
+			&i.DriveItem.LocalVersion,
+			&i.DriveItem.ContentHash,
+			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
+			&i.Starred,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDriveViewItems = `-- name: ListDriveViewItems :many
 WITH candidates AS (
     SELECT id FROM drive_items

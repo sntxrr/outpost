@@ -2012,7 +2012,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List a folder in the authenticated Workspace */
+        /** List Drive items in the authenticated Workspace */
         get: operations["listDriveItems"];
         put?: never;
         post?: never;
@@ -26426,8 +26426,11 @@ export interface operations {
                 parent_id?: string;
                 /** @description Return folders only for folder tree navigation. */
                 folders_only?: boolean;
+                /** @description Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID. */
+                recursive?: boolean;
                 /** @description Opaque cursor returned by this listing. */
                 cursor?: string;
+                /** @description Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true. */
                 limit?: number;
             };
             header?: never;
@@ -26445,6 +26448,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Listing"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not Found */

@@ -40827,6 +40827,16 @@
             }
           },
           {
+            "description": "Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID.",
+            "explode": false,
+            "in": "query",
+            "name": "recursive",
+            "schema": {
+              "description": "Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID.",
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Opaque cursor returned by this listing.",
             "explode": false,
             "in": "query",
@@ -40838,13 +40848,14 @@
             }
           },
           {
+            "description": "Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true.",
             "explode": false,
             "in": "query",
             "name": "limit",
             "schema": {
-              "default": 50,
+              "description": "Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true.",
               "format": "int64",
-              "maximum": 200,
+              "maximum": 1000,
               "minimum": 1,
               "type": "integer"
             }
@@ -40873,6 +40884,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
           },
           "404": {
             "content": {
@@ -40926,7 +40947,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List a folder in the authenticated Workspace",
+        "summary": "List Drive items in the authenticated Workspace",
         "tags": [
           "Drive"
         ]
