@@ -10,6 +10,7 @@ export {
   hasCapability,
   mergeCapabilities,
   normalizeCapabilities,
+  supportsUnifiedContacts,
   type CapabilityGate,
   type CapabilityName,
   type CapabilitySource,

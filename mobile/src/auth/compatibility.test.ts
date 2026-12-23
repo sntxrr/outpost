@@ -10,6 +10,7 @@ import {
   hasAnyCapability,
   hasCapability,
   mergeCapabilities,
+  supportsUnifiedContacts,
 } from './capabilities';
 import {
   DEFAULT_APP_PROTOCOL_POLICY,
@@ -410,6 +411,10 @@ describe('named capability gating (ADR-0037)', () => {
     expect(gate.has(MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES)).toBe(false);
     expect(gate.has(MOBILE_CAPABILITIES.UNIFIED_CONTACTS)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS)).toBe(false);
+
+    expect(supportsUnifiedContacts([])).toBe(true);
+    expect(supportsUnifiedContacts([MOBILE_CAPABILITIES.UNIFIED_CONTACTS])).toBe(true);
+    expect(supportsUnifiedContacts([MOBILE_CAPABILITIES.MOBILE_OAUTH])).toBe(false);
   });
 
   it('registers Wave 2 calendar_response_idempotency mapped to Outpost 1.0.4', () => {

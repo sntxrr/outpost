@@ -75,7 +75,7 @@ describe('runDriveAction trash toasts', () => {
         kind: 'trash',
         items: [makeItem({ id: 'itm_1', name: 'BigFolder', path: 'BigFolder', kind: 'folder' })],
       });
-      expect(queued.message).toBe('Trash operation queued in Activity & Uploads.');
+      expect(queued.message).toBe('Moving to Trash…');
       expect(queued.toast).toBe(true);
       expect(queued.undo).toBeUndefined();
     } finally {

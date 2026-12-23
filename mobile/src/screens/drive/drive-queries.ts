@@ -1570,7 +1570,7 @@ export async function restoreDriveTrashItem(
 
 export async function deleteDriveTrashItem(apiClient: OutpostApiClient, id: string): Promise<DriveWriteOutcome> {
   const result = await apiClient.DELETE('/api/v1/drive/trash/{id}', { params: { path: { id } } });
-  requireOk(result, 'Could not delete this item forever.');
+  requireOk(result, 'Could not delete this item permanently.');
   return outcome(result.data, undefined);
 }
 

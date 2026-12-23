@@ -606,7 +606,7 @@ describe('DriveScreen (live Drive browser)', () => {
     await fireEvent.press(await screen.findByTestId('drive-drawer-view-trash'));
 
     expect(await screen.findByText('Old draft.txt')).toBeTruthy();
-    expect(screen.getByText('Items in Trash are deleted forever after 30 days.')).toBeTruthy();
+    expect(screen.getByText('Items in Trash are deleted permanently after 30 days.')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('drive-trash-empty'));
     await waitFor(() => expect(confirmDestructive).toHaveBeenCalledWith(expect.objectContaining({ title: 'Empty Trash?' })));
     await waitFor(() => expect(server.requests.some((r) => r.method === 'DELETE' && r.path === '/api/v1/drive/trash')).toBe(true));

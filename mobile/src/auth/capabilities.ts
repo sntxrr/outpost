@@ -219,6 +219,14 @@ export function createCapabilityGate(capabilities: CapabilitySource): Capability
 }
 
 /**
+ * Returns whether the server supports the unified All Contacts endpoint.
+ * Treats an empty (not-yet-loaded) capability list as optimistic `true`.
+ */
+export function supportsUnifiedContacts(caps: readonly string[]): boolean {
+  return caps.length === 0 || caps.includes(MOBILE_CAPABILITIES.UNIFIED_CONTACTS);
+}
+
+/**
  * Prefers authenticated `/api/v1/me/capabilities` when available, falling back to
  * unauthenticated `/api/v1/meta` capabilities.
  */

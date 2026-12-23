@@ -2025,7 +2025,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                 disabled={readOnly}
                 onClick={() => triggerFollowingDelete('keep')}
               >
-                Move event only
+                Move only the event to Trash
               </button>
               <button
                 className="primary-button"
