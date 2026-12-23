@@ -14,13 +14,49 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 
+import { type CapabilitySource } from '@/auth';
 import type { ComposerRecipient } from '@/navigation';
 import {
   evictContactSearchItems,
+  evictContactSearchItemsByAddressBook,
   upsertContactFromDetail,
   upsertContactsFromSummaries,
   type CacheStore,
 } from '@/storage';
+
+import {
+  deleteAddressBookTrashItem,
+  fetchAddressBookTrashDetail,
+  fetchAddressBookTrashList,
+  fetchAddressBookTrashListIfSupported,
+  mergeContactsTrashEntries,
+  resolveLocalAddressBookDeleteCopy,
+  restoreAddressBookTrashItem,
+  supportsAddressBookTrash,
+  type AddressBookTrashDetailResource,
+  type AddressBookTrashListBody,
+  type AddressBookTrashRestoreOutputBody,
+  type AddressBookTrashSummaryResource,
+  type ContactsTrashEntry,
+  type LocalAddressBookDeleteCopy,
+} from './address-book-trash';
+
+export {
+  deleteAddressBookTrashItem,
+  fetchAddressBookTrashDetail,
+  fetchAddressBookTrashList,
+  fetchAddressBookTrashListIfSupported,
+  mergeContactsTrashEntries,
+  resolveLocalAddressBookDeleteCopy,
+  restoreAddressBookTrashItem,
+  supportsAddressBookTrash,
+  type AddressBookTrashDetailResource,
+  type AddressBookTrashListBody,
+  type AddressBookTrashRestoreOutputBody,
+  type AddressBookTrashSummaryResource,
+  type ContactsTrashEntry,
+  type LocalAddressBookDeleteCopy,
+};
 
 export type AddressBook = components['schemas']['AddressBook'];
 export type ContactSummary = components['schemas']['ContactSummary'];
@@ -115,6 +151,8 @@ export const contactsQueryKeys = {
   syncConnections: () => ['contacts', 'sync-connections'] as const,
   trash: () => ['contacts', 'trash'] as const,
   trashDetail: (trashId: string) => ['contacts', 'trash', 'detail', trashId] as const,
+  trashBooks: () => ['contacts', 'trash-books'] as const,
+  trashBookDetail: (trashBookId: string) => ['contacts', 'trash-books', 'detail', trashBookId] as const,
 } as const;
 
 /**
@@ -753,11 +791,15 @@ export async function updateAddressBook(
 export async function deleteAddressBook(
   apiClient: OutpostApiClient,
   bookId: string,
+  cacheStore?: CacheStore | null,
 ): Promise<void> {
   const res = await apiClient.DELETE('/api/v1/address-books/{id}', {
     params: { path: { id: bookId } },
   });
   checkResponse(res);
+  if (cacheStore) {
+    await evictContactSearchItemsByAddressBook(cacheStore, bookId).catch(() => undefined);
+  }
 }
 
 export async function createContactGroup(
@@ -1004,6 +1046,19 @@ export function useContactsTrashQuery(apiClient: OutpostApiClient | null, enable
     queryKey: contactsQueryKeys.trash(),
     queryFn: () => fetchContactsTrashList(apiClient!),
     enabled: apiClient !== null && enabled,
+  });
+}
+
+export function useAddressBookTrashQuery(
+  apiClient: OutpostApiClient | null,
+  capabilities: CapabilitySource,
+  enabled: boolean,
+) {
+  const supported = supportsAddressBookTrash(capabilities);
+  return useQuery({
+    queryKey: contactsQueryKeys.trashBooks(),
+    queryFn: () => fetchAddressBookTrashListIfSupported(apiClient!, capabilities),
+    enabled: apiClient !== null && enabled && supported,
   });
 }
 

@@ -494,12 +494,13 @@ describe('named capability gating (ADR-0037)', () => {
       'Needs Outpost server 1.0.4 or later',
     );
 
-    const wave5Capabilities = new Set<string>([
+    const postFloorCapabilities = new Set<string>([
       MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
       MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
+      MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
     ]);
     for (const cap of Object.values(MOBILE_CAPABILITIES)) {
-      if (wave5Capabilities.has(cap)) {
+      if (postFloorCapabilities.has(cap)) {
         continue;
       }
       expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.4');
@@ -535,5 +536,23 @@ describe('named capability gating (ADR-0037)', () => {
     ]);
     expect(onFloorServer.has(MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG)).toBe(false);
     expect(onFloorServer.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(false);
+  });
+
+  it('registers Spec #1276 address_book_trash mapped to Outpost 1.0.5', () => {
+    expect(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH).toBe('address_book_trash');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]).toBe('1.0.5');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe('1.0.5');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(
+      'Needs Outpost server 1.0.5 or later',
+    );
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]);
+    expect(withCap.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(true);
+
+    const withoutCap = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+    ]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(false);
   });
 });

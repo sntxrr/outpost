@@ -34,6 +34,8 @@ export const MOBILE_CAPABILITIES = {
   // Wave 5 additive server capabilities
   DRIVE_WRITE_ETAG: 'drive_write_etag',
   SCRATCHPAD_APPEND: 'scratchpad_append',
+  // Spec #1276 additive server capabilities
+  ADDRESS_BOOK_TRASH: 'address_book_trash',
 } as const;
 
 export type KnownMobileCapability =
@@ -70,6 +72,7 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW]: '1.0.4',
   [MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG]: '1.0.5',
   [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND]: '1.0.5',
+  [MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]: '1.0.5',
 } as const;
 
 /**

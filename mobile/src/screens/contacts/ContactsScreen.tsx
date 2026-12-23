@@ -45,6 +45,7 @@ import {
   ConfirmSheet,
   TwoPaneLayout,
   showToast,
+  showTrashToast,
   type ActionSheetAction,
 } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -71,10 +72,12 @@ import {
   createAddressBook,
   createContactGroup,
   deleteAddressBook,
+  deleteAddressBookTrashItem,
   deleteContactGroup,
   deleteContactsTrashItem,
   emptyContactsTrash,
   exportContactsVCard,
+  fetchAddressBookTrashDetail,
   fetchContactDetail,
   fetchGroupMemberRecipients,
   findContactMailVIP,
@@ -87,11 +90,14 @@ import {
   renameContactGroup,
   resolveDefaultContactsScope,
   resolveDefaultWritableBookId,
+  restoreAddressBookTrashItem,
   restoreContactsTrashItem,
   runBulkAddToGroup,
   runBulkCopyOrMove,
+  supportsAddressBookTrash,
   updateAddressBook,
   useAddressBooksQuery,
+  useAddressBookTrashQuery,
   useAllContactGroupsQuery,
   useContactsIndexQuery,
   useContactsListQuery,
@@ -100,6 +106,7 @@ import {
   useMailVIPsQuery,
   useSyncConnectionsQuery,
   type AddressBook,
+  type AddressBookTrashSummaryResource,
   type ContactDetail,
   type ContactDetailResult,
   type ContactIndexSection,
@@ -121,6 +128,7 @@ const EMPTY_GROUPS_BY_BOOK: Readonly<Record<string, readonly GroupSummary[]>> = 
 const EMPTY_SECTIONS: readonly ContactIndexSection[] = [];
 const EMPTY_CONTACTS: readonly ContactSummary[] = [];
 const EMPTY_TRASH_ITEMS: readonly ContactsTrashSummaryResource[] = [];
+const EMPTY_TRASH_BOOKS: readonly AddressBookTrashSummaryResource[] = [];
 
 export interface ContactsDetailSlotProps {
   readonly contact: ContactSummary;
@@ -161,6 +169,7 @@ export interface ContactsScreenProps {
   /** Extension seam for custom Contacts Trash view. */
   readonly renderTrashView?: (props: {
     readonly items: readonly ContactsTrashSummaryResource[];
+    readonly books: readonly AddressBookTrashSummaryResource[];
     readonly retentionDays: number;
     readonly isLoading: boolean;
   }) => React.ReactNode;
@@ -267,6 +276,7 @@ export function ContactsScreen({
     cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
 
   const hasUnifiedContacts = hasCapability(capabilities, MOBILE_CAPABILITIES.UNIFIED_CONTACTS);
+  const hasAddressBookTrash = supportsAddressBookTrash(capabilities);
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
 
   const [drawerOpenByMode, setDrawerOpenByMode] = useState<
@@ -532,6 +542,11 @@ export function ContactsScreen({
     cacheStore,
   );
   const trashQuery = useContactsTrashQuery(apiClient, apiClient !== null);
+  const trashBooksQuery = useAddressBookTrashQuery(
+    apiClient,
+    capabilities,
+    apiClient !== null,
+  );
 
   const contacts = useMemo<readonly ContactSummary[]>(() => {
     if (!listQuery.data?.pages) {
@@ -553,7 +568,17 @@ export function ContactsScreen({
   const sections = indexQuery.data?.sections ?? EMPTY_SECTIONS;
   const totalCount = indexQuery.data?.total_count ?? contacts.length;
   const trashItems = trashQuery.data?.items ?? EMPTY_TRASH_ITEMS;
-  const trashRetentionDays = trashQuery.data?.retention_days ?? 30;
+  const trashBooks = hasAddressBookTrash
+    ? (trashBooksQuery.data?.items ?? EMPTY_TRASH_BOOKS)
+    : EMPTY_TRASH_BOOKS;
+  const trashRetentionDays =
+    trashQuery.data?.retention_days ?? trashBooksQuery.data?.retention_days ?? 30;
+  const totalTrashCount = trashItems.length + trashBooks.length;
+  const trashLoadError = trashQuery.error
+    ? getErrorMessage(trashQuery.error)
+    : hasAddressBookTrash && trashBooksQuery.error
+      ? getErrorMessage(trashBooksQuery.error)
+      : null;
 
   const syncBanner = useMemo(
     () => getContactsSyncIssues(syncConnections, books),
@@ -797,18 +822,66 @@ export function ContactsScreen({
       if (!apiClient) {
         return;
       }
+      const deletedBook = booksById.get(bookId);
       setMutationBusy(true);
       setDrawerError(null);
       try {
-        await deleteAddressBook(apiClient, bookId);
+        await deleteAddressBook(apiClient, bookId, cacheStore);
+        if (selectedContact?.address_book_id === bookId) {
+          setDetailOpen(false);
+          setSelectedContactId(null);
+        }
+        setSelectionMode(false);
+        setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
+        if (hasAddressBookTrash) {
+          showTrashToast({
+            id: `contacts-book-delete-${bookId}`,
+            title: deletedBook?.name,
+            singularLabel: 'address book',
+            onUndo: async () => {
+              const live = getLiveConnection();
+              if (!live.apiClient || live.isOffline) {
+                showToast({
+                  message: `${OFFLINE_CONTACTS_EDIT_MESSAGE}. Try again when you’re back online.`,
+                  tone: 'error',
+                });
+                return;
+              }
+              try {
+                const restored = await restoreAddressBookTrashItem(live.apiClient, bookId);
+                await invalidateContactsQueries(queryClient);
+                showToast({ message: `Restored "${restored.address_book.name}"` });
+              } catch (err) {
+                showToast({
+                  message: getErrorMessage(err),
+                  tone: 'error',
+                });
+              }
+            },
+          });
+        } else {
+          showToast({
+            message: deletedBook?.name
+              ? `Deleted "${deletedBook.name}" permanently`
+              : 'Address book deleted permanently',
+          });
+        }
       } catch (err) {
         setDrawerError(getErrorMessage(err));
       } finally {
         setMutationBusy(false);
       }
     },
-    [apiClient, queryClient],
+    [
+      apiClient,
+      booksById,
+      cacheStore,
+      getLiveConnection,
+      hasAddressBookTrash,
+      queryClient,
+      selectedContact,
+    ],
   );
 
   const handleCreateGroup = useCallback(
@@ -1486,6 +1559,56 @@ export function ContactsScreen({
     [apiClient, isOffline, queryClient],
   );
 
+  const handleRestoreTrashBook = useCallback(
+    async (trashBookId: string) => {
+      if (!apiClient || isOffline || !hasAddressBookTrash) {
+        return;
+      }
+      setMutationBusy(true);
+      setTrashError(null);
+      try {
+        const restored = await restoreAddressBookTrashItem(apiClient, trashBookId);
+        await invalidateContactsQueries(queryClient);
+        showToast({ message: `Restored "${restored.address_book.name}"` });
+      } catch (err) {
+        setTrashError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, hasAddressBookTrash, isOffline, queryClient],
+  );
+
+  const handleDeleteTrashBook = useCallback(
+    async (trashBookId: string) => {
+      if (!apiClient || isOffline || !hasAddressBookTrash) {
+        return;
+      }
+      setMutationBusy(true);
+      setTrashError(null);
+      try {
+        await deleteAddressBookTrashItem(apiClient, trashBookId);
+        await invalidateContactsQueries(queryClient);
+        showToast({ message: 'Address book permanently deleted' });
+      } catch (err) {
+        setTrashError(getErrorMessage(err));
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, hasAddressBookTrash, isOffline, queryClient],
+  );
+
+  const handleLoadTrashBookDetail = useCallback(
+    async (trashBookId: string) => {
+      if (!apiClient) {
+        throw new Error('Not connected to Outpost.');
+      }
+      return fetchAddressBookTrashDetail(apiClient, trashBookId);
+    },
+    [apiClient],
+  );
+
   const handleEmptyTrash = useCallback(async () => {
     if (!apiClient || isOffline) {
       return;
@@ -1512,23 +1635,39 @@ export function ContactsScreen({
     [queryClient],
   );
 
+  const handleRetryTrashLoad = useCallback(async () => {
+    const tasks: Promise<unknown>[] = [trashQuery.refetch()];
+    if (hasAddressBookTrash) {
+      tasks.push(trashBooksQuery.refetch());
+    }
+    await Promise.all(tasks);
+  }, [hasAddressBookTrash, trashBooksQuery, trashQuery]);
+
   const trashPane = renderTrashView ? (
     renderTrashView({
       items: trashItems,
+      books: trashBooks,
       retentionDays: trashRetentionDays,
-      isLoading: trashQuery.isLoading,
+      isLoading: trashQuery.isLoading || (hasAddressBookTrash && trashBooksQuery.isLoading),
     })
   ) : (
     <ContactsTrashView
       items={trashItems}
+      books={trashBooks}
+      supportsAddressBookTrash={hasAddressBookTrash}
       retentionDays={trashRetentionDays}
-      isLoading={trashQuery.isLoading}
+      isLoading={trashQuery.isLoading || (hasAddressBookTrash && trashBooksQuery.isLoading)}
       isOffline={isOffline}
       busy={mutationBusy}
       errorMessage={trashError}
+      loadErrorMessage={trashLoadError}
       refreshControl={refreshControl}
+      onRetry={handleRetryTrashLoad}
       onRestore={handleRestoreTrashItem}
       onDeletePermanent={handleDeleteTrashItem}
+      onRestoreBook={hasAddressBookTrash ? handleRestoreTrashBook : undefined}
+      onDeletePermanentBook={hasAddressBookTrash ? handleDeleteTrashBook : undefined}
+      onLoadBookDetail={hasAddressBookTrash && apiClient ? handleLoadTrashBookDetail : undefined}
       onEmptyTrash={handleEmptyTrash}
     />
   );
@@ -1651,7 +1790,7 @@ export function ContactsScreen({
       groupsByBook={groupsByBook}
       scope={effectiveScope}
       capabilities={capabilities}
-      trashCount={trashItems.length}
+      trashCount={totalTrashCount}
       trashRetentionDays={trashRetentionDays}
       syncBanner={syncBanner}
       busy={mutationBusy}
