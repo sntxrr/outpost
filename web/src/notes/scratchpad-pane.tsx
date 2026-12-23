@@ -277,7 +277,7 @@ export function NotesScratchpadPane({ userID, back, onFilterTag }: NotesScratchp
           <MarkdownEditor
             standalone
             surface="scratchpad"
-            docKey={`${doc.id}:${session.source.revision}`}
+            docKey={`${doc.id}:${session.resetRevision}`}
             userID={userID}
             initialContent={session.draftContent}
             liveContent={session.draftContent}

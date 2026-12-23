@@ -59,3 +59,9 @@ export {
   notePreviewTokens,
   previewTokensToText,
 } from './preview-text';
+export {
+  threeWayMergeLines,
+  type ThreeWayMergeConflict,
+  type ThreeWayMergeResult,
+  type ThreeWayMergeSuccess,
+} from './three-way-merge';

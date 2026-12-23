@@ -80,7 +80,12 @@ export interface MarkdownEditorDomProps {
    * Debounced local edits. `docKey` names the document the edit was made in,
    * so native can drop an edit that arrives after it switched documents.
    */
-  readonly onDocChange: (doc: string, localRevision: number, docKey: string | null) => void;
+  readonly onDocChange: (
+    doc: string,
+    localRevision: number,
+    docKey: string | null,
+    sourceRevision?: number,
+  ) => void;
   readonly onSnapshot: (requestId: string, doc: string) => void;
   readonly onDiagnostics?: (requestId: string, diagnosticsJson: string) => void;
   readonly onDocumentLoaded?: (docKey: string, revision: number, elapsedMs: number) => void;
@@ -854,10 +859,15 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     ]);
 
     const changeFlusherRef = useRef(
-      createDebouncedChangeFlusher<{ doc: string; localRevision: number; docKey: string | null }>(
+      createDebouncedChangeFlusher<{
+        doc: string;
+        localRevision: number;
+        docKey: string | null;
+        sourceRevision: number;
+      }>(
         180,
-        ({ doc, localRevision, docKey }) => {
-          onDocChangeRef.current(doc, localRevision, docKey);
+        ({ doc, localRevision, docKey, sourceRevision }) => {
+          onDocChangeRef.current(doc, localRevision, docKey, sourceRevision);
         },
       ),
     );
@@ -1055,10 +1065,12 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           onDocChange: (nextDoc) => {
             const handle = handleRef.current;
             const localRev = handle ? handle.recordLocalEdit() : 0;
+            const sourceRev = handle ? handle.getRevision() : 0;
             changeFlusherRef.current.schedule({
               doc: nextDoc,
               localRevision: localRev,
               docKey: loadedDocKeyRef.current,
+              sourceRevision: sourceRev,
             });
           },
           onBlur: () => {
@@ -1261,6 +1273,10 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
               );
               requesterRef.current?.cancelAll();
               scopeRef.current?.attachmentRanges.cancelAll();
+            } else if (!isDocSwitch && !handle.isComposing()) {
+              // Flush pending same-document edits with their pre-load sourceRevision
+              // before applying a merged revision so the session can re-merge them.
+              changeFlusherRef.current.flush();
             }
             const applied = handle.loadDocument(payload);
             if (applied && (isDocSwitch || payload.currentItemId !== undefined)) {

@@ -625,7 +625,7 @@ describe('static runtime import boundaries', () => {
 
     // Separate CodeMirror-free entry points: emoji-data.ts, note-session.ts,
     // and text.ts (plus its leaf modules) must never import @codemirror/*.
-    for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts']) {
+    for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts', 'three-way-merge.ts']) {
       const cmFreeSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, cmFreeRel));
       expect(
         cmFreeSpecs.filter((spec) => spec.startsWith('@codemirror/') || spec.startsWith('@lezer/')),

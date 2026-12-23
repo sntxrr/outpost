@@ -1432,6 +1432,193 @@ test.describe('Notes and standalone Drive Markdown', () => {
     expect(await readFile(disk, 'utf8')).toBe('initial\nunsaved draft after deletion');
   });
 
+  test('silently auto-merges non-overlapping concurrent edits and surfaces conflict banner on overlapping edits in Notes and Scratchpad', async ({ page, context, origin, dataDir }) => {
+    const root = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+    const baseNote = 'Top section\n\nMiddle anchor\n\nBottom section\n';
+    const note = await post<components['schemas']['NoteDocument']>(context, origin, '/notes', {
+      name: 'ThreeWayMerge.md',
+      content: baseNote,
+    });
+    const disk = join(root, 'ThreeWayMerge.md');
+    const noteEndpoint = '**/api/v1/notes/' + note.id;
+
+    await page.goto('/notes/' + note.id);
+    const editor = page.getByRole('textbox', { name: 'Note editor' });
+    await expect(editor).toContainText('Top section');
+    await expect(editor).toContainText('Bottom section');
+    await page.getByRole('button', { name: 'Raw', exact: true }).click();
+
+    // 1. Non-overlapping concurrent edit on Note -> silent 3-way auto-merge with zero conflict banner.
+    // Remote edits a line ABOVE the user's cursor (line 1) while the user edits line 5;
+    // verify cursor stays anchored on line 5 for continued typing and undo history survives.
+    let injectedNoteClean = false;
+    const noteCleanRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedNoteClean && route.request().method() === 'PUT') {
+        injectedNoteClean = true;
+        await writeFile(disk, 'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section\n');
+      }
+      await route.continue();
+    };
+    await page.route(noteEndpoint, noteCleanRoute);
+    const noteStalePut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 412,
+    );
+    const noteMergedPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+
+    await editor.locator('.cm-line').nth(4).click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' (browser)');
+
+    await noteStalePut;
+    await noteMergedPut;
+    await page.unroute(noteEndpoint, noteCleanRoute);
+
+    const noteConflictBanner = page.getByTestId('note-conflict-banner');
+    await expect(noteConflictBanner).toHaveCount(0);
+    await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+    await expect(editor).toContainText('Top section (long external prefix edit)');
+    await expect(editor).toContainText('Bottom section (browser)');
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // Continued typing without re-clicking must land at the end of line 5 (not shifted by the edit above),
+    // and Undo must still revert only the local typing without wiping the merged remote line.
+    const followUpPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+    await page.keyboard.insertText(' continued');
+    await followUpPut;
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n');
+
+    const undoPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+    await page.keyboard.press('ControlOrMeta+z');
+    await undoPut;
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // 2. Overlapping same-line concurrent edit on Note -> surfaces conflict banner with diff compare.
+    let injectedNoteOverlap = false;
+    const noteOverlapRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedNoteOverlap && route.request().method() === 'PUT') {
+        injectedNoteOverlap = true;
+        await writeFile(disk, 'Top section (disk conflict)\n\nMiddle anchor\n\nBottom section (browser)\n');
+      }
+      await route.continue();
+    };
+    await page.route(noteEndpoint, noteOverlapRoute);
+    const noteConflictPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 412,
+    );
+
+    await editor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' conflict');
+
+    await noteConflictPut;
+    await page.unroute(noteEndpoint, noteOverlapRoute);
+
+    await expect(noteConflictBanner).toBeVisible();
+    await expect(page.getByTestId('note-save-status')).toHaveText('Autosave paused');
+    await noteConflictBanner.getByText('Compare changes', { exact: true }).click();
+    await expect(noteConflictBanner.getByText(/Top section \(disk conflict\)/)).toBeVisible();
+    await expect(noteConflictBanner.getByText(/Top section \(long external prefix edit\) conflict/)).toBeVisible();
+    expect(await readFile(disk, 'utf8')).toBe('Top section (disk conflict)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // Clear dirty state before navigating to Scratchpad.
+    await noteConflictBanner.getByRole('button', { name: 'Reload latest' }).click();
+    await page.getByTestId('reload-latest-dialog').getByRole('button', { name: 'Discard and reload' }).click();
+    await expect(noteConflictBanner).toHaveCount(0);
+
+    // 3. Seed Scratchpad via API, then verify non-overlapping auto-merge and same-line conflict.
+    const scratchpadURL = origin + '/api/v1/notes/scratchpad';
+    const initialSpRes = await context.request.get(scratchpadURL);
+    await expect(initialSpRes).toBeOK();
+    const initialSp = (await initialSpRes.json()) as components['schemas']['ScratchpadDocument'];
+    const seedSpRes = await context.request.put(scratchpadURL, {
+      data: { content: 'First item\n\nKeep line\n\nSecond item\n' },
+      headers: { Origin: origin, 'If-Match': initialSp.etag },
+    });
+    await expect(seedSpRes).toBeOK();
+    const seededSp = (await seedSpRes.json()) as components['schemas']['ScratchpadDocument'];
+
+    await page.goto('/notes?view=scratchpad');
+    const scratchEditor = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
+    await expect(scratchEditor).toContainText('First item');
+    await expect(scratchEditor).toContainText('Second item');
+
+    let injectedSpClean = false;
+    const spCleanRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedSpClean && route.request().method() === 'PUT') {
+        injectedSpClean = true;
+        const remoteRes = await context.request.put(scratchpadURL, {
+          data: { content: 'First item\n\nKeep line\n\nSecond item (other device)\n' },
+          headers: { Origin: origin, 'If-Match': seededSp.etag },
+        });
+        await expect(remoteRes).toBeOK();
+      }
+      await route.continue();
+    };
+    const spEndpoint = '**/api/v1/notes/scratchpad';
+    await page.route(spEndpoint, spCleanRoute);
+    const spStalePut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 412,
+    );
+    const spMergedPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 200,
+    );
+
+    await scratchEditor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' (browser)');
+
+    await spStalePut;
+    const mergedSpResponse = await spMergedPut;
+    await page.unroute(spEndpoint, spCleanRoute);
+    const mergedSp = (await mergedSpResponse.json()) as components['schemas']['ScratchpadDocument'];
+
+    const spConflictBanner = page.getByTestId('notes-scratchpad-conflict-banner');
+    await expect(spConflictBanner).toHaveCount(0);
+    await expect(page.getByTestId('notes-scratchpad-status')).toHaveText('Saved');
+    await expect(scratchEditor).toContainText('First item (browser)');
+    await expect(scratchEditor).toContainText('Second item (other device)');
+    expect(mergedSp.content).toBe('First item (browser)\n\nKeep line\n\nSecond item (other device)\n');
+
+    // 4. Overlapping same-line edit on Scratchpad -> surfaces conflict banner.
+    let injectedSpOverlap = false;
+    const spOverlapRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedSpOverlap && route.request().method() === 'PUT') {
+        injectedSpOverlap = true;
+        const remoteRes = await context.request.put(scratchpadURL, {
+          data: { content: 'First item (other device conflict)\n\nKeep line\n\nSecond item (other device)\n' },
+          headers: { Origin: origin, 'If-Match': mergedSp.etag },
+        });
+        await expect(remoteRes).toBeOK();
+      }
+      await route.continue();
+    };
+    await page.route(spEndpoint, spOverlapRoute);
+    const spConflictPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 412,
+    );
+
+    await scratchEditor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' conflict');
+
+    await spConflictPut;
+    await page.unroute(spEndpoint, spOverlapRoute);
+
+    await expect(spConflictBanner).toBeVisible();
+    await expect(page.getByTestId('notes-scratchpad-status')).toHaveText('Autosave paused');
+    await spConflictBanner.getByText('Compare changes', { exact: true }).click();
+    await expect(spConflictBanner.getByText(/First item \(other device conflict\)/)).toBeVisible();
+    await expect(spConflictBanner.getByText(/First item \(browser\) conflict/)).toBeVisible();
+  });
+
   test('keeps recovery drafts independent when a tab is copied and clears them on sign-out', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const note = await post<components['schemas']['NoteDocument']>(context, origin, '/notes', {

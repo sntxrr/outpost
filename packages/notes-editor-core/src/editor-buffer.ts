@@ -42,6 +42,7 @@ import { formattingKeys, styledActions, type OpenTemplatePicker } from './styled
 import { styledMarkdown, styledTagOptions } from './styled-markdown';
 import { styledTableEditor, tableToggleModeFacet } from './table-editor';
 import { completeNoteTag, tagAutocompleteAdapter, type TagAutocompleteAdapter } from './tag-autocomplete';
+import { computeLineChanges } from './three-way-merge';
 import { completeWikilink, wikilinkHostAdapter, wikilinkWidgets, type WikilinkHostAdapter } from './wikilink-editor';
 
 export type EditorMode = 'styled' | 'raw';
@@ -202,27 +203,11 @@ export function syncEditorDoc(
     ? nextDoc.split('\r\n').join('\n')
     : nextDoc;
 
-  let prefix = 0;
-  const maxPrefix = Math.min(currentInternal.length, nextInternal.length);
-  while (prefix < maxPrefix && currentInternal.charCodeAt(prefix) === nextInternal.charCodeAt(prefix)) {
-    prefix++;
-  }
-  let suffix = 0;
-  const maxSuffix = Math.min(currentInternal.length - prefix, nextInternal.length - prefix);
-  while (
-    suffix < maxSuffix &&
-    currentInternal.charCodeAt(currentInternal.length - 1 - suffix) ===
-      nextInternal.charCodeAt(nextInternal.length - 1 - suffix)
-  ) {
-    suffix++;
-  }
-
-  const from = prefix;
-  const to = currentInternal.length - suffix;
-  const insert = nextInternal.slice(prefix, nextInternal.length - suffix);
+  const changes = computeLineChanges(currentInternal, nextInternal);
+  if (changes.length === 0) return false;
 
   view.dispatch({
-    changes: { from, to, insert },
+    changes,
     annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
   });
   return true;

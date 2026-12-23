@@ -412,8 +412,8 @@ export function NoteEditorPane({
   const shareLinksAvailable = useShareLinksAvailable(snapshot.serverNoteId ? { inTrash: false } : null);
 
   const handleChangeMarkdown = useCallback(
-    (markdown: string) => {
-      controller?.setContent(markdown);
+    (markdown: string, sourceRevision?: number) => {
+      controller?.setContent(markdown, sourceRevision);
       const hasCommand = templatesEnabled && findTemplateCommand(markdown) !== null;
       if (hasCommand && !hadTemplateCommandRef.current) {
         templateFromCommandRef.current = true;
