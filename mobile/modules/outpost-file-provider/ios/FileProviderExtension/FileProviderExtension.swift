@@ -163,7 +163,7 @@ private enum FileProviderErrorMapper {
           code: NSFileProviderError.notAuthenticated.rawValue,
           userInfo: [NSLocalizedDescriptionKey: message]
         )
-      case .readOnlyServer:
+      case .readOnlyServer, .activeShareLinkHold:
         return NSError(
           domain: NSCocoaErrorDomain,
           code: NSFileWriteNoPermissionError,
@@ -564,13 +564,14 @@ public final class FileProviderExtension: NSObject, NSFileProviderReplicatedExte
   ) -> Progress {
     let progress = Progress(totalUnitCount: 1)
     let coreId = mapIdentifierToCore(identifier)
+    let baseWriteETag = FileProviderItemMetadata.extractWriteETag(fromContentVersion: version.contentVersion)
     workQueue.async { [service] in
       if progress.isCancelled {
         completionHandler(CocoaError(.userCancelled))
         return
       }
       do {
-        _ = try service.deleteItem(itemIdentifier: coreId)
+        _ = try service.deleteItem(itemIdentifier: coreId, baseWriteETag: baseWriteETag)
         progress.completedUnitCount = 1
         completionHandler(nil)
       } catch {
