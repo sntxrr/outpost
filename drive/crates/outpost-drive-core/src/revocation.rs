@@ -31,7 +31,7 @@ use crate::error::{DriveError, Result};
 use crate::http::DriveHttpClient;
 use crate::keystore::{CredentialStore, StoredCredentials};
 use crate::protocol::RevocationAction;
-use crate::storage::AccountStorage;
+use crate::storage::{remove_dir_if_exists, AccountStorage, StorageRoots};
 
 /// Final resolved revocation decision after consulting `POST /api/v1/oauth/token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +80,71 @@ pub fn classify_invalid_grant(revocation_action: Option<RevocationAction>) -> Re
             server_confirmed: false,
         },
     }
+}
+
+/// Outcome of reconciling existing local account storage when a User signs in
+/// to `(instance_url, user_id)` (ADR-0039 single-account v1 lock-vs-wipe rule).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignInReconciliation {
+    /// `true` when the signing-in User matched a previously locked account on disk
+    /// and unlocked it (preserving `Available Offline` marks, unsent `Pending Changes`,
+    /// and unresolved conflicts).
+    pub unlocked_same_user: bool,
+    /// `true` when the signing-in User had an interrupted terminal `wipe` pending
+    /// that was finished before opening fresh storage.
+    pub completed_pending_wipe_for_same_user: bool,
+    /// Other `(instance_url, user_id)` accounts whose locked or stale local caches,
+    /// credentials, `Available Offline` marks, unsent `Pending Changes`, and conflicts
+    /// were wiped because a different User signed in.
+    pub wiped_other_accounts: Vec<AccountKey>,
+}
+
+/// Reconciles local on-disk account directories when `signing_in_key` signs in:
+///
+/// - If `signing_in_key` has a **locked** durable store from an earlier `lock`
+///   revocation (e.g. password rotation or `sign-out-others`), unlocks it while
+///   preserving its `Available Offline` marks, unsent `Pending Changes`, and
+///   unresolved conflicts.
+/// - If `signing_in_key` has an interrupted terminal `wipe` recorded, finishes
+///   wiping its old storage directories so fresh state starts clean.
+/// - Any **other** stored account (`other != signing_in_key`) has its credentials,
+///   disposable cache tier, and durable tier (including locked `Pending Changes`,
+///   staged payloads, conflicts, and `Available Offline` marks) completely wiped.
+pub fn reconcile_accounts_on_sign_in(
+    roots: &StorageRoots,
+    keystore: &dyn CredentialStore,
+    signing_in_key: &AccountKey,
+) -> Result<SignInReconciliation> {
+    let mut report = SignInReconciliation::default();
+    let stored = roots.list_stored_accounts()?;
+
+    for acct in stored {
+        let paths = roots.account_paths(&acct.account_key);
+        if acct.account_key == *signing_in_key {
+            if acct
+                .pending_revocation
+                .as_ref()
+                .is_some_and(|p| p.action == RevocationAction::Wipe)
+            {
+                remove_dir_if_exists(&paths.cache_dir)?;
+                remove_dir_if_exists(&paths.data_dir)?;
+                report.completed_pending_wipe_for_same_user = true;
+            } else if acct.lock_status.locked {
+                let storage = AccountStorage::open(roots, signing_in_key)?;
+                storage.clear_locked()?;
+                storage.clear_pending_revocation()?;
+                storage.clear_revocation_verification_pending()?;
+                report.unlocked_same_user = true;
+            }
+        } else {
+            let _ = keystore.delete(&acct.account_key);
+            remove_dir_if_exists(&paths.cache_dir)?;
+            remove_dir_if_exists(&paths.data_dir)?;
+            report.wiped_other_accounts.push(acct.account_key);
+        }
+    }
+
+    Ok(report)
 }
 
 /// Coordinates verification with `POST /api/v1/oauth/token` and executes `lock` or
@@ -456,6 +521,7 @@ mod tests {
                 created_at: 11,
                 state: "queued".to_string(),
                 last_error: None,
+                ..Default::default()
             })
             .unwrap();
         fs::write(storage.paths().staged_dir.join("pch_1.bin"), b"unsent-edit").unwrap();
@@ -473,6 +539,7 @@ mod tests {
                 server_source: None,
                 reason: "version_conflict".to_string(),
                 created_at: 12,
+                ..Default::default()
             })
             .unwrap();
         fs::write(
@@ -770,5 +837,48 @@ mod tests {
             f2.os_adapter.events(),
             vec!["started:device_revoked", "too_old:4"]
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_reconciliation_unlocks_same_user_and_wipes_locked_different_user() {
+        let url = spawn_token_server(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","revocation_action":"lock"}"#,
+        )
+        .await;
+        let f = setup_fixture(&url);
+        let coord = RevocationCoordinator::new(
+            &f.client,
+            &f.keystore,
+            &f.account_key,
+            &f.storage,
+            &f.content_store,
+            &f.os_adapter_dyn,
+        );
+        coord
+            .handle_sse_auth_revoked("password_changed")
+            .await
+            .unwrap();
+        assert!(f.storage.lock_status().unwrap().locked);
+
+        // Same User signs back in -> unlocks and preserves marks, Pending Changes, and conflicts!
+        let same = reconcile_accounts_on_sign_in(&f.roots, &f.keystore, &f.account_key).unwrap();
+        assert!(same.unlocked_same_user);
+        assert!(same.wiped_other_accounts.is_empty());
+        let reopened = AccountStorage::open(&f.roots, &f.account_key).unwrap();
+        assert!(!reopened.lock_status().unwrap().locked);
+        assert_eq!(reopened.list_available_offline_marks().unwrap().len(), 1);
+        assert_eq!(reopened.list_pending_changes().unwrap().len(), 1);
+        assert_eq!(reopened.list_conflicts().unwrap().len(), 1);
+
+        // Lock again, then a DIFFERENT User signs in -> wipes usr_1's locked state completely!
+        reopened.mark_locked(Some("bulk_devices_revoked")).unwrap();
+        drop(reopened);
+        let other_key = AccountKey::new(InstanceUrl::parse(&url).unwrap(), "usr_2").unwrap();
+        let diff = reconcile_accounts_on_sign_in(&f.roots, &f.keystore, &other_key).unwrap();
+        assert!(!diff.unlocked_same_user);
+        assert_eq!(diff.wiped_other_accounts, vec![f.account_key.clone()]);
+        assert!(!f.storage.paths().cache_dir.exists());
+        assert!(!f.storage.paths().data_dir.exists());
     }
 }

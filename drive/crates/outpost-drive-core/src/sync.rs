@@ -858,6 +858,7 @@ mod tests {
                 created_at: 1,
                 state: "queued".to_string(),
                 last_error: None,
+                ..Default::default()
             })
             .unwrap();
 

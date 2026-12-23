@@ -21,10 +21,23 @@ outpost_bin="${OUTPOST_BIN:-}"
 if [[ -z $outpost_bin ]]; then
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/outpost-drive-live-sync.XXXXXX")
     outpost_bin="$tmp_dir/outpost"
-    echo "==> Building local ./cmd/outpost binary for live_sync"
+    echo "==> Building local ./cmd/outpost binary for live core tests"
     CGO_ENABLED=0 go build -o "$outpost_bin" ./cmd/outpost
 elif [[ ! -x $outpost_bin ]]; then
     echo "01-core: OUTPOST_BIN is not executable: $outpost_bin" >&2
+    exit 1
+fi
+
+outpost_fakes3_bin="${OUTPOST_FAKES3_BIN:-}"
+if [[ -z $outpost_fakes3_bin ]]; then
+    if [[ -z $tmp_dir ]]; then
+        tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/outpost-drive-live-sync.XXXXXX")
+    fi
+    outpost_fakes3_bin="$tmp_dir/outpost-fakes3"
+    echo "==> Building local ./cmd/outpost-fakes3 binary for live fake-S3 tests"
+    CGO_ENABLED=0 go build -o "$outpost_fakes3_bin" ./cmd/outpost-fakes3
+elif [[ ! -x $outpost_fakes3_bin ]]; then
+    echo "01-core: OUTPOST_FAKES3_BIN is not executable: $outpost_fakes3_bin" >&2
     exit 1
 fi
 
@@ -42,4 +55,12 @@ OUTPOST_BIN="$outpost_bin" cargo test \
     --manifest-path "$repo_root/drive/Cargo.toml" \
     --package outpost-drive-core \
     --test live_content \
+    -- --ignored --nocapture
+
+echo "==> Running outpost-drive-core live_offline integration tests (Local Disk & fake-S3) over HTTPS"
+OUTPOST_BIN="$outpost_bin" OUTPOST_FAKES3_BIN="$outpost_fakes3_bin" cargo test \
+    --locked \
+    --manifest-path "$repo_root/drive/Cargo.toml" \
+    --package outpost-drive-core \
+    --test live_offline \
     -- --ignored --nocapture

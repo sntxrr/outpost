@@ -1,10 +1,14 @@
 //! Protocol-aware Outpost Drive HTTP client (`X-Outpost-Drive-Protocol`,
 //! `426 app_too_old`, and `warn_drive_protocol_revision` handling).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, IF_MATCH, LOCATION, RANGE,
 };
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -171,6 +175,136 @@ pub struct StreamedDownloadMeta {
     pub write_etag: Option<String>,
 }
 
+/// Collision handling policy for simple and `tus` Drive uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadCollisionPolicy {
+    /// Fail with `409 already_exists` if an item with the same name exists.
+    FailIfExists,
+    /// Replace an existing file (requires `If-Match` with strong `write_etag`).
+    Replace,
+    /// Server assigns a numbered sibling name (`name (2).ext`).
+    KeepBoth,
+}
+
+impl UploadCollisionPolicy {
+    pub fn as_wire(self) -> Option<&'static str> {
+        match self {
+            Self::FailIfExists => None,
+            Self::Replace => Some("replace"),
+            Self::KeepBoth => Some("keep_both"),
+        }
+    }
+}
+
+/// Response from `POST /api/v1/drive/items/upload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadItemResponse {
+    #[serde(flatten)]
+    pub item: RemoteDriveItem,
+    #[serde(default)]
+    pub etag: Option<String>,
+}
+
+/// Response from `POST /api/v1/uploads` (`tus` v1.0 creation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TusCreateResponse {
+    pub upload_id: String,
+    pub offset: u64,
+    pub expires: Option<String>,
+}
+
+/// Response from `HEAD /api/v1/uploads/{id}` (`tus` v1.0 offset inspection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TusHeadResponse {
+    pub offset: u64,
+    pub total_length: u64,
+    pub committed_item_id: Option<String>,
+    pub committed_etag: Option<String>,
+    pub expires: Option<String>,
+}
+
+/// Response from `PATCH /api/v1/uploads/{id}` (`tus` v1.0 chunk upload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TusPatchResponse {
+    pub offset: u64,
+    pub committed_item_id: Option<String>,
+    pub committed_etag: Option<String>,
+    pub expires: Option<String>,
+}
+
+/// Outcome of a Drive mutation that completes synchronously on Local Disk (`200`/`204`)
+/// or queues a durable job on S3 (`202 Accepted`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveMutationOutcome<T> {
+    Immediate(T),
+    AcceptedJob { job_id: String },
+}
+
+/// Response body of `POST /api/v1/drive/items/transfer` (`200 OK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferItemsResponse {
+    #[serde(default)]
+    pub items: Vec<RemoteDriveItem>,
+}
+
+/// Response body of `POST /api/v1/drive/trash/impact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashImpactResponse {
+    pub active_share_count: u64,
+    pub affected_item_count: u64,
+}
+
+/// Response body of `GET /api/v1/jobs/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveJobStatus {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub max_attempts: i64,
+    #[serde(default)]
+    pub progress: Option<serde_json::Value>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl DriveJobStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "succeeded" | "failed" | "cancelled")
+    }
+
+    pub fn is_succeeded(&self) -> bool {
+        self.status == "succeeded"
+    }
+}
+
+/// Entry from `GET /api/v1/drive/jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveS3JobActivity {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub operation: String,
+    pub status: String,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveAcceptedJobBody {
+    job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveS3JobsListBody {
+    #[serde(default)]
+    jobs: Vec<DriveS3JobActivity>,
+}
+
 /// RFC 9457 Problem Details or OAuth error payload parsed from non-2xx responses.
 #[derive(Debug, Default, Deserialize)]
 struct ErrorPayload {
@@ -192,6 +326,18 @@ struct ErrorPayload {
     pruned_before_seq: Option<i64>,
     #[serde(default)]
     latest_seq: Option<i64>,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    existing_name: Option<String>,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    current_etag: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    upload_offset: Option<u64>,
 }
 
 /// HTTP client for talking to one Outpost `Instance`.
@@ -821,6 +967,459 @@ impl DriveHttpClient {
         decode_json_response(resp, false).await
     }
 
+    /// Creates a Drive folder via `POST /api/v1/drive/items/folders` with optional
+    /// `reuse_existing` and `Idempotency-Key`, returning the typed [`RemoteDriveItem`].
+    pub async fn create_drive_folder_typed(
+        &self,
+        access_token: &str,
+        name: &str,
+        parent_id: Option<&str>,
+        reuse_existing: bool,
+        idempotency_key: Option<&str>,
+    ) -> Result<RemoteDriveItem> {
+        let mut payload = serde_json::json!({ "name": name });
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            payload["parent_id"] = serde_json::Value::String(pid.to_string());
+        }
+        if reuse_existing {
+            payload["reuse_existing"] = serde_json::Value::Bool(true);
+        }
+        let mut req = self.request(
+            Method::POST,
+            "/api/v1/drive/items/folders",
+            Some(access_token),
+        )?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+        let resp = req.json(&payload).send().await?;
+        decode_drive_mutation_json(resp, None).await
+    }
+
+    /// Uploads a small Drive file via `POST /api/v1/drive/items/upload` (`drive:write`)
+    /// with optional `collision`, `If-Match`, and `Idempotency-Key`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_drive_file_simple(
+        &self,
+        access_token: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+        collision: UploadCollisionPolicy,
+        if_match: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<UploadItemResponse> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/drive/items/upload"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid upload URL: {e}")))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("name", name);
+            if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+                q.append_pair("parent_id", pid);
+            }
+            if let Some(policy) = collision.as_wire() {
+                q.append_pair("collision", policy);
+            }
+        }
+
+        let mut req = self
+            .build_transfer_request(Method::POST, url, access_token)?
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .header(CONTENT_LENGTH, bytes.len().to_string());
+        req = apply_optional_if_match(req, if_match)?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+
+        let resp = req.body(bytes).send().await?;
+        let resp = ensure_drive_mutation_status(resp, None).await?;
+        let header_etag = header_string(&resp, ETAG);
+        let mut parsed: UploadItemResponse = decode_ok_json(resp).await?;
+        if parsed.etag.is_none() {
+            parsed.etag = header_etag.clone();
+        }
+        if parsed.item.write_etag.is_none() {
+            parsed.item.write_etag = parsed.etag.clone().or(header_etag);
+        }
+        Ok(parsed)
+    }
+
+    /// Starts a `tus` v1.0 resumable upload session via `POST /api/v1/uploads`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn tus_create_upload(
+        &self,
+        access_token: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        total_bytes: u64,
+        collision: UploadCollisionPolicy,
+        if_match: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<TusCreateResponse> {
+        let mut meta_parts = vec![format!("filename {}", BASE64_STD.encode(name.as_bytes()))];
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            meta_parts.push(format!("parent_id {}", BASE64_STD.encode(pid.as_bytes())));
+        }
+        if let Some(policy) = collision.as_wire() {
+            meta_parts.push(format!(
+                "collision {}",
+                BASE64_STD.encode(policy.as_bytes())
+            ));
+        }
+        let upload_metadata = meta_parts.join(",");
+
+        let mut req = self
+            .request(Method::POST, "/api/v1/uploads", Some(access_token))?
+            .header("Tus-Resumable", "1.0.0")
+            .header("Upload-Length", total_bytes.to_string())
+            .header("Upload-Metadata", upload_metadata);
+        req = apply_optional_if_match(req, if_match)?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+
+        let resp = req.send().await?;
+        let resp = ensure_drive_mutation_status(resp, None).await?;
+        let location = header_string(&resp, LOCATION).ok_or_else(|| {
+            DriveError::InvalidResponse(
+                "tus POST /api/v1/uploads missing Location header".to_string(),
+            )
+        })?;
+        let upload_id = extract_tus_upload_id(&location)?;
+        let offset = header_string_name(&resp, "upload-offset")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let expires = header_string_name(&resp, "upload-expires");
+        Ok(TusCreateResponse {
+            upload_id,
+            offset,
+            expires,
+        })
+    }
+
+    /// Inspects a `tus` v1.0 upload session via `HEAD /api/v1/uploads/{id}` to recover
+    /// the server's persisted `Upload-Offset` or detect already-committed uploads.
+    pub async fn tus_head_upload(
+        &self,
+        access_token: &str,
+        upload_id: &str,
+    ) -> Result<TusHeadResponse> {
+        let url = self.tus_upload_item_url(upload_id)?;
+        let resp = self
+            .build_transfer_request(Method::HEAD, url, access_token)?
+            .header("Tus-Resumable", "1.0.0")
+            .send()
+            .await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(DriveError::ItemNotFound {
+                item_id: upload_id.to_string(),
+            });
+        }
+        let resp = ensure_drive_mutation_status(resp, Some(upload_id)).await?;
+        let offset = header_string_name(&resp, "upload-offset")
+            .ok_or_else(|| {
+                DriveError::InvalidResponse("tus HEAD missing Upload-Offset header".to_string())
+            })?
+            .parse::<u64>()
+            .map_err(|_| {
+                DriveError::InvalidResponse("tus HEAD invalid Upload-Offset header".to_string())
+            })?;
+        let total_length = header_string_name(&resp, "upload-length")
+            .ok_or_else(|| {
+                DriveError::InvalidResponse("tus HEAD missing Upload-Length header".to_string())
+            })?
+            .parse::<u64>()
+            .map_err(|_| {
+                DriveError::InvalidResponse("tus HEAD invalid Upload-Length header".to_string())
+            })?;
+        let committed_item_id = header_string_name(&resp, "x-outpost-item-id");
+        let committed_etag = header_string(&resp, ETAG);
+        let expires = header_string_name(&resp, "upload-expires");
+        Ok(TusHeadResponse {
+            offset,
+            total_length,
+            committed_item_id,
+            committed_etag,
+            expires,
+        })
+    }
+
+    /// Appends one chunk at `offset` to a `tus` v1.0 upload via `PATCH /api/v1/uploads/{id}`.
+    /// Surfaces [`DriveError::TusOffsetMismatch`] on `409 upload_offset_mismatch`.
+    pub async fn tus_patch_chunk(
+        &self,
+        access_token: &str,
+        upload_id: &str,
+        offset: u64,
+        chunk: Vec<u8>,
+    ) -> Result<TusPatchResponse> {
+        let url = self.tus_upload_item_url(upload_id)?;
+        let resp = self
+            .build_transfer_request(Method::PATCH, url, access_token)?
+            .header("Tus-Resumable", "1.0.0")
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/offset+octet-stream"),
+            )
+            .header("Upload-Offset", offset.to_string())
+            .header(CONTENT_LENGTH, chunk.len().to_string())
+            .body(chunk)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status == StatusCode::CONFLICT {
+            let header_offset =
+                header_string_name(&resp, "upload-offset").and_then(|v| v.parse::<u64>().ok());
+            let body = resp.bytes().await.unwrap_or_default();
+            let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+            let code = parsed.code.as_deref().unwrap_or("");
+            if code == "upload_offset_mismatch" {
+                let server_offset = parsed.upload_offset.or(header_offset).ok_or_else(|| {
+                    DriveError::InvalidResponse(
+                        "tus 409 upload_offset_mismatch missing server offset".to_string(),
+                    )
+                })?;
+                return Err(DriveError::TusOffsetMismatch {
+                    upload_id: upload_id.to_string(),
+                    server_offset,
+                });
+            }
+            return Err(map_drive_error_payload(
+                status,
+                parsed,
+                &body,
+                Some(upload_id),
+                None,
+            ));
+        }
+
+        let resp = ensure_drive_mutation_status(resp, Some(upload_id)).await?;
+        let new_offset = header_string_name(&resp, "upload-offset")
+            .ok_or_else(|| {
+                DriveError::InvalidResponse("tus PATCH missing Upload-Offset header".to_string())
+            })?
+            .parse::<u64>()
+            .map_err(|_| {
+                DriveError::InvalidResponse("tus PATCH invalid Upload-Offset header".to_string())
+            })?;
+        let committed_item_id = header_string_name(&resp, "x-outpost-item-id");
+        let committed_etag = header_string(&resp, ETAG);
+        let expires = header_string_name(&resp, "upload-expires");
+        Ok(TusPatchResponse {
+            offset: new_offset,
+            committed_item_id,
+            committed_etag,
+            expires,
+        })
+    }
+
+    /// Cancels an active `tus` v1.0 upload session via `DELETE /api/v1/uploads/{id}`.
+    pub async fn tus_cancel_upload(&self, access_token: &str, upload_id: &str) -> Result<()> {
+        let url = self.tus_upload_item_url(upload_id)?;
+        let resp = self
+            .build_transfer_request(Method::DELETE, url, access_token)?
+            .header("Tus-Resumable", "1.0.0")
+            .send()
+            .await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        ensure_drive_mutation_status(resp, Some(upload_id)).await?;
+        Ok(())
+    }
+
+    /// Renames a Drive item via `PATCH /api/v1/drive/items/{id}` with optional `If-Match`
+    /// and `Idempotency-Key`. Returns `Immediate(RemoteDriveItem)` on Local Disk (`200 OK`)
+    /// or `AcceptedJob { job_id }` on S3 (`202 Accepted`).
+    pub async fn rename_drive_item(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<DriveMutationOutcome<RemoteDriveItem>> {
+        let url = self.drive_item_url(item_id)?;
+        let mut req = self.build_api_request(Method::PATCH, url, access_token)?;
+        req = apply_optional_if_match(req, if_match)?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+        let resp = req
+            .json(&serde_json::json!({ "name": new_name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let resp = ensure_drive_mutation_status(resp, Some(item_id)).await?;
+        if status == StatusCode::ACCEPTED {
+            let job: DriveAcceptedJobBody = decode_ok_json(resp).await?;
+            return Ok(DriveMutationOutcome::AcceptedJob { job_id: job.job_id });
+        }
+        let item: RemoteDriveItem = decode_ok_json(resp).await?;
+        Ok(DriveMutationOutcome::Immediate(item))
+    }
+
+    /// Moves one or more Drive items via `POST /api/v1/drive/items/transfer` (`operation: "move"`)
+    /// with optional per-item `expected_write_etag` and `Idempotency-Key`.
+    pub async fn move_drive_items(
+        &self,
+        access_token: &str,
+        destination_id: Option<&str>,
+        item_ids: &[String],
+        expected_write_etag: &BTreeMap<String, String>,
+        idempotency_key: Option<&str>,
+    ) -> Result<DriveMutationOutcome<TransferItemsResponse>> {
+        let mut body = serde_json::json!({
+            "item_ids": item_ids,
+            "operation": "move",
+        });
+        if let Some(dest) = destination_id.filter(|s| !s.is_empty()) {
+            body["destination_id"] = serde_json::Value::String(dest.to_string());
+        }
+        if !expected_write_etag.is_empty() {
+            body["expected_write_etag"] = serde_json::json!(expected_write_etag);
+        }
+        let mut req = self.request(
+            Method::POST,
+            "/api/v1/drive/items/transfer",
+            Some(access_token),
+        )?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+        let resp = req.json(&body).send().await?;
+        let status = resp.status();
+        let resp = ensure_drive_mutation_status(resp, item_ids.first().map(String::as_str)).await?;
+        if status == StatusCode::ACCEPTED {
+            let job: DriveAcceptedJobBody = decode_ok_json(resp).await?;
+            return Ok(DriveMutationOutcome::AcceptedJob { job_id: job.job_id });
+        }
+        let result: TransferItemsResponse = decode_ok_json(resp).await?;
+        Ok(DriveMutationOutcome::Immediate(result))
+    }
+
+    /// Checks whether moving `item_ids` to Trash would revoke active `Share Link`s via
+    /// `POST /api/v1/drive/trash/impact`.
+    pub async fn get_trash_impact(
+        &self,
+        access_token: &str,
+        item_ids: &[String],
+    ) -> Result<TrashImpactResponse> {
+        let resp = self
+            .request(
+                Method::POST,
+                "/api/v1/drive/trash/impact",
+                Some(access_token),
+            )?
+            .json(&serde_json::json!({ "item_ids": item_ids }))
+            .send()
+            .await?;
+        decode_drive_mutation_json(resp, item_ids.first().map(String::as_str)).await
+    }
+
+    /// Moves one or more Drive items strictly to Workspace Trash via `POST /api/v1/drive/trash`
+    /// (NEVER permanent Trash purge) with optional per-item `expected_write_etag` and
+    /// `Idempotency-Key`.
+    pub async fn trash_drive_items(
+        &self,
+        access_token: &str,
+        item_ids: &[String],
+        expected_write_etag: &BTreeMap<String, String>,
+        idempotency_key: Option<&str>,
+    ) -> Result<DriveMutationOutcome<()>> {
+        let mut body = serde_json::json!({ "item_ids": item_ids });
+        if !expected_write_etag.is_empty() {
+            body["expected_write_etag"] = serde_json::json!(expected_write_etag);
+        }
+        let mut req = self.request(Method::POST, "/api/v1/drive/trash", Some(access_token))?;
+        req = apply_optional_idempotency_key(req, idempotency_key)?;
+        let resp = req.json(&body).send().await?;
+        let status = resp.status();
+        let resp = ensure_drive_mutation_status(resp, item_ids.first().map(String::as_str)).await?;
+        if status == StatusCode::ACCEPTED {
+            let job: DriveAcceptedJobBody = decode_ok_json(resp).await?;
+            return Ok(DriveMutationOutcome::AcceptedJob { job_id: job.job_id });
+        }
+        Ok(DriveMutationOutcome::Immediate(()))
+    }
+
+    /// Fetches the current status of a Workspace Drive job via `GET /api/v1/jobs/{id}`.
+    pub async fn get_drive_job(&self, access_token: &str, job_id: &str) -> Result<DriveJobStatus> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/jobs"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid jobs URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(job_id);
+        }
+        let resp = self
+            .build_api_request(Method::GET, url, access_token)?
+            .send()
+            .await?;
+        decode_drive_mutation_json(resp, Some(job_id)).await
+    }
+
+    /// Lists recent S3 Drive jobs for the authenticated Workspace via `GET /api/v1/drive/jobs`.
+    pub async fn list_drive_jobs(&self, access_token: &str) -> Result<Vec<DriveS3JobActivity>> {
+        let resp = self
+            .request(Method::GET, "/api/v1/drive/jobs", Some(access_token))?
+            .send()
+            .await?;
+        let body: DriveS3JobsListBody = decode_json_response(resp, false).await?;
+        Ok(body.jobs)
+    }
+
+    fn drive_item_url(&self, item_id: &str) -> Result<url::Url> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/drive/items"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid Drive item URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(item_id);
+        }
+        Ok(url)
+    }
+
+    fn tus_upload_item_url(&self, upload_id: &str) -> Result<url::Url> {
+        let mut url = url::Url::parse(&self.instance_url.endpoint("/api/v1/uploads"))
+            .map_err(|e| DriveError::InvalidInstanceUrl(format!("invalid tus upload URL: {e}")))?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DriveError::InvalidInstanceUrl("Instance URL cannot be a base".to_string())
+            })?;
+            segments.push(upload_id);
+        }
+        Ok(url)
+    }
+
+    fn build_api_request(
+        &self,
+        method: Method,
+        url: url::Url,
+        access_token: &str,
+    ) -> Result<RequestBuilder> {
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+        Ok(self
+            .http
+            .request(method, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer))
+    }
+
+    fn build_transfer_request(
+        &self,
+        method: Method,
+        url: url::Url,
+        access_token: &str,
+    ) -> Result<RequestBuilder> {
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+        Ok(self
+            .download_http
+            .request(method, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer))
+    }
+
     /// Sends a form-encoded POST request to an OAuth endpoint (always carrying
     /// `X-Outpost-Drive-Protocol`) and decodes a JSON response body.
     pub(crate) async fn post_oauth_form_json<T: DeserializeOwned>(
@@ -849,6 +1448,136 @@ impl DriveHttpClient {
             .await?;
         ensure_success_status(resp, true).await?;
         Ok(())
+    }
+}
+
+fn apply_optional_if_match(req: RequestBuilder, if_match: Option<&str>) -> Result<RequestBuilder> {
+    if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(etag)
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid If-Match header: {e}")))?;
+        Ok(req.header(IF_MATCH, val))
+    } else {
+        Ok(req)
+    }
+}
+
+fn apply_optional_idempotency_key(
+    req: RequestBuilder,
+    idempotency_key: Option<&str>,
+) -> Result<RequestBuilder> {
+    if let Some(key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = HeaderValue::from_str(key).map_err(|e| {
+            DriveError::InvalidConfig(format!("invalid Idempotency-Key header: {e}"))
+        })?;
+        Ok(req.header("Idempotency-Key", val))
+    } else {
+        Ok(req)
+    }
+}
+
+fn extract_tus_upload_id(location: &str) -> Result<String> {
+    let trimmed = location.trim().trim_end_matches('/');
+    let id = trimmed
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DriveError::InvalidResponse(format!(
+                "tus Location header did not contain an upload ID: {location:?}"
+            ))
+        })?;
+    Ok(id.to_string())
+}
+
+async fn decode_drive_mutation_json<T: DeserializeOwned>(
+    resp: Response,
+    fallback_item_id: Option<&str>,
+) -> Result<T> {
+    let resp = ensure_drive_mutation_status(resp, fallback_item_id).await?;
+    decode_ok_json(resp).await
+}
+
+async fn ensure_drive_mutation_status(
+    resp: Response,
+    fallback_item_id: Option<&str>,
+) -> Result<Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+
+    let header_etag = header_string(&resp, ETAG);
+    let body = resp.bytes().await.unwrap_or_default();
+    let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+    Err(map_drive_error_payload(
+        status,
+        parsed,
+        &body,
+        fallback_item_id,
+        header_etag,
+    ))
+}
+
+fn map_drive_error_payload(
+    status: StatusCode,
+    parsed: ErrorPayload,
+    raw_body: &[u8],
+    fallback_item_id: Option<&str>,
+    header_etag: Option<String>,
+) -> DriveError {
+    let code = parsed
+        .error
+        .or(parsed.code)
+        .unwrap_or_else(|| format!("http_{}", status.as_u16()));
+    let message = parsed
+        .error_description
+        .or(parsed.detail)
+        .or(parsed.title)
+        .unwrap_or_else(|| String::from_utf8_lossy(raw_body).trim().to_string());
+
+    if status == StatusCode::UPGRADE_REQUIRED || code == CODE_APP_TOO_OLD {
+        return DriveError::ProtocolTooOld {
+            min_revision: parsed.min_drive_protocol_revision.unwrap_or(0),
+            message,
+        };
+    }
+
+    if status == StatusCode::PRECONDITION_FAILED && code == "version_conflict" {
+        return DriveError::VersionConflict {
+            item_id: parsed
+                .item_id
+                .or_else(|| fallback_item_id.map(str::to_string)),
+            existing_name: parsed.existing_name,
+            current_etag: parsed.current_etag.or(parsed.etag).or(header_etag),
+            updated_at: parsed.updated_at,
+            message,
+        };
+    }
+
+    if status == StatusCode::CONFLICT && code == "already_exists" {
+        return DriveError::NameConflict {
+            existing_name: parsed.existing_name,
+            current_etag: parsed.current_etag.or(parsed.etag).or(header_etag),
+            updated_at: parsed.updated_at,
+            message,
+        };
+    }
+
+    if status == StatusCode::CONFLICT && code == "storage_job_conflict" {
+        return DriveError::StorageBusy { message };
+    }
+
+    if status == StatusCode::NOT_FOUND && code == "not_found" {
+        return DriveError::ItemNotFound {
+            item_id: fallback_item_id.unwrap_or("").to_string(),
+        };
+    }
+
+    DriveError::ApiError {
+        status: status.as_u16(),
+        code,
+        message,
     }
 }
 
@@ -1395,5 +2124,111 @@ mod tests {
             .await
             .expect_err("truncated 206 must fail");
         assert!(matches!(err5, DriveError::InvalidResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn drive_mutations_send_preconditions_idempotency_and_parse_202_and_412() {
+        // Rename returning 202 Accepted (S3 async job) with If-Match & Idempotency-Key.
+        let (addr, req_rx) = spawn_raw_http_server(
+            "202 Accepted",
+            vec![
+                ("Content-Type", "application/json"),
+                ("Location", "/api/v1/jobs/job_123"),
+            ],
+            br#"{"job_id":"job_123"}"#.to_vec(),
+        )
+        .await;
+        let client = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr}")).unwrap(),
+        ))
+        .unwrap();
+        let outcome = client
+            .rename_drive_item(
+                "tok",
+                "itm_1",
+                "renamed.md",
+                Some("\"etag-1\""),
+                Some("550e8400-e29b-41d4-a716-446655440000"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DriveMutationOutcome::AcceptedJob {
+                job_id: "job_123".to_string()
+            }
+        );
+        let raw_req = req_rx.await.unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("patch /api/v1/drive/items/itm_1"));
+        assert!(raw_req.contains("if-match: \"etag-1\""));
+        assert!(raw_req.contains("idempotency-key: 550e8400-e29b-41d4-a716-446655440000"));
+
+        // Trash returning 412 version_conflict parses current_etag & item_id.
+        let (addr2, req_rx2) = spawn_raw_http_server(
+            "412 Precondition Failed",
+            vec![
+                ("Content-Type", "application/problem+json"),
+                ("ETag", "\"etag-live\""),
+            ],
+            br#"{"code":"version_conflict","detail":"changed","item_id":"itm_1","current_etag":"\"etag-live\""}"#.to_vec(),
+        )
+        .await;
+        let client2 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr2}")).unwrap(),
+        ))
+        .unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("itm_1".to_string(), "\"etag-stale\"".to_string());
+        let err = client2
+            .trash_drive_items(
+                "tok",
+                &["itm_1".to_string()],
+                &expected,
+                Some("550e8400-e29b-41d4-a716-446655440001"),
+            )
+            .await
+            .expect_err("412 must map to VersionConflict");
+        let raw_req2 = req_rx2.await.unwrap();
+        assert!(raw_req2.contains("POST /api/v1/drive/trash"));
+        assert!(raw_req2.contains("expected_write_etag"));
+        assert!(matches!(
+            err,
+            DriveError::VersionConflict {
+                item_id: Some(ref id),
+                current_etag: Some(ref etag),
+                ..
+            } if id == "itm_1" && etag == "\"etag-live\""
+        ));
+
+        // tus PATCH returning 409 upload_offset_mismatch surfaces typed TusOffsetMismatch.
+        let (addr3, req_rx3) = spawn_raw_http_server(
+            "409 Conflict",
+            vec![
+                ("Content-Type", "application/problem+json"),
+                ("Upload-Offset", "4096"),
+            ],
+            br#"{"code":"upload_offset_mismatch","detail":"stale offset","upload_offset":4096}"#
+                .to_vec(),
+        )
+        .await;
+        let client3 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr3}")).unwrap(),
+        ))
+        .unwrap();
+        let err3 = client3
+            .tus_patch_chunk("tok", "upl_abc", 0, vec![1, 2, 3, 4])
+            .await
+            .expect_err("409 offset mismatch must map to TusOffsetMismatch");
+        let raw_req3 = req_rx3.await.unwrap().to_ascii_lowercase();
+        assert!(raw_req3.contains("tus-resumable: 1.0.0"));
+        assert!(raw_req3.contains("content-type: application/offset+octet-stream"));
+        assert!(raw_req3.contains("upload-offset: 0"));
+        assert!(matches!(
+            err3,
+            DriveError::TusOffsetMismatch {
+                ref upload_id,
+                server_offset: 4096,
+            } if upload_id == "upl_abc"
+        ));
     }
 }

@@ -3210,6 +3210,7 @@ mod tests {
                 created_at: 100,
                 state: "queued".to_string(),
                 last_error: None,
+                ..Default::default()
             })
             .unwrap();
         let blocked = reopened_cache
@@ -3287,6 +3288,7 @@ mod tests {
                 server_source: None,
                 reason: "version_conflict".to_string(),
                 created_at: 2001,
+                ..Default::default()
             })
             .unwrap();
         let blocked_conflict = cache2
