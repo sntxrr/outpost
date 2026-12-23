@@ -54,6 +54,12 @@ if [[ ! -x $outpost_drive_bin ]]; then
 fi
 
 echo "==> Running Nautilus 4.0/4.1, Nemo 3.0, and Caja 2.0 pytest suite"
+# Fail on any warning emitted by our extension or tests while avoiding false
+# failures from upstream Python 3.14 / PyGObject / pytest deprecations.
 PYTHONDONTWRITEBYTECODE=1 \
     OUTPOST_DRIVE_BIN="$outpost_drive_bin" \
-    pytest -v -W error -o cache_dir=/tmp/outpost-nautilus-pytest-cache "$ext_dir/tests"
+    pytest -v \
+        -W "error::Warning:outpost_drive_.*" \
+        -W "error::Warning:test_.*" \
+        -W "error::Warning:conftest" \
+        -o cache_dir=/tmp/outpost-nautilus-pytest-cache "$ext_dir/tests"
