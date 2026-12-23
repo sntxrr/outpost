@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDraftKeeperFlagsForTest, registerDraftKeeperForTest } from './autosave';
-import { beginDiscardOpenDrafts, resolveComposeMinimized, useCompose } from './store';
+import { beginDiscardOpenDrafts, registerInlineHost, resolveComposeMinimized, useCompose } from './store';
 
 describe('useCompose discardOpenDrafts coordination', () => {
   beforeEach(() => {
@@ -94,5 +94,132 @@ describe('useCompose discardOpenDrafts coordination', () => {
     expect(resolveComposeMinimized('minimized', true)).toBe(false);
     expect(resolveComposeMinimized('docked', true)).toBe(false);
     expect(resolveComposeMinimized('expanded', true)).toBe(false);
+  });
+});
+
+describe('useCompose inline dock and undock view guards', () => {
+  beforeEach(() => {
+    useCompose.getState().reset();
+  });
+
+  it('never snaps an expanded or minimized docked reply back inline while its conversation is open', async () => {
+    const releaseHost = registerInlineHost('thr_1');
+    try {
+      await useCompose.getState().open(
+        {
+          subject: 'Re: Ridge trip',
+          bodyHTML: '<p>Initial reply</p>',
+          reply: { messageID: 'msg_1', kind: 'reply', threadID: 'thr_1' },
+        },
+        'inline',
+      );
+      const session = useCompose.getState().session!;
+      expect(session.placement).toBe('inline');
+
+      // Expand from inline: docks into view 'expanded' and preserves reply.threadID.
+      useCompose.getState().dock(
+        session.key,
+        {
+          ...session.seed,
+          bodyHTML: '<p>Edited before expand</p>',
+        },
+        'expanded',
+      );
+      expect(useCompose.getState().view).toBe('expanded');
+      expect(useCompose.getState().session?.placement).toBe('docked');
+      expect(useCompose.getState().session?.seed.reply?.threadID).toBe('thr_1');
+
+      // Auto-undock attempt while expanded must be a no-op.
+      useCompose.getState().undock('thr_1');
+      expect(useCompose.getState().view).toBe('expanded');
+      expect(useCompose.getState().session?.placement).toBe('docked');
+
+      // Minimize while docked: auto-undock attempt must also be a no-op.
+      useCompose.getState().setView('minimized');
+      useCompose.getState().undock('thr_1');
+      expect(useCompose.getState().view).toBe('minimized');
+      expect(useCompose.getState().session?.placement).toBe('docked');
+    } finally {
+      releaseHost();
+    }
+  });
+
+  it('re-attaches inline on Shrink/Restore when still on the conversation, and stays docked when navigated away', async () => {
+    let releaseHost = registerInlineHost('thr_2');
+    try {
+      await useCompose.getState().open(
+        {
+          subject: 'Re: Trail gear',
+          bodyHTML: '<p>Start</p>',
+          reply: { messageID: 'msg_2', kind: 'reply', threadID: 'thr_2' },
+        },
+        'inline',
+      );
+      const session = useCompose.getState().session!;
+
+      // Expand from inline, register live capture from docked sheet.
+      useCompose.getState().dock(session.key, session.seed, 'expanded');
+      useCompose.getState().setCapture(() => ({
+        ...session.seed,
+        bodyHTML: '<p>Edited while expanded</p>',
+      }));
+
+      // Clicking Shrink sets view to 'docked'; undock then re-attaches inline with captured fields.
+      useCompose.getState().setView('docked');
+      useCompose.getState().undock('thr_2');
+      expect(useCompose.getState().session?.placement).toBe('inline');
+      expect(useCompose.getState().session?.seed.bodyHTML).toBe('<p>Edited while expanded</p>');
+      expect(useCompose.getState().session?.seed.reply?.threadID).toBe('thr_2');
+      expect(useCompose.getState().capture).toBeNull();
+
+      // Minimize from inline, then navigate away (conversation host unmounts).
+      const inlineSession = useCompose.getState().session!;
+      useCompose.getState().dock(inlineSession.key, inlineSession.seed, 'minimized');
+      releaseHost();
+      releaseHost = () => undefined;
+
+      // Clicking Restore returns view to 'docked' and falls back to the bottom-right docked card.
+      useCompose.getState().setView('docked');
+      useCompose.getState().undock('thr_2');
+      expect(useCompose.getState().view).toBe('docked');
+      expect(useCompose.getState().session?.placement).toBe('docked');
+      expect(useCompose.getState().session?.seed.reply?.threadID).toBe('thr_2');
+
+      // Returning to the conversation later re-attaches inline.
+      releaseHost = registerInlineHost('thr_2');
+      useCompose.getState().undock('thr_2');
+      expect(useCompose.getState().session?.placement).toBe('inline');
+    } finally {
+      releaseHost();
+    }
+  });
+
+  it('preserves custom expandedHeight across inline/docked transitions and resets it on new sessions', async () => {
+    const releaseHost = registerInlineHost('thr_3');
+    try {
+      await useCompose.getState().open(
+        {
+          subject: 'Re: Height test',
+          reply: { messageID: 'msg_3', kind: 'reply', threadID: 'thr_3' },
+        },
+        'inline',
+      );
+      const session = useCompose.getState().session!;
+      useCompose.getState().dock(session.key, session.seed, 'expanded');
+      useCompose.getState().setExpandedHeight(540);
+      expect(useCompose.getState().expandedHeight).toBe(540);
+
+      // Shrinking back inline keeps the session's expandedHeight for the next Expand.
+      useCompose.getState().setView('docked');
+      useCompose.getState().undock('thr_3');
+      expect(useCompose.getState().session?.placement).toBe('inline');
+      expect(useCompose.getState().expandedHeight).toBe(540);
+
+      // Opening a brand-new compose session resets expandedHeight to null.
+      await useCompose.getState().open({ subject: 'Fresh message' });
+      expect(useCompose.getState().expandedHeight).toBeNull();
+    } finally {
+      releaseHost();
+    }
   });
 });

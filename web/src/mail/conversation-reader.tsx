@@ -640,6 +640,7 @@ export function ConversationReader({
                 canFollowUp && activeFollowUp && followUpOwnerID === m.id ? activeFollowUp : null;
               return (
                 <li key={m.id}>
+                  {index === replyIndex && <InlineReply userID={userID} threadID={threadID} />}
                   <ConversationMessage
                     userID={userID}
                     threadID={threadID}
@@ -658,7 +659,6 @@ export function ConversationReader({
                       setOpenIDs((prev) => (prev[m.id] === open ? prev : { ...prev, [m.id]: open }));
                     }}
                   />
-                  {index === replyIndex && <InlineReply userID={userID} threadID={threadID} />}
                 </li>
               );
             })}
