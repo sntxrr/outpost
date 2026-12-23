@@ -56,9 +56,10 @@ use outpost_drive_core::storage::{AccountStorage, RemoteDriveItem};
 use outpost_drive_core::DriveError;
 
 use crate::hooks::{
-    AccessProvider, AccessState, AllowAllReadGuard, NoopVirtualEntryProvider, ReadGuard,
-    ReadGuardContext, ReadGuardDecision, VirtualEntryProvider, VirtualFileEntry,
+    AccessProvider, AccessState, AllowAllReadGuard, ReadGuard, ReadGuardContext, ReadGuardDecision,
+    VirtualEntryProvider, VirtualFileEntry,
 };
+use crate::indexer::TrackerIgnoreVirtualEntryProvider;
 use crate::sleep::SleepGuard;
 use crate::trash::{is_trash_files_entry, is_trash_path};
 use crate::tree::{
@@ -603,8 +604,8 @@ pub struct OutpostFuseFs {
 }
 
 impl OutpostFuseFs {
-    /// Constructs a new [`OutpostFuseFs`] with default no-op hooks (`AllowAllReadGuard`
-    /// and `NoopVirtualEntryProvider`).
+    /// Constructs a new [`OutpostFuseFs`] with default hooks (`AllowAllReadGuard` and
+    /// [`TrackerIgnoreVirtualEntryProvider`] synthesizing `.trackerignore` at mount root).
     pub fn new(
         storage: Arc<AccountStorage>,
         content_cache: Arc<ContentCache>,
@@ -620,7 +621,7 @@ impl OutpostFuseFs {
             access_provider,
             sleep_guard,
             Arc::new(AllowAllReadGuard),
-            Arc::new(NoopVirtualEntryProvider),
+            Arc::new(TrackerIgnoreVirtualEntryProvider),
             options,
         )
     }
@@ -2844,6 +2845,20 @@ impl AsyncFilesystem for OutpostFuseFs {
                         .or_else(|| opened_cache.as_ref().map(|o| o.size_bytes))
                         .unwrap_or(0);
                     let mime_type = item.and_then(|i| i.mime_type.as_deref());
+                    let mtime_override = self
+                        .lock_state()
+                        .ok()
+                        .and_then(|s| s.mtime_overrides.get(&resolved_id).copied());
+                    let mtime = mtime_override
+                        .or_else(|| item.map(|i| i.modified_at))
+                        .unwrap_or(UNIX_EPOCH);
+                    let modified_at_secs = match mtime.duration_since(UNIX_EPOCH) {
+                        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(0),
+                    };
+                    let hidden = item
+                        .and_then(|i| i.remote.as_ref())
+                        .is_some_and(|r| r.hidden);
 
                     let decision = self
                         .run_interruptible(context, async {
@@ -2857,6 +2872,8 @@ impl AsyncFilesystem for OutpostFuseFs {
                                 len: size,
                                 hydration_state,
                                 mime_type,
+                                modified_at_secs,
+                                hidden,
                             };
                             Ok(self.read_guard.check_read(guard_ctx).await)
                         })

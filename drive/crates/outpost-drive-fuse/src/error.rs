@@ -41,6 +41,14 @@ pub enum FuseError {
         source: std::io::Error,
     },
 
+    /// Invalid or unsupported thumbnail image payload.
+    #[error("invalid thumbnail image: {detail}")]
+    InvalidThumbnail { detail: String },
+
+    /// Invalid configuration or path.
+    #[error("invalid configuration: {detail}")]
+    InvalidConfig { detail: String },
+
     /// Operation is only supported on Linux.
     #[error("FUSE3 mount is only supported on Linux")]
     UnsupportedPlatform,
