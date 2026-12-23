@@ -486,3 +486,69 @@ func TestCalDAVSyncIsolationHTTP(t *testing.T) {
 		t.Fatalf("Alice's write appeared in Bob's changes: %+v", changes)
 	}
 }
+
+func TestCalDAVLocalCalendarBundleTrashAndRestore(t *testing.T) {
+	t.Parallel()
+	f := newDAVFixture(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodPost, calendarsPath, map[string]string{"name": "DAV Bundle"}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+	cal := apiclient.Decode[httpapi.CalendarResource](t, body)
+
+	dav := newDAVFixtureClient(t, f, "")
+	collection := dav.home + cal.Slug + "/"
+	keepPath := collection + "keep.ics"
+	soloPath := collection + "solo.ics"
+
+	dav.call(t, http.MethodPut, keepPath, gardenEvent, map[string]string{"If-None-Match": "*"}, 201)
+	soloEvent := strings.Replace(gardenEvent, "UID:fixture@example.test", "UID:solo-1@example.test", 1)
+	soloEvent = strings.Replace(soloEvent, "Garden day", "Solo deleted event", 1)
+	soloPut, _ := dav.call(t, http.MethodPut, soloPath, soloEvent, map[string]string{"If-None-Match": "*"}, 201)
+
+	beforeSync := dav.sync(t, collection, "", "")
+	beforeCTag := dav.collection(t, collection).CTag
+
+	// Delete solo event individually via CalDAV DELETE -> moves it to independent Trash.
+	dav.call(t, http.MethodDelete, soloPath, "", map[string]string{"If-Match": soloPut.Header.Get("ETag")}, 204)
+
+	// Move the local Calendar to Trash via HTTP API.
+	delHeaders := apiclient.SameOriginHeaders(f.TI)
+	delHeaders["If-Match"] = cal.ETag
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodDelete, calendarsPath+"/"+cal.ID, nil, f.AliceCookie, delHeaders)
+	apiclient.AssertStatus(t, resp, body, http.StatusNoContent, "")
+
+	// Collection and events return 404 over CalDAV while trashed.
+	dav.call(t, http.MethodGet, keepPath, "", nil, 404)
+	dav.call(t, "REPORT", collection, syncDAVReport(beforeSync.Token, ""), nil, 404)
+
+	// Restore the Calendar bundle atomically -> collection & keep.ics return with fresh ID and invalidated sync token.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/calendar/trash/calendars/"+cal.ID+"/restore", nil, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	restored := apiclient.Decode[struct {
+		Calendar       httpapi.CalendarResource `json:"calendar"`
+		RestoredEvents int                      `json:"restored_events"`
+	}](t, body)
+	if restored.Calendar.ID == cal.ID || restored.Calendar.Slug != cal.Slug || restored.RestoredEvents != 1 {
+		t.Fatalf("unexpected restore response: %s", body)
+	}
+
+	// Pre-delete CalDAV sync token must be rejected with 403 valid-sync-token and CTag must differ.
+	_, invalidRaw := dav.call(t, "REPORT", collection, syncDAVReport(beforeSync.Token, ""), nil, 403)
+	if !strings.Contains(invalidRaw, `<valid-sync-token xmlns="DAV:">`) {
+		t.Fatalf("expected valid-sync-token error for pre-delete token, got: %s", invalidRaw)
+	}
+	if afterCTag := dav.collection(t, collection).CTag; afterCTag == beforeCTag {
+		t.Fatalf("expected CTag to change after delete+restore, still %q", afterCTag)
+	}
+
+	// Fresh sync returns keep.ics and omits individually-deleted solo.ics.
+	afterSync := dav.sync(t, collection, "", "")
+	if len(afterSync.Responses) != 1 || afterSync.Responses[0].Href != keepPath {
+		t.Fatalf("unexpected fresh CalDAV sync after restore: %+v", afterSync.Responses)
+	}
+	_, gotKeep := dav.call(t, http.MethodGet, keepPath, "", nil, 200)
+	if !strings.Contains(gotKeep, "Garden day") {
+		t.Fatalf("restored event missing over CalDAV: %s", gotKeep)
+	}
+	dav.call(t, http.MethodGet, soloPath, "", nil, 404)
+}

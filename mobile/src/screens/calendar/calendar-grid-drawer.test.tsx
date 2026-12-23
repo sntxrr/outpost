@@ -4,9 +4,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import type { CalendarResource } from '@/calendar-primitives';
 import { MobileRuntimeProvider, type MobileRuntimeContextValue } from '@/core';
 import { AppShell } from '@/navigation';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import type { SyncEngineEvent, SyncEngineEventListener, SyncEngineListener } from '@/sync';
 import {
   ThemeProvider,
@@ -845,6 +847,177 @@ describe('Slice 5: CalendarTrashView & CalendarSyncConflictBanner', () => {
 
     await fireEvent.press(screen.getByTestId('calendar-trash-back'));
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders trashed local Calendar bundles alongside independent events, previews bundled events, and restores or deletes bundles', async () => {
+    const soloEvent = {
+      id: 'evt_solo_1',
+      calendar_id: '',
+      calendar_name: 'Projects',
+      calendar_color: '#2563eb',
+      summary: 'Solo Formerly In Projects',
+      starts_at: '2026-12-08T15:00:00Z',
+      deleted_at: '2026-12-09T09:00:00Z',
+    };
+    const trashedCal = {
+      id: 'cal_bundle_1',
+      name: 'Projects',
+      slug: 'projects',
+      color: '#2563eb',
+      hidden: false,
+      dav_exposed: true,
+      event_count: 2,
+      deleted_at: '2026-12-10T10:00:00Z',
+    };
+
+    const onRestoreCalendar = jest.fn();
+    const onPermanentDeleteCalendar = jest.fn();
+    const onLoadCalendarDetail = jest.fn(async () => ({
+      ...trashedCal,
+      events: [
+        {
+          id: 'evt_b1',
+          calendar_id: '',
+          calendar_name: 'Projects',
+          calendar_color: '#2563eb',
+          calendar_trash_id: 'cal_bundle_1',
+          summary: 'Kickoff Meeting',
+          starts_at: '2026-12-11T10:00:00Z',
+          deleted_at: '2026-12-10T10:00:00Z',
+        },
+      ],
+    }));
+
+    await renderCalendarUi(
+      <CalendarTrashView
+        items={[soloEvent]}
+        calendars={[trashedCal]}
+        supportsCalendarTrash
+        retentionDays={30}
+        timezone="UTC"
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        isLoading={false}
+        onBack={jest.fn()}
+        onRestore={jest.fn()}
+        onPermanentDelete={jest.fn()}
+        onRestoreCalendar={onRestoreCalendar}
+        onPermanentDeleteCalendar={onPermanentDeleteCalendar}
+        onLoadCalendarDetail={onLoadCalendarDetail}
+        onEmptyTrash={jest.fn()}
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(screen.getByTestId('calendar-trash-calendar-row-cal_bundle_1')).toBeTruthy();
+    expect(screen.getByText('2 events')).toBeTruthy();
+    expect(screen.getByText('Formerly in Projects')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('calendar-trash-calendar-preview-trigger-cal_bundle_1'));
+    expect(onLoadCalendarDetail).toHaveBeenCalledWith('cal_bundle_1');
+    expect(await screen.findByText('Kickoff Meeting')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('calendar-trash-restore-calendar-cal_bundle_1'));
+    expect(onRestoreCalendar).toHaveBeenCalledWith(trashedCal);
+
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-calendar-cal_bundle_1'));
+    expect(screen.getByTestId('calendar-trash-delete-confirm')).toBeTruthy();
+    expect(screen.getByText('Delete Calendar permanently?')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    expect(onPermanentDeleteCalendar).toHaveBeenCalledWith(trashedCal);
+  });
+
+  it('capability-gates local Calendar delete and /api/v1/calendar/trash/calendars on calendar_trash in CalendarScreen', async () => {
+    const mockWithCap = createFullMockApiClient({
+      calendars: [WORK_CAL],
+      events: [],
+    });
+    const origGet = mockWithCap.client.GET;
+    const calTrashBundles: Array<Record<string, unknown>> = [];
+    mockWithCap.client.GET = jest.fn(async (path: string, opts?: unknown) => {
+      if (path === '/api/v1/calendar/trash/calendars') {
+        return {
+          data: {
+            items: [...calTrashBundles],
+            has_more: false,
+            next_cursor: null,
+            retention_days: 30,
+          },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      return origGet(path as never, opts as never);
+    }) as typeof mockWithCap.client.GET;
+    const origDelete = mockWithCap.client.DELETE;
+    mockWithCap.client.DELETE = jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+      if (path === '/api/v1/calendars/{id}') {
+        const id = opts?.params?.path?.id ?? '';
+        mockWithCap.state.calendars = mockWithCap.state.calendars.filter((c) => c.id !== id);
+        calTrashBundles.push({
+          id,
+          name: 'Work',
+          slug: 'work',
+          color: '#3b82f6',
+          hidden: false,
+          dav_exposed: true,
+          event_count: 1,
+          deleted_at: '2026-12-10T10:00:00Z',
+        });
+        return { data: undefined, response: new Response(null, { status: 204 }) };
+      }
+      return origDelete(path as never, opts as never);
+    }) as typeof mockWithCap.client.DELETE;
+
+    const fixedNow = new Date('2026-12-09T12:00:00Z');
+    // 1. Without calendar_trash: local calendar delete is hidden and /api/v1/calendar/trash/calendars is NEVER called.
+    const { view: firstView } = await renderCalendarUi(
+      <CalendarScreen
+        apiClient={mockWithCap.client}
+        capabilities={['mobile_oauth']}
+        now={fixedNow}
+        deviceTimeZone="UTC"
+        initialDate="2026-12-09"
+        initialView="agenda"
+        isOffline={false}
+      />,
+      { width: 1024, height: 768, mode: 'light' },
+    );
+    await screen.findByTestId('calendar-drawer-cal-cal_work');
+    await fireEvent.press(screen.getByTestId('calendar-drawer-actions-cal_work'));
+    expect(screen.queryByTestId('calendar-drawer-delete-cal_work')).toBeNull();
+    await fireEvent.press(screen.getByTestId('calendar-drawer-trash'));
+    await screen.findByTestId('calendar-trash-view');
+    const fetchedCalTrashWithoutCap = (mockWithCap.client.GET as jest.Mock).mock.calls.some(
+      (call) => call[0] === '/api/v1/calendar/trash/calendars',
+    );
+    expect(fetchedCalTrashWithoutCap).toBe(false);
+    await firstView.unmount();
+
+    // 2. With calendar_trash: Move to Trash appears, deletes via DELETE /api/v1/calendars/{id}, and lists the bundle in Calendar Trash.
+    await renderCalendarUi(
+      <CalendarScreen
+        apiClient={mockWithCap.client}
+        capabilities={['mobile_oauth', 'calendar_trash']}
+        now={fixedNow}
+        deviceTimeZone="UTC"
+        initialDate="2026-12-09"
+        initialView="agenda"
+        isOffline={false}
+      />,
+      { width: 1024, height: 768, mode: 'light' },
+    );
+    await screen.findByTestId('calendar-drawer-cal-cal_work');
+    await fireEvent.press(screen.getByTestId('calendar-drawer-actions-cal_work'));
+    await fireEvent.press(screen.getByTestId('calendar-drawer-delete-cal_work'));
+    expect(screen.getByTestId('calendar-drawer-delete-confirm')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-drawer-form-submit'));
+    await waitFor(() => {
+      expect(mockWithCap.client.DELETE).toHaveBeenCalledWith('/api/v1/calendars/{id}', {
+        params: { path: { id: 'cal_work' }, header: { 'If-Match': WORK_CAL.etag } },
+      });
+    });
+
+    await fireEvent.press(screen.getByTestId('calendar-drawer-trash'));
+    expect(await screen.findByTestId('calendar-trash-calendar-row-cal_work')).toBeTruthy();
   });
 });
 
@@ -2000,5 +2173,185 @@ describe('Calendar pull-to-refresh upstream sync and SSE job.updated sequencing 
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('wires local Calendar delete + Undo toast, Calendar bundle restore, and permanent delete in CalendarScreen (#1321)', async () => {
+    resetToastStore();
+    const deletedCalendarIds: string[] = [];
+    const restoredBundleIds: string[] = [];
+    const permanentlyDeletedBundleIds: string[] = [];
+    let taskFetches = 0;
+
+    let liveCalendars: CalendarResource[] = [
+      WORK_CAL,
+      {
+        ...WORK_CAL,
+        id: 'cal_projects',
+        name: 'Projects',
+        slug: 'projects',
+        color: '#10b981',
+        etag: '"cal-projects-1"',
+      },
+    ];
+    let trashedCalendars = [
+      {
+        id: 'cal_old',
+        name: 'Archive',
+        slug: 'archive',
+        color: '#8b5cf6',
+        hidden: false,
+        dav_exposed: true,
+        event_count: 2,
+        deleted_at: '2026-12-08T10:00:00Z',
+      },
+      {
+        id: 'cal_purge',
+        name: 'Temp Plan',
+        slug: 'temp-plan',
+        color: '#ef4444',
+        hidden: false,
+        dav_exposed: true,
+        event_count: 1,
+        deleted_at: '2026-12-07T10:00:00Z',
+      },
+    ];
+
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: liveCalendars }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/sync/connections') {
+          return { data: { items: [], has_more: false, next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/calendar/occurrences') {
+          return { data: { items: [], incomplete: false, next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/calendar/birthdays') {
+          return { data: { items: [], next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/tasks') {
+          taskFetches += 1;
+          return { data: { items: [], has_more: false, next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return { data: { calendar_timezone: 'UTC' }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/calendar/trash') {
+          return {
+            data: { items: [], has_more: false, next_cursor: null, retention_days: 30 },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/trash/calendars') {
+          return {
+            data: {
+              items: trashedCalendars,
+              has_more: false,
+              next_cursor: null,
+              retention_days: 30,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { data: {}, response: new Response(null, { status: 200 }) };
+      }),
+      DELETE: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id ?? '';
+        if (path === '/api/v1/calendars/{id}') {
+          deletedCalendarIds.push(id);
+          liveCalendars = liveCalendars.filter((c) => c.id !== id);
+          return { data: undefined, response: new Response(null, { status: 204 }) };
+        }
+        if (path === '/api/v1/calendar/trash/calendars/{id}') {
+          permanentlyDeletedBundleIds.push(id);
+          trashedCalendars = trashedCalendars.filter((c) => c.id !== id);
+          return { data: undefined, response: new Response(null, { status: 204 }) };
+        }
+        throw new Error(`Unexpected DELETE ${path}`);
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id ?? '';
+        if (path === '/api/v1/calendar/trash/calendars/{id}/restore') {
+          restoredBundleIds.push(id);
+          const match = trashedCalendars.find((c) => c.id === id);
+          trashedCalendars = trashedCalendars.filter((c) => c.id !== id);
+          return {
+            data: {
+              calendar: {
+                ...WORK_CAL,
+                id: `${id}_restored`,
+                name: match?.name ?? 'Projects',
+                slug: match?.slug ?? 'projects',
+              },
+              restored_events: match?.event_count ?? 0,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    resetCalendarViewPreferences();
+    await renderCalendarUi(
+      <>
+        <CalendarScreen
+          apiClient={apiClient}
+          capabilities={[MOBILE_CAPABILITIES.CALENDAR_TRASH]}
+          now={new Date('2026-12-09T10:30:00Z')}
+          deviceTimeZone="UTC"
+        />
+        <ToastHost />
+      </>,
+      { width: 1024, height: 768, mode: 'light' },
+    );
+
+    // 1. Delete local Calendar from the drawer -> emits real Undo trash toast -> tapping Undo restores bundle and invalidates tasks.
+    await screen.findByTestId('calendar-drawer-actions-cal_projects');
+    await fireEvent.press(screen.getByTestId('calendar-drawer-actions-cal_projects'));
+    await fireEvent.press(screen.getByTestId('calendar-drawer-delete-cal_projects'));
+    await fireEvent.press(screen.getByTestId('calendar-drawer-form-submit'));
+
+    await waitFor(() => {
+      expect(deletedCalendarIds).toEqual(['cal_projects']);
+    });
+    const undoBtn = await screen.findByText('Undo');
+    const tasksBeforeUndo = taskFetches;
+    await fireEvent.press(undoBtn);
+    await waitFor(() => {
+      expect(restoredBundleIds).toContain('cal_projects');
+      expect(taskFetches).toBeGreaterThan(tasksBeforeUndo);
+    });
+
+    // 2. Open Trash -> restore Archive bundle -> calls restore endpoint.
+    await fireEvent.press(screen.getByTestId('calendar-drawer-trash'));
+    await screen.findByTestId('calendar-trash-calendar-row-cal_old');
+    const tasksBeforeRestore = taskFetches;
+    await fireEvent.press(screen.getByTestId('calendar-trash-restore-calendar-cal_old'));
+    await waitFor(() => {
+      expect(restoredBundleIds).toContain('cal_old');
+    });
+
+    // 3. Permanently delete Temp Plan bundle via confirmation -> calls permanent delete endpoint.
+    await screen.findByTestId('calendar-trash-calendar-row-cal_purge');
+    await fireEvent.press(screen.getByTestId('calendar-trash-delete-calendar-cal_purge'));
+    await fireEvent.press(screen.getByTestId('calendar-trash-confirm-accept'));
+    await waitFor(() => {
+      expect(permanentlyDeletedBundleIds).toEqual(['cal_purge']);
+    });
+
+    // Returning from Trash refetches the invalidated Tasks query.
+    await fireEvent.press(screen.getByTestId('calendar-trash-back'));
+    await waitFor(() => {
+      expect(taskFetches).toBeGreaterThan(tasksBeforeRestore);
+    });
+
+    await act(async () => {
+      resetToastStore();
+    });
   });
 });

@@ -53,6 +53,10 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 	bookID := id.MustNew(id.PrefixAddressBook)
 	oldEvtID := id.MustNew(id.PrefixEvent)
 	newEvtID := id.MustNew(id.PrefixEvent)
+	oldCalTrashID := id.MustNew(id.PrefixCalendar)
+	newCalTrashID := id.MustNew(id.PrefixCalendar)
+	oldBundledEvtID := id.MustNew(id.PrefixEvent)
+	newBundledEvtID := id.MustNew(id.PrefixEvent)
 	oldCntID := id.MustNew(id.PrefixContact)
 	newCntID := id.MustNew(id.PrefixContact)
 	oldBookTrashID := id.MustNew(id.PrefixAddressBook)
@@ -91,15 +95,45 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 		}
 
 		if _, err := q.InsertCalendarEventTrash(ctx, sqlcgen.InsertCalendarEventTrashParams{
-			ID: oldEvtID, WorkspaceID: wsID, CalendarID: calID, Uid: oldEvtID,
-			Ical: sampleIcal(oldEvtID, "Expired Event"), Summary: "Expired Event",
+			ID: oldEvtID, WorkspaceID: wsID, CalendarID: sql.NullString{String: calID, Valid: true},
+			OriginalCalendarID: calID, CalendarName: "Personal", CalendarColor: "#2563eb",
+			Uid: oldEvtID, Ical: sampleIcal(oldEvtID, "Expired Event"), Summary: "Expired Event",
 			StartsAt: "2026-12-10T10:00:00Z", EndsAt: "2026-12-10T11:00:00Z", DeletedAt: expiredAt,
 		}); err != nil {
 			return err
 		}
 		if _, err := q.InsertCalendarEventTrash(ctx, sqlcgen.InsertCalendarEventTrashParams{
-			ID: newEvtID, WorkspaceID: wsID, CalendarID: calID, Uid: newEvtID,
-			Ical: sampleIcal(newEvtID, "Recent Event"), Summary: "Recent Event",
+			ID: newEvtID, WorkspaceID: wsID, CalendarID: sql.NullString{String: calID, Valid: true},
+			OriginalCalendarID: calID, CalendarName: "Personal", CalendarColor: "#2563eb",
+			Uid: newEvtID, Ical: sampleIcal(newEvtID, "Recent Event"), Summary: "Recent Event",
+			StartsAt: "2026-12-10T10:00:00Z", EndsAt: "2026-12-10T11:00:00Z", DeletedAt: recentAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertCalendarTrash(ctx, sqlcgen.InsertCalendarTrashParams{
+			ID: oldCalTrashID, WorkspaceID: wsID, Name: "Expired Calendar", Slug: "expired-cal",
+			Color: "#3b82f6", Hidden: false, DavExposed: true, DavColorAlpha: "FF", DeletedAt: expiredAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertCalendarEventTrash(ctx, sqlcgen.InsertCalendarEventTrashParams{
+			ID: oldBundledEvtID, WorkspaceID: wsID, CalendarName: "Expired Calendar", CalendarColor: "#3b82f6",
+			CalendarTrashID: sql.NullString{String: oldCalTrashID, Valid: true},
+			Uid:             oldBundledEvtID, Ical: sampleIcal(oldBundledEvtID, "Expired Bundled Event"), Summary: "Expired Bundled Event",
+			StartsAt: "2026-12-10T10:00:00Z", EndsAt: "2026-12-10T11:00:00Z", DeletedAt: expiredAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertCalendarTrash(ctx, sqlcgen.InsertCalendarTrashParams{
+			ID: newCalTrashID, WorkspaceID: wsID, Name: "Recent Calendar", Slug: "recent-cal",
+			Color: "#10b981", Hidden: false, DavExposed: true, DavColorAlpha: "FF", DeletedAt: recentAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertCalendarEventTrash(ctx, sqlcgen.InsertCalendarEventTrashParams{
+			ID: newBundledEvtID, WorkspaceID: wsID, CalendarName: "Recent Calendar", CalendarColor: "#10b981",
+			CalendarTrashID: sql.NullString{String: newCalTrashID, Valid: true},
+			Uid:             newBundledEvtID, Ical: sampleIcal(newBundledEvtID, "Recent Bundled Event"), Summary: "Recent Bundled Event",
 			StartsAt: "2026-12-10T10:00:00Z", EndsAt: "2026-12-10T11:00:00Z", DeletedAt: recentAt,
 		}); err != nil {
 			return err
@@ -173,9 +207,12 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 		}
 	}
 
-	var evtCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount int
+	var evtCount, calTrashCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM calendar_event_trash WHERE workspace_id = ?`, wsID).Scan(&evtCount); err != nil {
 		t.Fatalf("count evt trash: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM calendar_trash WHERE workspace_id = ?`, wsID).Scan(&calTrashCount); err != nil {
+		t.Fatalf("count calendar_trash: %v", err)
 	}
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM contact_trash WHERE workspace_id = ?`, wsID).Scan(&cntCount); err != nil {
 		t.Fatalf("count cnt trash: %v", err)
@@ -189,13 +226,30 @@ func TestMaintenancePurgesExpiredCalendarAndContactsTrash(t *testing.T) {
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM contact_trash_fts WHERE contact_trash_fts MATCH 'Expired'`).Scan(&cntFTSCount); err != nil {
 		t.Fatalf("count cnt fts: %v", err)
 	}
-	if evtCount != 1 || cntCount != 2 || bookTrashCount != 1 || evtFTSCount != 0 || cntFTSCount != 0 {
-		t.Fatalf("unexpected post-purge counts: evt=%d cnt=%d bookTrash=%d evtFTS=%d cntFTS=%d", evtCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount)
+	if evtCount != 2 || calTrashCount != 1 || cntCount != 2 || bookTrashCount != 1 || evtFTSCount != 0 || cntFTSCount != 0 {
+		t.Fatalf("unexpected post-purge counts: evt=%d calTrash=%d cnt=%d bookTrash=%d evtFTS=%d cntFTS=%d", evtCount, calTrashCount, cntCount, bookTrashCount, evtFTSCount, cntFTSCount)
 	}
 
 	calChanges, err := syncSvc.ListChanges(ctx, wsync.ListParams{WorkspaceID: wsID, Pillars: []string{"calendar"}, Limit: 20})
-	if err != nil || len(calChanges.Items) != 1 || calChanges.Items[0].ResourceType != "calendar_trash" || calChanges.Items[0].Op != wsync.OpDelete {
+	if err != nil || len(calChanges.Items) != 3 {
 		t.Fatalf("unexpected calendar workspace_changes: %+v err=%v", calChanges.Items, err)
+	}
+	sawOldEvt, sawOldBundledEvt, sawOldCal := false, false, false
+	for _, ch := range calChanges.Items {
+		if ch.Op != wsync.OpDelete {
+			t.Fatalf("unexpected op in calendar workspace_changes: %+v", ch)
+		}
+		switch {
+		case ch.ResourceType == "calendar_trash" && ch.ResourceID == oldEvtID:
+			sawOldEvt = true
+		case ch.ResourceType == "calendar_trash" && ch.ResourceID == oldBundledEvtID:
+			sawOldBundledEvt = true
+		case ch.ResourceType == "calendar_collection_trash" && ch.ResourceID == oldCalTrashID:
+			sawOldCal = true
+		}
+	}
+	if !sawOldEvt || !sawOldBundledEvt || !sawOldCal {
+		t.Fatalf("missing expected calendar delete changes: oldEvt=%v oldBundledEvt=%v oldCal=%v (%+v)", sawOldEvt, sawOldBundledEvt, sawOldCal, calChanges.Items)
 	}
 	cntChanges, err := syncSvc.ListChanges(ctx, wsync.ListParams{WorkspaceID: wsID, Pillars: []string{"contacts"}, Limit: 20})
 	if err != nil || len(cntChanges.Items) != 3 {

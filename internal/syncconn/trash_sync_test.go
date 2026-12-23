@@ -355,6 +355,92 @@ func TestSyncedAddressBookDisconnectRemoveDataPurgesContactTrash(t *testing.T) {
 	}
 }
 
+func TestSyncedCalendarDisconnectRemoveDataPurgesCalendarEventTrash(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+	ctx := t.Context()
+	wsID := env.workspaceID
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	calID := id.MustNew(id.PrefixCalendar)
+	calCollID := id.MustNew(id.PrefixSyncCollection)
+
+	var liveEvt, trashedEvt sqlcgen.CalendarEvent
+	err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateCalendar(ctx, sqlcgen.CreateCalendarParams{
+			ID: calID, WorkspaceID: wsID, Slug: "synced-remove-cal", Name: "Synced Remove Cal", Color: "#2563eb",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE calendars SET sync_connection_id = ? WHERE id = ?`, connID, calID); err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID: calCollID, ConnectionID: connID, WorkspaceID: wsID, Pillar: "calendar",
+			Href: "/calendars/alice/remove/", RemoteName: "Synced Remove Cal", RemoteColor: "#2563eb", RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE dav_collections SET calendar_id = ? WHERE id = ?`, calID, calCollID); err != nil {
+			return err
+		}
+		liveSummary, trashedSummary := "LiveSyncedEvent", "TrashedSyncedEvent"
+		start1, end1 := "2027-03-16T09:00:00", "2027-03-16T10:00:00"
+		start2, end2 := "2027-03-17T09:00:00", "2027-03-17T10:00:00"
+		var cerr error
+		liveEvt, cerr = env.cal.CreateEventTx(ctx, q, calendar.OriginProviderMirror(), wsID, calID, "", calendar.Fields{
+			Summary: &liveSummary, Start: &start1, End: &end1,
+		})
+		if cerr != nil {
+			return cerr
+		}
+		trashedEvt, cerr = env.cal.CreateEventTx(ctx, q, calendar.OriginProviderMirror(), wsID, calID, "", calendar.Fields{
+			Summary: &trashedSummary, Start: &start2, End: &end2,
+		})
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("seed synced calendar: %v", err)
+	}
+
+	userOrigin := calendar.OriginUser(env.userID, calendar.InvitationOptions{})
+	if err := env.cal.DeleteEvent(ctx, env.principal, userOrigin, trashedEvt.ID, calendar.CollectionETag(trashedEvt.ID, trashedEvt.Version), calendar.EventScope{}); err != nil {
+		t.Fatalf("trash synced event: %v", err)
+	}
+
+	preview, err := env.svc.PreviewDisconnect(ctx, wsID, connID)
+	if err != nil {
+		t.Fatalf("PreviewDisconnect: %v", err)
+	}
+	if err := env.svc.DisconnectConnection(ctx, env.principal, connID, preview.Events, preview.Contacts, false); err != nil {
+		t.Fatalf("DisconnectConnection(keepCopies=false): %v", err)
+	}
+
+	for _, check := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"live events", `SELECT COUNT(*) FROM calendar_events WHERE id IN (?, ?)`, []any{liveEvt.ID, trashedEvt.ID}},
+		{"calendar_event_trash", `SELECT COUNT(*) FROM calendar_event_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"calendar_trash", `SELECT COUNT(*) FROM calendar_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"calendar_trash_fts", `SELECT COUNT(*) FROM calendar_trash_fts WHERE event_id = ?`, []any{trashedEvt.ID}},
+	} {
+		var count int
+		if err := env.store.Reader().QueryRowContext(ctx, check.query, check.args...).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", check.name, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count after disconnect(keepCopies=false) = %d, want 0", check.name, count)
+		}
+	}
+}
+
 func TestSyncedTrashRestorePendingDeleteUIDClashAllocatesFreshID(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t, nil)

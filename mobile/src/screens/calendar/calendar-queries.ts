@@ -24,6 +24,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 
+import type { CapabilitySource } from '@/auth/capabilities';
 import {
   addCivilDays,
   fetchCalendars,
@@ -72,6 +73,27 @@ import {
 } from './calendar-projection';
 
 import { CALENDAR_QUERY_KEYS } from './query-keys';
+import {
+  fetchCalendarCollectionTrashListIfSupported,
+  supportsCalendarTrash,
+  type CalendarCollectionTrashListBody,
+} from './calendar-collection-trash';
+
+export {
+  deleteCalendarCollectionTrashItem,
+  deleteLocalCalendar,
+  fetchCalendarCollectionTrashDetail,
+  fetchCalendarCollectionTrashList,
+  fetchCalendarCollectionTrashListIfSupported,
+  mergeCalendarTrashEntries,
+  restoreCalendarCollectionTrashItem,
+  supportsCalendarTrash,
+  type CalendarCollectionTrashDetailResource,
+  type CalendarCollectionTrashListBody,
+  type CalendarCollectionTrashRestoreOutputBody,
+  type CalendarCollectionTrashSummaryResource,
+  type CalendarTrashEntry,
+} from './calendar-collection-trash';
 
 export { CALENDAR_QUERY_KEYS };
 
@@ -1439,6 +1461,19 @@ export function useCalendarTrashQuery(
     queryFn: ({ pageParam, signal }) =>
       fetchCalendarTrashPage(apiClient!, { cursor: pageParam, signal }),
     getNextPageParam: (page) => (page.hasMore && page.nextCursor ? page.nextCursor : undefined),
+  });
+}
+
+export function useCalendarCollectionTrashQuery(
+  apiClient: OutpostApiClient | null,
+  capabilities: CapabilitySource,
+  enabled = true,
+): UseQueryResult<CalendarCollectionTrashListBody, Error> {
+  const supported = supportsCalendarTrash(capabilities);
+  return useQuery({
+    queryKey: [...CALENDAR_QUERY_KEYS.calendarTrash, supported ? 'enabled' : 'disabled'],
+    enabled: Boolean(apiClient) && enabled && supported,
+    queryFn: () => fetchCalendarCollectionTrashListIfSupported(apiClient!, capabilities),
   });
 }
 

@@ -8,7 +8,7 @@ import {
   Trash2,
   WifiOff,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -27,14 +27,30 @@ import {
   projectToViewerWallClock,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
+import {
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
+import {
+  mergeCalendarTrashEntries,
+  type CalendarCollectionTrashDetailResource,
+  type CalendarCollectionTrashSummaryResource,
+  type CalendarTrashEntry,
+} from './calendar-collection-trash';
 import {
   DEFAULT_CALENDAR_COLOR,
   buildCalendarSyncSettingsUrl,
   type CalendarSyncBannerInfo,
   type CalendarTrashItemResource,
 } from './calendar-projection';
+
+const EMPTY_TRASH_CALENDARS: readonly CalendarCollectionTrashSummaryResource[] = [];
+
+function formatEventCount(count: number): string {
+  return count === 1 ? '1 event' : `${count} events`;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Non-blocking Sync Conflict banner linking to HTTPS-validated web Settings  */
@@ -126,6 +142,8 @@ export function CalendarSyncConflictBanner({
 
 export interface CalendarTrashViewProps {
   readonly items: readonly CalendarTrashItemResource[];
+  readonly calendars?: readonly CalendarCollectionTrashSummaryResource[];
+  readonly supportsCalendarTrash?: boolean;
   readonly retentionDays: number;
   readonly timezone: string;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
@@ -141,12 +159,22 @@ export interface CalendarTrashViewProps {
   readonly onLoadMore?: () => void;
   readonly onRestore: (item: CalendarTrashItemResource) => void | Promise<void>;
   readonly onPermanentDelete: (item: CalendarTrashItemResource) => void | Promise<void>;
+  readonly onRestoreCalendar?: (
+    calendar: CalendarCollectionTrashSummaryResource,
+  ) => void | Promise<void>;
+  readonly onPermanentDeleteCalendar?: (
+    calendar: CalendarCollectionTrashSummaryResource,
+  ) => void | Promise<void>;
+  readonly onLoadCalendarDetail?: (
+    trashCalendarId: string,
+  ) => Promise<CalendarCollectionTrashDetailResource>;
   readonly onEmptyTrash: () => void | Promise<void>;
   readonly testID?: string;
 }
 
 type ConfirmAction =
   | { readonly kind: 'item'; readonly item: CalendarTrashItemResource }
+  | { readonly kind: 'calendar'; readonly calendar: CalendarCollectionTrashSummaryResource }
   | { readonly kind: 'all' };
 
 function safeSwatch(color?: string | null): string {
@@ -191,15 +219,17 @@ function formatTrashWhen(
 }
 
 /**
- * Calendar Trash view (#1118):
- * - Virtualized `FlatList` of soft-deleted Calendar events with retention-days notice
- * - Restore (`POST /api/v1/calendar/trash/{id}/restore`), permanent delete with confirmation
- *   (`DELETE /api/v1/calendar/trash/{id}`), and Empty Trash with confirmation
- *   (`POST /api/v1/calendar/trash/empty`)
- * - Honors all 3 tablet Surface styles (`inset`, `hybrid`, `flat`) and `Phone look` in Light & Dark
+ * Calendar Trash view (#1118, #1321):
+ * - Virtualized `FlatList` combining trashed local Calendar bundles and
+ *   soft-deleted Calendar events with retention-days notice
+ * - Atomic local Calendar bundle preview & restore, individual event Restore,
+ *   permanent delete with confirmation, and Empty Trash with confirmation
+ * - Honors tablet Flat Architectural lock / surface metrics and `Phone look` in Light & Dark
  */
 export function CalendarTrashView({
   items,
+  calendars = EMPTY_TRASH_CALENDARS,
+  supportsCalendarTrash = false,
   retentionDays,
   timezone,
   dateTimePrefs,
@@ -215,6 +245,9 @@ export function CalendarTrashView({
   onLoadMore,
   onRestore,
   onPermanentDelete,
+  onRestoreCalendar,
+  onPermanentDeleteCalendar,
+  onLoadCalendarDetail,
   onEmptyTrash,
   testID = 'calendar-trash-view',
 }: CalendarTrashViewProps) {
@@ -226,6 +259,60 @@ export function CalendarTrashView({
   const actionsDisabled = isOffline || busy;
 
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [previewCalendar, setPreviewCalendar] =
+    useState<CalendarCollectionTrashSummaryResource | null>(null);
+  const [previewDetail, setPreviewDetail] =
+    useState<CalendarCollectionTrashDetailResource | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const previewReqSeqRef = useRef(0);
+
+  const entries = useMemo(
+    () => mergeCalendarTrashEntries(items, calendars, { hasMoreEvents: hasMore }),
+    [calendars, hasMore, items],
+  );
+
+  const closePreview = useCallback(() => {
+    previewReqSeqRef.current += 1;
+    setPreviewCalendar(null);
+    setPreviewDetail(null);
+    setPreviewLoading(false);
+    setPreviewError(null);
+  }, []);
+
+  const handleOpenCalendarPreview = useCallback(
+    async (cal: CalendarCollectionTrashSummaryResource) => {
+      if (!onLoadCalendarDetail) {
+        return;
+      }
+      const seq = ++previewReqSeqRef.current;
+      setPreviewCalendar(cal);
+      setPreviewDetail(null);
+      setPreviewError(null);
+      setPreviewLoading(true);
+      try {
+        const detail = await onLoadCalendarDetail(cal.id);
+        if (previewReqSeqRef.current !== seq) {
+          return;
+        }
+        setPreviewDetail(detail);
+      } catch (err) {
+        if (previewReqSeqRef.current !== seq) {
+          return;
+        }
+        setPreviewError(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load this trashed Calendar.',
+        );
+      } finally {
+        if (previewReqSeqRef.current === seq) {
+          setPreviewLoading(false);
+        }
+      }
+    },
+    [onLoadCalendarDetail],
+  );
 
   const handleAcceptConfirm = useCallback(async () => {
     if (!confirmAction) {
@@ -235,41 +322,182 @@ export function CalendarTrashView({
     setConfirmAction(null);
     if (action.kind === 'item') {
       await onPermanentDelete(action.item);
+    } else if (action.kind === 'calendar') {
+      if (previewCalendar?.id === action.calendar.id) {
+        closePreview();
+      }
+      await onPermanentDeleteCalendar?.(action.calendar);
     } else {
+      closePreview();
       await onEmptyTrash();
     }
-  }, [confirmAction, onEmptyTrash, onPermanentDelete]);
+  }, [
+    closePreview,
+    confirmAction,
+    onEmptyTrash,
+    onPermanentDelete,
+    onPermanentDeleteCalendar,
+    previewCalendar?.id,
+  ]);
 
-  const renderItem = useCallback(
-    ({ item }: ListRenderItemInfo<CalendarTrashItemResource>) => {
+  const handleRestoreCalendarPress = useCallback(
+    async (cal: CalendarCollectionTrashSummaryResource) => {
+      if (previewCalendar?.id === cal.id) {
+        closePreview();
+      }
+      await onRestoreCalendar?.(cal);
+    },
+    [closePreview, onRestoreCalendar, previewCalendar?.id],
+  );
+
+  const renderEntry = useCallback(
+    ({ item: entry }: ListRenderItemInfo<CalendarTrashEntry>) => {
+      const rowContainerStyle = isCardSurface
+        ? {
+            marginHorizontal: spacing.md,
+            marginVertical: spacing.xs,
+            borderRadius: metrics.itemRadius,
+            borderWidth: 1,
+            borderColor: colors.borderHairline,
+            backgroundColor: colors.bgElevated,
+            padding: spacing.md,
+          }
+        : {
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: colors.borderHairline,
+            backgroundColor: colors.bgCanvas,
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+            paddingVertical: spacing.md,
+          };
+
+      if (entry.kind === 'calendar') {
+        const { calendar: cal } = entry;
+        const swatch = safeSwatch(cal.color);
+        const deleted = formatDeletedLabel(cal.deleted_at, timezone, dateTimePrefs);
+        const headerContent = (
+          <View style={styles.rowMain}>
+            <View style={styles.rowTitleLine}>
+              <View style={[styles.swatch, { backgroundColor: swatch }]} />
+              <CalendarIcon size={14} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text
+                numberOfLines={2}
+                style={[typography.body, styles.rowTitle, { color: colors.textPrimary }]}
+              >
+                {cal.name}
+              </Text>
+              <View
+                style={[
+                  styles.recurringBadge,
+                  {
+                    borderRadius: radii.xs,
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                  },
+                ]}
+              >
+                <Text style={[styles.badgeText, { color: colors.textSecondary }]}>Calendar</Text>
+              </View>
+            </View>
+            <View style={styles.metaLine}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {formatEventCount(cal.event_count)}
+              </Text>
+              {deleted ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  · Deleted {deleted}
+                </Text>
+              ) : null}
+            </View>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              Restores calendar and events together.
+            </Text>
+          </View>
+        );
+
+        return (
+          <View
+            testID={`calendar-trash-calendar-row-${cal.id}`}
+            style={[styles.row, rowContainerStyle]}
+          >
+            {onLoadCalendarDetail ? (
+              <Pressable
+                testID={`calendar-trash-calendar-preview-trigger-${cal.id}`}
+                onPress={() => void handleOpenCalendarPreview(cal)}
+                accessibilityRole="button"
+                accessibilityLabel={`Preview trashed Calendar ${cal.name}`}
+              >
+                {headerContent}
+              </Pressable>
+            ) : (
+              headerContent
+            )}
+
+            <View style={styles.rowActions}>
+              <Pressable
+                testID={`calendar-trash-restore-calendar-${cal.id}`}
+                disabled={actionsDisabled || !onRestoreCalendar}
+                onPress={() => void handleRestoreCalendarPress(cal)}
+                accessibilityRole="button"
+                accessibilityLabel={`Restore Calendar ${cal.name}`}
+                accessibilityState={{ disabled: actionsDisabled || !onRestoreCalendar }}
+                style={({ pressed }) => [
+                  styles.actionBtn,
+                  {
+                    borderRadius: radii.sm,
+                    borderColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    opacity: actionsDisabled || !onRestoreCalendar ? 0.45 : 1,
+                  },
+                ]}
+              >
+                <RotateCcw size={13} color={colors.accentText} strokeWidth={2} />
+                <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                  Restore calendar
+                </Text>
+              </Pressable>
+
+              <Pressable
+                testID={`calendar-trash-delete-calendar-${cal.id}`}
+                disabled={actionsDisabled || !onPermanentDeleteCalendar}
+                onPress={() => setConfirmAction({ kind: 'calendar', calendar: cal })}
+                accessibilityRole="button"
+                accessibilityLabel={`Delete Calendar ${cal.name} permanently`}
+                accessibilityState={{ disabled: actionsDisabled || !onPermanentDeleteCalendar }}
+                style={({ pressed }) => [
+                  styles.actionBtn,
+                  {
+                    borderRadius: radii.sm,
+                    borderColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    opacity: actionsDisabled || !onPermanentDeleteCalendar ? 0.45 : 1,
+                  },
+                ]}
+              >
+                <Trash2 size={13} color={colors.statusErr} strokeWidth={1.9} />
+                <Text style={[typography.caption, { color: colors.statusErr }]}>
+                  Delete permanently
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        );
+      }
+
+      const item = entry.event;
       const title = item.summary?.trim() || '(No title)';
       const when = formatTrashWhen(item, timezone, dateTimePrefs);
       const deleted = formatDeletedLabel(item.deleted_at, timezone, dateTimePrefs);
       const swatch = safeSwatch(item.calendar_color);
+      const calendarLabel = item.calendar_name
+        ? item.calendar_id
+          ? item.calendar_name
+          : `Formerly in ${item.calendar_name}`
+        : '';
 
       return (
         <View
           testID={`calendar-trash-row-${item.id}`}
-          style={[
-            styles.row,
-            isCardSurface
-              ? {
-                  marginHorizontal: spacing.md,
-                  marginVertical: spacing.xs,
-                  borderRadius: metrics.itemRadius,
-                  borderWidth: 1,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: colors.bgElevated,
-                  padding: spacing.md,
-                }
-              : {
-                  borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomColor: colors.borderHairline,
-                  backgroundColor: colors.bgCanvas,
-                  paddingHorizontal: metrics.contentPaddingHorizontal,
-                  paddingVertical: spacing.md,
-                },
-          ]}
+          style={[styles.row, rowContainerStyle]}
         >
           <View style={styles.rowMain}>
             <View style={styles.rowTitleLine}>
@@ -304,11 +532,11 @@ export function CalendarTrashView({
             ) : null}
 
             <View style={styles.metaLine}>
-              {item.calendar_name ? (
+              {calendarLabel ? (
                 <View style={styles.metaChip}>
                   <CalendarIcon size={11} color={colors.textMuted} strokeWidth={1.9} />
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    {item.calendar_name}
+                    {calendarLabel}
                   </Text>
                 </View>
               ) : null}
@@ -388,10 +616,15 @@ export function CalendarTrashView({
       colors.textPrimary,
       colors.textSecondary,
       dateTimePrefs,
+      handleOpenCalendarPreview,
+      handleRestoreCalendarPress,
       isCardSurface,
       metrics.contentPaddingHorizontal,
       metrics.itemRadius,
+      onLoadCalendarDetail,
+      onPermanentDeleteCalendar,
       onRestore,
+      onRestoreCalendar,
       radii.sm,
       radii.xs,
       spacing.md,
@@ -441,7 +674,7 @@ export function CalendarTrashView({
           </Text>
         </Pressable>
 
-        {items.length > 0 ? (
+        {entries.length > 0 ? (
           <Pressable
             testID="calendar-trash-empty-button"
             disabled={actionsDisabled}
@@ -559,12 +792,20 @@ export function CalendarTrashView({
           ]}
         >
           <Text style={[typography.secondary, { color: colors.textPrimary, fontWeight: '600' }]}>
-            {confirmAction.kind === 'all' ? 'Empty Calendar Trash?' : 'Delete permanently?'}
+            {confirmAction.kind === 'all'
+              ? 'Empty Calendar Trash?'
+              : confirmAction.kind === 'calendar'
+                ? 'Delete Calendar permanently?'
+                : 'Delete permanently?'}
           </Text>
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {confirmAction.kind === 'all'
-              ? 'Every event in Calendar Trash will be permanently deleted. This cannot be undone.'
-              : `"${confirmAction.item.summary?.trim() || '(No title)'}" will be removed permanently. This cannot be undone.`}
+              ? calendars.length > 0 || supportsCalendarTrash
+                ? 'Every event and calendar in Calendar Trash will be permanently deleted. This cannot be undone.'
+                : 'Every event in Calendar Trash will be permanently deleted. This cannot be undone.'
+              : confirmAction.kind === 'calendar'
+                ? `"${confirmAction.calendar.name}" and its ${formatEventCount(confirmAction.calendar.event_count)} will be removed permanently. This cannot be undone.`
+                : `"${confirmAction.item.summary?.trim() || '(No title)'}" will be removed permanently. This cannot be undone.`}
           </Text>
           <View style={styles.confirmActions}>
             <Pressable
@@ -604,29 +845,31 @@ export function CalendarTrashView({
       ) : null}
 
       {/* Body */}
-      {isLoading && items.length === 0 ? (
+      {isLoading && entries.length === 0 ? (
         <View style={styles.centeredState}>
           <ActivityIndicator color={colors.accent} />
           <Text style={[typography.secondary, { color: colors.textSecondary }]}>
             Loading Trash…
           </Text>
         </View>
-      ) : items.length === 0 ? (
+      ) : entries.length === 0 ? (
         <View testID="calendar-trash-empty" style={styles.centeredState}>
           <Trash2 size={28} color={colors.textMuted} strokeWidth={1.6} />
           <Text style={[typography.body, { color: colors.textPrimary, fontWeight: '600' }]}>
             Trash is empty.
           </Text>
           <Text style={[typography.caption, styles.emptySubtext, { color: colors.textSecondary }]}>
-            {`Deleted events stay here for ${retentionDays} days before being permanently removed.`}
+            {supportsCalendarTrash
+              ? `Deleted events and calendars stay here for ${retentionDays} days before being permanently removed.`
+              : `Deleted events stay here for ${retentionDays} days before being permanently removed.`}
           </Text>
         </View>
       ) : (
         <FlatList
           testID="calendar-trash-list"
-          data={items}
-          keyExtractor={(item) => item.id}
-          renderItem={renderItem}
+          data={entries}
+          keyExtractor={(entry) => `${entry.kind}:${entry.id}`}
+          renderItem={renderEntry}
           refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
           onEndReached={() => {
             if (hasMore && !isLoadingMore) {
@@ -669,6 +912,96 @@ export function CalendarTrashView({
           contentContainerStyle={styles.listContent}
         />
       )}
+
+      {/* Read-only trashed Calendar bundle preview sheet */}
+      <SwipeDismissSheet
+        visible={previewCalendar !== null}
+        onDismiss={closePreview}
+        testID="calendar-trash-bundle-preview-sheet"
+        backdropAccessibilityLabel="Close trashed Calendar preview"
+      >
+        {previewCalendar ? (
+          <View style={styles.previewSheetRoot}>
+            <View
+              style={[
+                styles.previewHeader,
+                { borderBottomColor: colors.borderHairline, paddingHorizontal: spacing.md },
+              ]}
+            >
+              <View style={styles.rowTitleLine}>
+                <View
+                  style={[styles.swatch, { backgroundColor: safeSwatch(previewCalendar.color) }]}
+                />
+                <CalendarIcon size={16} color={colors.textSecondary} strokeWidth={1.85} />
+                <Text
+                  numberOfLines={1}
+                  style={[typography.body, styles.rowTitle, { color: colors.textPrimary }]}
+                >
+                  {previewCalendar.name}
+                </Text>
+              </View>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {`${formatEventCount(previewCalendar.event_count)} · Deleted ${formatDeletedLabel(previewCalendar.deleted_at, timezone, dateTimePrefs)}`}
+              </Text>
+            </View>
+
+            <SwipeDismissSheetScrollView
+              style={styles.previewBody}
+              contentContainerStyle={{ padding: spacing.md, gap: spacing.sm }}
+            >
+              {previewLoading ? (
+                <View style={styles.previewCentered}>
+                  <ActivityIndicator color={colors.accent} />
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Loading calendar events…
+                  </Text>
+                </View>
+              ) : previewError ? (
+                <Text style={[typography.caption, { color: colors.statusErr }]}>
+                  {previewError}
+                </Text>
+              ) : previewDetail && previewDetail.events.length > 0 ? (
+                <>
+                  {previewDetail.events.map((ev) => {
+                    const evTitle = ev.summary?.trim() || '(No title)';
+                    const evWhen = formatTrashWhen(ev, timezone, dateTimePrefs);
+                    return (
+                      <View
+                        key={ev.id}
+                        testID={`calendar-trash-preview-event-${ev.id}`}
+                        style={[
+                          styles.previewEventRow,
+                          { borderBottomColor: colors.borderHairline },
+                        ]}
+                      >
+                        <Text
+                          style={[typography.secondary, { color: colors.textPrimary, fontWeight: '500' }]}
+                        >
+                          {evTitle}
+                        </Text>
+                        {evWhen ? (
+                          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                            {evWhen}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                  {previewDetail.event_count > previewDetail.events.length ? (
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      {`Showing ${previewDetail.events.length} of ${previewDetail.event_count} events.`}
+                    </Text>
+                  ) : null}
+                </>
+              ) : (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  No events were in this calendar.
+                </Text>
+              )}
+            </SwipeDismissSheetScrollView>
+          </View>
+        ) : null}
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -799,13 +1132,36 @@ const styles = StyleSheet.create({
     gap: 5,
     minHeight: 34,
     paddingHorizontal: 10,
+    paddingVertical: 6,
     borderWidth: 1,
   },
   footerWrap: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
     paddingVertical: 14,
+    gap: 6,
+  },
+  previewSheetRoot: {
+    maxHeight: 460,
+  },
+  previewHeader: {
+    gap: 4,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  previewBody: {
+    maxHeight: 380,
+  },
+  previewCentered: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 24,
+  },
+  previewEventRow: {
+    gap: 2,
+    paddingBottom: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
 });

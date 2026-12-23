@@ -17,6 +17,7 @@ export const CALENDAR_QUERY_KEYS = {
   calendars: CALENDARS_QUERY_KEY,
   syncConnections: ['calendar', 'sync-connections'] as const,
   trash: ['calendar', 'trash'] as const,
+  calendarTrash: ['calendar', 'calendar-trash'] as const,
   eventDetailRoot: (eventId: string) => ['calendar', 'event', eventId] as const,
   eventDetail: (eventId: string, recurrenceId?: string | null) =>
     ['calendar', 'event', eventId, recurrenceId ?? ''] as const,

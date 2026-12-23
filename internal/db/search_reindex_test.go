@@ -218,10 +218,21 @@ func TestReindexCalendarAndContactsTrashSearch(t *testing.T) {
 	exec(`INSERT INTO users (id, email, username, display_name, password_hash, is_admin, status, storage_slug, created_at, updated_at)
 		VALUES (?, 'trash@example.test', 'trashuser', 'Trash User', 'hash', 0, 'active', 'trashuser', ?, ?)`, userID, now, now)
 	exec(`INSERT INTO workspaces (id, user_id, created_at) VALUES (?, ?, ?)`, wsID, userID, now)
+	calTrashID := "cal_01965f00-0000-7000-8000-00000000009a"
+	bundledEvtID := "evt_01965f00-0000-7000-8000-00000000009a"
+	orphanCalEvtID := "evt_01965f00-0000-7000-8000-00000000009b"
 	exec(`INSERT INTO calendars (id, workspace_id, slug, name, color) VALUES (?, ?, 'personal', 'Personal', '#2563eb')`, calID, wsID)
-	exec(`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, uid, ical, summary, starts_at, deleted_at)
-		VALUES (?, ?, ?, 'uid-trashed-1', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'Trashed Standup', '2027-03-16T09:00:00Z', ?)`,
-		evtID, wsID, calID, now)
+	exec(`INSERT INTO calendar_trash (id, workspace_id, name, slug, color, hidden, dav_exposed, deleted_at)
+		VALUES (?, ?, 'Deleted Calendar', 'deleted-cal', '#2563eb', 0, 1, ?)`, calTrashID, wsID, now)
+	exec(`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, deleted_at)
+		VALUES (?, ?, ?, ?, 'Personal', '#2563eb', NULL, 'uid-trashed-1', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'Trashed Standup', '2027-03-16T09:00:00Z', ?)`,
+		evtID, wsID, calID, calID, now)
+	exec(`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, deleted_at)
+		VALUES (?, ?, NULL, '', 'Deleted Calendar', '#2563eb', ?, 'uid-trashed-2', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'Bundled Standup', '2027-03-17T09:00:00Z', ?)`,
+		bundledEvtID, wsID, calTrashID, now)
+	exec(`INSERT INTO calendar_event_trash (id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, ical, summary, starts_at, deleted_at)
+		VALUES (?, ?, NULL, '', 'Former Calendar', '#2563eb', NULL, 'uid-trashed-3', 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'Orphan Standup', '2027-03-18T09:00:00Z', ?)`,
+		orphanCalEvtID, wsID, now)
 	bookTrashID := "abk_01965f00-0000-7000-8000-00000000009a"
 	bundledCntID := "cnt_01965f00-0000-7000-8000-00000000009a"
 	orphanBookCntID := "cnt_01965f00-0000-7000-8000-00000000009b"
@@ -251,12 +262,14 @@ func TestReindexCalendarAndContactsTrashSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReindexCalendarSearch: %v", err)
 	}
-	if calIndexed != 1 {
-		t.Fatalf("ReindexCalendarSearch count = %d, want 1", calIndexed)
+	if calIndexed != 3 {
+		t.Fatalf("ReindexCalendarSearch count = %d, want 3", calIndexed)
 	}
-	var calTrashFTS int64
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE event_id = ?`, evtID).Scan(&calTrashFTS); err != nil || calTrashFTS != 1 {
-		t.Fatalf("calendar_trash_fts count for %s = %d (err=%v), want 1", evtID, calTrashFTS, err)
+	for _, wantEvtID := range []string{evtID, bundledEvtID, orphanCalEvtID} {
+		var calTrashFTS int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE event_id = ?`, wantEvtID).Scan(&calTrashFTS); err != nil || calTrashFTS != 1 {
+			t.Fatalf("calendar_trash_fts count for %s = %d (err=%v), want 1", wantEvtID, calTrashFTS, err)
+		}
 	}
 	var calTrashOrphan int64
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM calendar_trash_fts WHERE event_id = 'evt_orphan'`).Scan(&calTrashOrphan); err != nil || calTrashOrphan != 0 {

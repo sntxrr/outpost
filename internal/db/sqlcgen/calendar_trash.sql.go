@@ -30,6 +30,112 @@ func (q *Queries) CalendarEventDAVNameInUse(ctx context.Context, arg CalendarEve
 	return exists, err
 }
 
+const countIndependentCalendarEventTrashInWorkspace = `-- name: CountIndependentCalendarEventTrashInWorkspace :one
+SELECT count(*) FROM calendar_event_trash
+WHERE workspace_id = ?1
+  AND calendar_trash_id IS NULL
+  AND deleted_at > ?2
+`
+
+type CountIndependentCalendarEventTrashInWorkspaceParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Cutoff      string `json:"cutoff"`
+}
+
+func (q *Queries) CountIndependentCalendarEventTrashInWorkspace(ctx context.Context, arg CountIndependentCalendarEventTrashInWorkspaceParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countIndependentCalendarEventTrashInWorkspace, arg.WorkspaceID, arg.Cutoff)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countNonExpiredCalendarTrashInWorkspace = `-- name: CountNonExpiredCalendarTrashInWorkspace :one
+SELECT count(*) FROM calendar_trash
+WHERE workspace_id = ?1
+  AND deleted_at > ?2
+`
+
+type CountNonExpiredCalendarTrashInWorkspaceParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Cutoff      string `json:"cutoff"`
+}
+
+func (q *Queries) CountNonExpiredCalendarTrashInWorkspace(ctx context.Context, arg CountNonExpiredCalendarTrashInWorkspaceParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countNonExpiredCalendarTrashInWorkspace, arg.WorkspaceID, arg.Cutoff)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createRestoredCalendar = `-- name: CreateRestoredCalendar :one
+INSERT INTO calendars (
+    id, workspace_id, slug, name, color, hidden, dav_exposed,
+    dav_color_alpha, dav_symbolic_color, dav_order
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (workspace_id, slug) DO NOTHING
+RETURNING id, workspace_id, slug, name, version, color, hidden, sync_connection_id, read_only, dav_exposed, dav_revision, dav_color_alpha, dav_symbolic_color, dav_order
+`
+
+type CreateRestoredCalendarParams struct {
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Slug             string `json:"slug"`
+	Name             string `json:"name"`
+	Color            string `json:"color"`
+	Hidden           bool   `json:"hidden"`
+	DavExposed       bool   `json:"dav_exposed"`
+	DavColorAlpha    string `json:"dav_color_alpha"`
+	DavSymbolicColor string `json:"dav_symbolic_color"`
+	DavOrder         int64  `json:"dav_order"`
+}
+
+func (q *Queries) CreateRestoredCalendar(ctx context.Context, arg CreateRestoredCalendarParams) (Calendar, error) {
+	row := q.db.QueryRowContext(ctx, createRestoredCalendar,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Slug,
+		arg.Name,
+		arg.Color,
+		arg.Hidden,
+		arg.DavExposed,
+		arg.DavColorAlpha,
+		arg.DavSymbolicColor,
+		arg.DavOrder,
+	)
+	var i Calendar
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Slug,
+		&i.Name,
+		&i.Version,
+		&i.Color,
+		&i.Hidden,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+		&i.DavRevision,
+		&i.DavColorAlpha,
+		&i.DavSymbolicColor,
+		&i.DavOrder,
+	)
+	return i, err
+}
+
+const deleteCalendar = `-- name: DeleteCalendar :exec
+DELETE FROM calendars WHERE workspace_id = ? AND id = ?
+`
+
+type DeleteCalendarParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) DeleteCalendar(ctx context.Context, arg DeleteCalendarParams) error {
+	_, err := q.db.ExecContext(ctx, deleteCalendar, arg.WorkspaceID, arg.ID)
+	return err
+}
+
 const deleteCalendarEventTrash = `-- name: DeleteCalendarEventTrash :execrows
 DELETE FROM calendar_event_trash WHERE workspace_id = ? AND id = ?
 `
@@ -41,6 +147,23 @@ type DeleteCalendarEventTrashParams struct {
 
 func (q *Queries) DeleteCalendarEventTrash(ctx context.Context, arg DeleteCalendarEventTrashParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteCalendarEventTrash, arg.WorkspaceID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteCalendarTrash = `-- name: DeleteCalendarTrash :execrows
+DELETE FROM calendar_trash WHERE workspace_id = ? AND id = ?
+`
+
+type DeleteCalendarTrashParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) DeleteCalendarTrash(ctx context.Context, arg DeleteCalendarTrashParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteCalendarTrash, arg.WorkspaceID, arg.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -59,6 +182,18 @@ func (q *Queries) DeleteExpiredCalendarEventTrash(ctx context.Context, deletedAt
 	return result.RowsAffected()
 }
 
+const deleteExpiredCalendarTrash = `-- name: DeleteExpiredCalendarTrash :execrows
+DELETE FROM calendar_trash WHERE deleted_at <= ?
+`
+
+func (q *Queries) DeleteExpiredCalendarTrash(ctx context.Context, deletedAt string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredCalendarTrash, deletedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const emptyCalendarEventTrash = `-- name: EmptyCalendarEventTrash :execrows
 DELETE FROM calendar_event_trash WHERE workspace_id = ?
 `
@@ -69,6 +204,94 @@ func (q *Queries) EmptyCalendarEventTrash(ctx context.Context, workspaceID strin
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const emptyCalendarTrash = `-- name: EmptyCalendarTrash :execrows
+DELETE FROM calendar_trash WHERE workspace_id = ?
+`
+
+func (q *Queries) EmptyCalendarTrash(ctx context.Context, workspaceID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, emptyCalendarTrash, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const findCalendarEventTrashByUIDForLink = `-- name: FindCalendarEventTrashByUIDForLink :one
+SELECT id, calendar_id, calendar_trash_id, uid, summary, starts_at, recurring, deleted_at
+FROM calendar_event_trash
+WHERE workspace_id = ?1
+  AND uid = ?2
+  AND deleted_at > ?3
+ORDER BY deleted_at DESC, id DESC
+LIMIT 1
+`
+
+type FindCalendarEventTrashByUIDForLinkParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Uid         string `json:"uid"`
+	Cutoff      string `json:"cutoff"`
+}
+
+type FindCalendarEventTrashByUIDForLinkRow struct {
+	ID              string         `json:"id"`
+	CalendarID      sql.NullString `json:"calendar_id"`
+	CalendarTrashID sql.NullString `json:"calendar_trash_id"`
+	Uid             string         `json:"uid"`
+	Summary         string         `json:"summary"`
+	StartsAt        string         `json:"starts_at"`
+	Recurring       int64          `json:"recurring"`
+	DeletedAt       string         `json:"deleted_at"`
+}
+
+func (q *Queries) FindCalendarEventTrashByUIDForLink(ctx context.Context, arg FindCalendarEventTrashByUIDForLinkParams) (FindCalendarEventTrashByUIDForLinkRow, error) {
+	row := q.db.QueryRowContext(ctx, findCalendarEventTrashByUIDForLink, arg.WorkspaceID, arg.Uid, arg.Cutoff)
+	var i FindCalendarEventTrashByUIDForLinkRow
+	err := row.Scan(
+		&i.ID,
+		&i.CalendarID,
+		&i.CalendarTrashID,
+		&i.Uid,
+		&i.Summary,
+		&i.StartsAt,
+		&i.Recurring,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const findFallbackWritableCalendar = `-- name: FindFallbackWritableCalendar :one
+SELECT id, workspace_id, slug, name, version, color, hidden, sync_connection_id, read_only, dav_exposed, dav_revision, dav_color_alpha, dav_symbolic_color, dav_order FROM calendars
+WHERE workspace_id = ?
+  AND read_only = FALSE
+  AND sync_connection_id IS NULL
+ORDER BY
+    CASE WHEN slug = 'calendar' THEN 0 ELSE 1 END ASC,
+    id ASC
+LIMIT 1
+`
+
+func (q *Queries) FindFallbackWritableCalendar(ctx context.Context, workspaceID string) (Calendar, error) {
+	row := q.db.QueryRowContext(ctx, findFallbackWritableCalendar, workspaceID)
+	var i Calendar
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Slug,
+		&i.Name,
+		&i.Version,
+		&i.Color,
+		&i.Hidden,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+		&i.DavRevision,
+		&i.DavColorAlpha,
+		&i.DavSymbolicColor,
+		&i.DavOrder,
+	)
+	return i, err
 }
 
 const getCalendarEventInvitationRaw = `-- name: GetCalendarEventInvitationRaw :one
@@ -98,25 +321,35 @@ func (q *Queries) GetCalendarEventInvitationRaw(ctx context.Context, arg GetCale
 }
 
 const getCalendarEventTrash = `-- name: GetCalendarEventTrash :one
-SELECT t.id, t.workspace_id, t.calendar_id, t.uid, t.dav_name, t.ical, t.summary, t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone, t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
-    c.name AS calendar_name,
-    c.color AS calendar_color,
-    c.read_only AS calendar_read_only,
+SELECT t.id, t.workspace_id, t.calendar_id, t.original_calendar_id,
+    CAST(COALESCE(c.name, t.calendar_name) AS TEXT) AS resolved_calendar_name,
+    CAST(COALESCE(c.color, t.calendar_color) AS TEXT) AS resolved_calendar_color,
+    t.calendar_trash_id, t.uid, t.dav_name, t.ical, t.summary,
+    t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone,
+    t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
+    CAST(COALESCE(c.read_only, 0) AS BOOLEAN) AS calendar_read_only,
     c.sync_connection_id AS calendar_sync_connection_id
 FROM calendar_event_trash t
-JOIN calendars c ON c.workspace_id = t.workspace_id AND c.id = t.calendar_id
-WHERE t.workspace_id = ? AND t.id = ?
+LEFT JOIN calendars c ON c.workspace_id = t.workspace_id AND c.id = t.calendar_id
+WHERE t.workspace_id = ?1
+  AND t.id = ?2
+  AND t.deleted_at > ?3
 `
 
 type GetCalendarEventTrashParams struct {
 	WorkspaceID string `json:"workspace_id"`
 	ID          string `json:"id"`
+	Cutoff      string `json:"cutoff"`
 }
 
 type GetCalendarEventTrashRow struct {
 	ID                       string         `json:"id"`
 	WorkspaceID              string         `json:"workspace_id"`
-	CalendarID               string         `json:"calendar_id"`
+	CalendarID               sql.NullString `json:"calendar_id"`
+	OriginalCalendarID       string         `json:"original_calendar_id"`
+	ResolvedCalendarName     string         `json:"resolved_calendar_name"`
+	ResolvedCalendarColor    string         `json:"resolved_calendar_color"`
+	CalendarTrashID          sql.NullString `json:"calendar_trash_id"`
 	Uid                      string         `json:"uid"`
 	DavName                  sql.NullString `json:"dav_name"`
 	Ical                     string         `json:"ical"`
@@ -130,19 +363,21 @@ type GetCalendarEventTrashRow struct {
 	EmailLinkJson            string         `json:"email_link_json"`
 	InvitationJson           string         `json:"invitation_json"`
 	DeletedAt                string         `json:"deleted_at"`
-	CalendarName             string         `json:"calendar_name"`
-	CalendarColor            string         `json:"calendar_color"`
 	CalendarReadOnly         bool           `json:"calendar_read_only"`
 	CalendarSyncConnectionID sql.NullString `json:"calendar_sync_connection_id"`
 }
 
 func (q *Queries) GetCalendarEventTrash(ctx context.Context, arg GetCalendarEventTrashParams) (GetCalendarEventTrashRow, error) {
-	row := q.db.QueryRowContext(ctx, getCalendarEventTrash, arg.WorkspaceID, arg.ID)
+	row := q.db.QueryRowContext(ctx, getCalendarEventTrash, arg.WorkspaceID, arg.ID, arg.Cutoff)
 	var i GetCalendarEventTrashRow
 	err := row.Scan(
 		&i.ID,
 		&i.WorkspaceID,
 		&i.CalendarID,
+		&i.OriginalCalendarID,
+		&i.ResolvedCalendarName,
+		&i.ResolvedCalendarColor,
+		&i.CalendarTrashID,
 		&i.Uid,
 		&i.DavName,
 		&i.Ical,
@@ -156,27 +391,124 @@ func (q *Queries) GetCalendarEventTrash(ctx context.Context, arg GetCalendarEven
 		&i.EmailLinkJson,
 		&i.InvitationJson,
 		&i.DeletedAt,
-		&i.CalendarName,
-		&i.CalendarColor,
 		&i.CalendarReadOnly,
 		&i.CalendarSyncConnectionID,
 	)
 	return i, err
 }
 
+const getCalendarEventTrashByIDForLink = `-- name: GetCalendarEventTrashByIDForLink :one
+SELECT id, calendar_id, calendar_trash_id, uid, summary, starts_at, recurring, deleted_at
+FROM calendar_event_trash
+WHERE workspace_id = ?1
+  AND id = ?2
+  AND deleted_at > ?3
+`
+
+type GetCalendarEventTrashByIDForLinkParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+	Cutoff      string `json:"cutoff"`
+}
+
+type GetCalendarEventTrashByIDForLinkRow struct {
+	ID              string         `json:"id"`
+	CalendarID      sql.NullString `json:"calendar_id"`
+	CalendarTrashID sql.NullString `json:"calendar_trash_id"`
+	Uid             string         `json:"uid"`
+	Summary         string         `json:"summary"`
+	StartsAt        string         `json:"starts_at"`
+	Recurring       int64          `json:"recurring"`
+	DeletedAt       string         `json:"deleted_at"`
+}
+
+func (q *Queries) GetCalendarEventTrashByIDForLink(ctx context.Context, arg GetCalendarEventTrashByIDForLinkParams) (GetCalendarEventTrashByIDForLinkRow, error) {
+	row := q.db.QueryRowContext(ctx, getCalendarEventTrashByIDForLink, arg.WorkspaceID, arg.ID, arg.Cutoff)
+	var i GetCalendarEventTrashByIDForLinkRow
+	err := row.Scan(
+		&i.ID,
+		&i.CalendarID,
+		&i.CalendarTrashID,
+		&i.Uid,
+		&i.Summary,
+		&i.StartsAt,
+		&i.Recurring,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const getCalendarTrash = `-- name: GetCalendarTrash :one
+SELECT ct.id, ct.workspace_id, ct.name, ct.slug, ct.color, ct.hidden, ct.dav_exposed, ct.dav_color_alpha, ct.dav_symbolic_color, ct.dav_order, ct.deleted_at,
+    (SELECT count(*) FROM calendar_event_trash t
+     WHERE t.workspace_id = ct.workspace_id
+       AND t.calendar_trash_id = ct.id
+       AND t.deleted_at > ?1) AS event_count
+FROM calendar_trash ct
+WHERE ct.workspace_id = ?2
+  AND ct.id = ?3
+  AND ct.deleted_at > ?1
+`
+
+type GetCalendarTrashParams struct {
+	Cutoff      string `json:"cutoff"`
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+type GetCalendarTrashRow struct {
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Name             string `json:"name"`
+	Slug             string `json:"slug"`
+	Color            string `json:"color"`
+	Hidden           bool   `json:"hidden"`
+	DavExposed       bool   `json:"dav_exposed"`
+	DavColorAlpha    string `json:"dav_color_alpha"`
+	DavSymbolicColor string `json:"dav_symbolic_color"`
+	DavOrder         int64  `json:"dav_order"`
+	DeletedAt        string `json:"deleted_at"`
+	EventCount       int64  `json:"event_count"`
+}
+
+func (q *Queries) GetCalendarTrash(ctx context.Context, arg GetCalendarTrashParams) (GetCalendarTrashRow, error) {
+	row := q.db.QueryRowContext(ctx, getCalendarTrash, arg.Cutoff, arg.WorkspaceID, arg.ID)
+	var i GetCalendarTrashRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.Color,
+		&i.Hidden,
+		&i.DavExposed,
+		&i.DavColorAlpha,
+		&i.DavSymbolicColor,
+		&i.DavOrder,
+		&i.DeletedAt,
+		&i.EventCount,
+	)
+	return i, err
+}
+
 const insertCalendarEventTrash = `-- name: InsertCalendarEventTrash :one
 INSERT INTO calendar_event_trash (
-    id, workspace_id, calendar_id, uid, dav_name, ical, summary,
+    id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id,
+    uid, dav_name, ical, summary,
     starts_at, unresolved_start_zone, ends_at, unresolved_end_zone,
     editable_start, recurring, email_link_json, invitation_json, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, workspace_id, calendar_id, uid, dav_name, ical, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, email_link_json, invitation_json, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, dav_name, ical, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, email_link_json, invitation_json, deleted_at
 `
 
 type InsertCalendarEventTrashParams struct {
 	ID                  string         `json:"id"`
 	WorkspaceID         string         `json:"workspace_id"`
-	CalendarID          string         `json:"calendar_id"`
+	CalendarID          sql.NullString `json:"calendar_id"`
+	OriginalCalendarID  string         `json:"original_calendar_id"`
+	CalendarName        string         `json:"calendar_name"`
+	CalendarColor       string         `json:"calendar_color"`
+	CalendarTrashID     sql.NullString `json:"calendar_trash_id"`
 	Uid                 string         `json:"uid"`
 	DavName             sql.NullString `json:"dav_name"`
 	Ical                string         `json:"ical"`
@@ -197,6 +529,10 @@ func (q *Queries) InsertCalendarEventTrash(ctx context.Context, arg InsertCalend
 		arg.ID,
 		arg.WorkspaceID,
 		arg.CalendarID,
+		arg.OriginalCalendarID,
+		arg.CalendarName,
+		arg.CalendarColor,
+		arg.CalendarTrashID,
 		arg.Uid,
 		arg.DavName,
 		arg.Ical,
@@ -216,6 +552,10 @@ func (q *Queries) InsertCalendarEventTrash(ctx context.Context, arg InsertCalend
 		&i.ID,
 		&i.WorkspaceID,
 		&i.CalendarID,
+		&i.OriginalCalendarID,
+		&i.CalendarName,
+		&i.CalendarColor,
+		&i.CalendarTrashID,
 		&i.Uid,
 		&i.DavName,
 		&i.Ical,
@@ -233,55 +573,117 @@ func (q *Queries) InsertCalendarEventTrash(ctx context.Context, arg InsertCalend
 	return i, err
 }
 
+const insertCalendarTrash = `-- name: InsertCalendarTrash :one
+INSERT INTO calendar_trash (
+    id, workspace_id, name, slug, color, hidden, dav_exposed,
+    dav_color_alpha, dav_symbolic_color, dav_order, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, workspace_id, name, slug, color, hidden, dav_exposed, dav_color_alpha, dav_symbolic_color, dav_order, deleted_at
+`
+
+type InsertCalendarTrashParams struct {
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Name             string `json:"name"`
+	Slug             string `json:"slug"`
+	Color            string `json:"color"`
+	Hidden           bool   `json:"hidden"`
+	DavExposed       bool   `json:"dav_exposed"`
+	DavColorAlpha    string `json:"dav_color_alpha"`
+	DavSymbolicColor string `json:"dav_symbolic_color"`
+	DavOrder         int64  `json:"dav_order"`
+	DeletedAt        string `json:"deleted_at"`
+}
+
+func (q *Queries) InsertCalendarTrash(ctx context.Context, arg InsertCalendarTrashParams) (CalendarTrash, error) {
+	row := q.db.QueryRowContext(ctx, insertCalendarTrash,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Slug,
+		arg.Color,
+		arg.Hidden,
+		arg.DavExposed,
+		arg.DavColorAlpha,
+		arg.DavSymbolicColor,
+		arg.DavOrder,
+		arg.DeletedAt,
+	)
+	var i CalendarTrash
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.Color,
+		&i.Hidden,
+		&i.DavExposed,
+		&i.DavColorAlpha,
+		&i.DavSymbolicColor,
+		&i.DavOrder,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
 const listCalendarEventTrash = `-- name: ListCalendarEventTrash :many
-SELECT t.id, t.workspace_id, t.calendar_id, t.uid, t.dav_name, t.ical, t.summary, t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone, t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
-    c.name AS calendar_name,
-    c.color AS calendar_color,
-    c.read_only AS calendar_read_only
+SELECT t.id, t.workspace_id, t.calendar_id, t.original_calendar_id,
+    CAST(COALESCE(c.name, t.calendar_name) AS TEXT) AS resolved_calendar_name,
+    CAST(COALESCE(c.color, t.calendar_color) AS TEXT) AS resolved_calendar_color,
+    t.calendar_trash_id, t.uid, t.dav_name, t.ical, t.summary,
+    t.starts_at, t.unresolved_start_zone, t.ends_at, t.unresolved_end_zone,
+    t.editable_start, t.recurring, t.email_link_json, t.invitation_json, t.deleted_at,
+    CAST(COALESCE(c.read_only, 0) AS BOOLEAN) AS calendar_read_only
 FROM calendar_event_trash t
-JOIN calendars c ON c.workspace_id = t.workspace_id AND c.id = t.calendar_id
+LEFT JOIN calendars c ON c.workspace_id = t.workspace_id AND c.id = t.calendar_id
 WHERE t.workspace_id = ?1
+  AND t.calendar_trash_id IS NULL
+  AND t.deleted_at > ?2
   AND (
-      ?2 = ''
-      OR t.deleted_at < ?2
-      OR (t.deleted_at = ?2 AND t.id < ?3)
+      ?3 = ''
+      OR t.deleted_at < ?3
+      OR (t.deleted_at = ?3 AND t.id < ?4)
   )
 ORDER BY t.deleted_at DESC, t.id DESC
-LIMIT ?4
+LIMIT ?5
 `
 
 type ListCalendarEventTrashParams struct {
 	WorkspaceID    string      `json:"workspace_id"`
+	Cutoff         string      `json:"cutoff"`
 	AfterDeletedAt interface{} `json:"after_deleted_at"`
 	AfterID        string      `json:"after_id"`
 	PageLimit      int64       `json:"page_limit"`
 }
 
 type ListCalendarEventTrashRow struct {
-	ID                  string         `json:"id"`
-	WorkspaceID         string         `json:"workspace_id"`
-	CalendarID          string         `json:"calendar_id"`
-	Uid                 string         `json:"uid"`
-	DavName             sql.NullString `json:"dav_name"`
-	Ical                string         `json:"ical"`
-	Summary             string         `json:"summary"`
-	StartsAt            string         `json:"starts_at"`
-	UnresolvedStartZone string         `json:"unresolved_start_zone"`
-	EndsAt              string         `json:"ends_at"`
-	UnresolvedEndZone   string         `json:"unresolved_end_zone"`
-	EditableStart       int64          `json:"editable_start"`
-	Recurring           int64          `json:"recurring"`
-	EmailLinkJson       string         `json:"email_link_json"`
-	InvitationJson      string         `json:"invitation_json"`
-	DeletedAt           string         `json:"deleted_at"`
-	CalendarName        string         `json:"calendar_name"`
-	CalendarColor       string         `json:"calendar_color"`
-	CalendarReadOnly    bool           `json:"calendar_read_only"`
+	ID                    string         `json:"id"`
+	WorkspaceID           string         `json:"workspace_id"`
+	CalendarID            sql.NullString `json:"calendar_id"`
+	OriginalCalendarID    string         `json:"original_calendar_id"`
+	ResolvedCalendarName  string         `json:"resolved_calendar_name"`
+	ResolvedCalendarColor string         `json:"resolved_calendar_color"`
+	CalendarTrashID       sql.NullString `json:"calendar_trash_id"`
+	Uid                   string         `json:"uid"`
+	DavName               sql.NullString `json:"dav_name"`
+	Ical                  string         `json:"ical"`
+	Summary               string         `json:"summary"`
+	StartsAt              string         `json:"starts_at"`
+	UnresolvedStartZone   string         `json:"unresolved_start_zone"`
+	EndsAt                string         `json:"ends_at"`
+	UnresolvedEndZone     string         `json:"unresolved_end_zone"`
+	EditableStart         int64          `json:"editable_start"`
+	Recurring             int64          `json:"recurring"`
+	EmailLinkJson         string         `json:"email_link_json"`
+	InvitationJson        string         `json:"invitation_json"`
+	DeletedAt             string         `json:"deleted_at"`
+	CalendarReadOnly      bool           `json:"calendar_read_only"`
 }
 
 func (q *Queries) ListCalendarEventTrash(ctx context.Context, arg ListCalendarEventTrashParams) ([]ListCalendarEventTrashRow, error) {
 	rows, err := q.db.QueryContext(ctx, listCalendarEventTrash,
 		arg.WorkspaceID,
+		arg.Cutoff,
 		arg.AfterDeletedAt,
 		arg.AfterID,
 		arg.PageLimit,
@@ -297,6 +699,10 @@ func (q *Queries) ListCalendarEventTrash(ctx context.Context, arg ListCalendarEv
 			&i.ID,
 			&i.WorkspaceID,
 			&i.CalendarID,
+			&i.OriginalCalendarID,
+			&i.ResolvedCalendarName,
+			&i.ResolvedCalendarColor,
+			&i.CalendarTrashID,
 			&i.Uid,
 			&i.DavName,
 			&i.Ical,
@@ -310,13 +716,104 @@ func (q *Queries) ListCalendarEventTrash(ctx context.Context, arg ListCalendarEv
 			&i.EmailLinkJson,
 			&i.InvitationJson,
 			&i.DeletedAt,
-			&i.CalendarName,
-			&i.CalendarColor,
 			&i.CalendarReadOnly,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCalendarEventTrashByCalendarTrash = `-- name: ListCalendarEventTrashByCalendarTrash :many
+SELECT id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, dav_name, ical, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, email_link_json, invitation_json, deleted_at
+FROM calendar_event_trash
+WHERE workspace_id = ?1
+  AND calendar_trash_id = ?2
+  AND deleted_at > ?3
+ORDER BY id ASC
+`
+
+type ListCalendarEventTrashByCalendarTrashParams struct {
+	WorkspaceID     string         `json:"workspace_id"`
+	CalendarTrashID sql.NullString `json:"calendar_trash_id"`
+	Cutoff          string         `json:"cutoff"`
+}
+
+func (q *Queries) ListCalendarEventTrashByCalendarTrash(ctx context.Context, arg ListCalendarEventTrashByCalendarTrashParams) ([]CalendarEventTrash, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarEventTrashByCalendarTrash, arg.WorkspaceID, arg.CalendarTrashID, arg.Cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CalendarEventTrash{}
+	for rows.Next() {
+		var i CalendarEventTrash
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.CalendarID,
+			&i.OriginalCalendarID,
+			&i.CalendarName,
+			&i.CalendarColor,
+			&i.CalendarTrashID,
+			&i.Uid,
+			&i.DavName,
+			&i.Ical,
+			&i.Summary,
+			&i.StartsAt,
+			&i.UnresolvedStartZone,
+			&i.EndsAt,
+			&i.UnresolvedEndZone,
+			&i.EditableStart,
+			&i.Recurring,
+			&i.EmailLinkJson,
+			&i.InvitationJson,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCalendarEventTrashIDsByCalendarTrash = `-- name: ListCalendarEventTrashIDsByCalendarTrash :many
+SELECT id FROM calendar_event_trash
+WHERE workspace_id = ? AND calendar_trash_id = ?
+ORDER BY id ASC
+`
+
+type ListCalendarEventTrashIDsByCalendarTrashParams struct {
+	WorkspaceID     string         `json:"workspace_id"`
+	CalendarTrashID sql.NullString `json:"calendar_trash_id"`
+}
+
+func (q *Queries) ListCalendarEventTrashIDsByCalendarTrash(ctx context.Context, arg ListCalendarEventTrashIDsByCalendarTrashParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarEventTrashIDsByCalendarTrash, arg.WorkspaceID, arg.CalendarTrashID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -354,10 +851,238 @@ func (q *Queries) ListCalendarEventTrashIDsInWorkspace(ctx context.Context, work
 	return items, nil
 }
 
+const listCalendarEventTrashPreviewByCalendarTrash = `-- name: ListCalendarEventTrashPreviewByCalendarTrash :many
+SELECT id, workspace_id, calendar_id, original_calendar_id, calendar_name, calendar_color, calendar_trash_id, uid, dav_name, ical, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, email_link_json, invitation_json, deleted_at
+FROM calendar_event_trash
+WHERE workspace_id = ?1
+  AND calendar_trash_id = ?2
+  AND deleted_at > ?3
+ORDER BY starts_at ASC, id ASC
+LIMIT ?4
+`
+
+type ListCalendarEventTrashPreviewByCalendarTrashParams struct {
+	WorkspaceID     string         `json:"workspace_id"`
+	CalendarTrashID sql.NullString `json:"calendar_trash_id"`
+	Cutoff          string         `json:"cutoff"`
+	PageLimit       int64          `json:"page_limit"`
+}
+
+func (q *Queries) ListCalendarEventTrashPreviewByCalendarTrash(ctx context.Context, arg ListCalendarEventTrashPreviewByCalendarTrashParams) ([]CalendarEventTrash, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarEventTrashPreviewByCalendarTrash,
+		arg.WorkspaceID,
+		arg.CalendarTrashID,
+		arg.Cutoff,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CalendarEventTrash{}
+	for rows.Next() {
+		var i CalendarEventTrash
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.CalendarID,
+			&i.OriginalCalendarID,
+			&i.CalendarName,
+			&i.CalendarColor,
+			&i.CalendarTrashID,
+			&i.Uid,
+			&i.DavName,
+			&i.Ical,
+			&i.Summary,
+			&i.StartsAt,
+			&i.UnresolvedStartZone,
+			&i.EndsAt,
+			&i.UnresolvedEndZone,
+			&i.EditableStart,
+			&i.Recurring,
+			&i.EmailLinkJson,
+			&i.InvitationJson,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCalendarEventsForTrash = `-- name: ListCalendarEventsForTrash :many
+SELECT id, workspace_id, calendar_id, uid, ical, summary, starts_at, unresolved_start_zone, editable_start, recurring, version, ends_at, unresolved_end_zone, dav_name FROM calendar_events
+WHERE workspace_id = ? AND calendar_id = ?
+ORDER BY id ASC
+`
+
+type ListCalendarEventsForTrashParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	CalendarID  string `json:"calendar_id"`
+}
+
+func (q *Queries) ListCalendarEventsForTrash(ctx context.Context, arg ListCalendarEventsForTrashParams) ([]CalendarEvent, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarEventsForTrash, arg.WorkspaceID, arg.CalendarID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CalendarEvent{}
+	for rows.Next() {
+		var i CalendarEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.CalendarID,
+			&i.Uid,
+			&i.Ical,
+			&i.Summary,
+			&i.StartsAt,
+			&i.UnresolvedStartZone,
+			&i.EditableStart,
+			&i.Recurring,
+			&i.Version,
+			&i.EndsAt,
+			&i.UnresolvedEndZone,
+			&i.DavName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCalendarTrash = `-- name: ListCalendarTrash :many
+SELECT ct.id, ct.workspace_id, ct.name, ct.slug, ct.color, ct.hidden, ct.dav_exposed, ct.dav_color_alpha, ct.dav_symbolic_color, ct.dav_order, ct.deleted_at,
+    (SELECT count(*) FROM calendar_event_trash t
+     WHERE t.workspace_id = ct.workspace_id
+       AND t.calendar_trash_id = ct.id
+       AND t.deleted_at > ?1) AS event_count
+FROM calendar_trash ct
+WHERE ct.workspace_id = ?2
+  AND ct.deleted_at > ?1
+  AND (
+      ?3 = ''
+      OR ct.deleted_at < ?3
+      OR (ct.deleted_at = ?3 AND ct.id < ?4)
+  )
+ORDER BY ct.deleted_at DESC, ct.id DESC
+LIMIT ?5
+`
+
+type ListCalendarTrashParams struct {
+	Cutoff         string      `json:"cutoff"`
+	WorkspaceID    string      `json:"workspace_id"`
+	AfterDeletedAt interface{} `json:"after_deleted_at"`
+	AfterID        string      `json:"after_id"`
+	PageLimit      int64       `json:"page_limit"`
+}
+
+type ListCalendarTrashRow struct {
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Name             string `json:"name"`
+	Slug             string `json:"slug"`
+	Color            string `json:"color"`
+	Hidden           bool   `json:"hidden"`
+	DavExposed       bool   `json:"dav_exposed"`
+	DavColorAlpha    string `json:"dav_color_alpha"`
+	DavSymbolicColor string `json:"dav_symbolic_color"`
+	DavOrder         int64  `json:"dav_order"`
+	DeletedAt        string `json:"deleted_at"`
+	EventCount       int64  `json:"event_count"`
+}
+
+func (q *Queries) ListCalendarTrash(ctx context.Context, arg ListCalendarTrashParams) ([]ListCalendarTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarTrash,
+		arg.Cutoff,
+		arg.WorkspaceID,
+		arg.AfterDeletedAt,
+		arg.AfterID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListCalendarTrashRow{}
+	for rows.Next() {
+		var i ListCalendarTrashRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Name,
+			&i.Slug,
+			&i.Color,
+			&i.Hidden,
+			&i.DavExposed,
+			&i.DavColorAlpha,
+			&i.DavSymbolicColor,
+			&i.DavOrder,
+			&i.DeletedAt,
+			&i.EventCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCalendarTrashIDsInWorkspace = `-- name: ListCalendarTrashIDsInWorkspace :many
+SELECT id FROM calendar_trash WHERE workspace_id = ? ORDER BY id ASC
+`
+
+func (q *Queries) ListCalendarTrashIDsInWorkspace(ctx context.Context, workspaceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarTrashIDsInWorkspace, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listExpiredCalendarEventTrash = `-- name: ListExpiredCalendarEventTrash :many
-SELECT id, workspace_id FROM calendar_event_trash
-WHERE deleted_at <= ?
-ORDER BY deleted_at ASC, id ASC
+SELECT t.id, t.workspace_id FROM calendar_event_trash t
+WHERE t.deleted_at <= ?1
+   OR t.calendar_trash_id IN (
+       SELECT ct.id FROM calendar_trash ct WHERE ct.deleted_at <= ?1
+   )
+ORDER BY t.deleted_at ASC, t.id ASC
 `
 
 type ListExpiredCalendarEventTrashRow struct {
@@ -365,8 +1090,8 @@ type ListExpiredCalendarEventTrashRow struct {
 	WorkspaceID string `json:"workspace_id"`
 }
 
-func (q *Queries) ListExpiredCalendarEventTrash(ctx context.Context, deletedAt string) ([]ListExpiredCalendarEventTrashRow, error) {
-	rows, err := q.db.QueryContext(ctx, listExpiredCalendarEventTrash, deletedAt)
+func (q *Queries) ListExpiredCalendarEventTrash(ctx context.Context, cutoff string) ([]ListExpiredCalendarEventTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listExpiredCalendarEventTrash, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -386,4 +1111,114 @@ func (q *Queries) ListExpiredCalendarEventTrash(ctx context.Context, deletedAt s
 		return nil, err
 	}
 	return items, nil
+}
+
+const listExpiredCalendarTrash = `-- name: ListExpiredCalendarTrash :many
+SELECT id, workspace_id FROM calendar_trash
+WHERE deleted_at <= ?
+ORDER BY deleted_at ASC, id ASC
+`
+
+type ListExpiredCalendarTrashRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) ListExpiredCalendarTrash(ctx context.Context, deletedAt string) ([]ListExpiredCalendarTrashRow, error) {
+	rows, err := q.db.QueryContext(ctx, listExpiredCalendarTrash, deletedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListExpiredCalendarTrashRow{}
+	for rows.Next() {
+		var i ListExpiredCalendarTrashRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const relinkIndependentCalendarEventTrashOnCalendarRestore = `-- name: RelinkIndependentCalendarEventTrashOnCalendarRestore :many
+UPDATE calendar_event_trash
+SET calendar_id = ?1,
+    original_calendar_id = ?1,
+    calendar_name = ?2,
+    calendar_color = ?3
+WHERE workspace_id = ?4
+  AND calendar_trash_id IS NULL
+  AND calendar_id IS NULL
+  AND original_calendar_id = ?5
+RETURNING id
+`
+
+type RelinkIndependentCalendarEventTrashOnCalendarRestoreParams struct {
+	NewCalendarID sql.NullString `json:"new_calendar_id"`
+	CalendarName  string         `json:"calendar_name"`
+	CalendarColor string         `json:"calendar_color"`
+	WorkspaceID   string         `json:"workspace_id"`
+	OldCalendarID string         `json:"old_calendar_id"`
+}
+
+func (q *Queries) RelinkIndependentCalendarEventTrashOnCalendarRestore(ctx context.Context, arg RelinkIndependentCalendarEventTrashOnCalendarRestoreParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, relinkIndependentCalendarEventTrashOnCalendarRestore,
+		arg.NewCalendarID,
+		arg.CalendarName,
+		arg.CalendarColor,
+		arg.WorkspaceID,
+		arg.OldCalendarID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const syncCalendarEventTrashCalendarMeta = `-- name: SyncCalendarEventTrashCalendarMeta :exec
+UPDATE calendar_event_trash
+SET calendar_name = ?1,
+    calendar_color = ?2
+WHERE workspace_id = ?3
+  AND calendar_id = ?4
+  AND calendar_trash_id IS NULL
+`
+
+type SyncCalendarEventTrashCalendarMetaParams struct {
+	CalendarName  string         `json:"calendar_name"`
+	CalendarColor string         `json:"calendar_color"`
+	WorkspaceID   string         `json:"workspace_id"`
+	CalendarID    sql.NullString `json:"calendar_id"`
+}
+
+func (q *Queries) SyncCalendarEventTrashCalendarMeta(ctx context.Context, arg SyncCalendarEventTrashCalendarMetaParams) error {
+	_, err := q.db.ExecContext(ctx, syncCalendarEventTrashCalendarMeta,
+		arg.CalendarName,
+		arg.CalendarColor,
+		arg.WorkspaceID,
+		arg.CalendarID,
+	)
+	return err
 }
