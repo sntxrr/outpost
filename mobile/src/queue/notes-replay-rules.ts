@@ -1,4 +1,5 @@
 import { newIdempotencyKey } from '@outpost/api-client';
+import { threeWayMergeLines } from '@outpost/notes-editor-core/session';
 
 import {
   MOBILE_CAPABILITIES,
@@ -6,12 +7,16 @@ import {
   hasCapability,
   type CapabilitySource,
 } from '../auth/capabilities';
+import { extractNoteTagsFromMarkdown } from '../screens/notes/note-tags';
+import type { CacheStore } from '../storage/cache-db';
 import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
 import type {
   DurableNotesStagingStore,
   NoteConflictSnapshot,
   PendingNoteLink,
 } from '../storage/durable-notes-staging';
+import { DEFAULT_OFFLINE_NOTES_MAX_BYTES } from '../storage/notes-offline-hydrator';
+import { getOfflineNoteText, upsertNotesOfflineText } from '../storage/search-index';
 import type { PendingChangesEngine } from './engine';
 import { classifyHttpReplayResponse } from './registry';
 import type {
@@ -234,8 +239,111 @@ export interface ScratchpadAppendPayload {
 export interface NoteReplayRulesDeps {
   readonly stagingStore: DurableNotesStagingStore;
   readonly durableStore: DurableStore;
+  /** Optional `cache.db` store so replayed Note & Scratchpad saves write straight through to local cache. */
+  readonly cacheStore?: CacheStore | null;
   /** Optional capability source used to gate `notes.scratchpad.append` on older servers (ADR-0037). */
   readonly getCapabilities?: () => CapabilitySource;
+}
+
+export interface ScratchpadMergedSaveEvent {
+  readonly pendingChangeId: string;
+  readonly content: string;
+  readonly etag: string | null;
+  readonly updatedAt: string | null;
+}
+
+type ScratchpadMergedSaveListener = (event: ScratchpadMergedSaveEvent) => void;
+const scratchpadMergedSaveListeners = new Set<ScratchpadMergedSaveListener>();
+
+/**
+ * Notifies active Scratchpad sessions when a queued `notes.scratchpad.save`
+ * silently 3-way merged remote lines on replay so the open editor reflects the
+ * merged text immediately without an extra network round-trip.
+ */
+export function subscribeScratchpadMergedSave(
+  listener: ScratchpadMergedSaveListener,
+): () => void {
+  scratchpadMergedSaveListeners.add(listener);
+  return () => {
+    scratchpadMergedSaveListeners.delete(listener);
+  };
+}
+
+function notifyScratchpadMergedSave(event: ScratchpadMergedSaveEvent): void {
+  for (const listener of [...scratchpadMergedSaveListeners]) {
+    listener(event);
+  }
+}
+
+/** Canonical `cache_values` key for the last server-confirmed Scratchpad copy. */
+export const SCRATCHPAD_OFFLINE_CACHE_KEY = 'notes.scratchpad.document';
+
+async function writeNoteThroughToCache(
+  cacheStore: CacheStore | null | undefined,
+  serverId: string,
+  content: string,
+  etag: string | null,
+  raw: unknown,
+  fallbackNowIso: string,
+  options: { readonly updateVersionFromResponse?: boolean } = {},
+): Promise<void> {
+  if (!cacheStore) {
+    return;
+  }
+  try {
+    const existing = await getOfflineNoteText(cacheStore, serverId).catch(() => null);
+    const obj = asRecord(raw);
+    const title = (typeof obj?.title === 'string' && obj.title.trim()) || existing?.title || '';
+    const name = (typeof obj?.name === 'string' && obj.name.trim()) || existing?.name || '';
+    const path = (typeof obj?.path === 'string' && obj.path.trim()) || existing?.path || '';
+    if (!existing && (!title || !name || !path)) {
+      return;
+    }
+    const relPath = typeof obj?.rel_path === 'string' ? obj.rel_path : (existing?.relPath ?? '');
+    const parentId =
+      typeof obj?.parent_id === 'string' ? obj.parent_id : (existing?.parentId ?? null);
+    const noteFolderId =
+      typeof obj?.note_folder_id === 'string'
+        ? obj.note_folder_id
+        : (existing?.noteFolderId ?? null);
+    const inNoteFolder =
+      typeof obj?.in_note_folder === 'boolean'
+        ? obj.in_note_folder
+        : (existing?.inNoteFolder ?? true);
+    const updateVersion = options.updateVersionFromResponse !== false;
+    const modifiedAt = updateVersion
+      ? (typeof obj?.modified_at === 'string' && obj.modified_at.trim()) ||
+        existing?.modifiedAt ||
+        fallbackNowIso
+      : existing?.modifiedAt || fallbackNowIso;
+    const nextEtag = updateVersion ? (etag ?? existing?.etag ?? '') : (existing?.etag ?? '');
+    const tags = extractNoteTagsFromMarkdown(content);
+    await upsertNotesOfflineText(
+      cacheStore,
+      [
+        {
+          noteId: serverId,
+          title,
+          name,
+          path,
+          relPath,
+          parentId,
+          noteFolderId,
+          inNoteFolder,
+          pinned: existing?.pinned ?? false,
+          tags,
+          headings: existing?.headings ?? [],
+          content,
+          etag: nextEtag,
+          modifiedAt,
+          ...(existing?.lastOpenedMs ? { lastOpenedMs: existing.lastOpenedMs } : {}),
+        },
+      ],
+      { maxBytes: DEFAULT_OFFLINE_NOTES_MAX_BYTES },
+    );
+  } catch {
+    // Best-effort cache write-through never fails queue replay.
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -387,12 +495,13 @@ export function registerNoteReplayRules(
   registry: PendingChangesRegistry,
   deps: NoteReplayRulesDeps,
 ): () => void {
-  const { stagingStore, durableStore } = deps;
+  const { stagingStore, durableStore, cacheStore } = deps;
 
   /**
    * Shared `412`-aware content save for Notes and the Scratchpad. `fetchLatest`
-   * re-reads the live version; a divergent version is kept as a durable
-   * two-version snapshot instead of being overwritten.
+   * re-reads the live version; non-overlapping line edits against `baseContent`
+   * silently 3-way merge (`threeWayMergeLines`), while overlapping line edits
+   * are parked as a durable two-version snapshot instead of being overwritten.
    */
   async function saveContent(
     ctx: PendingReplayContext<NoteSavePayload | ScratchpadSavePayload>,
@@ -400,7 +509,11 @@ export function registerNoteReplayRules(
       readonly path: string;
       readonly initialEtag: string | null;
       readonly fetchLatest: () => Promise<FetchNoteResult>;
-      readonly onSaved: (etag: string | null) => Promise<void>;
+      readonly onSaved: (
+        note: ServerNoteSnapshot,
+        savedContent: string,
+        wasMerged: boolean,
+      ) => Promise<void>;
       readonly saveConflict: (server: ServerNoteSnapshot) => Promise<void>;
       readonly conflictCode: string;
       readonly conflictMessage: string;
@@ -408,9 +521,13 @@ export function registerNoteReplayRules(
     },
   ): Promise<PendingReplayOutcome> {
     const payload = ctx.record.payload;
-    const succeededWith = async (note: ServerNoteSnapshot): Promise<PendingReplayOutcome> => {
+    const succeededWith = async (
+      note: ServerNoteSnapshot,
+      savedContent: string,
+      wasMerged: boolean,
+    ): Promise<PendingReplayOutcome> => {
       await stagingStore.deleteConflictByPendingChangeId(ctx.record.id);
-      await options.onSaved(note.etag);
+      await options.onSaved(note, savedContent, wasMerged);
       return {
         kind: 'succeeded',
         statusCode: 200,
@@ -435,12 +552,16 @@ export function registerNoteReplayRules(
 
     /**
      * Decides what a freshly read live version means: already saved, safe to
-     * retry against its ETag (it still matches `baseContent`), or a real conflict.
+     * retry against its ETag (unchanged base or clean line-based 3-way merge),
+     * or a real conflict on overlapping lines.
      */
     const judgeLatest = async (
       latest: FetchNoteResult,
       canRetry: boolean,
-    ): Promise<{ readonly done: PendingReplayOutcome } | { readonly retryWith: string }> => {
+    ): Promise<
+      | { readonly done: PendingReplayOutcome }
+      | { readonly retryWith: string; readonly content: string; readonly merged: boolean }
+    > => {
       if (latest.kind === 'not_found') {
         return { done: await notFound(latest.statusCode) };
       }
@@ -448,23 +569,57 @@ export function registerNoteReplayRules(
         return { done: latest.outcome };
       }
       if (latest.note.content === payload.content) {
-        return { done: await succeededWith(latest.note) };
+        return { done: await succeededWith(latest.note, payload.content, false) };
       }
-      const matchesBase =
-        typeof payload.baseContent === 'string' && latest.note.content === payload.baseContent;
-      if (canRetry && latest.note.etag && matchesBase) {
-        return { retryWith: latest.note.etag };
+      if (
+        canRetry &&
+        latest.note.etag &&
+        typeof payload.baseContent === 'string' &&
+        typeof latest.note.content === 'string'
+      ) {
+        if (latest.note.content === payload.baseContent) {
+          return { retryWith: latest.note.etag, content: payload.content, merged: false };
+        }
+        // Explicit user Overwrite anchors to the reviewed version; a third edit
+        // must surface as a fresh conflict rather than silently merging.
+        if (payload.forceOverwrite !== true) {
+          const merged = threeWayMergeLines(
+            payload.baseContent,
+            payload.content,
+            latest.note.content,
+          );
+          if (merged.ok) {
+            if (merged.content === latest.note.content) {
+              return {
+                done: await succeededWith(
+                  latest.note,
+                  latest.note.content,
+                  latest.note.content !== payload.content,
+                ),
+              };
+            }
+            return {
+              retryWith: latest.note.etag,
+              content: merged.content,
+              merged: merged.content !== payload.content,
+            };
+          }
+        }
       }
       return { done: await conflictWith(latest.note) };
     };
 
     let etag = options.initialEtag;
+    let contentToSave = payload.content;
+    let merged = false;
     if (!etag) {
       const judged = await judgeLatest(await options.fetchLatest(), true);
       if ('done' in judged) {
         return judged.done;
       }
       etag = judged.retryWith;
+      contentToSave = judged.content;
+      merged = judged.merged;
     }
 
     for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
@@ -473,7 +628,7 @@ export function registerNoteReplayRules(
         includeIdempotencyKey: false,
         includeIfMatch: false,
         headers: { 'If-Match': etag },
-        jsonBody: { content: payload.content },
+        jsonBody: { content: contentToSave },
       });
       if (NOT_FOUND_STATUSES.has(response.status)) {
         await response.body?.cancel().catch(() => undefined);
@@ -484,7 +639,11 @@ export function registerNoteReplayRules(
       });
       if (outcome.kind === 'succeeded') {
         await stagingStore.deleteConflictByPendingChangeId(ctx.record.id);
-        await options.onSaved(extractNoteSnapshot(outcome.data, outcome.etag).etag);
+        await options.onSaved(
+          extractNoteSnapshot(outcome.data, outcome.etag),
+          contentToSave,
+          merged,
+        );
         return outcome;
       }
       if (outcome.kind !== 'conflict' || outcome.statusCode !== 412) {
@@ -495,6 +654,8 @@ export function registerNoteReplayRules(
         return judged.done;
       }
       etag = judged.retryWith;
+      contentToSave = judged.content;
+      merged = judged.merged;
     }
     return {
       kind: 'conflict',
@@ -576,6 +737,14 @@ export function registerNoteReplayRules(
           etag: etagTrusted ? created.etag : null,
           etagTrusted,
         });
+        await writeNoteThroughToCache(
+          cacheStore,
+          created.id,
+          created.content ?? payload.content,
+          created.etag,
+          created.raw,
+          new Date(ctx.nowMs()).toISOString(),
+        );
         return outcome;
       },
     } satisfies PendingActionReplayRule<NoteCreatePayload> as PendingActionReplayRule<unknown>,
@@ -586,7 +755,7 @@ export function registerNoteReplayRules(
       description:
         'Saves Note Markdown via PUT /api/v1/notes/{id} with If-Match, resolving a temporary local ID to its server ID first.',
       lateReplayPolicy:
-        'Never overwrites text the device has not seen. Without a trusted ETag, and on every 412, it re-reads GET /api/v1/notes/{id}: identical text succeeds quietly; text still equal to the version the edit started from retries with the fresh ETag; anything else is stored in note_conflicts with both versions.',
+        'Never overwrites text the device has not seen. Without a trusted ETag, and on every 412, it re-reads GET /api/v1/notes/{id}: identical text succeeds quietly; text matching baseContent retries with the fresh ETag; non-overlapping line edits silently 3-way merge via threeWayMergeLines; overlapping edits are stored in note_conflicts with both versions.',
       conflictPolicy:
         '412 divergence parks the save as a conflict with "Latest in storage" vs "Your draft": Reload latest, Save as Conflict Copy, Overwrite, or Copy unsaved text. 404 (deleted elsewhere) parks it in Sync issues with Save as new or Discard. Other Notes keep syncing.',
       execute: async (ctx: PendingReplayContext<NoteSavePayload>) => {
@@ -607,7 +776,29 @@ export function registerNoteReplayRules(
           path: `/api/v1/notes/${encodeURIComponent(serverId)}`,
           initialEtag: knownEtag(ctx.record, target.link),
           fetchLatest: () => fetchNote(ctx as PendingReplayContext<unknown>, serverId),
-          onSaved: (etag) => rememberEtag(stagingStore, target, etag),
+          onSaved: async (savedNote, savedContent, wasMerged) => {
+            if (wasMerged && target.linkKey) {
+              // When a 3-way merge pulled in remote lines, mark the ETag untrusted
+              // so any trailing queued save re-reads and merges on top instead of
+              // overwriting the merged remote lines.
+              await stagingStore.upsertLink({
+                localId: target.linkKey,
+                serverId,
+                etag: savedNote.etag,
+                etagTrusted: false,
+              });
+            } else {
+              await rememberEtag(stagingStore, target, savedNote.etag);
+            }
+            await writeNoteThroughToCache(
+              cacheStore,
+              serverId,
+              savedContent,
+              savedNote.etag,
+              savedNote.raw,
+              new Date(ctx.nowMs()).toISOString(),
+            );
+          },
           saveConflict: async (server) => {
             await stagingStore.saveConflict({
               pendingChangeId: ctx.record.id,
@@ -673,6 +864,7 @@ export function registerNoteReplayRules(
           currentEtag: note.etag,
         });
 
+        let lastFetchedBody: string | null = null;
         const judgeLatest = async (
           canRetry: boolean,
         ): Promise<
@@ -686,6 +878,9 @@ export function registerNoteReplayRules(
           }
           if (latest.kind === 'failed') {
             return { done: latest.outcome };
+          }
+          if (latest.note.content !== null) {
+            lastFetchedBody = latest.note.content;
           }
           if (sameNoteTitle(latest.note.title, title)) {
             await rememberEtag(stagingStore, target, latest.note.etag);
@@ -720,6 +915,7 @@ export function registerNoteReplayRules(
         }
 
         for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+          const usedEtag = etag;
           const response = await ctx.sendRequest(`/api/v1/notes/${encodeURIComponent(serverId)}`, {
             method: 'PATCH',
             includeIdempotencyKey: false,
@@ -735,11 +931,30 @@ export function registerNoteReplayRules(
             nowMs: ctx.nowMs(),
           });
           if (outcome.kind === 'succeeded') {
-            await rememberEtag(
-              stagingStore,
-              target,
-              extractNoteSnapshot(outcome.data, outcome.etag).etag,
-            );
+            const renamed = extractNoteSnapshot(outcome.data, outcome.etag);
+            await rememberEtag(stagingStore, target, renamed.etag);
+            if (cacheStore) {
+              const existing = await getOfflineNoteText(cacheStore, serverId).catch(() => null);
+              // Only stamp the new ETag / modified_at onto `notes_offline_text` when we
+              // have the exact body matching the renamed version (either returned by PATCH,
+              // freshly read on 412 retry, or proven unchanged via matching `If-Match`).
+              const bodyMatchesVersion =
+                renamed.content !== null ||
+                lastFetchedBody !== null ||
+                (existing !== null && Boolean(usedEtag) && existing.etag === usedEtag);
+              const contentToWrite = renamed.content ?? lastFetchedBody ?? existing?.content ?? null;
+              if (contentToWrite !== null) {
+                await writeNoteThroughToCache(
+                  cacheStore,
+                  serverId,
+                  contentToWrite,
+                  renamed.etag,
+                  renamed.raw,
+                  new Date(ctx.nowMs()).toISOString(),
+                  { updateVersionFromResponse: bodyMatchesVersion },
+                );
+              }
+            }
             return outcome;
           }
           if (outcome.kind === 'conflict' && outcome.statusCode === 409) {
@@ -986,7 +1201,7 @@ export function registerNoteReplayRules(
       action: NOTE_PENDING_ACTIONS.SCRATCHPAD_SAVE,
       description: 'Saves the Scratchpad via PUT /api/v1/notes/scratchpad with If-Match.',
       lateReplayPolicy:
-        'Never overwrites Scratchpad text the device has not seen. Without an ETag, and on 412, it re-reads GET /api/v1/notes/scratchpad: identical text succeeds; text still equal to where the edit started retries with the fresh ETag; anything else is stored in note_conflicts.',
+        'Never overwrites Scratchpad text the device has not seen. Without an ETag, and on 412, it re-reads GET /api/v1/notes/scratchpad: identical text succeeds; text matching baseContent retries with the fresh ETag; non-overlapping line edits silently 3-way merge via threeWayMergeLines; overlapping edits are stored in note_conflicts.',
       conflictPolicy:
         '412 divergence parks the save with both versions: Reload latest, Save local copy as Note, Overwrite, or Copy unsaved text.',
       execute: async (ctx: PendingReplayContext<ScratchpadSavePayload>) => {
@@ -1002,7 +1217,30 @@ export function registerNoteReplayRules(
           path: '/api/v1/notes/scratchpad',
           initialEtag: ctx.record.ifMatch?.trim() || null,
           fetchLatest: () => fetchScratchpad(ctx as PendingReplayContext<unknown>),
-          onSaved: async () => undefined,
+          onSaved: async (savedNote, savedContent, wasMerged) => {
+            const rawObj = asRecord(savedNote.raw);
+            const updatedAt =
+              typeof rawObj?.updated_at === 'string'
+                ? rawObj.updated_at
+                : new Date(ctx.nowMs()).toISOString();
+            if (cacheStore) {
+              await cacheStore
+                .setValue(SCRATCHPAD_OFFLINE_CACHE_KEY, {
+                  content: savedContent,
+                  etag: savedNote.etag ?? '',
+                  updated_at: updatedAt,
+                })
+                .catch(() => undefined);
+            }
+            if (wasMerged) {
+              notifyScratchpadMergedSave({
+                pendingChangeId: ctx.record.id,
+                content: savedContent,
+                etag: savedNote.etag,
+                updatedAt,
+              });
+            }
+          },
           saveConflict: async (server) => {
             await stagingStore.saveConflict({
               pendingChangeId: ctx.record.id,

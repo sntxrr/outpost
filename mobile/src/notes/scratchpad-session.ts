@@ -1,4 +1,5 @@
 import type { components, OutpostApiClient } from '@outpost/api-client';
+import { threeWayMergeLines } from '@outpost/notes-editor-core/session';
 import { frontmatterRange } from '@outpost/notes-editor-core/text';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
@@ -8,16 +9,20 @@ import {
   NOTE_PENDING_ACTIONS,
   NOTE_QUEUE_ERROR_CODES,
   SCRATCHPAD_ITEM_KEY,
+  SCRATCHPAD_OFFLINE_CACHE_KEY,
   enqueueNoteCreate,
   enqueueScratchpadSave,
   resolveNoteConflictOverwrite,
   resolveNoteConflictReloadLatest,
+  subscribeScratchpadMergedSave,
+  type ScratchpadMergedSaveEvent,
   type ScratchpadSavePayload,
 } from '@/queue/notes-replay-rules';
 import type { PendingChangesSnapshot } from '@/queue/types';
 import type { CacheStore } from '@/storage/cache-db';
 import type { PendingChangeRecord } from '@/storage/durable-db';
 import type { DurableNotesStagingStore } from '@/storage/durable-notes-staging';
+import type { MobileSyncEngine } from '@/sync';
 
 /**
  * Shared native `Scratchpad` session for Notes `Scratchpad` and tablet `Workbench`.
@@ -61,6 +66,13 @@ export interface ScratchpadSnapshot {
   readonly loadState: ScratchpadLoadState;
   /** The editor's current text. */
   readonly content: string;
+  /**
+   * Monotonic external-content revision (bumps on load, server adopt/merge,
+   * merged replay, reloadLatest, saveLocalCopyAsNote, and saveAsNote clear) so
+   * debounced editor edits tagged with an older `sourceRevision` 3-way merge
+   * instead of overwriting newer remote lines.
+   */
+  readonly revision: number;
   readonly status: ScratchpadSyncStatus;
   readonly conflict: ScratchpadConflict | null;
   readonly error: string | null;
@@ -81,7 +93,7 @@ export interface ScratchpadOfflineCache {
 }
 
 /** `cache_values` key for the last Scratchpad copy read from the server. */
-export const SCRATCHPAD_OFFLINE_CACHE_KEY = 'notes.scratchpad.document';
+export { SCRATCHPAD_OFFLINE_CACHE_KEY };
 
 /**
  * Keeps the last server copy of the Scratchpad in `cache.db`, so it opens offline
@@ -134,9 +146,9 @@ export interface ScratchpadSession {
   readonly subscribe: (listener: () => void) => () => void;
   /** Loads once (later calls reuse the first load). */
   readonly load: () => Promise<void>;
-  /** Re-reads the server copy when nothing local is unsaved (foreground, pull to refresh). */
-  readonly refresh: () => Promise<void>;
-  readonly setContent: (content: string) => void;
+  /** Re-reads the server copy (and silently 3-way merges dirty drafts); rejects on network failure if `throwOnError` is true. */
+  readonly refresh: (options?: { readonly throwOnError?: boolean }) => Promise<void>;
+  readonly setContent: (content: string, sourceRevision?: number) => void;
   /** Queues unsaved edits now instead of after the autosave pause. */
   readonly flush: () => Promise<void>;
   readonly reloadLatest: () => Promise<void>;
@@ -250,6 +262,7 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
   let snapshot: ScratchpadSnapshot = {
     loadState: 'idle',
     content: '',
+    revision: 1,
     status: 'saved',
     conflict: null,
     error: null,
@@ -260,16 +273,34 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
   let serverContent = '';
   /** ETag matching `serverContent`, or `null` once a save moved it (the rule re-reads). */
   let serverEtag: string | null = null;
+  /**
+   * Guard for debounced / IME-deferred keystrokes emitted from a pre-adopt or
+   * pre-merge editor revision (`sourceRevision < revision`), matching
+   * `createNoteSession`'s `lastMerge` protection.
+   */
+  let lastExternalUpdate: {
+    readonly preBaseContent: string;
+    readonly preBaseEtag: string | null;
+    readonly preDraft: string;
+    readonly revision: number;
+  } | null = null;
   /** Saves this session is watching, oldest first: id → text it sends. */
   const tracked = new Map<string, string>();
   /** Last status seen per tracked save, to spot a Sync issues resolution. */
   const lastStatus = new Map<string, PendingChangeRecord['status']>();
   /** Tracked saves the server refused (not a two-version conflict): id → message. */
   const failedSaves = new Map<string, string>();
+  /** Merged save outcomes emitted by `notes-replay-rules` before engine removes the item. */
+  const mergedSaves = new Map<string, ScratchpadMergedSaveEvent>();
   /** An adopted save landed while `load()` was still reading the server copy. */
   let landedWhileLoading = false;
+  /** Monotonic counter incremented whenever a tracked save lands cleanly. */
+  let landedSaveCount = 0;
   let autosaveTimer: unknown = null;
   let loadPromise: Promise<void> | null = null;
+  let reconcileInFlight: Promise<void> | null = null;
+  let reconcileQueued = false;
+  let reconcileThrowOnError = false;
   let chain: Promise<void> = Promise.resolve();
   let disposed = false;
 
@@ -322,7 +353,13 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     tracked.delete(pendingChangeId);
     lastStatus.delete(pendingChangeId);
     failedSaves.delete(pendingChangeId);
+    mergedSaves.delete(pendingChangeId);
   };
+
+  const unsubscribeMergedSave = subscribeScratchpadMergedSave((event) => {
+    if (disposed || !tracked.has(event.pendingChangeId)) return;
+    mergedSaves.set(event.pendingChangeId, event);
+  });
 
   const showConflict = async (record: PendingChangeRecord) => {
     const stored = await deps.stagingStore.getConflictByPendingChangeId(record.id);
@@ -342,10 +379,12 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     const present = new Map(engineSnapshot.items.map((item) => [item.id, item]));
     let changed = false;
     let externallyResolved = false;
+    let needsAutosaveAfterMerge = false;
     for (const [id, content] of [...tracked]) {
       const record = present.get(id);
       const before = lastStatus.get(id);
       if (!record) {
+        const mergedEvent = mergedSaves.get(id);
         forget(id);
         changed = true;
         if (before === 'conflict' || before === 'failed') {
@@ -353,9 +392,93 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
           // session's own resolutions forget their saves first, so never land here.
           externallyResolved = true;
         } else {
-          serverContent = content;
-          serverEtag = null;
-          if (snapshot.loadState === 'loading') landedWhileLoading = true;
+          landedSaveCount += 1;
+          if (mergedEvent) {
+            const prevBaseContent = serverContent;
+            const prevBaseEtag = serverEtag;
+            const prevDraft = snapshot.content;
+            serverContent = mergedEvent.content;
+            serverEtag = mergedEvent.etag;
+            if (snapshot.loadState === 'loading') landedWhileLoading = true;
+            if (snapshot.loadState === 'ready' && !snapshot.conflict && tracked.size === 0) {
+              if (snapshot.content === content) {
+                const nextRev = snapshot.revision + 1;
+                lastExternalUpdate = {
+                  preBaseContent: content,
+                  preBaseEtag: null,
+                  preDraft: prevDraft,
+                  revision: nextRev,
+                };
+                snapshot = {
+                  ...snapshot,
+                  content: mergedEvent.content,
+                  revision: nextRev,
+                  ...(mergedEvent.updatedAt ? { updatedAt: mergedEvent.updatedAt } : {}),
+                };
+              } else {
+                const remerged = threeWayMergeLines(content, snapshot.content, mergedEvent.content);
+                if (remerged.ok) {
+                  const changedText = remerged.content !== snapshot.content;
+                  const nextRev = changedText ? snapshot.revision + 1 : snapshot.revision;
+                  if (changedText) {
+                    lastExternalUpdate = {
+                      preBaseContent: prevBaseContent,
+                      preBaseEtag: prevBaseEtag,
+                      preDraft: prevDraft,
+                      revision: nextRev,
+                    };
+                  }
+                  snapshot = {
+                    ...snapshot,
+                    content: remerged.content,
+                    revision: nextRev,
+                    ...(mergedEvent.updatedAt ? { updatedAt: mergedEvent.updatedAt } : {}),
+                  };
+                  if (remerged.content !== mergedEvent.content) {
+                    needsAutosaveAfterMerge = true;
+                  }
+                } else {
+                  serverContent = content;
+                  serverEtag = null;
+                }
+              }
+            }
+            if (deps.cache) {
+              const targetLanded = landedSaveCount;
+              void serialize(async () => {
+                if (disposed || landedSaveCount !== targetLanded) return;
+                await deps.cache
+                  ?.write({
+                    content: mergedEvent.content,
+                    etag: mergedEvent.etag ?? '',
+                    updated_at: mergedEvent.updatedAt ?? new Date().toISOString(),
+                  })
+                  .catch(() => undefined);
+              });
+            }
+          } else {
+            serverContent = content;
+            serverEtag = null;
+            if (snapshot.loadState === 'loading') landedWhileLoading = true;
+            if (deps.cache) {
+              const landedText = content;
+              const targetLanded = landedSaveCount;
+              void serialize(async () => {
+                if (disposed || landedSaveCount !== targetLanded) return;
+                const existing = await deps.cache?.read().catch(() => null);
+                if (disposed || landedSaveCount !== targetLanded || existing?.content === landedText) {
+                  return;
+                }
+                await deps.cache
+                  ?.write({
+                    content: landedText,
+                    etag: '',
+                    updated_at: new Date().toISOString(),
+                  })
+                  .catch(() => undefined);
+              });
+            }
+          }
         }
         continue;
       }
@@ -382,29 +505,134 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     }
     if (!changed || snapshot.loadState !== 'ready') return;
     applyStatus();
+    if (needsAutosaveAfterMerge) {
+      scheduleAutosave();
+    }
     if (externallyResolved && tracked.size === 0) {
-      void reloadFromServer({ replaceDraft: true });
+      void reconcileFromServer({ replaceDraft: true });
     }
   };
 
   const unsubscribeEngine = deps.engine.subscribe(onEngineSnapshot);
 
-  const reloadFromServer = async (options: { replaceDraft: boolean }) => {
-    const contentBefore = snapshot.content;
-    try {
-      const doc = await deps.transport.load();
-      if (disposed) return;
-      serverContent = doc.content;
-      serverEtag = doc.etag || null;
-      void deps.cache?.write(doc).catch(() => undefined);
-      // Never replace text typed while the request was out.
-      const replace = options.replaceDraft && snapshot.content === contentBefore && tracked.size === 0;
-      const content = replace ? doc.content : snapshot.content;
-      snapshot = { ...snapshot, content, updatedAt: doc.updated_at ?? null };
-      applyStatus();
-    } catch {
-      // Offline: keep what the editor shows; the next refresh tries again.
+  const reconcileFromServer = (options: {
+    readonly replaceDraft: boolean;
+    readonly throwOnError?: boolean;
+  }): Promise<void> => {
+    if (reconcileInFlight) {
+      // Queue one follow-up pass so a live SSE event arriving mid-read is never missed.
+      reconcileQueued = true;
+      if (options.throwOnError) reconcileThrowOnError = true;
+      return reconcileInFlight;
     }
+    const run = (async () => {
+      let shouldThrow = Boolean(options.throwOnError);
+      do {
+        reconcileQueued = false;
+        const baseBefore = serverContent;
+        const etagBefore = serverEtag;
+        const landedBefore = landedSaveCount;
+        try {
+          const doc = await deps.transport.load();
+          if (disposed) return;
+          onEngineSnapshot(deps.engine.getSnapshot());
+          // A queued save landed while the read was out; the read may predate it.
+          if (landedSaveCount !== landedBefore) continue;
+          if (snapshot.conflict || tracked.size > 0) continue;
+
+          if (snapshot.content === baseBefore) {
+            const changedText = options.replaceDraft && doc.content !== snapshot.content;
+            const nextRev = changedText ? snapshot.revision + 1 : snapshot.revision;
+            serverContent = doc.content;
+            serverEtag = doc.etag || null;
+            void deps.cache?.write(doc).catch(() => undefined);
+            if (changedText) {
+              lastExternalUpdate = {
+                preBaseContent: baseBefore,
+                preBaseEtag: etagBefore,
+                preDraft: snapshot.content,
+                revision: nextRev,
+              };
+            }
+            const content = options.replaceDraft ? doc.content : snapshot.content;
+            snapshot = { ...snapshot, content, revision: nextRev, updatedAt: doc.updated_at ?? null };
+            applyStatus();
+            continue;
+          }
+
+          if (snapshot.content === doc.content) {
+            serverContent = doc.content;
+            serverEtag = doc.etag || null;
+            lastExternalUpdate = null;
+            void deps.cache?.write(doc).catch(() => undefined);
+            snapshot = { ...snapshot, updatedAt: doc.updated_at ?? null };
+            applyStatus();
+            continue;
+          }
+
+          if (doc.content === baseBefore) {
+            // Remote text unchanged; adopt fresh ETag so pending local edits save cleanly.
+            serverEtag = doc.etag || null;
+            void deps.cache?.write(doc).catch(() => undefined);
+            snapshot = { ...snapshot, updatedAt: doc.updated_at ?? null };
+            applyStatus();
+            continue;
+          }
+
+          // Both local draft (typed onto cached copy) and server changed: attempt 3-way merge.
+          const merged = threeWayMergeLines(baseBefore, snapshot.content, doc.content);
+          if (merged.ok) {
+            const prevDraft = snapshot.content;
+            const changedText = merged.content !== prevDraft;
+            const nextRev = changedText ? snapshot.revision + 1 : snapshot.revision;
+            serverContent = doc.content;
+            serverEtag = doc.etag || null;
+            void deps.cache?.write(doc).catch(() => undefined);
+            if (changedText) {
+              lastExternalUpdate = {
+                preBaseContent: baseBefore,
+                preBaseEtag: etagBefore,
+                preDraft: prevDraft,
+                revision: nextRev,
+              };
+            }
+            snapshot = {
+              ...snapshot,
+              content: merged.content,
+              revision: nextRev,
+              updatedAt: doc.updated_at ?? null,
+            };
+            applyStatus();
+            if (merged.content !== doc.content) {
+              scheduleAutosave();
+            }
+            continue;
+          }
+
+          // Overlapping edits on the same line: flush against the original base/ETag so
+          // `notes-replay-rules` hits 412 and parks a durable conflict for the compare sheet.
+          serverContent = baseBefore;
+          serverEtag = etagBefore;
+          lastExternalUpdate = null;
+          void flush().catch(() => undefined);
+        } catch (error) {
+          if (shouldThrow || reconcileThrowOnError) {
+            throw error;
+          }
+          // Offline: keep what the editor shows; the next refresh tries again.
+        }
+        shouldThrow = reconcileThrowOnError;
+        reconcileThrowOnError = false;
+      } while (reconcileQueued && !disposed);
+    })().finally(() => {
+      if (reconcileInFlight === run) {
+        reconcileInFlight = null;
+        reconcileQueued = false;
+        reconcileThrowOnError = false;
+      }
+    });
+    reconcileInFlight = run;
+    return run;
   };
 
   const load = (): Promise<void> => {
@@ -412,14 +640,41 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     set({ loadState: 'loading', error: null });
     landedWhileLoading = false;
     loadPromise = (async () => {
-      // Adopt saves still queued from an earlier run (e.g. edited offline, app closed).
-      // Their status is left unseen so the engine snapshot below reports it.
-      const engineSnapshot = await deps.engine.refreshSnapshot();
+      // Adopt saves still queued from an earlier run (e.g. edited offline, app closed)
+      // and read cache.db in parallel so cached Scratchpad opens instantaneously even online.
+      const [engineSnapshot, cachedDoc] = await Promise.all([
+        deps.engine.refreshSnapshot(),
+        deps.cache?.read().catch(() => null) ?? Promise.resolve(null),
+      ]);
+      if (disposed) return;
       const queued = engineSnapshot.items.filter(isScratchpadSave);
       for (const record of queued) {
         const content = queuedContent(record);
         if (content !== null && !tracked.has(record.id)) tracked.set(record.id, content);
       }
+      onEngineSnapshot(deps.engine.getSnapshot());
+      const firstBase = (queued[0]?.payload as Partial<ScratchpadSavePayload> | null)?.baseContent;
+
+      if (cachedDoc) {
+        if (landedWhileLoading) {
+          serverEtag = null;
+        } else {
+          serverContent = cachedDoc.content;
+          serverEtag = cachedDoc.etag || null;
+        }
+        snapshot = {
+          ...snapshot,
+          loadState: 'ready',
+          content: tracked.size > 0 ? expectedServerText() : serverContent,
+          revision: snapshot.revision + 1,
+          updatedAt: cachedDoc.updated_at ?? null,
+        };
+        applyStatus();
+        // Quietly reconcile against the server in the background without blocking open.
+        void reconcileFromServer({ replaceDraft: true });
+        return;
+      }
+
       let doc: ScratchpadDocument | null = null;
       let fromServer = false;
       try {
@@ -427,12 +682,11 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
         fromServer = true;
         void deps.cache?.write(doc).catch(() => undefined);
       } catch {
-        doc = (await deps.cache?.read().catch(() => null)) ?? null;
+        doc = null;
       }
       if (disposed) return;
       // Catch up on anything that landed, failed or conflicted while we were reading.
       onEngineSnapshot(deps.engine.getSnapshot());
-      const firstBase = (queued[0]?.payload as Partial<ScratchpadSavePayload> | null)?.baseContent;
       if (landedWhileLoading) {
         // `serverContent` already holds the landed text; the read may predate it.
         serverEtag = null;
@@ -452,6 +706,7 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
         ...snapshot,
         loadState: 'ready',
         content: tracked.size > 0 ? expectedServerText() : serverContent,
+        revision: snapshot.revision + 1,
         updatedAt: doc?.updated_at ?? null,
       };
       applyStatus();
@@ -494,21 +749,67 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     }, autosaveDelayMs);
   };
 
-  const setContent = (content: string) => {
-    if (disposed || snapshot.loadState !== 'ready' || content === snapshot.content) return;
+  const setContent = (content: string, sourceRevision?: number) => {
+    if (disposed || snapshot.loadState !== 'ready') return;
+    if (lastExternalUpdate !== null && sourceRevision !== undefined) {
+      if (sourceRevision >= lastExternalUpdate.revision) {
+        lastExternalUpdate = null;
+      } else {
+        // Stale debounced / IME-deferred keystroke emitted before a background
+        // adopt, merge, or merged replay: 3-way merge against the pre-update
+        // draft so remote lines are never silently overwritten under a fresh ETag.
+        const remerged = threeWayMergeLines(lastExternalUpdate.preDraft, content, snapshot.content);
+        if (remerged.ok) {
+          const nextRev = snapshot.revision + 1;
+          lastExternalUpdate = {
+            ...lastExternalUpdate,
+            preDraft: content,
+            revision: nextRev,
+          };
+          snapshot = { ...snapshot, content: remerged.content, revision: nextRev };
+          applyStatus();
+          scheduleAutosave();
+          return;
+        }
+        // Overlapping late edit on the same line: revert base to pre-update
+        // server copy/ETag and flush so replay parks the conflict compare sheet.
+        serverContent = lastExternalUpdate.preBaseContent;
+        serverEtag = lastExternalUpdate.preBaseEtag;
+        lastExternalUpdate = null;
+        snapshot = { ...snapshot, content };
+        applyStatus();
+        void flush().catch(() => undefined);
+        return;
+      }
+    }
+    if (content === snapshot.content) return;
     snapshot = { ...snapshot, content };
     applyStatus();
     scheduleAutosave();
   };
 
-  const refresh = async () => {
+  const refresh = async (options?: { readonly throwOnError?: boolean }) => {
     if (snapshot.loadState !== 'ready') {
       loadPromise = null;
       await load();
+      // If `load()` opened from cache and started background reconciliation, wait
+      // for that read to settle (and propagate errors when requested) so
+      // background prefetch never reports success before the network read finishes.
+      if (reconcileInFlight) {
+        if (options?.throwOnError) {
+          reconcileThrowOnError = true;
+        }
+        await reconcileInFlight;
+      } else if (options?.throwOnError && snapshot.loadState === 'error') {
+        throw new Error(snapshot.error ?? OFFLINE_MESSAGE);
+      }
       return;
     }
-    if (tracked.size > 0 || snapshot.conflict || snapshot.content !== serverContent) return;
-    await reloadFromServer({ replaceDraft: true });
+    if (tracked.size > 0 || snapshot.conflict) return;
+    await reconcileFromServer({
+      replaceDraft: true,
+      throwOnError: options?.throwOnError,
+    });
   };
 
   const requireConflict = (): ScratchpadConflict => {
@@ -559,7 +860,13 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
         );
         serverContent = stored.serverContent;
         serverEtag = stored.serverEtag;
-        snapshot = { ...snapshot, content: stored.serverContent, conflict: null };
+        lastExternalUpdate = null;
+        snapshot = {
+          ...snapshot,
+          content: stored.serverContent,
+          revision: snapshot.revision + 1,
+          conflict: null,
+        };
         applyStatus();
       } catch (error) {
         restore();
@@ -614,7 +921,13 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
       }
       serverContent = conflict.serverContent;
       serverEtag = conflict.serverEtag;
-      snapshot = { ...snapshot, content: conflict.serverContent, conflict: null };
+      lastExternalUpdate = null;
+      snapshot = {
+        ...snapshot,
+        content: conflict.serverContent,
+        revision: snapshot.revision + 1,
+        conflict: null,
+      };
       applyStatus();
       void deps.engine.flush().catch(() => undefined);
       return { localNoteId };
@@ -650,7 +963,8 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
       const newerEditsKept = snapshot.content !== content;
       if (!newerEditsKept && !snapshot.conflict) {
         clearAutosave();
-        snapshot = { ...snapshot, content: '' };
+        lastExternalUpdate = null;
+        snapshot = { ...snapshot, content: '', revision: snapshot.revision + 1 };
         applyStatus();
         await enqueueDraft();
       }
@@ -682,6 +996,7 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
       disposed = true;
       clearAutosave();
       unsubscribeEngine();
+      unsubscribeMergedSave();
       listeners.clear();
     },
   };
@@ -741,6 +1056,7 @@ function retainShared(engine: PendingChangesEngine): () => void {
 const EMPTY_SNAPSHOT: ScratchpadSnapshot = {
   loadState: 'idle',
   content: '',
+  revision: 1,
   status: 'saved',
   conflict: null,
   error: null,
@@ -766,6 +1082,7 @@ export interface UseScratchpadSessionOptions {
   readonly engine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableNotesStagingStore | null;
   readonly cacheStore?: Pick<CacheStore, 'getValue' | 'setValue'> | null;
+  readonly syncEngine?: Pick<MobileSyncEngine, 'getSnapshot' | 'subscribe' | 'subscribeEvents'> | null;
 }
 
 export function useScratchpadSession(options: UseScratchpadSessionOptions = {}): UseScratchpadSessionResult {
@@ -776,6 +1093,7 @@ export function useScratchpadSession(options: UseScratchpadSessionOptions = {}):
   const stagingStore =
     options.stagingStore !== undefined ? options.stagingStore : (mobile?.notesStagingStore ?? null);
   const cacheStore = options.cacheStore !== undefined ? options.cacheStore : (mobile?.storage?.cache ?? null);
+  const syncEngine = options.syncEngine !== undefined ? options.syncEngine : (mobile?.syncEngine ?? null);
 
   const session = useMemo(() => {
     if (!engine || !stagingStore || !apiClient) return null;
@@ -791,8 +1109,43 @@ export function useScratchpadSession(options: UseScratchpadSessionOptions = {}):
     if (!session || !engine) return undefined;
     const release = retainShared(engine);
     void session.load().catch(() => undefined);
-    return release;
-  }, [engine, session]);
+    let unsubState: (() => void) | undefined;
+    let unsubEvents: (() => void) | undefined;
+    if (syncEngine) {
+      let lastSseState = syncEngine.getSnapshot().sseState;
+      unsubState = syncEngine.subscribe((snap) => {
+        const prev = lastSseState;
+        lastSseState = snap.sseState;
+        if (snap.sseState === 'connected' && prev !== 'connected') {
+          void session.refresh().catch(() => undefined);
+        }
+      });
+      unsubEvents = syncEngine.subscribeEvents((ev) => {
+        if (ev.event === 'resync.required') {
+          void session.refresh().catch(() => undefined);
+          return;
+        }
+        if (ev.event !== 'item.changed' || !ev.payload) return;
+        const pillar =
+          typeof ev.payload.pillar === 'string' ? ev.payload.pillar.trim().toLowerCase() : '';
+        const resourceType =
+          typeof ev.payload.resource_type === 'string'
+            ? ev.payload.resource_type.trim().toLowerCase()
+            : '';
+        if (
+          (pillar === 'notes' && resourceType === 'scratchpad') ||
+          (pillar === 'drive' && resourceType === 'storage')
+        ) {
+          void session.refresh().catch(() => undefined);
+        }
+      });
+    }
+    return () => {
+      unsubState?.();
+      unsubEvents?.();
+      release();
+    };
+  }, [engine, session, syncEngine]);
 
   const snapshot = useSyncExternalStore(
     session?.subscribe ?? noopSubscribe,

@@ -1,9 +1,11 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import {
   createNoteSession,
+  threeWayMergeLines,
   type CreateNoteParams,
   type NoteDocument,
   type NoteDraft,
+  type NoteRefreshSubscribe,
   type NoteRenameResult,
   type NoteSaveResult,
   type NoteSession,
@@ -27,7 +29,17 @@ import {
 } from '@/queue/notes-replay-rules';
 import type { PendingChangeRecord } from '@/storage/durable-db';
 import type { DurableNotesStagingStore } from '@/storage/durable-notes-staging';
-import { getOfflineNoteText, type CacheStore } from '@/storage';
+import {
+  DEFAULT_OFFLINE_NOTES_MAX_BYTES,
+  getOfflineNoteText,
+  touchOfflineNoteOpened,
+  upsertNotesOfflineText,
+  type CacheStore,
+  type NoteOfflineRecord,
+} from '@/storage';
+import type { MobileSyncEngine } from '@/sync';
+
+import { extractNoteTagsFromMarkdown } from './note-tags';
 
 /**
  * The Notes editor's save engine.
@@ -245,6 +257,155 @@ const DEFAULT_TIMERS: NoteSessionTimers = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+export type MobileNoteSyncEngineSource = Pick<
+  MobileSyncEngine,
+  'getSnapshot' | 'subscribe' | 'subscribeEvents'
+>;
+
+/**
+ * Adapts `MobileSyncEngine` SSE events (`item.changed`, `resync.required`) and
+ * reconnect transitions (`sseState` → `'connected'`) into `createNoteSession`'s
+ * `subscribeRefresh` contract (matching web's `WorkspaceEventDispatcher`).
+ */
+export function createMobileNoteRefreshSubscribe(
+  syncEngine: MobileNoteSyncEngineSource | null | undefined,
+): NoteRefreshSubscribe | undefined {
+  if (!syncEngine) return undefined;
+  return (itemID, onRefresh) => {
+    let lastSseState = syncEngine.getSnapshot().sseState;
+    const unsubState = syncEngine.subscribe((snap) => {
+      const prev = lastSseState;
+      lastSseState = snap.sseState;
+      if (snap.sseState === 'connected' && prev !== 'connected') {
+        onRefresh(true);
+      }
+    });
+    const unsubEvents = syncEngine.subscribeEvents((ev) => {
+      if (ev.event === 'resync.required') {
+        onRefresh(true);
+        return;
+      }
+      if (ev.event !== 'item.changed' || !ev.payload) return;
+      const pillar =
+        typeof ev.payload.pillar === 'string' ? ev.payload.pillar.trim().toLowerCase() : '';
+      const resourceType =
+        typeof ev.payload.resource_type === 'string'
+          ? ev.payload.resource_type.trim().toLowerCase()
+          : '';
+      const resourceId =
+        typeof ev.payload.resource_id === 'string' ? ev.payload.resource_id.trim() : '';
+
+      if (pillar === 'drive') {
+        if (resourceType === 'storage') {
+          onRefresh(true);
+        } else if (resourceType === 'item' && resourceId === itemID) {
+          onRefresh(false);
+        }
+      } else if (pillar === 'notes') {
+        if (resourceType === 'scratchpad') {
+          if (itemID === 'scratchpad') onRefresh(false);
+        } else if (resourceType === 'note_folder') {
+          onRefresh(false);
+        } else if (resourceType === 'note_metadata' && resourceId === itemID) {
+          onRefresh(false);
+        }
+      }
+    });
+    return () => {
+      unsubState();
+      unsubEvents();
+    };
+  };
+}
+
+function noteDocumentFromOfflineRecord(record: NoteOfflineRecord): NoteDocument {
+  return {
+    id: record.noteId,
+    title: record.title,
+    name: record.name,
+    path: record.path,
+    rel_path: record.relPath,
+    parent_id: record.parentId ?? undefined,
+    note_folder_id: record.noteFolderId ?? undefined,
+    in_note_folder: record.inNoteFolder,
+    content: record.content,
+    etag: record.etag,
+    modified_at: record.modifiedAt,
+    size_bytes: record.contentBytes,
+  };
+}
+
+async function writeNoteDocumentToCache(
+  cacheStore: CacheStore,
+  doc: NoteDocument,
+  openedAtMs: number,
+): Promise<void> {
+  const existing = await getOfflineNoteText(cacheStore, doc.id).catch(() => null);
+  const tags = extractNoteTagsFromMarkdown(doc.content);
+  await upsertNotesOfflineText(
+    cacheStore,
+    [
+      {
+        noteId: doc.id,
+        title: doc.title,
+        name: doc.name,
+        path: doc.path,
+        relPath: doc.rel_path ?? existing?.relPath ?? '',
+        parentId: doc.parent_id ?? existing?.parentId ?? null,
+        noteFolderId: doc.note_folder_id ?? existing?.noteFolderId ?? null,
+        inNoteFolder: doc.in_note_folder,
+        pinned: existing?.pinned ?? false,
+        tags,
+        headings: existing?.headings ?? [],
+        content: doc.content,
+        etag: doc.etag,
+        modifiedAt: doc.modified_at,
+        lastOpenedMs: Math.max(existing?.lastOpenedMs ?? 0, openedAtMs),
+      },
+    ],
+    { maxBytes: DEFAULT_OFFLINE_NOTES_MAX_BYTES },
+  );
+}
+
+function wrapTransportWithCacheWriteThrough(
+  base: NoteSessionTransport,
+  cacheStore: CacheStore | null,
+  getOpenedAtMs: () => number,
+  getCurrentContent: () => string | undefined,
+): NoteSessionTransport {
+  if (!cacheStore) return base;
+  return {
+    async getNote(itemID, signal) {
+      const doc = await base.getNote(itemID, signal);
+      // Fire-and-forget on reads so background SQLite writes never stall editor delivery.
+      void writeNoteDocumentToCache(cacheStore, doc, getOpenedAtMs()).catch(() => undefined);
+      return doc;
+    },
+    async saveNote(itemID, content, etag) {
+      const saved = await base.saveNote(itemID, content, etag);
+      await writeNoteDocumentToCache(cacheStore, { ...saved, content }, getOpenedAtMs()).catch(
+        () => undefined,
+      );
+      return saved;
+    },
+    async renameNote(itemID, name, etag) {
+      const renamed = await base.renameNote(itemID, name, etag);
+      const content = renamed.content ?? getCurrentContent();
+      if (content !== undefined) {
+        await writeNoteDocumentToCache(cacheStore, { ...renamed, content }, getOpenedAtMs()).catch(
+          () => undefined,
+        );
+      }
+      return renamed;
+    },
+    async createNote(params) {
+      const created = await base.createNote(params);
+      await writeNoteDocumentToCache(cacheStore, created, getOpenedAtMs()).catch(() => undefined);
+      return created;
+    },
+  };
+}
+
 // -----------------------------------------------------------------------------
 // Controller
 // -----------------------------------------------------------------------------
@@ -305,6 +466,8 @@ export interface NoteEditorControllerDeps {
   readonly queueDelayMs?: number;
   /** Builds the live transport (tests inject failures). */
   readonly createTransport?: (apiClient: OutpostApiClient) => NoteSessionTransport;
+  /** Subscribes to live SSE / reconnect refresh hints for the open Note. */
+  readonly subscribeRefresh?: NoteRefreshSubscribe;
   /** A new Note now exists (server ID, or `local_note_…` offline). */
   readonly onCreated?: (noteId: string) => void;
   /** Lists, counts or titles changed. */
@@ -398,6 +561,11 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
   let unsubscribeEngine: (() => void) | null = null;
   let creating: Promise<void> | null = null;
   let closing = false;
+  let openedAtMs = (timers.now?.() ?? new Date()).getTime();
+
+  function currentNowMs(): number {
+    return (timers.now?.() ?? new Date()).getTime();
+  }
 
   function emit(changes: Partial<NoteEditorSnapshot>) {
     if (disposed) return;
@@ -415,22 +583,51 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
   // queued draft handed back online). The session takes it once it is ready, and the
   // editor keeps showing it meanwhile instead of reloading the server copy over it.
   let heldLiveDraft: string | null = null;
+  /** Baseline text `heldLiveDraft` was typed on top of (for 3-way merging against a merged replay). */
+  let heldLiveBase: string | null = null;
   let heldLiveUnsubscribe: (() => void) | null = null;
 
   function applyHeldLiveDraft(): boolean {
     const live = session?.getSnapshot();
     if (!session || !live || live.loading !== 'ready' || !live.doc || heldLiveDraft === null) return false;
     const draft = heldLiveDraft;
+    const baseText = heldLiveBase;
     heldLiveDraft = null;
+    heldLiveBase = null;
     heldLiveUnsubscribe?.();
     heldLiveUnsubscribe = null;
+    if (baseText !== null && live.doc.content !== baseText) {
+      const merged = threeWayMergeLines(baseText, draft, live.doc.content);
+      if (merged.ok) {
+        if (live.draftContent !== merged.content) session.onChange(merged.content);
+        const nextRev = snapshot.source.revision + 1;
+        sourceToSessionRevision.set(nextRev, session.getSnapshot().source.revision);
+        emit({
+          draft: merged.content,
+          ...(merged.content !== draft ? { source: { content: merged.content, revision: nextRev } } : {}),
+        });
+        return true;
+      }
+      // Overlapping edit typed while replay merged remote lines on the same line:
+      // route through the durable queue with the original base so 412 surfaces
+      // the conflict compare view instead of silently overwriting remote lines.
+      stopLive();
+      emit({ draft });
+      void enterQueued({ content: baseText, etag: null })
+        .then(() => queueDraft())
+        .then(() => {
+          if (!offline) void deps.engine?.flush().catch(() => undefined);
+        });
+      return true;
+    }
     if (live.draftContent !== draft) session.onChange(draft);
     emit({ draft });
     return true;
   }
 
-  function holdLiveDraft(draft: string) {
+  function holdLiveDraft(draft: string, baseText: string | null = heldLiveBase) {
     heldLiveDraft = draft;
+    heldLiveBase = baseText;
     emit({ draft });
     if (!session || applyHeldLiveDraft() || heldLiveUnsubscribe) return;
     heldLiveUnsubscribe = session.subscribe(() => {
@@ -486,12 +683,18 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
    * so only typing newer than that carries over; anything else loads from the server,
    * where a newer edit from another device wins or raises the compare.
    */
-  function startLive(serverId: string, synced?: string) {
+  function startLive(serverId: string, synced?: string, initialDoc?: NoteDocument | null) {
     if (!deps.apiClient || session || closing) return;
     recovery = createCacheNoteRecoveryStorage(deps.cacheStore, serverId);
-    const transport = createTransport(deps.apiClient);
+    const transport = wrapTransportWithCacheWriteThrough(
+      createTransport(deps.apiClient),
+      deps.cacheStore,
+      () => openedAtMs,
+      () => session?.getSnapshot().doc?.content ?? snapshot.doc?.content,
+    );
     session = createNoteSession({
       itemID: serverId,
+      ...(initialDoc ? { initialDoc } : {}),
       transport,
       recovery,
       timers,
@@ -503,6 +706,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
           };
         },
       },
+      ...(deps.subscribeRefresh ? { subscribeRefresh: deps.subscribeRefresh } : {}),
       onListsChanged: deps.onListsChanged,
       newIdempotencyKey,
     });
@@ -512,12 +716,17 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
       if (session) mapSession(session.getSnapshot());
     });
     emit({ mode: 'live', serverNoteId: serverId, offline: false });
+    if (initialDoc) {
+      mapSession(session.getSnapshot());
+    }
     session.start();
     // Edits typed while the queue drained (or while a `+ New` Note was created)
     // carry over into the live draft.
     const carried = snapshot.draft;
     const baseline = synced ?? snapshot.doc?.content;
-    if (baseline !== undefined && carried !== baseline) holdLiveDraft(carried);
+    if (baseline !== undefined && carried !== baseline) {
+      holdLiveDraft(carried, synced ?? null);
+    }
     if (pendingTitle !== null && titleCommitWanted) {
       titleCommitWanted = false;
       void waitForLiveReady().then((ready) => {
@@ -551,6 +760,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
     const current = session;
     const held = heldLiveDraft;
     heldLiveDraft = null;
+    heldLiveBase = null;
     heldLiveUnsubscribe?.();
     heldLiveUnsubscribe = null;
     if (!current) return { base: snapshot.doc, draft: held ?? snapshot.draft, dirty: held !== null };
@@ -639,9 +849,13 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
           // Still waiting: replace it so the queue sends one save, not one per pause.
           await engine.discardItem(previous.id);
         } else {
-          // It already left (or is leaving): chain on the text it sends.
+          // It already left (or is leaving): chain on the text it sends and advance
+          // the queued baseline so any subsequent edit replacing this pending save
+          // never reuses the stale pre-in-flight ETag/baseContent.
           ifMatch = null;
           baseContent = lastQueued.content;
+          queuedIfMatch = null;
+          queuedBaseContent = lastQueued.content;
         }
       }
       const record = await enqueueNoteSave(engine, stagingStore, {
@@ -716,10 +930,36 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
         if (serverId) deps.onCreated?.(serverId);
       }
       if (!serverId || disposed || snapshot.mode !== 'queued') return;
-      stopWatchingEngine();
       const synced = lastQueued?.content ?? queuedBaseContent ?? undefined;
+      const cachedAfterDrain =
+        deps.cacheStore && (synced === undefined || snapshot.draft === synced)
+          ? await getOfflineNoteText(deps.cacheStore, serverId).catch(() => null)
+          : null;
+      // Re-check after the async SQLite read: the user may have typed or queued
+      // another edit while we were reading `cache.db`.
+      const afterRead: NoteEditorSnapshot = snapshot;
+      if (
+        disposed ||
+        closing ||
+        offline ||
+        !deps.apiClient ||
+        afterRead.mode !== 'queued' ||
+        queueTimer !== undefined ||
+        afterRead.status === 'dirty' ||
+        queueItems().length > 0
+      ) {
+        return;
+      }
+      stopWatchingEngine();
       lastQueued = null;
-      startLive(serverId, synced);
+      const carriedAfter = afterRead.draft;
+      startLive(
+        serverId,
+        synced,
+        cachedAfterDrain && (synced === undefined || carriedAfter === synced)
+          ? noteDocumentFromOfflineRecord(cachedAfterDrain)
+          : null,
+      );
     } finally {
       checkingQueue = false;
     }
@@ -735,6 +975,10 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
     const record =
       (await readRecord(noteId)) ??
       (snapshot.localNoteId && snapshot.localNoteId !== noteId ? await readRecord(snapshot.localNoteId) : null);
+    if (disposed) return;
+    if (record && deps.cacheStore) {
+      void touchOfflineNoteOpened(deps.cacheStore, record.noteId, openedAtMs).catch(() => false);
+    }
     const queued = latestQueued();
     if (!record && queued.content === undefined) {
       emit({
@@ -746,22 +990,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
     }
     const content = queued.content ?? record?.content ?? '';
     const title = queued.title ?? record?.title ?? snapshot.title;
-    const doc: NoteDocument | null = record
-      ? {
-          id: record.noteId,
-          title: record.title,
-          name: record.name,
-          path: record.path,
-          rel_path: record.relPath,
-          parent_id: record.parentId ?? undefined,
-          note_folder_id: record.noteFolderId ?? undefined,
-          in_note_folder: record.inNoteFolder,
-          content: record.content,
-          etag: record.etag,
-          modified_at: record.modifiedAt,
-          size_bytes: record.contentBytes,
-        }
-      : null;
+    const doc: NoteDocument | null = record ? noteDocumentFromOfflineRecord(record) : null;
     emit({
       doc,
       title: shownNoteTitle(title),
@@ -780,6 +1009,7 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
   function start() {
     if (active || disposed) return;
     active = true;
+    openedAtMs = currentNowMs();
     if (deps.target.kind === 'new') return;
     void open(deps.target.noteId);
   }
@@ -801,7 +1031,24 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
       await openOffline(noteId);
       return;
     }
-    startLive(noteId);
+    // Instant cache-open even when online: seed `createNoteSession` via `initialDoc`
+    // from `notes_offline_text` and stamp `last_opened_ms` so the note opens without
+    // waiting on the network while reconciling quietly in the background.
+    let initialDoc: NoteDocument | null = null;
+    if (deps.cacheStore) {
+      const cached = await getOfflineNoteText(deps.cacheStore, noteId).catch(() => null);
+      if (disposed) return;
+      if (cached) {
+        initialDoc = noteDocumentFromOfflineRecord(cached);
+        // Fire-and-forget so a SQLite write queued behind hydration never delays instant open.
+        void touchOfflineNoteOpened(deps.cacheStore, cached.noteId, openedAtMs).catch(() => false);
+      }
+    }
+    if (offline || !deps.apiClient || queueItems().length > 0) {
+      await openOffline(noteId);
+      return;
+    }
+    startLive(noteId, undefined, initialDoc);
   }
 
   // ---------------------------------------------------------------------------
@@ -824,6 +1071,10 @@ export function createNoteEditorController(deps: NoteEditorControllerDeps): Note
             idempotencyKey: newIdempotencyKey(),
           });
           if (disposed) return;
+          if (deps.cacheStore) {
+            await writeNoteDocumentToCache(deps.cacheStore, created, openedAtMs).catch(() => undefined);
+            if (disposed) return;
+          }
           emit({ serverNoteId: created.id, doc: created, working: false });
           deps.onCreated?.(created.id);
           deps.onListsChanged?.();

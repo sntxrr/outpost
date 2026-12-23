@@ -567,10 +567,13 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     setProblem({ kind: 'conflict', latest: { ...restored.base, content: restored.content } }, runEpoch);
   }
 
-  function adopt(loaded: NoteDocument, runEpoch = epoch) {
+  function adopt(loaded: NoteDocument, runEpoch = epoch, guardStalePreAdoptEdits = false) {
     if (!isAlive(runEpoch)) return;
-    const resetEditor = !base || draftContent !== loaded.content;
+    const previousBase = base;
+    const previousDraft = draftContent;
+    const resetEditor = !previousBase || previousDraft !== loaded.content;
     const clearStatus = resetEditor || dirty() || Boolean(problem);
+    const nextRevision = resetEditor ? snapshot.source.revision + 1 : snapshot.source.revision;
     clearSaveTimer();
     base = loaded;
     draftContent = loaded.content;
@@ -579,7 +582,19 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     saveFailed = false;
     conflictPending = false;
     conflictRetries = 0;
-    lastMerge = null;
+    // When adopting newer server content over an already-open document (for
+    // example, initial background reconciliation after opening from `initialDoc`),
+    // keep a merge guard so debounced or IME-deferred keystrokes still tagged
+    // with the pre-adopt `sourceRevision` 3-way merge instead of overwriting the
+    // remote lines under the fresh ETag.
+    lastMerge =
+      guardStalePreAdoptEdits && previousBase && resetEditor
+        ? {
+            preMergeBase: previousBase,
+            preMergeDraft: previousDraft,
+            revision: nextRevision,
+          }
+        : null;
     preserveStoredDraft = false;
     problem = null;
     update({
@@ -593,7 +608,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       ...(resetEditor
         ? {
             resetRevision: snapshot.resetRevision + 1,
-            source: { revision: snapshot.source.revision + 1, content: loaded.content },
+            source: { revision: nextRevision, content: loaded.content },
           }
         : {}),
     }, runEpoch);
@@ -717,7 +732,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
             if (dirty()) void persistDraft();
           } else if (!dirty() || draftContent === latest.content) {
             const wasDirty = dirty();
-            adopt(latest, runEpoch);
+            adopt(latest, runEpoch, !wasDirty);
             if (restored || wasDirty || previousAttemptedSave !== undefined) void persistDraft();
             if (moved) announce(`Moved to ${latest.path}`, runEpoch);
             else if (changed && !acknowledged) announce('Updated from storage', runEpoch);

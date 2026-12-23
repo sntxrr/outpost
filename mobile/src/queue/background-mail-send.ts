@@ -1635,10 +1635,10 @@ async function prefetchSavedTextHeadless(options: {
       createContactsBackgroundPrefetchRunner,
       createDriveBackgroundPrefetchRunner,
       createMailBackgroundPrefetchRunner,
+      createNotesBackgroundPrefetchRunner,
       createTasksBackgroundPrefetchRunner,
     },
     { runBackgroundReadPrefetch },
-    { createCacheScratchpadOfflineCache },
     { createOfflineNotesHydrator },
   ] = await Promise.all([
     import('@outpost/api-client'),
@@ -1646,7 +1646,6 @@ async function prefetchSavedTextHeadless(options: {
     import('../storage/query-persistence'),
     import('../sync/background-prefetch-fetchers'),
     import('../sync/background-prefetch'),
-    import('../notes/scratchpad-session'),
     import('../storage/notes-offline-hydrator'),
   ]);
 
@@ -1667,7 +1666,6 @@ async function prefetchSavedTextHeadless(options: {
       },
     });
     await persistence.hydrateQueryClientFromCache(queryClient, cacheStore);
-    const scratchpadCache = createCacheScratchpadOfflineCache(cacheStore);
     const hydrator = createOfflineNotesHydrator({
       cacheStore,
       apiClient,
@@ -1709,6 +1707,14 @@ async function prefetchSavedTextHeadless(options: {
         capabilities,
         onPersistQueryKey: persistKey,
       }),
+      prefetchNotes: createNotesBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        hydrator,
+        capabilities,
+        onPersistQueryKey: persistKey,
+      }),
       prefetchMail: createMailBackgroundPrefetchRunner({
         apiClient,
         cacheStore,
@@ -1721,16 +1727,6 @@ async function prefetchSavedTextHeadless(options: {
       }),
       fetcherFor: createBackgroundPrefetchFetchers({ apiClient, cacheStore, queryClient }),
       onRefreshed: persistKey,
-      refreshScratchpad: async (signal) => {
-        const res = await apiClient.GET('/api/v1/notes/scratchpad', { signal });
-        if (!res.response.ok || !res.data) {
-          throw new Error(`Could not read the Scratchpad (${res.response.status}).`);
-        }
-        await scratchpadCache.write(res.data);
-      },
-      waitForNotesText: async () => {
-        await hydrator.hydrateAll({ signal: options.signal });
-      },
     });
     if (result.stoppedOnDiskFull) {
       return;

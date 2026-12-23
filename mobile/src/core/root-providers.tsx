@@ -3037,6 +3037,57 @@ export function RootProviders({
               });
             },
           },
+          notes: {
+            refresh: async ({ changes, signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+                return;
+              }
+              const authState = liveAuthStore.getState();
+              const caps = authState.status === 'signed_in' ? authState.capabilities : [];
+              const targetNoteIds = changes
+                .filter((c) => {
+                  const op = c.op.trim().toLowerCase();
+                  const resourceType = c.resource_type.trim().toLowerCase();
+                  return (
+                    op !== 'delete' &&
+                    resourceType === 'note_metadata' &&
+                    c.resource_id.trim().length > 0
+                  );
+                })
+                .map((c) => c.resource_id.trim());
+              const [{ runNotesBackgroundPrefetch }, scratchpad] = await Promise.all([
+                import('../sync/notes-background-prefetch'),
+                import('../notes/scratchpad-session'),
+              ]);
+              const activeQueue = liveQueueEngineRef.current;
+              const stagingStore = liveNotesStagingStoreRef.current;
+              await runNotesBackgroundPrefetch({
+                apiClient,
+                cacheStore: storage.cache,
+                queryClient,
+                hydrator: liveNotesHydratorRef.current ?? undefined,
+                capabilities: caps,
+                budget: 'short',
+                signal,
+                targetNoteIds,
+                hydrateAllBodies: false,
+                refreshScratchpad:
+                  activeQueue && stagingStore
+                    ? async () => {
+                        await scratchpad
+                          .getSharedScratchpadSession({
+                            engine: activeQueue,
+                            stagingStore,
+                            transport: scratchpad.createApiScratchpadTransport(apiClient),
+                            cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
+                          })
+                          .refresh({ throwOnError: true });
+                      }
+                    : undefined,
+              });
+            },
+          },
         },
       });
       const syncInvalidationRegistry = composeInvalidationRegistries(
@@ -3116,6 +3167,7 @@ export function RootProviders({
       unregisterNoteRules = registerNoteReplayRules(queueRegistry, {
         stagingStore: notesStagingStore,
         durableStore: storage.durable,
+        cacheStore: storage.cache,
         getCapabilities: () => {
           const authState = liveAuthStore.getState();
           return authState.status === 'signed_in' ? authState.capabilities : [];
@@ -3453,6 +3505,7 @@ export function RootProviders({
                   createContactsBackgroundPrefetchRunner,
                   createDriveBackgroundPrefetchRunner,
                   createMailBackgroundPrefetchRunner,
+                  createNotesBackgroundPrefetchRunner,
                   createTasksBackgroundPrefetchRunner,
                 },
                 scratchpad,
@@ -3501,6 +3554,27 @@ export function RootProviders({
                       capabilities: caps,
                     })
                   : undefined,
+                prefetchNotes: apiClient
+                  ? createNotesBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                      hydrator: liveNotesHydratorRef.current ?? undefined,
+                      capabilities: caps,
+                      refreshScratchpad: stagingStore
+                        ? async () => {
+                            await scratchpad
+                              .getSharedScratchpadSession({
+                                engine: activeQueue,
+                                stagingStore,
+                                transport: scratchpad.createApiScratchpadTransport(apiClient),
+                                cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
+                              })
+                              .refresh({ throwOnError: true });
+                          }
+                        : undefined,
+                    })
+                  : undefined,
                 prefetchMail: apiClient
                   ? createMailBackgroundPrefetchRunner({
                       apiClient,
@@ -3515,20 +3589,6 @@ export function RootProviders({
                 fetcherFor: apiClient
                   ? createBackgroundPrefetchFetchers({ apiClient, cacheStore: storage.cache, queryClient })
                   : undefined,
-                refreshScratchpad:
-                  apiClient && stagingStore
-                    ? async () => {
-                        // The same shared session the Scratchpad and Workbench use.
-                        await scratchpad
-                          .getSharedScratchpadSession({
-                            engine: activeQueue,
-                            stagingStore,
-                            transport: scratchpad.createApiScratchpadTransport(apiClient),
-                            cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
-                          })
-                          .refresh();
-                      }
-                    : undefined,
                 waitForNotesText: async () => {
                   await liveNotesHydratorRef.current?.waitForIdle();
                 },

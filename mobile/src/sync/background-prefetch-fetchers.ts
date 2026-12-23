@@ -10,6 +10,7 @@ import {
 } from '../screens/email/mail-queries';
 import { fetchTasksForView } from '../screens/tasks/tasks-queries';
 import type { CacheStore } from '../storage/cache-db';
+import type { OfflineNotesHydrator } from '../storage/notes-offline-hydrator';
 
 import {
   DEFAULT_INBOX_SELECTION_KEY,
@@ -33,6 +34,10 @@ import {
   runMailBackgroundPrefetch,
   type MailBackgroundPrefetchResult,
 } from './mail-background-prefetch';
+import {
+  runNotesBackgroundPrefetch,
+  type NotesBackgroundPrefetchResult,
+} from './notes-background-prefetch';
 import {
   runTasksBackgroundPrefetch,
   type TasksBackgroundPrefetchResult,
@@ -219,6 +224,39 @@ export function createDriveBackgroundPrefetchRunner(
       now: () => ctx.nowMs,
       diskFullGuard: ctx.diskFullGuard,
       onPersistQueryKey: deps.onPersistQueryKey,
+    });
+}
+
+export interface CreateNotesBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly hydrator?: OfflineNotesHydrator;
+  readonly capabilities?: CapabilitySource;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+  readonly refreshScratchpad?: (signal: AbortSignal | undefined) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchNotes` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/notes imports isolated from `background-prefetch.ts`.
+ */
+export function createNotesBackgroundPrefetchRunner(
+  deps: CreateNotesBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchPillarContext) => Promise<NotesBackgroundPrefetchResult> {
+  return (ctx) =>
+    runNotesBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      hydrator: deps.hydrator,
+      capabilities: deps.capabilities,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+      refreshScratchpad: deps.refreshScratchpad,
     });
 }
 

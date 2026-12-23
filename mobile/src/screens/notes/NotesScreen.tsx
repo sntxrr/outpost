@@ -27,6 +27,7 @@ import {
 } from '@/shares';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
 import { ConfirmSheet, TwoPaneLayout, showToast, showTrashToast } from '@/surfaces';
+import { setTabFocused } from '@/sync';
 import { useTheme } from '@/theme';
 
 import { NotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
@@ -312,6 +313,12 @@ function NotesScreenInner({
   // ---------------------------------------------------------------------------
 
   const isRouteActive = useIsShellRouteActive('notes');
+  useEffect(() => {
+    setTabFocused('notes', isRouteActive);
+    return () => {
+      setTabFocused('notes', false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);

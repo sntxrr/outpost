@@ -4,7 +4,9 @@ import {
   tokenizeInlineTags,
 } from '@outpost/notes-editor-core/text';
 
-import { normalizeTagPath } from './notes-queries';
+function normalizeTagPath(tag: string): string {
+  return tag.trim().replace(/^#/, '').toLowerCase();
+}
 
 // -----------------------------------------------------------------------------
 // Bulk Tag (inline `#tag`s & YAML frontmatter `tags:`)

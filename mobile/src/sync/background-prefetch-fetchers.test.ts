@@ -59,8 +59,10 @@ import {
   createContactsBackgroundPrefetchRunner,
   createDriveBackgroundPrefetchRunner,
   createMailBackgroundPrefetchRunner,
+  createNotesBackgroundPrefetchRunner,
   createTasksBackgroundPrefetchRunner,
 } from './background-prefetch-fetchers';
+import { runNotesBackgroundPrefetch } from './notes-background-prefetch';
 import {
   CALENDAR_PREFETCH_FUTURE_DAYS,
   CALENDAR_PREFETCH_PAST_DAYS,
@@ -3031,6 +3033,212 @@ describe('Drive full-tree background prefetch & delta sync (#1327)', () => {
       );
       await inactiveReg.waitForIdle('drive');
       expect(refreshSpy).toHaveBeenCalledTimes(1);
+      inactiveReg.dispose();
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+});
+
+describe('Notes background & quiet inactive-tab prefetch (#1331)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-bg-prefetch-'));
+  });
+
+  afterEach(async () => {
+    resetTabFocusState();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('caches Notes folder tree, list page 1, tags, Scratchpad, and Markdown bodies even when unvisited, and stops cleanly on disk-full', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const persistedKeys: unknown[][] = [];
+
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/notes/folders') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [{ id: 'fld_notes', name: 'Notes', path: 'Notes' }],
+              note_counts: [{ folder_id: 'fld_notes', count: 1 }],
+              pinned_count: 1,
+            },
+          };
+        }
+        if (route === '/api/v1/drive/items') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { items: [], next_cursor: null },
+          };
+        }
+        if (route === '/api/v1/notes') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [
+                {
+                  id: 'nte_bg_1',
+                  title: 'Prefetched Note',
+                  name: 'Prefetched Note.md',
+                  path: 'Notes/Prefetched Note.md',
+                  rel_path: 'Prefetched Note.md',
+                  parent_id: 'fld_notes',
+                  note_folder_id: 'fld_notes',
+                  pinned: true,
+                  modified_at: '2026-12-23T10:00:00Z',
+                  preview_markdown: 'Body line',
+                  size_bytes: 9,
+                },
+              ],
+              has_more: false,
+              next_cursor: null,
+            },
+          };
+        }
+        if (route === '/api/v1/notes/tags') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { items: [{ path: 'work', count: 1 }] },
+          };
+        }
+        if (route === '/api/v1/notes/scratchpad') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { content: 'Warm scratchpad', etag: '"sp1"', updated_at: '2026-12-23T10:00:00Z' },
+          };
+        }
+        throw new Error(`Unexpected GET ${route}`);
+      }),
+      POST: jest.fn(async (route: string) => {
+        if (route === '/api/v1/notes/batch') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [
+                {
+                  id: 'nte_bg_1',
+                  title: 'Prefetched Note',
+                  name: 'Prefetched Note.md',
+                  path: 'Notes/Prefetched Note.md',
+                  rel_path: 'Prefetched Note.md',
+                  parent_id: 'fld_notes',
+                  note_folder_id: 'fld_notes',
+                  in_note_folder: true,
+                  pinned: true,
+                  tags: ['work'],
+                  headings: [],
+                  content: 'Body line',
+                  etag: '"nb1"',
+                  modified_at: '2026-12-23T10:00:00Z',
+                  size_bytes: 9,
+                },
+              ],
+              missing_ids: [],
+              truncated_ids: [],
+            },
+          };
+        }
+        throw new Error(`Unexpected POST ${route}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      const runner = createNotesBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        capabilities: [MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT],
+        onPersistQueryKey: async (key) => {
+          persistedKeys.push([...key]);
+        },
+      });
+      const outcome = await runner({
+        budget: 'full',
+        diskFullGuard: createDiskFullGuard(),
+        nowMs: Date.parse('2026-12-23T10:00:00Z'),
+      });
+      expect(outcome.stoppedOnDiskFull).toBe(false);
+      expect(outcome.failedSteps).toEqual([]);
+      expect(outcome.foldersCount).toBe(1);
+      expect(outcome.notesCount).toBe(1);
+      expect(outcome.tagsCount).toBe(1);
+      expect(outcome.scratchpadRefreshed).toBe(true);
+      expect(outcome.hydratedNoteIds).toEqual(['nte_bg_1']);
+
+      // Folders snapshot, Scratchpad cache, and offline note body all landed in cache.db.
+      expect(await store.getValue('notes.folders_snapshot')).toMatchObject({
+        items: [{ id: 'fld_notes', name: 'Notes', path: 'Notes' }],
+      });
+      expect(await store.getValue('notes.scratchpad.document')).toMatchObject({
+        content: 'Warm scratchpad',
+        etag: '"sp1"',
+      });
+      expect(persistedKeys.length).toBeGreaterThanOrEqual(4);
+
+      // Short budget (iOS BGAppRefreshTask) still hydrates changed Note bodies (M4),
+      // and never shrinks an already-loaded multi-page list in QueryClient (L6).
+      const listKey = ['notes', 'list', 'all', 'modified', [], false] as const;
+      queryClient.setQueryData(listKey, {
+        pages: [{ items: [], has_more: true, next_cursor: 'c1' }, { items: [], has_more: false }],
+        pageParams: [undefined, 'c1'],
+      });
+      const shortOutcome = await runner({
+        budget: 'short',
+        diskFullGuard: createDiskFullGuard(),
+        nowMs: Date.parse('2026-12-23T10:05:00Z'),
+      });
+      expect(shortOutcome.stoppedOnDiskFull).toBe(false);
+      expect(shortOutcome.failedSteps).toEqual([]);
+      const cachedListAfterShort = queryClient.getQueryData<{ pages: unknown[] }>(listKey);
+      expect(cachedListAfterShort?.pages).toHaveLength(2);
+
+      // Pre-tripped diskFullGuard stops cleanly with zero network calls.
+      const trippedGuard = createDiskFullGuard();
+      await trippedGuard.run(async () => {
+        throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), { errcode: 13 });
+      });
+      const apiStub = { GET: jest.fn(), POST: jest.fn() } as unknown as OutpostApiClient;
+      const diskFullRes = await runNotesBackgroundPrefetch({
+        apiClient: apiStub,
+        cacheStore: store,
+        diskFullGuard: trippedGuard,
+      });
+      expect(diskFullRes.stoppedOnDiskFull).toBe(true);
+      expect(apiStub.GET).not.toHaveBeenCalled();
+
+      // Quiet inactive-tab invalidation skips when Notes is focused and runs once when inactive.
+      const notesRefreshSpy = jest.fn(async () => undefined);
+      const inactiveReg = createInactiveTabInvalidationRegistry({
+        pillars: { notes: { refresh: notesRefreshSpy } },
+      });
+      setTabFocused('notes', true);
+      await invalidateQueriesForChanges(
+        queryClient,
+        [{ seq: 20, pillar: 'notes', resource_type: 'note_metadata', resource_id: 'nte_bg_1', op: 'upsert' }],
+        inactiveReg.registry,
+      );
+      await inactiveReg.waitForIdle('notes');
+      expect(notesRefreshSpy).not.toHaveBeenCalled();
+
+      setTabFocused('notes', false);
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 21, pillar: 'notes', resource_type: 'note_metadata', resource_id: 'nte_bg_1', op: 'upsert' },
+          { seq: 22, pillar: 'notes', resource_type: 'scratchpad', resource_id: 'scratchpad', op: 'upsert' },
+        ],
+        inactiveReg.registry,
+      );
+      await inactiveReg.waitForIdle('notes');
+      expect(notesRefreshSpy).toHaveBeenCalledTimes(1);
       inactiveReg.dispose();
     } finally {
       queryClient.clear();

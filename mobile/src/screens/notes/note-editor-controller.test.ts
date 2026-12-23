@@ -1,9 +1,18 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { createOutpostClient } from '@outpost/api-client';
 
 import { NOTE_PENDING_ACTIONS } from '@/queue/notes-replay-rules';
 import { createNotesQueueHarness, json, type NotesQueueHarness } from '@/queue/notes-queue-test-harness';
+import { openCacheDatabase } from '@/storage/cache-db';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { getOfflineNoteText, upsertNotesOfflineText } from '@/storage/search-index';
+import type { SyncEngineEvent, SyncEngineEventListener, SyncEngineListener, SyncEngineSnapshot } from '@/sync';
 
 import {
+  createMobileNoteRefreshSubscribe,
   createNoteEditorController,
   findTemplateCommand,
   replaceTemplateCommand,
@@ -419,5 +428,479 @@ describe('note editor controller', () => {
     const actions = harness.engine.getSnapshot().items.map((item) => item.action);
     expect(actions).toEqual([NOTE_PENDING_ACTIONS.NOTE_CREATE, NOTE_PENDING_ACTIONS.NOTE_RETITLE]);
     expect(controller.getSnapshot().title).toBe('Trip');
+  });
+
+  it('opens instantaneously from cache.db even when online, updates last_opened_ms, 3-way merges non-overlapping early edits, and writes live saves straight through to cache.db (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-note-controller-cache-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    let releaseGet: (() => void) | undefined;
+    try {
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_plan',
+          title: 'Plan',
+          name: 'Plan.md',
+          path: 'Notes/Plan.md',
+          relPath: 'Plan.md',
+          parentId: 'itm_root',
+          noteFolderId: 'itm_root',
+          inNoteFolder: true,
+          pinned: true,
+          tags: ['alpha'],
+          content: 'Line 1\nLine 2\nLine 3',
+          etag: '"nte_plan-v1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+      ]);
+
+      // Server has a newer non-overlapping edit on Line 3, gated behind a deferred read.
+      const serverNote = server.seed({
+        id: 'nte_plan',
+        title: 'Plan',
+        content: 'Line 1\nLine 2\nLine 3 (web) #remote',
+        parentId: 'itm_root',
+      });
+      serverNote.version = 2;
+
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      let getStarted = false;
+      const baseTransport = {
+        getNote: async (id: string, signal?: AbortSignal) => {
+          getStarted = true;
+          await getGate;
+          const res = await server.apiClient.GET('/api/v1/notes/{id}', { signal, params: { path: { id } } });
+          return res.data!;
+        },
+        saveNote: async (id: string, content: string, etag: string) => {
+          const res = await server.apiClient.PUT('/api/v1/notes/{id}', {
+            params: { path: { id }, header: { 'If-Match': etag } },
+            body: { content },
+          });
+          if (!res.response.ok || !res.data) throw Object.assign(new Error('conflict'), { status: res.response.status, code: 'version_conflict' });
+          return res.data;
+        },
+        renameNote: async (id: string, name: string, etag?: string) => {
+          const res = await server.apiClient.PATCH('/api/v1/notes/{id}', {
+            params: { path: { id }, header: etag ? { 'If-Match': etag } : undefined },
+            body: { name },
+          });
+          return res.data!;
+        },
+        createNote: async (params: Parameters<typeof server.apiClient.POST>[1]) => {
+          void params;
+          throw new Error('unused');
+        },
+      };
+
+      const fixedNow = new Date('2026-12-23T12:00:00Z');
+      const controller = make({
+        cacheStore,
+        timers: { ...timers, now: () => fixedNow },
+        createTransport: () => baseTransport as never,
+      });
+
+      // Opens instantaneously from cache.db BEFORE GET resolves!
+      await until(() => controller.getSnapshot().phase === 'ready', 'instant open from cache');
+      expect(controller.getSnapshot().draft).toBe('Line 1\nLine 2\nLine 3');
+      expect(controller.getSnapshot().title).toBe('Plan');
+
+      // last_opened_ms updated via fire-and-forget SQLite write on open.
+      let afterOpen = await getOfflineNoteText(cacheStore, 'nte_plan');
+      for (let i = 0; i < 50 && afterOpen?.lastOpenedMs !== fixedNow.getTime(); i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        afterOpen = await getOfflineNoteText(cacheStore, 'nte_plan');
+      }
+      expect(afterOpen?.lastOpenedMs).toBe(fixedNow.getTime());
+
+      // User types on Line 1 BEFORE the network GET returns.
+      controller.setContent('Line 1 (phone) #local\nLine 2\nLine 3', controller.getSnapshot().source.revision);
+      timers.fire();
+      await until(() => getStarted, 'background GET started');
+
+      // Release server GET -> silent 3-way merge, NO conflict sheet, autosaves merged doc.
+      releaseGet?.();
+      await until(
+        () => serverNote.content === 'Line 1 (phone) #local\nLine 2\nLine 3 (web) #remote',
+        'merged save lands on server',
+      );
+      expect(controller.getSnapshot().conflict).toBeNull();
+      expect(controller.getSnapshot().draft).toBe('Line 1 (phone) #local\nLine 2\nLine 3 (web) #remote');
+
+      // Live save wrote straight through to cache.db, preserving pinned & last_opened_ms and updating tags.
+      const afterSave = await getOfflineNoteText(cacheStore, 'nte_plan');
+      expect(afterSave?.content).toBe('Line 1 (phone) #local\nLine 2\nLine 3 (web) #remote');
+      expect(afterSave?.etag).toBe('"nte_plan-v3"');
+      expect(afterSave?.pinned).toBe(true);
+      expect(afterSave?.lastOpenedMs).toBe(fixedNow.getTime());
+      expect(afterSave?.tags).toEqual(expect.arrayContaining(['local', 'remote']));
+
+      // Live rename also writes through to cache.db.
+      await expect(controller.commitTitle('Renamed Plan')).resolves.toBe(true);
+      const afterRename = await getOfflineNoteText(cacheStore, 'nte_plan');
+      expect(afterRename?.title).toBe('Renamed Plan');
+      expect(afterRename?.name).toBe('Renamed Plan.md');
+      expect(afterRename?.etag).toBe('"nte_plan-v4"');
+    } finally {
+      releaseGet?.();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('opens the conflict compare view on online cache-open reconciliation when both sides edited the same line (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-note-controller-conflict-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    let releaseGet: (() => void) | undefined;
+    try {
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_plan',
+          title: 'Plan',
+          name: 'Plan.md',
+          path: 'Notes/Plan.md',
+          relPath: 'Plan.md',
+          parentId: 'itm_root',
+          noteFolderId: 'itm_root',
+          inNoteFolder: true,
+          content: 'Line 1\nLine 2',
+          etag: '"nte_plan-v1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+      ]);
+
+      const serverNote = server.seed({
+        id: 'nte_plan',
+        title: 'Plan',
+        content: 'Line 1 (web)\nLine 2',
+        parentId: 'itm_root',
+      });
+      serverNote.version = 2;
+
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      const baseTransport = {
+        getNote: async (id: string, signal?: AbortSignal) => {
+          await getGate;
+          const res = await server.apiClient.GET('/api/v1/notes/{id}', { signal, params: { path: { id } } });
+          return res.data!;
+        },
+        saveNote: async () => {
+          throw new Error('should not save overlapping edit');
+        },
+        renameNote: async () => {
+          throw new Error('unused');
+        },
+        createNote: async () => {
+          throw new Error('unused');
+        },
+      };
+
+      const controller = make({
+        cacheStore,
+        createTransport: () => baseTransport as never,
+      });
+
+      await until(() => controller.getSnapshot().phase === 'ready', 'instant open from cache');
+      controller.setContent('Line 1 (phone)\nLine 2', controller.getSnapshot().source.revision);
+      releaseGet?.();
+
+      await until(() => controller.getSnapshot().conflict !== null, 'overlapping edit opens conflict');
+      expect(controller.getSnapshot().conflict).toEqual({
+        latest: 'Line 1 (web)\nLine 2',
+        draft: 'Line 1 (phone)\nLine 2',
+        source: 'live',
+        pendingChangeId: null,
+      });
+    } finally {
+      releaseGet?.();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('wires subscribeRefresh via MobileSyncEngine SSE events and reconnects to silently 3-way merge remote updates (#1331)', async () => {
+    const serverNote = server.seed({
+      id: 'nte_plan',
+      title: 'Plan',
+      content: 'Line 1\nLine 2\nLine 3',
+      parentId: 'itm_root',
+    });
+
+    const stateListeners = new Set<SyncEngineListener>();
+    const eventListeners = new Set<SyncEngineEventListener>();
+    let sseState: SyncEngineSnapshot['sseState'] = 'connected';
+    const fakeSyncEngine = {
+      getSnapshot: (): SyncEngineSnapshot => ({
+        cursor: '1',
+        sseState,
+        lastSyncAt: null,
+        reachability: { status: 'online', lastReachableAt: null, reason: null },
+        retryAttempt: 0,
+        lastError: null,
+      }),
+      subscribe: (listener: SyncEngineListener) => {
+        stateListeners.add(listener);
+        return () => stateListeners.delete(listener);
+      },
+      subscribeEvents: (listener: SyncEngineEventListener) => {
+        eventListeners.add(listener);
+        return () => eventListeners.delete(listener);
+      },
+    };
+
+    const controller = make({
+      subscribeRefresh: createMobileNoteRefreshSubscribe(fakeSyncEngine),
+    });
+    await until(() => controller.getSnapshot().phase === 'ready', 'initial note loaded');
+
+    // Local user edits Line 1 while remote device edits Line 3 and emits SSE item.changed.
+    controller.setContent('Line 1 (phone)\nLine 2\nLine 3', controller.getSnapshot().source.revision);
+    serverNote.content = 'Line 1\nLine 2\nLine 3 (web)';
+    serverNote.version += 1;
+
+    const ev: SyncEngineEvent = {
+      event: 'item.changed',
+      data: JSON.stringify({ pillar: 'drive', resource_type: 'item', resource_id: 'nte_plan', op: 'upsert' }),
+      payload: { pillar: 'drive', resource_type: 'item', resource_id: 'nte_plan', op: 'upsert' },
+    };
+    for (const listener of eventListeners) listener(ev);
+
+    await until(
+      () => serverNote.content === 'Line 1 (phone)\nLine 2\nLine 3 (web)',
+      'SSE refresh triggers silent 3-way merge and save',
+    );
+    expect(controller.getSnapshot().conflict).toBeNull();
+    expect(controller.getSnapshot().draft).toBe('Line 1 (phone)\nLine 2\nLine 3 (web)');
+
+    // SSE reconnect (reconnecting -> connected) also refreshes and pulls remote changes.
+    serverNote.content = 'Line 1 (phone)\nLine 2 (reconnect)\nLine 3 (web)';
+    serverNote.version += 1;
+    sseState = 'reconnecting';
+    for (const listener of stateListeners) listener(fakeSyncEngine.getSnapshot());
+    sseState = 'connected';
+    for (const listener of stateListeners) listener(fakeSyncEngine.getSnapshot());
+
+    await until(
+      () => controller.getSnapshot().draft === 'Line 1 (phone)\nLine 2 (reconnect)\nLine 3 (web)',
+      'reconnect refreshes note',
+    );
+  });
+
+  it('updates last_opened_ms in notes_offline_text when opening a Note offline (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-note-controller-offline-lru-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    try {
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_plan',
+          title: 'Plan',
+          name: 'Plan.md',
+          path: 'Notes/Plan.md',
+          relPath: 'Plan.md',
+          parentId: 'itm_root',
+          noteFolderId: 'itm_root',
+          inNoteFolder: true,
+          content: 'Offline body',
+          etag: '"nte_plan-v1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+      ]);
+      const fixedNow = new Date('2026-12-23T15:30:00Z');
+      const controller = make({
+        cacheStore,
+        isOffline: true,
+        timers: { ...timers, now: () => fixedNow },
+      });
+      await until(() => controller.getSnapshot().phase === 'ready', 'offline note opened');
+      let record = await getOfflineNoteText(cacheStore, 'nte_plan');
+      for (let i = 0; i < 50 && record?.lastOpenedMs !== fixedNow.getTime(); i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        record = await getOfflineNoteText(cacheStore, 'nte_plan');
+      }
+      expect(record?.lastOpenedMs).toBe(fixedNow.getTime());
+    } finally {
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('3-way merges a late pre-adopt debounced keystroke instead of overwriting adopted remote lines (H1)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-note-controller-pre-adopt-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    let releaseGet: (() => void) | undefined;
+    try {
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_plan',
+          title: 'Plan',
+          name: 'Plan.md',
+          path: 'Notes/Plan.md',
+          relPath: 'Plan.md',
+          parentId: 'itm_root',
+          noteFolderId: 'itm_root',
+          inNoteFolder: true,
+          content: 'Line 1\nLine 2\nLine 3',
+          etag: '"nte_plan-v1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+      ]);
+
+      const serverNote = server.seed({
+        id: 'nte_plan',
+        title: 'Plan',
+        content: 'Line 1\nLine 2\nLine 3 (web)',
+        parentId: 'itm_root',
+      });
+      serverNote.version = 2;
+
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      const baseTransport = {
+        getNote: async (id: string, signal?: AbortSignal) => {
+          await getGate;
+          const res = await server.apiClient.GET('/api/v1/notes/{id}', { signal, params: { path: { id } } });
+          return res.data!;
+        },
+        saveNote: async (id: string, content: string, etag: string) => {
+          const res = await server.apiClient.PUT('/api/v1/notes/{id}', {
+            params: { path: { id }, header: { 'If-Match': etag } },
+            body: { content },
+          });
+          if (!res.response.ok || !res.data) {
+            throw Object.assign(new Error('conflict'), { status: res.response.status, code: 'version_conflict' });
+          }
+          return res.data;
+        },
+        renameNote: async () => {
+          throw new Error('unused');
+        },
+        createNote: async () => {
+          throw new Error('unused');
+        },
+      };
+
+      const controller = make({
+        cacheStore,
+        createTransport: () => baseTransport as never,
+      });
+
+      await until(() => controller.getSnapshot().phase === 'ready', 'instant open from cache');
+      const preAdoptSourceRevision = controller.getSnapshot().source.revision;
+
+      // Background GET returns newer server text BEFORE the 180ms debounced keystroke flushes.
+      releaseGet?.();
+      await until(
+        () => controller.getSnapshot().draft === 'Line 1\nLine 2\nLine 3 (web)',
+        'adopted remote text',
+      );
+
+      // Now the editor flushes a debounced edit tagged with `preAdoptSourceRevision`:
+      // it MUST 3-way merge with the adopted text instead of overwriting Line 3 (web)!
+      controller.setContent('Line 1 (phone)\nLine 2\nLine 3', preAdoptSourceRevision);
+      timers.fire();
+      await until(
+        () => serverNote.content === 'Line 1 (phone)\nLine 2\nLine 3 (web)',
+        'late pre-adopt keystroke merged and saved',
+      );
+      expect(controller.getSnapshot().conflict).toBeNull();
+      expect(controller.getSnapshot().draft).toBe('Line 1 (phone)\nLine 2\nLine 3 (web)');
+    } finally {
+      releaseGet?.();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('merges a held draft typed during queued-to-live handoff with merged replay lines and avoids self-conflicts on repeated offline edits (M3, M5)', async () => {
+    const serverNote = server.seed({
+      id: 'nte_plan',
+      title: 'Plan',
+      content: 'Line 1\nLine 2\nLine 3\nLine 4',
+      parentId: 'itm_root',
+    });
+    const controller = make();
+    await until(() => controller.getSnapshot().phase === 'ready', 'note loaded');
+
+    server.setOffline(true);
+    controller.setOffline(true);
+    await until(() => controller.getSnapshot().mode === 'queued', 'entered queued mode');
+
+    // Edit 1 queued against v1.
+    controller.setContent('Line 1 (phone-1)\nLine 2\nLine 3\nLine 4');
+    timers.fire();
+    await until(() => controller.getSnapshot().status === 'queued', 'first edit queued');
+
+    // Server receives a disjoint edit on Line 2 while offline.
+    serverNote.content = 'Line 1\nLine 2 (web)\nLine 3\nLine 4';
+    serverNote.version = 2;
+
+    // Gate PUT so Save 1 is in_flight when Save 2 and Save 3 are queued (M5).
+    let releaseFirstPut: (() => void) | undefined;
+    let firstPutSeen = false;
+    const firstPutGate = new Promise<void>((resolve) => {
+      releaseFirstPut = resolve;
+    });
+    harness.setFetchHandler(async (pathname, method) => {
+      if (server.isOffline()) throw new TypeError('Network request failed');
+      const last = harness.requests.at(-1)!;
+      if (method === 'PUT' && !firstPutSeen) {
+        firstPutSeen = true;
+        await firstPutGate;
+      }
+      return server.handle(method, pathname, last.body, last.ifMatch, null);
+    });
+
+    try {
+      server.setOffline(false);
+      controller.setOffline(false);
+      const firstFlush = harness.engine.flush({ ignoreBackoff: true });
+      await until(() => firstPutSeen, 'first PUT in flight');
+
+      // While Save 1 is in_flight, user types Edit 2 (queued) and then Edit 3 (replaces pending Edit 2).
+      controller.setContent('Line 1 (phone-1)\nLine 2\nLine 3\nLine 4 (phone-2)');
+      timers.fire();
+      await until(() => harness.engine.getSnapshot().items.length === 2, 'second edit chained');
+
+      controller.setContent('Line 1 (phone-1)\nLine 2\nLine 3\nLine 4 (phone-3)');
+      timers.fire();
+      await until(
+        () =>
+          harness.engine
+            .getSnapshot()
+            .items.some((i) => (i.payload as { content?: string }).content?.includes('phone-3')),
+        'third edit replaced pending second edit',
+      );
+
+      // Release Save 1 -> merges with Line 2 (web), then Save 3 chains and merges cleanly without self-conflict!
+      releaseFirstPut?.();
+      await firstFlush;
+      await harness.engine.flush({ ignoreBackoff: true });
+      await until(() => controller.getSnapshot().mode === 'live', 'went live after drain');
+      await until(
+        () => controller.getSnapshot().draft === 'Line 1 (phone-1)\nLine 2 (web)\nLine 3\nLine 4 (phone-3)',
+        'live session loaded merged server text',
+      );
+
+      expect(serverNote.content).toBe('Line 1 (phone-1)\nLine 2 (web)\nLine 3\nLine 4 (phone-3)');
+      expect(controller.getSnapshot().conflict).toBeNull();
+    } finally {
+      releaseFirstPut?.();
+    }
   });
 });
