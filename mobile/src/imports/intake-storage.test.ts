@@ -1,3 +1,4 @@
+import * as authStoreModule from '../../modules/outpost-auth-store/src';
 import { createMemoryTextFileStore } from '../auth/wipe';
 import type { StorageFilesystem } from '../storage/types';
 import {
@@ -231,5 +232,50 @@ describe('DurableIntakeStore (#1240)', () => {
         userId: 'usr_1',
       }),
     ).toEqual([]);
+  });
+
+  it('reads Android no_backup hand-off .ics files via native helper without falling back to expo-file-system', async () => {
+    const fs = createMemoryFs();
+    const textStore = {
+      async readText(filePath: string) {
+        return fs.files.get(filePath.replace(/\/+$/, '')) ?? null;
+      },
+      async writeText(filePath: string, content: string) {
+        fs.files.set(filePath.replace(/\/+$/, ''), content);
+      },
+      async deleteFile(filePath: string) {
+        fs.files.delete(filePath.replace(/\/+$/, ''));
+      },
+    };
+    const sampleIcs =
+      'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:evt_nb\r\nSUMMARY:Native Bridge\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+    const handoffFileUri =
+      'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-handoff/files/cap_1/invite.ics';
+
+    const readSpy = jest
+      .spyOn(authStoreModule, 'readAndroidNoBackupText')
+      .mockResolvedValueOnce({ handled: true, value: sampleIcs });
+
+    try {
+      const store = createDurableIntakeStore({
+        intakeDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake',
+        filesystem: fs,
+        textFiles: textStore,
+        generateId: () => 'intake_nb_1',
+        now: () => '2026-12-22T09:15:00Z',
+      });
+
+      const staged = await store.stageIncomingUri(handoffFileUri, {
+        instanceUrl: 'https://mail.example.com',
+        userId: 'usr_1',
+      });
+
+      expect(readSpy).toHaveBeenCalledWith(handoffFileUri);
+      expect(staged.kind).toBe('ics');
+      expect(staged.originalName).toBe('invite.ics');
+      expect(await store.readStagedContent(staged)).toBe(sampleIcs);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });

@@ -160,6 +160,7 @@ export {
   SHARED_TRANSFER_STAGING_NAMESPACE,
   STORAGE_ROOT_NAMESPACE,
   buildStorageLayout,
+  isAndroidNoBackupPath,
   joinStoragePath,
   normalizeInstanceOrigin,
   normalizeStorageScope,

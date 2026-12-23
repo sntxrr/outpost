@@ -4,6 +4,7 @@ import {
   SHARED_METADATA_NAMESPACE,
   SHARED_TRANSFER_STAGING_NAMESPACE,
   buildStorageLayout,
+  isAndroidNoBackupPath,
   normalizeInstanceOrigin,
   resolveAndroidNoBackupBaseDir,
   resolveStorageNamespaceRoots,
@@ -129,5 +130,64 @@ describe('mobile storage scoped path layout (ADR-0036)', () => {
     expect(
       resolveAndroidNoBackupBaseDir('/data/user/0/com.tumbleweedlabs.outpost/files'),
     ).toBe('/data/user/0/com.tumbleweedlabs.outpost/no_backup');
+  });
+
+  it('detects Android no_backup paths accurately without false positives on files/cache subfolders or traversals', () => {
+    expect(
+      isAndroidNoBackupPath('file:///data/user/0/com.tumbleweedlabs.outpost/no_backup'),
+    ).toBe(true);
+    expect(
+      isAndroidNoBackupPath('file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake/a.ics'),
+    ).toBe(true);
+    expect(
+      isAndroidNoBackupPath('/data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-handoff/captures/c1.json'),
+    ).toBe(true);
+    expect(
+      isAndroidNoBackupPath('file:///data/app/no_backup/outpost-intake/my%20file.vcf'),
+    ).toBe(true);
+
+    // Must NOT match filesDir / cacheDir paths, substring collisions, non-file schemes, or escapes.
+    expect(
+      isAndroidNoBackupPath('file:///data/user/0/com.tumbleweedlabs.outpost/files/outpost-storage/x'),
+    ).toBe(false);
+    expect(
+      isAndroidNoBackupPath(
+        'file:///data/user/0/com.tumbleweedlabs.outpost/files/outpost-storage/inst_1/user_1/durable-files/available-offline/no_backup/report.pdf',
+      ),
+    ).toBe(false);
+    expect(
+      isAndroidNoBackupPath('file:///data/user/0/com.tumbleweedlabs.outpost/no_backup_other/a.txt'),
+    ).toBe(false);
+    expect(
+      isAndroidNoBackupPath('file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/../files/cache.db'),
+    ).toBe(false);
+    expect(isAndroidNoBackupPath('content://com.android.providers.downloads/no_backup/1')).toBe(false);
+    expect(isAndroidNoBackupPath('')).toBe(false);
+
+    // Explicit noBackupBaseDir confines matching strictly to that base directory.
+    const explicitBase = 'file:///data/user/10/com.tumbleweedlabs.outpost/no_backup';
+    expect(
+      isAndroidNoBackupPath(`${explicitBase}/outpost-transfers/a.part`, explicitBase),
+    ).toBe(true);
+    expect(
+      isAndroidNoBackupPath(
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-transfers/a.part',
+        explicitBase,
+      ),
+    ).toBe(false);
+
+    // Android /data/data/<pkg> and /data/user/0/<pkg> aliases match each other identically.
+    expect(
+      isAndroidNoBackupPath(
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-intake/a.ics',
+        'file:///data/data/com.tumbleweedlabs.outpost/no_backup',
+      ),
+    ).toBe(true);
+    expect(
+      isAndroidNoBackupPath(
+        '/data/data/com.tumbleweedlabs.outpost/no_backup/outpost-handoff/c.json',
+        'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup',
+      ),
+    ).toBe(true);
   });
 });

@@ -2443,4 +2443,136 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       ]),
     );
   });
+
+  it('logs startSignedInSession storage errors, records them for Dev Diagnostics, shows recovery banner, and recovers on Retry (#1308)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-storage-err-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const realFs = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let failEnsureDir = true;
+    const flakyFs = {
+      ...realFs,
+      ensureDir: async (dirPath: string) => {
+        if (failEnsureDir && dirPath.includes('handoff')) {
+          throw Object.assign(new Error('InvalidPermissionException(WRITE)'), {
+            code: 'ERR_NO_BACKUP_WRITE',
+          });
+        }
+        return realFs.ensureDir(dirPath);
+      },
+    };
+
+    try {
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      function StorageRecoveryProbe() {
+        const mobileRuntime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="probe-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
+            <Text testID="probe-sync">{mobileRuntime?.syncEngine ? 'wired' : 'missing'}</Text>
+            <Text testID="probe-error-msg">
+              {mobileRuntime?.startupStorageError?.message ?? 'none'}
+            </Text>
+            <Text testID="probe-error-stage">
+              {mobileRuntime?.startupStorageError?.stage ?? 'none'}
+            </Text>
+            <Text testID="probe-error-history-count">
+              {String(mobileRuntime?.startupStorageErrors?.length ?? 0)}
+            </Text>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem: flakyFs,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthGate>
+              <AppShell activeRoute="email" onNavigate={() => undefined}>
+                <StorageRecoveryProbe />
+              </AppShell>
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // First boot attempt fails opening local storage -> logged, recorded, and recovery banner shown.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('storage-startup-error-banner')).toBeTruthy();
+          expect(screen.getByTestId('probe-error-stage').props.children).toBe('open_storage');
+        },
+        { timeout: 5000 },
+      );
+
+      expect(screen.getByTestId('probe-storage').props.children).toBe('closed');
+      expect(screen.getByTestId('probe-error-msg').props.children).toContain(
+        'InvalidPermissionException(WRITE)',
+      );
+      expect(screen.getByTestId('probe-error-history-count').props.children).toBe('1');
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('startSignedInSession'),
+        expect.objectContaining({ message: 'InvalidPermissionException(WRITE)' }),
+      );
+
+      // Fix underlying storage condition and tap Retry -> storage & sync boot cleanly, banner clears,
+      // and the historical error stays recorded in Dev Diagnostics.
+      failEnsureDir = false;
+      await fireEvent.press(screen.getByTestId('storage-startup-error-retry'));
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('probe-storage').props.children).toBe('open');
+          expect(screen.getByTestId('probe-sync').props.children).toBe('wired');
+          expect(screen.queryByTestId('storage-startup-error-banner')).toBeNull();
+        },
+        { timeout: 5000 },
+      );
+
+      expect(screen.getByTestId('probe-error-msg').props.children).toBe('none');
+      expect(screen.getByTestId('probe-error-history-count').props.children).toBe('1');
+
+      await view.unmount();
+    } finally {
+      consoleErrorSpy.mockRestore();
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
 });

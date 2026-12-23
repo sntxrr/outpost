@@ -1,10 +1,10 @@
 import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 
 import {
-  ANDROID_NO_BACKUP_DIRNAME,
   INTAKE_ROOT_NAMESPACE,
   SHARED_METADATA_NAMESPACE,
   SHARED_TRANSFER_STAGING_NAMESPACE,
+  isAndroidNoBackupPath,
   joinStoragePath,
   resolveAndroidNoBackupBaseDir,
   type StorageRootPaths,
@@ -58,6 +58,18 @@ function toFileUri(rawPath: string): string {
     .split('/')
     .map((part) => encodeURIComponent(part))
     .join('/')}`;
+}
+
+/**
+ * Formats a path for the native Kotlin `NoBackupFileStore` without percent-encoding
+ * literal `%` characters (e.g. `Report%20Q3.pdf`).
+ */
+function toNativeNoBackupUri(rawPath: string): string {
+  if (rawPath.startsWith('file://')) {
+    return rawPath;
+  }
+  const normalized = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  return `file://${normalized}`;
 }
 
 function splitDatabasePath(filePath: string): {
@@ -219,45 +231,95 @@ async function loadExpoFileSystemModule() {
   return import('expo-file-system');
 }
 
-async function loadOutpostAuthStoreModule(): Promise<{
+interface OutpostAuthStoreNoBackupHelpers {
+  readonly getAndroidNoBackupBaseDir?: () => Promise<string | null>;
   readonly ensureAndroidNoBackupDirectory?: (uri: string) => Promise<boolean>;
-}> {
+  readonly readAndroidNoBackupText?: (
+    uri: string,
+  ) => Promise<{ readonly handled: true; readonly value: string | null } | { readonly handled: false }>;
+  readonly writeAndroidNoBackupText?: (uri: string, content: string) => Promise<boolean>;
+  readonly readAndroidNoBackupBytes?: (
+    uri: string,
+  ) => Promise<
+    { readonly handled: true; readonly value: Uint8Array | null } | { readonly handled: false }
+  >;
+  readonly writeAndroidNoBackupBytes?: (uri: string, bytes: Uint8Array) => Promise<boolean>;
+  readonly androidNoBackupExists?: (
+    uri: string,
+  ) => Promise<{ readonly handled: true; readonly value: boolean } | { readonly handled: false }>;
+  readonly removeAndroidNoBackupPath?: (uri: string) => Promise<boolean>;
+  readonly removeAndroidNoBackupIfEmptyDir?: (uri: string) => Promise<boolean>;
+  readonly clearAndroidNoBackupDirContents?: (uri: string) => Promise<boolean>;
+  readonly getAndroidNoBackupSizeBytes?: (
+    uri: string,
+  ) => Promise<{ readonly handled: true; readonly value: number } | { readonly handled: false }>;
+  readonly listAndroidNoBackupFiles?: (
+    uri: string,
+  ) => Promise<{ readonly handled: true; readonly value: string[] } | { readonly handled: false }>;
+  readonly copyAndroidNoBackupFile?: (srcUri: string, destUri: string) => Promise<boolean>;
+  readonly moveAndroidNoBackupFile?: (srcUri: string, destUri: string) => Promise<boolean>;
+}
+
+async function loadOutpostAuthStoreModule(): Promise<OutpostAuthStoreNoBackupHelpers> {
   if (typeof require === 'function') {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('../../modules/outpost-auth-store/src') as {
-      readonly ensureAndroidNoBackupDirectory?: (uri: string) => Promise<boolean>;
-    };
+    return require('../../modules/outpost-auth-store/src') as OutpostAuthStoreNoBackupHelpers;
   }
   return import('../../modules/outpost-auth-store/src');
 }
 
-export function createExpoStorageFilesystem(): StorageFilesystem {
+export interface CreateExpoNoBackupRoutingOptions {
+  /** Optional explicit Android `noBackupFilesDir` root URI for strict path matching. */
+  readonly noBackupBaseDir?: string | null;
+}
+
+export function createExpoStorageFilesystem(
+  options?: CreateExpoNoBackupRoutingOptions,
+): StorageFilesystem {
+  const isNoBackup = (targetUri: string): boolean =>
+    isAndroidNoBackupPath(targetUri, options?.noBackupBaseDir);
+
   return {
     async ensureDir(dirPath: string): Promise<void> {
-      const uri = toFileUri(dirPath);
-      if (uri.includes(`/${ANDROID_NO_BACKUP_DIRNAME}/`) || uri.endsWith(`/${ANDROID_NO_BACKUP_DIRNAME}`)) {
+      if (isNoBackup(dirPath)) {
         const { ensureAndroidNoBackupDirectory } = await loadOutpostAuthStoreModule();
         if (typeof ensureAndroidNoBackupDirectory === 'function') {
-          const createdNatively = await ensureAndroidNoBackupDirectory(uri);
-          if (createdNatively) {
+          if (await ensureAndroidNoBackupDirectory(toNativeNoBackupUri(dirPath))) {
             return;
           }
         }
       }
       const { Directory } = await loadExpoFileSystemModule();
-      const dir = new Directory(uri);
+      const dir = new Directory(toFileUri(dirPath));
       if (!dir.exists) {
         dir.create({ intermediates: true, idempotent: true });
       }
     },
 
     async exists(targetPath: string): Promise<boolean> {
+      if (isNoBackup(targetPath)) {
+        const { androidNoBackupExists } = await loadOutpostAuthStoreModule();
+        if (typeof androidNoBackupExists === 'function') {
+          const result = await androidNoBackupExists(toNativeNoBackupUri(targetPath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { Directory, File } = await loadExpoFileSystemModule();
       const uri = toFileUri(targetPath);
       return new File(uri).exists || new Directory(uri).exists;
     },
 
     async remove(targetPath: string): Promise<void> {
+      if (isNoBackup(targetPath)) {
+        const { removeAndroidNoBackupPath } = await loadOutpostAuthStoreModule();
+        if (typeof removeAndroidNoBackupPath === 'function') {
+          if (await removeAndroidNoBackupPath(toNativeNoBackupUri(targetPath))) {
+            return;
+          }
+        }
+      }
       const { Directory, File } = await loadExpoFileSystemModule();
       const uri = toFileUri(targetPath);
       const file = new File(uri);
@@ -272,6 +334,14 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
     },
 
     async removeIfEmptyDir(dirPath: string): Promise<void> {
+      if (isNoBackup(dirPath)) {
+        const { removeAndroidNoBackupIfEmptyDir } = await loadOutpostAuthStoreModule();
+        if (typeof removeAndroidNoBackupIfEmptyDir === 'function') {
+          if (await removeAndroidNoBackupIfEmptyDir(toNativeNoBackupUri(dirPath))) {
+            return;
+          }
+        }
+      }
       const { Directory } = await loadExpoFileSystemModule();
       const dir = new Directory(toFileUri(dirPath));
       if (!dir.exists) {
@@ -283,6 +353,14 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
     },
 
     async clearDirContents(dirPath: string): Promise<void> {
+      if (isNoBackup(dirPath)) {
+        const { clearAndroidNoBackupDirContents } = await loadOutpostAuthStoreModule();
+        if (typeof clearAndroidNoBackupDirContents === 'function') {
+          if (await clearAndroidNoBackupDirContents(toNativeNoBackupUri(dirPath))) {
+            return;
+          }
+        }
+      }
       const { Directory } = await loadExpoFileSystemModule();
       const dir = new Directory(toFileUri(dirPath));
       if (!dir.exists) {
@@ -297,6 +375,15 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
     },
 
     async sizeBytes(targetPath: string): Promise<number> {
+      if (isNoBackup(targetPath)) {
+        const { getAndroidNoBackupSizeBytes } = await loadOutpostAuthStoreModule();
+        if (typeof getAndroidNoBackupSizeBytes === 'function') {
+          const result = await getAndroidNoBackupSizeBytes(toNativeNoBackupUri(targetPath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { Directory, File } = await loadExpoFileSystemModule();
       const uri = toFileUri(targetPath);
       const file = new File(uri);
@@ -322,6 +409,15 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
     },
 
     async listFiles(dirPath: string): Promise<string[]> {
+      if (isNoBackup(dirPath)) {
+        const { listAndroidNoBackupFiles } = await loadOutpostAuthStoreModule();
+        if (typeof listAndroidNoBackupFiles === 'function') {
+          const result = await listAndroidNoBackupFiles(toNativeNoBackupUri(dirPath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { Directory } = await loadExpoFileSystemModule();
       const rootDir = new Directory(toFileUri(dirPath));
       if (!rootDir.exists) {
@@ -351,7 +447,23 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
     },
 
     async copyFile(srcPath: string, destPath: string): Promise<void> {
+      if (isNoBackup(srcPath) || isNoBackup(destPath)) {
+        const { copyAndroidNoBackupFile } = await loadOutpostAuthStoreModule();
+        if (typeof copyAndroidNoBackupFile === 'function') {
+          if (
+            await copyAndroidNoBackupFile(
+              toNativeNoBackupUri(srcPath),
+              toNativeNoBackupUri(destPath),
+            )
+          ) {
+            return;
+          }
+        }
+      }
+
       const { Directory, File } = await loadExpoFileSystemModule();
+      const srcUri = toFileUri(srcPath);
+      const destUri = toFileUri(destPath);
       const trimmed = destPath.replace(/\/+$/, '');
       const slashIndex = trimmed.lastIndexOf('/');
       if (slashIndex > 0) {
@@ -360,15 +472,31 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
           parentDir.create({ intermediates: true, idempotent: true });
         }
       }
-      const dest = new File(toFileUri(destPath));
+      const dest = new File(destUri);
       if (dest.exists) {
         dest.delete();
       }
-      new File(toFileUri(srcPath)).copy(dest);
+      new File(srcUri).copy(dest);
     },
 
     async moveFile(srcPath: string, destPath: string): Promise<void> {
+      if (isNoBackup(srcPath) || isNoBackup(destPath)) {
+        const { moveAndroidNoBackupFile } = await loadOutpostAuthStoreModule();
+        if (typeof moveAndroidNoBackupFile === 'function') {
+          if (
+            await moveAndroidNoBackupFile(
+              toNativeNoBackupUri(srcPath),
+              toNativeNoBackupUri(destPath),
+            )
+          ) {
+            return;
+          }
+        }
+      }
+
       const { Directory, File } = await loadExpoFileSystemModule();
+      const srcUri = toFileUri(srcPath);
+      const destUri = toFileUri(destPath);
       const trimmed = destPath.replace(/\/+$/, '');
       const slashIndex = trimmed.lastIndexOf('/');
       if (slashIndex > 0) {
@@ -377,8 +505,8 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
           parentDir.create({ intermediates: true, idempotent: true });
         }
       }
-      const src = new File(toFileUri(srcPath));
-      const dest = new File(toFileUri(destPath));
+      const src = new File(srcUri);
+      const dest = new File(destUri);
       if (dest.exists) {
         dest.delete();
       }
@@ -395,11 +523,26 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
 }
 
 /**
- * Expo UTF-8 text file store backed by `expo-file-system`.
+ * Expo UTF-8 text file store backed by native Android `no_backup` helpers for
+ * `noBackupFilesDir` paths and `expo-file-system` elsewhere.
  */
-export function createExpoTextFileStore(): TextFileStore {
+export function createExpoTextFileStore(
+  options?: CreateExpoNoBackupRoutingOptions,
+): TextFileStore {
+  const isNoBackup = (targetPath: string): boolean =>
+    isAndroidNoBackupPath(targetPath, options?.noBackupBaseDir);
+
   return {
     async readText(filePath: string): Promise<string | null> {
+      if (isNoBackup(filePath)) {
+        const { readAndroidNoBackupText } = await loadOutpostAuthStoreModule();
+        if (typeof readAndroidNoBackupText === 'function') {
+          const result = await readAndroidNoBackupText(toNativeNoBackupUri(filePath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { File } = await loadExpoFileSystemModule();
       const file = new File(toFileUri(filePath));
       if (!file.exists) {
@@ -409,6 +552,14 @@ export function createExpoTextFileStore(): TextFileStore {
     },
 
     async writeText(filePath: string, content: string): Promise<void> {
+      if (isNoBackup(filePath)) {
+        const { writeAndroidNoBackupText } = await loadOutpostAuthStoreModule();
+        if (typeof writeAndroidNoBackupText === 'function') {
+          if (await writeAndroidNoBackupText(toNativeNoBackupUri(filePath), content)) {
+            return;
+          }
+        }
+      }
       const { Directory, File } = await loadExpoFileSystemModule();
       const trimmed = filePath.replace(/\/+$/, '');
       const slashIndex = trimmed.lastIndexOf('/');
@@ -423,6 +574,14 @@ export function createExpoTextFileStore(): TextFileStore {
     },
 
     async deleteFile(filePath: string): Promise<void> {
+      if (isNoBackup(filePath)) {
+        const { removeAndroidNoBackupPath } = await loadOutpostAuthStoreModule();
+        if (typeof removeAndroidNoBackupPath === 'function') {
+          if (await removeAndroidNoBackupPath(toNativeNoBackupUri(filePath))) {
+            return;
+          }
+        }
+      }
       const { File } = await loadExpoFileSystemModule();
       const file = new File(toFileUri(filePath));
       if (file.exists) {
@@ -433,12 +592,27 @@ export function createExpoTextFileStore(): TextFileStore {
 }
 
 /**
- * Expo binary file store backed by `expo-file-system` for durable unsent
+ * Expo binary file store backed by native Android `no_backup` helpers for
+ * `noBackupFilesDir` paths and `expo-file-system` elsewhere for durable unsent
  * attachment and inline-image bytes in the backup-excluded persistent tier.
  */
-export function createExpoBinaryFileStore(): BinaryFileStore {
+export function createExpoBinaryFileStore(
+  options?: CreateExpoNoBackupRoutingOptions,
+): BinaryFileStore {
+  const isNoBackup = (targetPath: string): boolean =>
+    isAndroidNoBackupPath(targetPath, options?.noBackupBaseDir);
+
   return {
     async readBytes(filePath: string): Promise<Uint8Array | null> {
+      if (isNoBackup(filePath)) {
+        const { readAndroidNoBackupBytes } = await loadOutpostAuthStoreModule();
+        if (typeof readAndroidNoBackupBytes === 'function') {
+          const result = await readAndroidNoBackupBytes(toNativeNoBackupUri(filePath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { File } = await loadExpoFileSystemModule();
       const file = new File(toFileUri(filePath));
       if (!file.exists) {
@@ -448,6 +622,14 @@ export function createExpoBinaryFileStore(): BinaryFileStore {
     },
 
     async writeBytes(filePath: string, bytes: Uint8Array): Promise<void> {
+      if (isNoBackup(filePath)) {
+        const { writeAndroidNoBackupBytes } = await loadOutpostAuthStoreModule();
+        if (typeof writeAndroidNoBackupBytes === 'function') {
+          if (await writeAndroidNoBackupBytes(toNativeNoBackupUri(filePath), bytes)) {
+            return;
+          }
+        }
+      }
       const { Directory, File } = await loadExpoFileSystemModule();
       const trimmed = filePath.replace(/\/+$/, '');
       const slashIndex = trimmed.lastIndexOf('/');
@@ -462,6 +644,14 @@ export function createExpoBinaryFileStore(): BinaryFileStore {
     },
 
     async deleteFile(filePath: string): Promise<void> {
+      if (isNoBackup(filePath)) {
+        const { removeAndroidNoBackupPath } = await loadOutpostAuthStoreModule();
+        if (typeof removeAndroidNoBackupPath === 'function') {
+          if (await removeAndroidNoBackupPath(toNativeNoBackupUri(filePath))) {
+            return;
+          }
+        }
+      }
       const { File } = await loadExpoFileSystemModule();
       const file = new File(toFileUri(filePath));
       if (file.exists) {
@@ -470,6 +660,15 @@ export function createExpoBinaryFileStore(): BinaryFileStore {
     },
 
     async exists(filePath: string): Promise<boolean> {
+      if (isNoBackup(filePath)) {
+        const { androidNoBackupExists } = await loadOutpostAuthStoreModule();
+        if (typeof androidNoBackupExists === 'function') {
+          const result = await androidNoBackupExists(toNativeNoBackupUri(filePath));
+          if (result.handled) {
+            return result.value;
+          }
+        }
+      }
       const { File } = await loadExpoFileSystemModule();
       return new File(toFileUri(filePath)).exists;
     },
@@ -514,7 +713,12 @@ export async function getDefaultExpoStorageRoots(options?: {
 
   let handoffBaseDir: string | null = null;
   if (platform === 'android') {
-    handoffBaseDir = resolveAndroidNoBackupBaseDir(paths.document.uri);
+    let nativeNoBackupDir: string | null = null;
+    const { getAndroidNoBackupBaseDir } = await loadOutpostAuthStoreModule();
+    if (typeof getAndroidNoBackupBaseDir === 'function') {
+      nativeNoBackupDir = await getAndroidNoBackupBaseDir().catch(() => null);
+    }
+    handoffBaseDir = nativeNoBackupDir ?? resolveAndroidNoBackupBaseDir(paths.document.uri);
   } else {
     const sharedContainers = paths.appleSharedContainers ?? {};
     const handoffContainer = options?.appGroup ? sharedContainers[options.appGroup] : undefined;

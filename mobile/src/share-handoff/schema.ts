@@ -219,6 +219,10 @@ export function resolveStagedHandoffFilePath(
   return joinStoragePath(handoffRootDir, ...trimmed.split('/'));
 }
 
+function canonicalizeAndroidUserZeroAlias(posixPath: string): string {
+  return posixPath.replace(/^\/data\/data\/([^/]+)(\/|$)/, '/data/user/0/$1$2');
+}
+
 /**
  * Resolves a `ShareHandoffStagedFile` to an absolute file path strictly contained
  * inside `handoffRootDir`. Returns `null` if the path escapes `handoffRootDir`.
@@ -231,14 +235,17 @@ export function resolveStagedFileEntryPath(
     return resolveStagedHandoffFilePath(handoffRootDir, file.relativePath);
   }
   if (typeof file.filePath === 'string' && file.filePath.trim()) {
-    const normalizedRoot = stripFileScheme(handoffRootDir).replace(/\/+$/, '');
-    const candidate = stripFileScheme(file.filePath.trim());
+    const normalizedRoot = canonicalizeAndroidUserZeroAlias(
+      stripFileScheme(handoffRootDir).replace(/\/+$/, ''),
+    );
+    const candidate = canonicalizeAndroidUserZeroAlias(stripFileScheme(file.filePath.trim()));
     if (
       !candidate.includes('\0') &&
       !candidate.split('/').includes('..') &&
       candidate.startsWith(`${normalizedRoot}/`)
     ) {
-      return file.filePath.trim();
+      const relativeSuffix = candidate.slice(normalizedRoot.length + 1);
+      return resolveStagedHandoffFilePath(handoffRootDir, relativeSuffix);
     }
   }
   return null;

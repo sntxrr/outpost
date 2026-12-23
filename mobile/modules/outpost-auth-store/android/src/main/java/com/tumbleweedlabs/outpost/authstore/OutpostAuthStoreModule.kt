@@ -7,8 +7,6 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import java.io.File
-import java.net.URI
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -28,10 +26,18 @@ private class AndroidWindowFlagTarget(
 class OutpostAuthStoreModule : Module() {
   private val screenPrivacy = ScreenPrivacyFlagController(WindowManager.LayoutParams.FLAG_SECURE)
   private val threadIndex = AtomicInteger(1)
+  private val fileThreadIndex = AtomicInteger(1)
   // OutpostAuthStoreCore serializes credential reads/writes/refreshes behind one lock;
   // bounding the pool prevents burst bridge traffic from spawning unbounded OS threads.
   private val executor: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
     Thread(runnable, "outpost-auth-store-${threadIndex.getAndIncrement()}").apply {
+      isDaemon = true
+    }
+  }
+  // Dedicated executor for local no_backup filesystem operations so a slow network
+  // token refresh holding the credential lock can never stall startup storage or file I/O.
+  private val fileExecutor: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
+    Thread(runnable, "outpost-nobackup-fs-${fileThreadIndex.getAndIncrement()}").apply {
       isDaemon = true
     }
   }
@@ -45,6 +51,24 @@ class OutpostAuthStoreModule : Module() {
     intakeRootDir = DurableIntakeCopier.defaultIntakeDir(context),
     source = AndroidContentResolverIntakeSource(context)
   )
+
+  private fun getNoBackupFileStore(): NoBackupFileStore = NoBackupFileStore(
+    baseDir = context.noBackupFilesDir ?: context.filesDir,
+    allowedTransferPeerDirs = listOfNotNull(context.filesDir, context.cacheDir)
+  )
+
+  private fun rejectNoBackupError(
+    promise: Promise,
+    fallbackCode: String,
+    fallbackMessage: String,
+    error: Throwable
+  ) {
+    if (error is NoBackupPathException) {
+      promise.reject("INVALID_NO_BACKUP_PATH", error.message ?: "Path must reside inside noBackupFilesDir", error)
+    } else {
+      promise.reject(fallbackCode, error.message ?: fallbackMessage, error)
+    }
+  }
 
   private fun runOnActivityWindow(
     onWindow: (WindowFlagTarget?) -> Unit,
@@ -83,6 +107,7 @@ class OutpostAuthStoreModule : Module() {
 
     OnDestroy {
       executor.shutdown()
+      fileExecutor.shutdown()
     }
 
     AsyncFunction("setScreenPrivacyEnabled") { enabled: Boolean, promise: Promise ->
@@ -96,7 +121,7 @@ class OutpostAuthStoreModule : Module() {
     }
 
     AsyncFunction("copyContentUriToDurableIntake") { uri: String, promise: Promise ->
-      executor.execute {
+      fileExecutor.execute {
         try {
           val copied = getIntakeCopier().copyToDurableIntake(uri)
           promise.resolve(copied.toMap())
@@ -111,7 +136,7 @@ class OutpostAuthStoreModule : Module() {
     }
 
     AsyncFunction("clearDurableIntake") { promise: Promise ->
-      executor.execute {
+      fileExecutor.execute {
         try {
           getIntakeCopier().clearIntakeDir()
           promise.resolve(null)
@@ -125,41 +150,149 @@ class OutpostAuthStoreModule : Module() {
       }
     }
 
-    AsyncFunction("ensureNoBackupDirectory") { rawPath: String, promise: Promise ->
-      executor.execute {
+    AsyncFunction("getNoBackupBaseDir") { promise: Promise ->
+      fileExecutor.execute {
         try {
-          val baseDir = (context.noBackupFilesDir ?: context.filesDir).canonicalFile
-          val resolvedPath = if (rawPath.startsWith("file://")) {
-            File(URI.create(rawPath)).canonicalFile
-          } else {
-            File(rawPath).canonicalFile
-          }
-          val basePrefix = baseDir.path.trimEnd(File.separatorChar)
-          val targetPath = resolvedPath.path
-          val insideBase = targetPath == basePrefix || targetPath.startsWith("$basePrefix${File.separator}")
-          if (!insideBase) {
-            promise.reject(
-              "INVALID_NO_BACKUP_PATH",
-              "Directory path must reside inside the app's noBackupFilesDir",
-              null
-            )
-            return@execute
-          }
-          if (!resolvedPath.exists() && !resolvedPath.mkdirs()) {
-            promise.reject(
-              "ENSURE_NO_BACKUP_DIR_FAILED",
-              "Failed to create directory: $targetPath",
-              null
-            )
-            return@execute
-          }
-          promise.resolve(true)
+          promise.resolve(getNoBackupFileStore().getBaseDirUri())
         } catch (t: Throwable) {
-          promise.reject(
-            "ENSURE_NO_BACKUP_DIR_FAILED",
-            t.message ?: "Failed to create no_backup directory",
-            t
-          )
+          rejectNoBackupError(promise, "GET_NO_BACKUP_BASE_DIR_FAILED", "Failed to resolve no_backup base directory", t)
+        }
+      }
+    }
+
+    AsyncFunction("ensureNoBackupDirectory") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().ensureDir(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "ENSURE_NO_BACKUP_DIR_FAILED", "Failed to create no_backup directory", t)
+        }
+      }
+    }
+
+    AsyncFunction("readNoBackupText") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().readText(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "READ_NO_BACKUP_TEXT_FAILED", "Failed to read no_backup text file", t)
+        }
+      }
+    }
+
+    AsyncFunction("writeNoBackupText") { rawPath: String, content: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().writeText(rawPath, content)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "WRITE_NO_BACKUP_TEXT_FAILED", "Failed to write no_backup text file", t)
+        }
+      }
+    }
+
+    AsyncFunction("readNoBackupBytes") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().readBytesBase64(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "READ_NO_BACKUP_BYTES_FAILED", "Failed to read no_backup binary file", t)
+        }
+      }
+    }
+
+    AsyncFunction("writeNoBackupBytes") { rawPath: String, base64Content: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().writeBytesBase64(rawPath, base64Content)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "WRITE_NO_BACKUP_BYTES_FAILED", "Failed to write no_backup binary file", t)
+        }
+      }
+    }
+
+    AsyncFunction("noBackupExists") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().exists(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "NO_BACKUP_EXISTS_FAILED", "Failed to check no_backup path existence", t)
+        }
+      }
+    }
+
+    AsyncFunction("removeNoBackupPath") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().remove(rawPath)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "REMOVE_NO_BACKUP_PATH_FAILED", "Failed to remove no_backup path", t)
+        }
+      }
+    }
+
+    AsyncFunction("removeNoBackupIfEmptyDir") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().removeIfEmptyDir(rawPath)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "REMOVE_NO_BACKUP_EMPTY_DIR_FAILED", "Failed to remove empty no_backup directory", t)
+        }
+      }
+    }
+
+    AsyncFunction("clearNoBackupDirContents") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().clearDirContents(rawPath)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "CLEAR_NO_BACKUP_DIR_FAILED", "Failed to clear no_backup directory contents", t)
+        }
+      }
+    }
+
+    AsyncFunction("getNoBackupSizeBytes") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().sizeBytes(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "NO_BACKUP_SIZE_BYTES_FAILED", "Failed to compute no_backup size", t)
+        }
+      }
+    }
+
+    AsyncFunction("listNoBackupFiles") { rawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          promise.resolve(getNoBackupFileStore().listFiles(rawPath))
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "LIST_NO_BACKUP_FILES_FAILED", "Failed to list no_backup files", t)
+        }
+      }
+    }
+
+    AsyncFunction("copyNoBackupFile") { srcRawPath: String, destRawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().copyFile(srcRawPath, destRawPath)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "COPY_NO_BACKUP_FILE_FAILED", "Failed to copy no_backup file", t)
+        }
+      }
+    }
+
+    AsyncFunction("moveNoBackupFile") { srcRawPath: String, destRawPath: String, promise: Promise ->
+      fileExecutor.execute {
+        try {
+          getNoBackupFileStore().moveFile(srcRawPath, destRawPath)
+          promise.resolve(null)
+        } catch (t: Throwable) {
+          rejectNoBackupError(promise, "MOVE_NO_BACKUP_FILE_FAILED", "Failed to move no_backup file", t)
         }
       }
     }
