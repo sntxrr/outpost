@@ -46,6 +46,10 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
+		if hasDualProtocolSignals(r, query[ParamMobileProtocolRevision], query[ParamDriveProtocolRevision]) {
+			writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_request", "conflicting protocol headers: mobile and Drive protocol revisions cannot both be sent")
+			return
+		}
 		// Enforce mobile protocol revision BEFORE session auth or approval
 		// creation so an outdated mobile app is refused without creating
 		// consent rows or forcing a sign-in round-trip. When redirect_uri is a
@@ -60,6 +64,28 @@ func registerOAuthRoutes(root chi.Router, authedAPI huma.API, deps Dependencies)
 					return
 				}
 				writeMobileProtocolOAuthError(w, res)
+				return
+			}
+		} else if len(r.Header.Values(HeaderMobileProtocolRevision)) > 0 || len(query[ParamMobileProtocolRevision]) > 0 {
+			if res := CheckMobileProtocolRevision(r, query[ParamMobileProtocolRevision], false, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				writeMobileProtocolOAuthError(w, res)
+				return
+			}
+		}
+		// Enforce Outpost Drive protocol revision pre-auth whenever present, and
+		// require it on outpost-drive authorize calls.
+		if clientID == auth.ClientIDDrive {
+			if res := CheckDriveProtocolRevision(r, query[ParamDriveProtocolRevision], true, driveProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				if svc.CheckOAuthRedirect(r.Context(), auth.ClientIDDrive, redirect) == nil {
+					redirectDriveProtocolOAuthError(w, r, canonicalPublicURL(deps.Config()), redirect, query.Get("state"), res)
+					return
+				}
+				writeDriveProtocolOAuthError(w, res)
+				return
+			}
+		} else if len(r.Header.Values(HeaderDriveProtocolRevision)) > 0 || len(query[ParamDriveProtocolRevision]) > 0 {
+			if res := CheckDriveProtocolRevision(r, query[ParamDriveProtocolRevision], false, driveProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				writeDriveProtocolOAuthError(w, res)
 				return
 			}
 		}
@@ -289,6 +315,24 @@ func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS,
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
+		if enforceMobileProtocol {
+			if hasDualProtocolSignals(r, form[ParamMobileProtocolRevision], form[ParamDriveProtocolRevision]) {
+				writeOAuthErrorDescription(w, http.StatusBadRequest, "invalid_request", "conflicting protocol headers: mobile and Drive protocol revisions cannot both be sent")
+				return
+			}
+			if len(r.Header.Values(HeaderDriveProtocolRevision)) > 0 || len(form[ParamDriveProtocolRevision]) > 0 {
+				if res := CheckDriveProtocolRevision(r, form[ParamDriveProtocolRevision], false, driveProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+					writeDriveProtocolOAuthError(w, res)
+					return
+				}
+			}
+			if len(r.Header.Values(HeaderMobileProtocolRevision)) > 0 || len(form[ParamMobileProtocolRevision]) > 0 {
+				if res := CheckMobileProtocolRevision(r, form[ParamMobileProtocolRevision], false, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+					writeMobileProtocolOAuthError(w, res)
+					return
+				}
+			}
+		}
 		// Public clients only ("none"): reject Authorization headers and non-empty
 		// client_secret values, while treating an empty client_secret= as absent.
 		if r.Header.Get("Authorization") != "" || form.Get("client_secret") != "" {
@@ -311,12 +355,18 @@ func oauthFormHandler(deps Dependencies, rateLimitAuthFailures, enforceMCPHTTPS,
 			writeOAuthErrorDescription(w, http.StatusForbidden, "invalid_request", "HTTPS is required for MCP OAuth token requests")
 			return
 		}
-		// Check mobile protocol revision strictly BEFORE code exchange or
-		// refresh-token validation so app_too_old refuses without consuming
+		// Check mobile and Drive protocol revisions strictly BEFORE code exchange
+		// or refresh-token validation so app_too_old refuses without consuming
 		// auth codes or revoking the token family.
 		if enforceMobileProtocol && client.ID == auth.ClientIDMobile {
 			if res := CheckMobileProtocolRevision(r, form[ParamMobileProtocolRevision], true, mobileProtocolPolicy(deps)); res.Status != MobileProtocolOK {
 				writeMobileProtocolOAuthError(w, res)
+				return
+			}
+		}
+		if enforceMobileProtocol && client.ID == auth.ClientIDDrive {
+			if res := CheckDriveProtocolRevision(r, form[ParamDriveProtocolRevision], true, driveProtocolPolicy(deps)); res.Status != MobileProtocolOK {
+				writeDriveProtocolOAuthError(w, res)
 				return
 			}
 		}

@@ -6165,6 +6165,11 @@
           "existing_name": {
             "type": "string"
           },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
             "format": "int64",
@@ -13552,6 +13557,11 @@
             },
             "type": "array"
           },
+          "drive_protocol_revision": {
+            "description": "Current whole-number Outpost Drive protocol revision supported by this Instance.",
+            "format": "int64",
+            "type": "integer"
+          },
           "forgot_password_enabled": {
             "description": "True when signed-out Users can request a password reset email from /login.",
             "type": "boolean"
@@ -13585,6 +13595,11 @@
           "min_client_api_version": {
             "description": "Minimum client API version supported by this Instance.",
             "type": "string"
+          },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision this Instance accepts before returning app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision this Instance accepts before returning app_too_old.",
@@ -13625,6 +13640,11 @@
             ],
             "type": "string"
           },
+          "warn_drive_protocol_revision": {
+            "description": "Outpost Drive protocol revision below which Outpost Drive clients show an update-soon warning.",
+            "format": "int64",
+            "type": "integer"
+          },
           "warn_mobile_protocol_revision": {
             "description": "Mobile protocol revision below which apps show an update-soon warning.",
             "format": "int64",
@@ -13639,6 +13659,9 @@
           "mobile_protocol_revision",
           "min_mobile_protocol_revision",
           "warn_mobile_protocol_revision",
+          "drive_protocol_revision",
+          "min_drive_protocol_revision",
+          "warn_drive_protocol_revision",
           "capabilities",
           "initialized",
           "login_modes",
@@ -17278,6 +17301,11 @@
               "array",
               "null"
             ]
+          },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
@@ -21178,6 +21206,11 @@
           },
           "latest_seq": {
             "description": "Latest known workspace_changes sequence number for this Workspace.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
             "format": "int64",
             "type": "integer"
           },
@@ -69610,7 +69643,7 @@
             }
           },
           {
-            "description": "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.",
+            "description": "Space-separated scopes. Defaults to workspace:read for desktop/mobile apps, drive:read for outpost-drive, or mcp for MCP clients.",
             "in": "query",
             "name": "scope",
             "schema": {
@@ -69672,6 +69705,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol); checked pre-auth when present.",
+            "in": "query",
+            "name": "drive_protocol_revision",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive.",
+            "in": "header",
+            "name": "X-Outpost-Drive-Protocol",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -69706,6 +69755,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -69729,6 +69781,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -69754,6 +69809,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -69778,6 +69836,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -69801,6 +69862,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -69868,6 +69932,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -69912,6 +69979,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -69935,6 +70005,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -70354,6 +70427,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70377,6 +70453,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -70412,6 +70491,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70436,6 +70518,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70459,6 +70544,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -70524,6 +70612,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70548,6 +70639,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70571,6 +70665,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -70603,6 +70700,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive before token validation (unless supplied via drive_protocol_revision).",
+            "in": "header",
+            "name": "X-Outpost-Drive-Protocol",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -70631,6 +70736,10 @@
                     "type": "string"
                   },
                   "device_platform": {
+                    "type": "string"
+                  },
+                  "drive_protocol_revision": {
+                    "description": "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol) and checked before token validation.",
                     "type": "string"
                   },
                   "grant_type": {
@@ -70685,6 +70794,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70708,6 +70820,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -70733,6 +70848,9 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
                     }
@@ -70756,6 +70874,9 @@
                     },
                     "error_description": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
@@ -85620,6 +85741,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
                       "format": "int64",
@@ -85697,6 +85823,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
@@ -85905,6 +86036,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
@@ -86265,6 +86401,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
                       "format": "int64",
@@ -86342,6 +86483,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",

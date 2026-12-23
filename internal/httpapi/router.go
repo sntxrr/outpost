@@ -89,6 +89,9 @@ type Dependencies struct {
 	// MobileProtocol supplies the active mobile protocol revision policy
 	// (current, minimum accepted, warn-below). Nil uses version.DefaultMobileProtocolPolicy.
 	MobileProtocol func() version.MobileProtocolPolicy
+	// DriveProtocol supplies the active Outpost Drive protocol revision policy
+	// (current, minimum accepted, warn-below). Nil uses version.DefaultDriveProtocolPolicy.
+	DriveProtocol func() version.DriveProtocolPolicy
 }
 
 // Router wraps the root chi HTTP handler, the Huma OpenAPI 3.1 API instance,
@@ -186,6 +189,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	}))
 	root.Use(httpsRequestContextMiddleware(deps.Config))
 	root.Use(mobileProtocolContextMiddleware(deps.MobileProtocol))
+	root.Use(driveProtocolContextMiddleware(deps.DriveProtocol))
 	root.Use(HSTSMiddleware(deps.Config))
 	root.Use(recoverMiddleware(deps.Logger))
 	root.Use(dav.Middleware(deps.DAV))
@@ -371,6 +375,12 @@ func NewRouter(deps Dependencies) (*Router, error) {
 			p.RequestID = logging.RequestIDFromContext(ctx)
 			return nil, p
 		}
+		if principal.IsDriveScoped() && !jobs.IsDriveJobKind(job.Kind) {
+			p := NewProblem(http.StatusForbidden, "insufficient_scope", "this OAuth token may only inspect Drive jobs").
+				WithHeader("WWW-Authenticate", `Bearer error="insufficient_scope"`)
+			p.RequestID = logging.RequestIDFromContext(ctx)
+			return nil, p
+		}
 
 		return &getJobOutput{
 			Body: JobResponseBody{
@@ -421,7 +431,8 @@ func NewRouter(deps Dependencies) (*Router, error) {
 		res, err := syncSvc.ListChanges(ctx, wsync.ListParams{
 			WorkspaceID: principal.WorkspaceID,
 			Since:       input.Since,
-			Pillars:     pillars,
+			Pillars:     wsync.EnforceDrivePillars(pillars, principal.IsDriveScoped()),
+			DriveScoped: principal.IsDriveScoped(),
 			Limit:       input.Limit,
 		})
 		if err != nil {

@@ -26,6 +26,9 @@ type MetaResponseBody struct {
 	MobileProtocolRevision     int       `json:"mobile_protocol_revision" doc:"Current whole-number mobile protocol revision supported by this Instance."`
 	MinMobileProtocolRevision  int       `json:"min_mobile_protocol_revision" doc:"Lowest mobile protocol revision this Instance accepts before returning app_too_old."`
 	WarnMobileProtocolRevision int       `json:"warn_mobile_protocol_revision" doc:"Mobile protocol revision below which apps show an update-soon warning."`
+	DriveProtocolRevision      int       `json:"drive_protocol_revision" doc:"Current whole-number Outpost Drive protocol revision supported by this Instance."`
+	MinDriveProtocolRevision   int       `json:"min_drive_protocol_revision" doc:"Lowest Outpost Drive protocol revision this Instance accepts before returning app_too_old."`
+	WarnDriveProtocolRevision  int       `json:"warn_drive_protocol_revision" doc:"Outpost Drive protocol revision below which Outpost Drive clients show an update-soon warning."`
 	Capabilities               []string  `json:"capabilities" nullable:"false" doc:"Named Instance-level capabilities supported by this server."`
 	Initialized                bool      `json:"initialized" doc:"True once initial Admin setup has been completed."`
 	LoginModes                 []string  `json:"login_modes" doc:"Enabled login modes (built_in, oidc)."`
@@ -93,6 +96,7 @@ func registerMetaRoute(api huma.API, deps Dependencies) {
 		forgotPasswordEnabled := initialized && cur != nil && cur.BuiltInLoginEnabled() &&
 			deps.Mailer != nil && deps.Mailer() != nil && deps.Mailer().Configured()
 		protoPolicy := mobileProtocolPolicy(deps)
+		driveProtoPolicy := driveProtocolPolicy(deps)
 		return &metaOutput{
 			CacheControl: "no-store",
 			Body: MetaResponseBody{
@@ -103,6 +107,9 @@ func registerMetaRoute(api huma.API, deps Dependencies) {
 				MobileProtocolRevision:     protoPolicy.Current,
 				MinMobileProtocolRevision:  protoPolicy.Min,
 				WarnMobileProtocolRevision: protoPolicy.Warn,
+				DriveProtocolRevision:      driveProtoPolicy.Current,
+				MinDriveProtocolRevision:   driveProtoPolicy.Min,
+				WarnDriveProtocolRevision:  driveProtoPolicy.Warn,
 				Capabilities:               instanceCapabilities(),
 				Initialized:                initialized,
 				LoginModes:                 loginModes,

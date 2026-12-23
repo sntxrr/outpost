@@ -23,6 +23,7 @@ func registerAuthProtocolOperations(api huma.API) {
 			"error":                        {Type: "string"},
 			"error_description":            {Type: "string"},
 			"min_mobile_protocol_revision": {Type: "integer"},
+			"min_drive_protocol_revision":  {Type: "integer"},
 		},
 	}
 	oauthError := &huma.Response{Description: "OAuth protocol error", Content: map[string]*huma.MediaType{
@@ -44,7 +45,7 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("redirect_uri", "Registered or allowlisted callback URI.", true),
 			authQuery("code_challenge", "Unpadded base64url SHA-256 digest of the code verifier.", true),
 			authQuery("code_challenge_method", "Must be S256.", true),
-			authQuery("scope", "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.", false),
+			authQuery("scope", "Space-separated scopes. Defaults to workspace:read for desktop/mobile apps, drive:read for outpost-drive, or mcp for MCP clients.", false),
 			authQuery("resource", "RFC 8707 canonical MCP resource URL for MCP clients.", false),
 			authQuery("state", "Client-generated value echoed in the redirect.", false),
 			authQuery("device_name", "Optional human-readable device name shown during consent and stored on the sign-in.", false),
@@ -52,6 +53,8 @@ func registerAuthProtocolOperations(api huma.API) {
 			authQuery("app_version", "Optional client app version string.", false),
 			authQuery(ParamMobileProtocolRevision, "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients.", false),
 			authHeader(HeaderMobileProtocolRevision, "Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted.", false),
+			authQuery(ParamDriveProtocolRevision, "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol); checked pre-auth when present.", false),
+			authHeader(HeaderDriveProtocolRevision, "Optional integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive.", false),
 		},
 		Responses: map[string]*huma.Response{
 			"200": {Description: "Legacy server-rendered consent page (superseded by 302 redirect to /oauth/consent).", Content: map[string]*huma.MediaType{"text/html": {Schema: &huma.Schema{Type: "string"}}}},
@@ -69,7 +72,7 @@ func registerAuthProtocolOperations(api huma.API) {
 	})
 	oauthTokenBody := oauthFormSchema([]string{"client_id", "grant_type"},
 		"client_id", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource",
-		"attempt_id", "device_name", "device_platform", "app_version", ParamMobileProtocolRevision)
+		"attempt_id", "device_name", "device_platform", "app_version", ParamMobileProtocolRevision, ParamDriveProtocolRevision)
 	maxAttemptIDLen := 128
 	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties["attempt_id"] = &huma.Schema{
 		Type:        "string",
@@ -80,11 +83,16 @@ func registerAuthProtocolOperations(api huma.API) {
 		Type:        "string",
 		Description: "Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients.",
 	}
+	oauthTokenBody.Content["application/x-www-form-urlencoded"].Schema.Properties[ParamDriveProtocolRevision] = &huma.Schema{
+		Type:        "string",
+		Description: "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol) and checked before token validation.",
+	}
 	oas.AddOperation(&huma.Operation{
 		OperationID: "oauthToken", Method: http.MethodPost, Path: auth.OAuthTokenPath, Tags: []string{"OAuth"},
 		Summary: "Exchange an authorization code or rotate a refresh token",
 		Parameters: []*huma.Param{
 			authHeader(HeaderMobileProtocolRevision, "Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients.", false),
+			authHeader(HeaderDriveProtocolRevision, "Integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive before token validation (unless supplied via drive_protocol_revision).", false),
 		},
 		RequestBody: oauthTokenBody,
 		Responses: map[string]*huma.Response{
