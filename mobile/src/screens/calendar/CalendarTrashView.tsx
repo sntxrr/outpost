@@ -28,6 +28,7 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import {
+  ConfirmSheet,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
 } from '@/surfaces';
@@ -786,79 +787,40 @@ export function CalendarTrashView({
         </View>
       ) : null}
 
-      {/* Inline destructive confirmation card */}
-      {confirmAction ? (
-        <View
-          testID={
-            confirmAction.kind === 'all'
-              ? 'calendar-trash-empty-confirm'
-              : 'calendar-trash-delete-confirm'
-          }
-          accessibilityRole="alert"
-          style={[
-            styles.confirmCard,
-            {
-              marginHorizontal: metrics.contentPaddingHorizontal,
-              marginTop: spacing.sm,
-              borderRadius: radii.md,
-              borderColor: colors.statusErr,
-              backgroundColor: colors.bgElevated,
-              padding: spacing.md,
-            },
-          ]}
-        >
-          <Text style={[typography.secondary, { color: colors.textPrimary, fontWeight: '600' }]}>
-            {confirmAction.kind === 'all'
-              ? 'Empty Calendar Trash?'
-              : confirmAction.kind === 'calendar'
-                ? 'Delete Calendar permanently?'
-                : 'Delete permanently?'}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            {confirmAction.kind === 'all'
-              ? calendars.length > 0 || supportsCalendarTrash
-                ? 'Every event and calendar in Calendar Trash will be permanently deleted. This cannot be undone.'
-                : 'Every event in Calendar Trash will be permanently deleted. This cannot be undone.'
-              : confirmAction.kind === 'calendar'
-                ? `"${confirmAction.calendar.name}" and its ${formatEventCount(confirmAction.calendar.event_count)} will be removed permanently. This cannot be undone.`
-                : `"${confirmAction.item.summary?.trim() || '(No title)'}" will be removed permanently. This cannot be undone.`}
-          </Text>
-          <View style={styles.confirmActions}>
-            <Pressable
-              testID="calendar-trash-confirm-cancel"
-              onPress={() => setConfirmAction(null)}
-              accessibilityRole="button"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: colors.bgSubtle,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              testID="calendar-trash-confirm-accept"
-              onPress={() => void handleAcceptConfirm()}
-              accessibilityRole="button"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.statusErr,
-                  backgroundColor: colors.statusErr,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                {confirmAction.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
+      {/* Destructive permanent-delete / Empty Trash confirmation via shared ConfirmSheet (ADR-0038) */}
+      <ConfirmSheet
+        visible={confirmAction !== null}
+        destructive
+        title={
+          confirmAction?.kind === 'all'
+            ? 'Empty Calendar Trash?'
+            : confirmAction?.kind === 'calendar'
+              ? 'Delete Calendar permanently?'
+              : 'Delete permanently?'
+        }
+        message={
+          confirmAction?.kind === 'all'
+            ? calendars.length > 0 || supportsCalendarTrash
+              ? 'Every event and calendar in Calendar Trash will be permanently deleted. This cannot be undone.'
+              : 'Every event in Calendar Trash will be permanently deleted. This cannot be undone.'
+            : confirmAction?.kind === 'calendar'
+              ? `"${confirmAction.calendar.name}" and its ${formatEventCount(confirmAction.calendar.event_count)} will be removed permanently. This cannot be undone.`
+              : confirmAction?.kind === 'item'
+                ? `"${confirmAction.item.summary?.trim() || '(No title)'}" will be removed permanently. This cannot be undone.`
+                : undefined
+        }
+        confirmLabel={confirmAction?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
+        cancelLabel="Cancel"
+        busy={busy}
+        confirmDisabled={isOffline}
+        onConfirm={handleAcceptConfirm}
+        onDismiss={() => setConfirmAction(null)}
+        testID={
+          confirmAction?.kind === 'all'
+            ? 'calendar-trash-empty-confirm'
+            : 'calendar-trash-delete-confirm'
+        }
+      />
 
       {/* Body */}
       {isLoading && entries.length === 0 ? (
@@ -1068,15 +1030,6 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  confirmCard: {
-    borderWidth: 1,
-    gap: 8,
-  },
-  confirmActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
   },
   centeredState: {
     flex: 1,

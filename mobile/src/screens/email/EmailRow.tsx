@@ -88,7 +88,7 @@ function swipeKindForAction(
   selection?: MailSelection,
   folderRole?: string,
 ): 'removing' | 'in-place' {
-  if (action.requiresPicker) {
+  if (action.requiresPicker || action.actionKind === 'delete') {
     return 'in-place';
   }
   return doesTriageActionRemoveFromSelection(action.actionKind, selection, folderRole)
