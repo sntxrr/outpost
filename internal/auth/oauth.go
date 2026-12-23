@@ -374,6 +374,24 @@ func sanitizeBoundedUTF8(raw string, maxBytes int) string {
 	return b.String()
 }
 
+func normalizeAllowedOAuthScopes(raw, defaultScope string, allowed ...string) (string, error) {
+	if raw == "" {
+		raw = defaultScope
+	}
+	seen := make(map[string]bool)
+	var scopes []string
+	for _, scope := range strings.Split(raw, " ") {
+		if !slices.Contains(allowed, scope) {
+			return "", ErrOAuthScope
+		}
+		if !seen[scope] {
+			scopes = append(scopes, scope)
+			seen[scope] = true
+		}
+	}
+	return strings.Join(scopes, " "), nil
+}
+
 // NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
 // given client ID and purpose ("api" or "mcp"). The first-party mobile client
 // ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
@@ -387,41 +405,9 @@ func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error
 	}
 	switch clientID {
 	case ClientIDMobile:
-		if raw == "" {
-			raw = ScopeRead
-		}
-		seen := make(map[string]bool)
-		var scopes []string
-		for _, scope := range strings.Split(raw, " ") {
-			switch scope {
-			case ScopeRead, ScopeWrite, "offline_access":
-			default:
-				return "", ErrOAuthScope
-			}
-			if !seen[scope] {
-				scopes = append(scopes, scope)
-				seen[scope] = true
-			}
-		}
-		return strings.Join(scopes, " "), nil
+		return normalizeAllowedOAuthScopes(raw, ScopeRead, ScopeRead, ScopeWrite, "offline_access")
 	case ClientIDDrive:
-		if raw == "" {
-			raw = ScopeDriveRead
-		}
-		seen := make(map[string]bool)
-		var scopes []string
-		for _, scope := range strings.Split(raw, " ") {
-			switch scope {
-			case ScopeDriveRead, ScopeDriveWrite, "offline_access":
-			default:
-				return "", ErrOAuthScope
-			}
-			if !seen[scope] {
-				scopes = append(scopes, scope)
-				seen[scope] = true
-			}
-		}
-		return strings.Join(scopes, " "), nil
+		return normalizeAllowedOAuthScopes(raw, ScopeDriveRead, ScopeDriveRead, ScopeDriveWrite, "offline_access")
 	default:
 		return NormalizeOAuthScopesForPurpose(purpose, raw)
 	}

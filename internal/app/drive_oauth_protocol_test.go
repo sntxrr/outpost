@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
@@ -427,8 +428,10 @@ func TestDriveOAuthDenyByDefaultRouteWalker(t *testing.T) {
 		t.Fatalf("POST /mcp: %v", err)
 	}
 	_ = mcpResp.Body.Close()
-	if mcpResp.StatusCode != http.StatusUnauthorized && mcpResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("POST /mcp with drive:* token status = %d, want 401 or 403", mcpResp.StatusCode)
+	// /mcp enforces strict surface isolation inside auth.Service.Authenticate (ADR-0002),
+	// rejecting non-MCP Bearer tokens with 401 Unauthorized.
+	if mcpResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp with drive:* token status = %d, want 401", mcpResp.StatusCode)
 	}
 }
 
@@ -445,8 +448,9 @@ func TestDriveScopedJobsSyncChangesAndSSE(t *testing.T) {
 	}
 
 	driveRO, _ := issueDriveOAuthTokens(t, ti, aliceSession, driveIPv4Redirect, "drive:read")
+	driveRW, _ := issueDriveOAuthTokens(t, ti, aliceSession, driveIPv4Redirect, "drive:read drive:write")
 
-	// 1. Drive-scoped GET /api/v1/jobs/{id}.
+	// 1. Drive-scoped GET /api/v1/jobs/{id} and purge-retry blocking on POST /api/v1/drive/jobs/{id}/retry.
 	driveJob, err := ti.Jobs.Enqueue(t.Context(), jobs.EnqueueInput{
 		WorkspaceID: alice.WorkspaceID,
 		Kind:        "drive.s3_mutation",
@@ -454,6 +458,25 @@ func TestDriveScopedJobsSyncChangesAndSSE(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("enqueue drive job: %v", err)
+	}
+	// Seed failed S3 purge and empty-trash jobs directly so background workers never race them:
+	// drive:write tokens MUST NOT be able to retry them (403 insufficient_scope).
+	nowStr := db.FormatTime(ti.Clock.Now().UTC())
+	for i, action := range []string{"purge", "empty"} {
+		purgeJobID := "job_01950000-0000-7000-8000-00000000010" + strconv.Itoa(i)
+		if _, err := ti.DB.Writer().ExecContext(t.Context(), `
+			INSERT INTO jobs (id, workspace_id, pool, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_at, created_at, updated_at)
+			VALUES (?, ?, 'io', 'drive.s3_mutation', NULL, ?, 'failed', 1, 3, ?, ?, ?)`,
+			purgeJobID, alice.WorkspaceID, `{"action":"`+action+`","binding":"s3:test"}`, nowStr, nowStr, nowStr,
+		); err != nil {
+			t.Fatalf("insert failed S3 %s job: %v", action, err)
+		}
+		resp, body := doJSONReq(t, ti, http.MethodPost, "/api/v1/drive/jobs/"+purgeJobID+"/retry", nil, nil, driveBearerHeaders(driveRW.Access))
+		assertAccountStatus(t, resp, body, http.StatusForbidden, "insufficient_scope")
+		var statusAfter string
+		if err := ti.DB.Reader().QueryRowContext(t.Context(), `SELECT status FROM jobs WHERE id = ?`, purgeJobID).Scan(&statusAfter); err != nil || statusAfter != "failed" {
+			t.Fatalf("S3 %s job status after rejected drive retry = (%q, %v), want failed", action, statusAfter, err)
+		}
 	}
 	mailJob, err := ti.Jobs.Enqueue(t.Context(), jobs.EnqueueInput{
 		WorkspaceID: alice.WorkspaceID,

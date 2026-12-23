@@ -867,62 +867,70 @@ func TestSSEDriveScopedEnforcesDrivePillarAndFiltersOperationalEvents(t *testing
 		}
 	})
 
-	// Request explicitly asks for non-Drive pillars AND replays from Last-Event-ID: 0.
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"?pillars=mail,calendar,notes", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Last-Event-ID", "0")
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("GET SSE: %v", err)
-	}
-	defer resp.Body.Close()
+	// Test both explicit non-Drive ?pillars= and omitted ?pillars= (both must enforce pillars=drive).
+	for _, query := range []string{"?pillars=mail,calendar,notes", ""} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Last-Event-ID", "0")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET SSE (%q): %v", query, err)
+		}
 
-	reader := bufio.NewReader(resp.Body)
+		reader := bufio.NewReader(resp.Body)
 
-	// 1. Replay delivers ONLY the Drive change, never mail or calendar.
-	replayFrame, err := readNextFrame(t, reader)
-	if err != nil {
-		t.Fatalf("read replay frame: %v", err)
-	}
-	if replayFrame.Event != sse.EventItemChanged || replayFrame.ID != strconv.FormatInt(driveOld.Seq, 10) {
-		t.Fatalf("replayFrame = %+v, want drive item.changed seq=%d", replayFrame, driveOld.Seq)
-	}
+		// 1. Replay delivers ONLY the Drive change, never mail or calendar.
+		replayFrame, err := readNextFrame(t, reader)
+		if err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("read replay frame (%q): %v", query, err)
+		}
+		if replayFrame.Event != sse.EventItemChanged || replayFrame.ID != strconv.FormatInt(driveOld.Seq, 10) {
+			_ = resp.Body.Close()
+			t.Fatalf("replayFrame (%q) = %+v, want drive item.changed seq=%d", query, replayFrame, driveOld.Seq)
+		}
 
-	// 2. Publish a mix of suppressed non-Drive events followed by allowed Drive events.
-	hub.PublishChange(wsync.Change{Seq: 100, WorkspaceID: "ws_1", Pillar: "mail", ResourceType: "message", ResourceID: "msg_live", Op: wsync.OpUpsert})
-	hub.PublishChange(wsync.Change{Seq: 101, WorkspaceID: "ws_1", Pillar: "notes", ResourceType: "note", ResourceID: "itm_note", Op: wsync.OpUpsert})
-	hub.PublishJobUpdated(jobs.Job{ID: "job_mail", WorkspaceID: "ws_1", Kind: "mail.send_message", Status: jobs.StatusRunning})
-	hub.PublishJobUpdated(jobs.Job{ID: "job_cal", WorkspaceID: "ws_1", Kind: "calendar.import", Status: jobs.StatusRunning})
-	hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "mail", State: "syncing"})
-	hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "calendar", State: "ready"})
-	hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "", State: "syncing"})
-	hub.PublishMailCountsUpdated("ws_1", sse.MailCountsUpdatedEvent{
-		AccountID: "mac_1",
-		Folders:   []sse.MailFolderCounts{{FolderID: "mfl_1", UnreadCount: 3, TotalCount: 10}},
-	})
+		// 2. Publish a mix of suppressed non-Drive events followed by allowed Drive events.
+		hub.PublishChange(wsync.Change{Seq: 100, WorkspaceID: "ws_1", Pillar: "mail", ResourceType: "message", ResourceID: "msg_live", Op: wsync.OpUpsert})
+		hub.PublishChange(wsync.Change{Seq: 101, WorkspaceID: "ws_1", Pillar: "notes", ResourceType: "note", ResourceID: "itm_note", Op: wsync.OpUpsert})
+		hub.PublishJobUpdated(jobs.Job{ID: "job_mail", WorkspaceID: "ws_1", Kind: "mail.send_message", Status: jobs.StatusRunning})
+		hub.PublishJobUpdated(jobs.Job{ID: "job_cal", WorkspaceID: "ws_1", Kind: "calendar.import", Status: jobs.StatusRunning})
+		hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "mail", State: "syncing"})
+		hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "calendar", State: "ready"})
+		hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "", State: "syncing"})
+		hub.PublishMailCountsUpdated("ws_1", sse.MailCountsUpdatedEvent{
+			AccountID: "mac_1",
+			Folders:   []sse.MailFolderCounts{{FolderID: "mfl_1", UnreadCount: 3, TotalCount: 10}},
+		})
 
-	// Allowed Drive events:
-	hub.PublishChange(wsync.Change{Seq: 102, WorkspaceID: "ws_1", Pillar: "drive", ResourceType: "item", ResourceID: "itm_live", Op: wsync.OpUpsert})
-	hub.PublishJobUpdated(jobs.Job{ID: "job_drive", WorkspaceID: "ws_1", Kind: "drive.s3_mutation", Status: jobs.StatusRunning})
-	hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "drive", State: "idle"})
-	hub.PublishPreviewReady("ws_1", "itm_live", "thumb")
+		// Allowed Drive events:
+		hub.PublishChange(wsync.Change{Seq: 102, WorkspaceID: "ws_1", Pillar: "drive", ResourceType: "item", ResourceID: "itm_live", Op: wsync.OpUpsert})
+		hub.PublishJobUpdated(jobs.Job{ID: "job_drive", WorkspaceID: "ws_1", Kind: "drive.s3_mutation", Status: jobs.StatusRunning})
+		hub.PublishSyncStatus("ws_1", sse.SyncStatusEvent{Pillar: "drive", State: "idle"})
+		hub.PublishPreviewReady("ws_1", "itm_live", "thumb")
 
-	f1, err := readNextFrame(t, reader)
-	if err != nil || f1.Event != sse.EventItemChanged || f1.ID != "102" {
-		t.Fatalf("frame 1 = (%+v, %v), want drive item.changed id=102", f1, err)
-	}
-	f2, err := readNextFrame(t, reader)
-	if err != nil || f2.Event != sse.EventJobUpdated || !strings.Contains(f2.Data, `"job_drive"`) {
-		t.Fatalf("frame 2 = (%+v, %v), want drive job.updated job_drive", f2, err)
-	}
-	f3, err := readNextFrame(t, reader)
-	if err != nil || f3.Event != sse.EventSyncStatus || !strings.Contains(f3.Data, `"pillar":"drive"`) {
-		t.Fatalf("frame 3 = (%+v, %v), want drive sync.status", f3, err)
-	}
-	f4, err := readNextFrame(t, reader)
-	if err != nil || f4.Event != sse.EventPreviewReady || !strings.Contains(f4.Data, `"itm_live"`) {
-		t.Fatalf("frame 4 = (%+v, %v), want preview.ready itm_live", f4, err)
+		f1, err := readNextFrame(t, reader)
+		if err != nil || f1.Event != sse.EventItemChanged || f1.ID != "102" {
+			_ = resp.Body.Close()
+			t.Fatalf("frame 1 (%q) = (%+v, %v), want drive item.changed id=102", query, f1, err)
+		}
+		f2, err := readNextFrame(t, reader)
+		if err != nil || f2.Event != sse.EventJobUpdated || !strings.Contains(f2.Data, `"job_drive"`) {
+			_ = resp.Body.Close()
+			t.Fatalf("frame 2 (%q) = (%+v, %v), want drive job.updated job_drive", query, f2, err)
+		}
+		f3, err := readNextFrame(t, reader)
+		if err != nil || f3.Event != sse.EventSyncStatus || !strings.Contains(f3.Data, `"pillar":"drive"`) {
+			_ = resp.Body.Close()
+			t.Fatalf("frame 3 (%q) = (%+v, %v), want drive sync.status", query, f3, err)
+		}
+		f4, err := readNextFrame(t, reader)
+		if err != nil || f4.Event != sse.EventPreviewReady || !strings.Contains(f4.Data, `"itm_live"`) {
+			_ = resp.Body.Close()
+			t.Fatalf("frame 4 (%q) = (%+v, %v), want preview.ready itm_live", query, f4, err)
+		}
+		_ = resp.Body.Close()
 	}
 }

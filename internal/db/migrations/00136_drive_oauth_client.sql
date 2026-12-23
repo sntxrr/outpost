@@ -14,4 +14,7 @@ INSERT OR IGNORE INTO oauth_clients (
 );
 
 -- +goose Down
+DELETE FROM oauth_families WHERE client_id = 'outpost-drive';
+DELETE FROM oauth_auth_codes WHERE client_id = 'outpost-drive';
+DELETE FROM oauth_approvals WHERE client_id = 'outpost-drive';
 DELETE FROM oauth_clients WHERE id = 'outpost-drive';
