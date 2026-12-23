@@ -133,7 +133,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat test-run-mobile-e2e lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks ci-drive-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat test-run-mobile-e2e lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -354,6 +354,29 @@ ci-mobile-checks: check-node-version test-check-node-version
 	npm --prefix mobile run typecheck
 	npm --prefix mobile run lint
 	npm --prefix mobile test
+
+# Outpost Drive CI checks: runs every executable drive/ci/*.sh script (excluding
+# linux-test-env.sh). On Linux (and CI) runs directly on the host; on non-Linux
+# hosts (macOS) delegates to the reproducible Linux container harness.
+ci-drive-checks:
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		found=0; \
+		for script in drive/ci/*.sh; do \
+			[ -f "$$script" ] || continue; \
+			base=$$(basename "$$script"); \
+			[ "$$base" = "linux-test-env.sh" ] && continue; \
+			[ -x "$$script" ] || continue; \
+			found=1; \
+			echo "==> Running $$script"; \
+			"$$script" || exit $$?; \
+		done; \
+		if [ "$$found" -eq 0 ]; then \
+			echo "ci-drive-checks: no executable check scripts found under drive/ci/" >&2; \
+			exit 1; \
+		fi; \
+	else \
+		drive/ci/linux-test-env.sh --ci; \
+	fi
 
 # One slice of the Chromium scenarios: make ci-e2e SHARD=2/3. With no SHARD it
 # runs them all.
