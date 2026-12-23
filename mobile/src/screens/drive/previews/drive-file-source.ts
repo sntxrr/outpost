@@ -100,11 +100,16 @@ export async function driveAuthHeaders(env: Pick<DrivePreviewEnv, 'getAccessToke
   return headers;
 }
 
-/** The `Available Offline` copy of a file, when one is fully on disk. */
-export async function resolveAvailableOfflineUri(
+export interface ResolvedAvailableOfflineFile {
+  readonly uri: string;
+  readonly contentEtag: string | null;
+}
+
+/** The `Available Offline` copy of a file plus the ETag stored alongside its bytes. */
+export async function resolveAvailableOfflineFile(
   env: Pick<DrivePreviewEnv, 'availableOfflineDir' | 'offlineFiles' | 'fileOps'>,
   itemId: string,
-): Promise<string | null> {
+): Promise<ResolvedAvailableOfflineFile | null> {
   if (!env.offlineFiles || !env.availableOfflineDir) return null;
   let files: readonly AvailableOfflineFile[];
   try {
@@ -122,10 +127,20 @@ export async function resolveAvailableOfflineUri(
     const rel = file.localRelPath.replace(/^\/*available-offline\//u, '');
     const uri = toFileUri(joinStoragePath(env.availableOfflineDir, rel));
     if (env.fileOps.exists(uri)) {
-      return uri;
+      const cleanEtag = file.contentEtag?.trim() || null;
+      return { uri, contentEtag: cleanEtag };
     }
   }
   return null;
+}
+
+/** The `Available Offline` copy of a file, when one is fully on disk. */
+export async function resolveAvailableOfflineUri(
+  env: Pick<DrivePreviewEnv, 'availableOfflineDir' | 'offlineFiles' | 'fileOps'>,
+  itemId: string,
+): Promise<string | null> {
+  const resolved = await resolveAvailableOfflineFile(env, itemId);
+  return resolved?.uri ?? null;
 }
 
 function sanitizeFileName(name: string): string {
@@ -388,6 +403,8 @@ export interface DriveTextResult {
   /** `true` when only the start of the file is shown. */
   readonly truncated: boolean;
   readonly shownBytes: number;
+  /** Strong ETag recorded alongside these exact cached/offline bytes, or `null` if unknown. */
+  readonly contentEtag?: string | null;
 }
 
 export function decodeUtf8Prefix(bytes: Uint8Array): string {
@@ -420,15 +437,25 @@ export async function loadDriveText(
   const cap = Math.max(1, options.maxPreviewBytes ?? DEFAULT_TEXT_PREVIEW_BYTES);
 
   // A cached prefix is smaller than the file, so the file's own size decides truncation.
-  const readLocal = async (uri: string, wholeFile: boolean): Promise<DriveTextResult> => {
+  const readLocal = async (
+    uri: string,
+    wholeFile: boolean,
+    contentEtag: string | null,
+  ): Promise<DriveTextResult> => {
     const onDisk = env.fileOps.size(uri) ?? 0;
     const size = wholeFile ? onDisk || (item.size_bytes ?? 0) : Math.max(onDisk, item.size_bytes ?? 0);
     const bytes = await env.fileOps.readPrefix(uri, cap);
-    return { text: decodeUtf8Prefix(bytes), truncated: size > bytes.length, shownBytes: bytes.length };
+    const cleanEtag = contentEtag?.trim() || null;
+    return {
+      text: decodeUtf8Prefix(bytes),
+      truncated: size > bytes.length,
+      shownBytes: bytes.length,
+      ...(cleanEtag ? { contentEtag: cleanEtag } : {}),
+    };
   };
 
-  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
-  if (offlineUri) return readLocal(offlineUri, true);
+  const offlineFile = await resolveAvailableOfflineFile(env, item.id);
+  if (offlineFile) return readLocal(offlineFile.uri, true, offlineFile.contentEtag);
 
   const cache = env.automaticFileCache;
   const truncated = options.truncated === true || (item.size_bytes ?? 0) > cap;
@@ -436,11 +463,11 @@ export async function loadDriveText(
   const cacheKey = truncated ? `drive-text:${item.id}:prefix:${cap}` : `drive-text:${item.id}`;
   if (options.isOffline || !env.instanceUrl) {
     const cached = cache ? await cache.get(cacheKey).catch(() => null) : null;
-    if (cached) return readLocal(toFileUri(cached.absolutePath), !truncated);
+    if (cached) return readLocal(toFileUri(cached.absolutePath), !truncated, cached.contentEtag || null);
     // A whole copy kept from an earlier open or Share also works.
     const { subDir, filename } = driveFileCacheLocation(item);
     const whole = cache ? await cache.get(buildScopedCacheKey(subDir, filename)).catch(() => null) : null;
-    if (whole) return readLocal(toFileUri(whole.absolutePath), true);
+    if (whole) return readLocal(toFileUri(whole.absolutePath), true, whole.contentEtag || null);
     throw new DrivePreviewNeedsConnectionError();
   }
 

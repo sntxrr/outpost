@@ -122,6 +122,19 @@ export {
   type UploadJobTier,
 } from './upload-jobs-store';
 export {
+  createDurableDriveStagingStore,
+  type CreateDurableDriveStagingStoreOptions,
+  type DriveConflictKind,
+  type DriveConflictSnapshot,
+  type DriveConflictSource,
+  type DriveLastModifiedSource,
+  type DrivePendingItemKind,
+  type DurableDriveStagingStore,
+  type PendingDriveLink,
+  type SaveDriveConflictInput,
+  type UpsertPendingDriveLinkInput,
+} from './durable-drive-staging';
+export {
   createDurableNotesStagingStore,
   type CreateDurableNotesStagingStoreOptions,
   type DurableNotesStagingStore,
@@ -154,6 +167,7 @@ export {
   ANDROID_NO_BACKUP_DIRNAME,
   CACHE_DB_FILENAME,
   DURABLE_DB_FILENAME,
+  FILES_PROVIDER_CONFLICT_HANDOFF_NAMESPACE,
   HANDOFF_ROOT_NAMESPACE,
   INTAKE_ROOT_NAMESPACE,
   SHARED_METADATA_NAMESPACE,

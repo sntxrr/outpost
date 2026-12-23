@@ -258,6 +258,12 @@ export interface EnqueuePendingActionInput<TPayload = unknown> {
   readonly idempotencyKey?: string;
   /** Optional HTTP `If-Match` precondition ETag captured at enqueue time. */
   readonly ifMatch?: string | null;
+  /**
+   * Optional causal dependency IDs (`pending_changes.id`) that must succeed and leave
+   * the queue before this mutation can replay (e.g. Drive parent folder create before
+   * child upload/subfolder/move). Independent subtrees never block on unrelated items.
+   */
+  readonly dependsOnIds?: readonly string[];
   /** Optional human-readable label displayed in diagnostics and "Waiting to send" views. */
   readonly displayLabel?: string | null;
   /**
@@ -270,10 +276,15 @@ export interface EnqueuePendingActionInput<TPayload = unknown> {
 export interface RetryPendingItemOverrides {
   readonly ifMatch?: string | null;
   /**
-   * Optional updated payload. Note: `retryItem` intentionally preserves the
-   * persisted `idempotencyKey` so that if a previous attempt actually committed
-   * on the server before a dropped response, the server rejects a mutated body
-   * with `422` rather than duplicating the mutation.
+   * Optional replacement `Idempotency-Key` (RFC 4122 UUIDv4). Leave omitted for normal
+   * network retries so a previously-committed server request is replayed rather than
+   * duplicated; pass a fresh key when changing request preconditions/body (e.g. Drive
+   * Keep mine overwrite or retrying after a terminal S3 job failure).
+   */
+  readonly idempotencyKey?: string;
+  /**
+   * Optional updated payload. Note: `retryItem` preserves the persisted `idempotencyKey`
+   * unless `idempotencyKey` is explicitly passed.
    */
   readonly payload?: unknown;
 }

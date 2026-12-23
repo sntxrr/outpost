@@ -1424,6 +1424,7 @@ async function flushSafePendingChangesHeadless(options: {
     }),
     registerDriveReplayRules(registry, {
       durableStore: options.durableStore,
+      getCapabilities,
     }),
     registerContactsReplayRules(registry),
   ];

@@ -347,6 +347,77 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
       );
     `,
   },
+  {
+    version: 7,
+    name: '0007_drive_unified_offline_and_conflicts',
+    sql: `
+      -- 1. Causal dependency ordering on pending_changes (e.g. Drive parent folder
+      -- creates before child file/folder creates or moves into newly created folders).
+      ALTER TABLE pending_changes ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]';
+
+      -- 2. Local-to-server ID mapping and chained write_etag tracking for offline
+      -- Drive creates, edits, renames, moves, and Trash deletes (ADR-0039 / #1287).
+      CREATE TABLE IF NOT EXISTS drive_pending_links (
+        local_id TEXT PRIMARY KEY,
+        server_id TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('file', 'folder')),
+        parent_id TEXT,
+        name TEXT,
+        write_etag TEXT,
+        content_sha256 TEXT,
+        etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+        create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+        create_idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_drive_pending_links_server_id
+        ON drive_pending_links (server_id)
+        WHERE server_id IS NOT NULL;
+
+      -- 3. First-class durable Drive Sync Conflicts (both in-app and ingested from
+      -- iOS File Provider / Android DocumentsProvider hand-offs) with both versions'
+      -- timestamps, device attribution, and staged preview paths.
+      CREATE TABLE IF NOT EXISTS drive_conflicts (
+        pending_change_id TEXT PRIMARY KEY,
+        conflict_id TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL CHECK (source IN ('in_app', 'ios_file_provider', 'android_documents_provider')),
+        conflict_kind TEXT NOT NULL CHECK (conflict_kind IN (
+          'version_conflict',
+          'edit_vs_remote_delete',
+          'name_collision',
+          'move_conflict',
+          'trash_conflict'
+        )),
+        item_id TEXT NOT NULL,
+        item_kind TEXT NOT NULL CHECK (item_kind IN ('file', 'folder')),
+        item_name TEXT NOT NULL,
+        item_path TEXT,
+        parent_id TEXT,
+        mime_type TEXT,
+        local_rel_path TEXT,
+        local_content_text TEXT,
+        local_content_sha256 TEXT,
+        local_byte_size INTEGER,
+        local_modified_at TEXT,
+        local_device_name TEXT,
+        server_rel_path TEXT,
+        server_content_text TEXT,
+        server_content_sha256 TEXT,
+        server_byte_size INTEGER,
+        server_write_etag TEXT,
+        server_modified_at TEXT,
+        server_modified_device_name TEXT,
+        server_modified_source TEXT,
+        detected_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_drive_conflicts_item
+        ON drive_conflicts (item_id, detected_at DESC);
+    `,
+  },
 ] as const;
 
 export const CURRENT_DURABLE_SCHEMA_VERSION =

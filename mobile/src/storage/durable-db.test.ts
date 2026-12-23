@@ -17,6 +17,7 @@ import {
   UnsupportedInlineImageTypeError,
 } from './durable-staging';
 import { createDurableAvailableOfflineStore } from './available-offline-store';
+import { createDurableDriveStagingStore } from './durable-drive-staging';
 import { createDurableNotesStagingStore } from './durable-notes-staging';
 import { createDurableWave2StagingStore } from './durable-wave2-staging';
 import {
@@ -1068,12 +1069,12 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     });
 
     try {
-      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(6);
-      expect(upgraded.schemaVersion).toBe(6);
+      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(7);
+      expect(upgraded.schemaVersion).toBe(7);
       const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
         'PRAGMA user_version',
       );
-      expect(userVersion?.user_version).toBe(6);
+      expect(userVersion?.user_version).toBe(7);
       const migrations = await upgraded.getAppliedMigrations();
       expect(migrations.map((m) => [m.version, m.name, m.appliedAt])).toEqual([
         [1, '0001_initial_pending_changes', '2026-11-01T08:00:00.000Z'],
@@ -1082,6 +1083,7 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
         [4, '0004_wave2_calendar_tasks_pending', '2026-12-20T06:30:00.000Z'],
         [5, '0005_wave3_notes_drive_offline', '2026-12-21T09:00:00.000Z'],
         [6, '0006_device_settings', '2026-12-21T09:00:00.000Z'],
+        [7, '0007_drive_unified_offline_and_conflicts', '2026-12-21T09:00:00.000Z'],
       ]);
 
       // Every v4 row survives untouched.
@@ -1607,6 +1609,95 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
       await staging.cleanupDraftStaging('local_drf_1');
       expect(await staging.listStagedAttachmentsForDraft('local_drf_1')).toEqual([]);
       expect(await staging.getDraftLink('local_drf_1')).toBeNull();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('persists dependsOnIds, drive_pending_links, and drive_conflicts in durable.db v7 (#1287)', async () => {
+    const durablePath = path.join(tempDir, 'drive-v7-durable.db');
+    const driver = createNodeSqliteDriver();
+    const store = await openDurableDatabase({
+      dbPath: durablePath,
+      driver,
+      now: () => '2026-12-23T09:00:00.000Z',
+    });
+
+    try {
+      const parentRow = await store.enqueuePendingChange({
+        id: 'chg_drv_fld_1',
+        itemKey: 'drive:local_drv_fld_1',
+        entityType: 'drive',
+        entityId: 'local_drv_fld_1',
+        action: 'drive.folder.create',
+        payload: { name: 'Projects' },
+        idempotencyKey: '77777777-7777-4777-8777-777777777771',
+      });
+      expect(parentRow.dependsOnIds).toEqual([]);
+
+      const childRow = await store.enqueuePendingChange({
+        id: 'chg_drv_file_1',
+        itemKey: 'drive:local_drv_file_1',
+        entityType: 'drive',
+        entityId: 'local_drv_file_1',
+        action: 'drive.file.create',
+        payload: { name: 'plan.md' },
+        idempotencyKey: '77777777-7777-4777-8777-777777777772',
+        dependsOnIds: [parentRow.id, parentRow.id, '  '],
+      });
+      expect(childRow.dependsOnIds).toEqual([parentRow.id]);
+
+      const driveStaging = createDurableDriveStagingStore({
+        durableStore: store,
+        now: () => '2026-12-23T09:05:00.000Z',
+      });
+
+      const createdLink = await driveStaging.upsertLink({
+        localId: 'local_drv_fld_1',
+        kind: 'folder',
+        name: 'Projects',
+        createDispatched: true,
+        createIdempotencyKey: '77777777-7777-4777-8777-777777777771',
+      });
+      expect(createdLink.serverId).toBeNull();
+
+      const resolvedLink = await driveStaging.upsertLink({
+        localId: 'local_drv_fld_1',
+        serverId: 'fld_srv_1',
+        writeEtag: '"w1"',
+        etagTrusted: true,
+      });
+      expect(resolvedLink.serverId).toBe('fld_srv_1');
+      expect(await driveStaging.resolveServerId('local_drv_fld_1')).toBe('fld_srv_1');
+      expect((await driveStaging.getLinkByServerId('fld_srv_1'))?.writeEtag).toBe('"w1"');
+
+      const conflict = await driveStaging.saveConflict({
+        pendingChangeId: childRow.id,
+        conflictId: 'cnf_drv_1',
+        source: 'in_app',
+        conflictKind: 'version_conflict',
+        itemId: 'itm_srv_9',
+        itemKind: 'file',
+        itemName: 'plan.md',
+        parentId: 'fld_srv_1',
+        localContentText: 'local draft',
+        localContentSha256: 'aaaa',
+        localModifiedAt: '2026-12-23T09:01:00.000Z',
+        localDeviceName: 'iPhone',
+        serverContentText: 'server draft',
+        serverContentSha256: 'bbbb',
+        serverWriteEtag: '"w2"',
+        serverModifiedAt: '2026-12-23T09:02:00.000Z',
+        serverModifiedDeviceName: 'MacBook Pro',
+        serverModifiedSource: 'drive',
+      });
+      expect(conflict.serverModifiedDeviceName).toBe('MacBook Pro');
+      expect(conflict.serverModifiedSource).toBe('drive');
+      expect((await driveStaging.getConflictByConflictId('cnf_drv_1'))?.pendingChangeId).toBe(
+        childRow.id,
+      );
+      expect(await driveStaging.deleteConflictByPendingChangeId(childRow.id)).toBe(true);
+      expect(await driveStaging.listConflicts()).toEqual([]);
     } finally {
       await store.close();
     }

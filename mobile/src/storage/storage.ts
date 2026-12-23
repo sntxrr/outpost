@@ -304,6 +304,7 @@ export async function wipeAllMobileStorage(
     namespaces.persistentNamespaceDir,
     namespaces.cacheNamespaceDir,
     namespaces.intakeNamespaceDir,
+    namespaces.filesProviderConflictHandoffDir,
   ];
   if (namespaces.handoffNamespaceDir) {
     targets.push(namespaces.handoffNamespaceDir);

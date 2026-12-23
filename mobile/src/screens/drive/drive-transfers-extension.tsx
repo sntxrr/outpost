@@ -1,7 +1,17 @@
+import { File, FileMode } from 'expo-file-system';
 import { Camera, FileUp, Image as ImageIcon } from 'lucide-react-native';
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { createSha256Hasher, sha256HexBytes } from '@/core/sha256';
+import { enqueueDriveFileCreate, newLocalDriveFileId } from '@/queue';
+import {
+  createExpoBinaryFileStore,
+  createExpoStorageFilesystem,
+  joinStoragePath,
+  type StorageFilesystem,
+} from '@/storage';
+import { showToast } from '@/surfaces';
 
 import {
   DriveCollisionPromptSheet,
@@ -37,6 +47,62 @@ export interface DriveTransfersHostProps {
  * `1 GiB` folder summary confirmation, and `Available Offline` mark/unmark hooks) and
  * renders the unified Transfers sheet, offline confirmation sheet, and collision sheet.
  */
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
+function sanitizeOfflineFileSegment(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/[/\\:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/^\.+/, '');
+  return cleaned.slice(0, 120) || 'file';
+}
+
+async function stageAssetNativelyAndHash(
+  sourceUri: string,
+  destPath: string,
+  filesystem: StorageFilesystem,
+): Promise<{ readonly byteSize: number; readonly contentSha256: string } | null> {
+  if (!filesystem.copyFile) {
+    return null;
+  }
+  await filesystem.copyFile(sourceUri, destPath);
+  try {
+    const fileUri = destPath.startsWith('/') ? `file://${destPath}` : destPath;
+    const file = new File(fileUri);
+    const handle = file.open(FileMode.ReadOnly);
+    try {
+      const hasher = createSha256Hasher();
+      let total = 0;
+      const totalSize = typeof handle.size === 'number' ? handle.size : null;
+      while (totalSize === null || total < totalSize) {
+        const remaining = totalSize === null ? HASH_CHUNK_BYTES : Math.min(HASH_CHUNK_BYTES, totalSize - total);
+        if (remaining <= 0) {
+          break;
+        }
+        const chunk = await handle.readBytes(remaining);
+        if (!chunk || chunk.byteLength === 0) {
+          break;
+        }
+        hasher.update(chunk);
+        total += chunk.byteLength;
+      }
+      return { byteSize: total, contentSha256: hasher.digestHex() };
+    } finally {
+      handle.close();
+    }
+  } catch {
+    const fallbackBytes = await createExpoBinaryFileStore().readBytes(destPath);
+    if (!fallbackBytes) {
+      await filesystem.remove(destPath).catch(() => undefined);
+      return null;
+    }
+    return {
+      byteSize: fallbackBytes.byteLength,
+      contentSha256: sha256HexBytes(fallbackBytes),
+    };
+  }
+}
+
 export function DriveTransfersHost({
   manager,
   showHidden,
@@ -84,6 +150,7 @@ export function DriveTransfersHost({
     const enqueuePicked = async (
       runPicker: () => Promise<readonly PickedDriveUploadAsset[]>,
       folderId: string | null,
+      isOfflineNow: boolean,
     ) => {
       try {
         const assets = await runPicker();
@@ -99,7 +166,66 @@ export function DriveTransfersHost({
               .catch(() => undefined);
           }
         }
+        const queueEngine = mobileRuntimeRef.current?.queueEngine ?? null;
+        const durableStore = mobileRuntimeRef.current?.storage?.durable ?? null;
+        const pendingUploadsDir =
+          mobileRuntimeRef.current?.storage?.layout.pendingUploadsDir ?? undefined;
+        const driveStagingStore = mobileRuntimeRef.current?.driveStagingStore ?? undefined;
+
         for (const asset of assets) {
+          if (isOfflineNow) {
+            if (!queueEngine || !durableStore || !pendingUploadsDir) {
+              onErrorRef.current?.(
+                new Error(`${NEEDS_CONNECTION}. Try again when you’re back online.`),
+                'Could not queue offline upload.',
+              );
+              continue;
+            }
+            const binaryFiles = createExpoBinaryFileStore();
+            const filesystem = createExpoStorageFilesystem();
+            const localItemId = newLocalDriveFileId();
+            const rel = `drive-pending/${localItemId}/${sanitizeOfflineFileSegment(asset.name)}`;
+            const dir = joinStoragePath(pendingUploadsDir, 'drive-pending', localItemId);
+            const destPath = joinStoragePath(pendingUploadsDir, rel);
+            await filesystem.ensureDir(dir);
+
+            let staged = await stageAssetNativelyAndHash(asset.uri, destPath, filesystem).catch(
+              () => null,
+            );
+            if (!staged) {
+              const bytes = await binaryFiles.readBytes(asset.uri);
+              if (!bytes) {
+                await filesystem.remove(dir).catch(() => undefined);
+                onErrorRef.current?.(
+                  new Error(`Could not read “${asset.name}” for offline upload.`),
+                  'Could not queue offline upload.',
+                );
+                continue;
+              }
+              await binaryFiles.writeBytes(destPath, bytes);
+              staged = {
+                byteSize: bytes.byteLength,
+                contentSha256: sha256HexBytes(bytes),
+              };
+            }
+
+            await enqueueDriveFileCreate(
+              queueEngine,
+              durableStore,
+              {
+                localItemId,
+                name: asset.name,
+                parentId: folderId,
+                mimeType: asset.mimeType ?? null,
+                localRelPath: rel,
+                byteSize: staged.byteSize,
+                contentSha256: staged.contentSha256,
+              },
+              driveStagingStore,
+            );
+            showToast({ message: `Queued “${asset.name}” · Offline` });
+            continue;
+          }
           await manager.enqueueUpload({
             sourceUri: asset.uri,
             fileName: asset.name,
@@ -120,47 +246,59 @@ export function DriveTransfersHost({
 
     const unregister = registerDriveExtensions({
       TransfersIndicator: Indicator,
-      newMenuEntries: ({ folderId, isOffline }) => [
-        {
-          key: 'camera',
-          label: 'Take photo or video',
-          icon: (color) => <Camera size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.captureCamera ?? defaultCaptureCamera,
-              folderId,
-            );
+      newMenuEntries: ({ folderId, isOffline }) => {
+        const canQueueOfflineUpload = Boolean(
+          mobileRuntimeRef.current?.queueEngine &&
+            mobileRuntimeRef.current?.storage?.durable &&
+            mobileRuntimeRef.current?.storage?.layout.pendingUploadsDir,
+        );
+        const disabledOffline = isOffline && !canQueueOfflineUpload;
+        const offlineHint = disabledOffline ? NEEDS_CONNECTION : undefined;
+        return [
+          {
+            key: 'camera',
+            label: 'Take photo or video',
+            icon: (color) => <Camera size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.captureCamera ?? defaultCaptureCamera,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-        {
-          key: 'photo-library',
-          label: 'Photo library',
-          icon: (color) => <ImageIcon size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.pickLibrary ?? defaultPickLibrary,
-              folderId,
-            );
+          {
+            key: 'photo-library',
+            label: 'Photo library',
+            icon: (color) => <ImageIcon size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.pickLibrary ?? defaultPickLibrary,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-        {
-          key: 'browse-files',
-          label: 'Browse files',
-          icon: (color) => <FileUp size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.pickDocuments ?? defaultPickDocuments,
-              folderId,
-            );
+          {
+            key: 'browse-files',
+            label: 'Browse files',
+            icon: (color) => <FileUp size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.pickDocuments ?? defaultPickDocuments,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-      ],
+        ];
+      },
       ...availableOfflineHandlers(manager, {
         getShowHidden: () => showHiddenRef.current,
         confirmFolder: (request) =>
