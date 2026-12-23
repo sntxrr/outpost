@@ -972,16 +972,15 @@ describe('Drive unified offline replay rules (#1287)', () => {
         if (req.pathname === '/api/v1/uploads/upl_tus_1' && req.method === 'PATCH') {
           tusPatched = true;
           expect(req.rawBody.byteLength).toBe(64);
-          return json(
-            {
-              id: 'itm_big_1',
-              kind: 'file',
-              name: 'video.bin',
-              write_etag: '"w-tus-1"',
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'Upload-Offset': '64',
+              'Tus-Resumable': '1.0.0',
+              'X-Outpost-Item-Id': 'itm_big_1',
+              ETag: '"w-tus-1"',
             },
-            200,
-            { 'Upload-Offset': '64', 'Tus-Resumable': '1.0.0' },
-          );
+          });
         }
         return json({ title: 'Unexpected' }, 500);
       });
@@ -1018,5 +1017,423 @@ describe('Drive unified offline replay rules (#1287)', () => {
     expect(
       formatDriveConflictCopyName('README', 'iPhone/Work', '2026-12-23T14:00:00.000Z'),
     ).toBe('README (Conflict from iPhone Work 2026-12-23)');
+  });
+
+  it('recovers tus HEAD completion headers, resyncs PATCH 409 offset mismatch, and rejects cross-origin Location', async () => {
+    const harness = await createDriveQueueHarness({
+      maxSimpleUploadBytes: 8,
+      tusChunkBytes: 256 * 1024,
+    });
+    try {
+      const payloadBytes = new Uint8Array(32).fill(66);
+      let patchAttempts = 0;
+      let headCalls = 0;
+
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/uploads' && req.method === 'POST') {
+          return new Response(null, {
+            status: 201,
+            headers: { Location: '/api/v1/uploads/upl_resync', 'Tus-Resumable': '1.0.0' },
+          });
+        }
+        if (req.pathname === '/api/v1/uploads/upl_resync' && req.method === 'PATCH') {
+          patchAttempts += 1;
+          if (patchAttempts === 1) {
+            return json({ code: 'offset_mismatch', title: 'Offset mismatch' }, 409);
+          }
+          expect(req.headers.get('upload-offset')).toBe('16');
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'Upload-Offset': '32',
+              'Tus-Resumable': '1.0.0',
+              'X-Outpost-Item-Id': 'itm_resynced',
+              ETag: '"w-resync-1"',
+            },
+          });
+        }
+        if (req.pathname === '/api/v1/uploads/upl_resync' && req.method === 'HEAD') {
+          headCalls += 1;
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'Upload-Offset': '16',
+              'Upload-Length': '32',
+              'Tus-Resumable': '1.0.0',
+            },
+          });
+        }
+        return json({ title: 'Unexpected' }, 500);
+      });
+
+      const created = await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        {
+          name: 'offset.bin',
+          bytes: payloadBytes,
+          binaryFiles: harness.binaryFiles,
+          filesystem: harness.filesystem,
+          pendingUploadsDir: harness.pendingUploadsDir,
+        },
+        harness.driveStagingStore,
+      );
+      expect((await harness.engine.flush()).counts.total).toBe(0);
+      expect(patchAttempts).toBe(2);
+      expect(headCalls).toBe(1);
+      expect(await harness.driveStagingStore.resolveServerId(created.localItemId)).toBe(
+        'itm_resynced',
+      );
+      expect((await harness.driveStagingStore.getLink(created.localItemId))?.writeEtag).toBe(
+        '"w-resync-1"',
+      );
+
+      // Cross-origin Location must fail loudly without leaking auth token.
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/uploads' && req.method === 'POST') {
+          return new Response(null, {
+            status: 201,
+            headers: {
+              Location: 'https://evil.example.net/steal',
+              'Tus-Resumable': '1.0.0',
+            },
+          });
+        }
+        return json({ title: 'Should never be called' }, 500);
+      });
+      await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        {
+          name: 'evil.bin',
+          bytes: payloadBytes,
+          binaryFiles: harness.binaryFiles,
+          filesystem: harness.filesystem,
+          pendingUploadsDir: harness.pendingUploadsDir,
+        },
+        harness.driveStagingStore,
+      );
+      const badSnap = await harness.engine.flush();
+      expect(badSnap.counts.failed).toBe(1);
+      expect(badSnap.items[0]?.lastErrorCode).toBe(DRIVE_QUEUE_ERROR_CODES.INVALID_DRIVE_RESPONSE);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('handles offline file & folder create collisions with queued follow-ups across Keep both, Keep the server’s, and Keep mine without touching someone else’s file', async () => {
+    const harness = await createDriveQueueHarness();
+    try {
+      const serverTrashCalls: string[] = [];
+      const uploadedCopies: { name: string; collision: string | null; ifMatch: string | null; key: string | null }[] = [];
+
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/drive/items/upload' && req.method === 'POST') {
+          const name = req.searchParams.get('name') ?? '';
+          const collision = req.searchParams.get('collision');
+          const ifMatch = req.headers.get('if-match');
+          const key = req.headers.get('idempotency-key');
+          uploadedCopies.push({ name, collision, ifMatch, key });
+          if (name === 'a.txt' && !collision) {
+            return json({ code: 'name_conflict', existing_name: 'a.txt' }, 409);
+          }
+          if (name === 'a.txt' && collision === 'replace') {
+            return json({ id: 'itm_theirs', kind: 'file', name: 'a.txt', write_etag: '"w-replaced"' }, 200);
+          }
+          return json({ id: 'itm_my_copy', kind: 'file', name, write_etag: '"w-copy-1"' }, 201);
+        }
+        if (req.pathname === '/api/v1/drive/items' && req.method === 'GET') {
+          return json({
+            items: [
+              {
+                id: 'itm_theirs',
+                kind: 'file',
+                name: 'a.txt',
+                parent_id: null,
+                write_etag: '"w-theirs-1"',
+                content_sha256: '0000000000000000000000000000000000000000000000000000000000000000',
+              },
+              {
+                id: 'fld_existing',
+                kind: 'folder',
+                name: 'SharedFolder',
+                parent_id: null,
+              },
+            ],
+            has_more: false,
+          });
+        }
+        if (req.pathname === '/api/v1/drive/items/itm_theirs/download' && req.method === 'GET') {
+          return new Response('theirs content', { status: 200 });
+        }
+        if (req.pathname === '/api/v1/drive/trash/impact' && req.method === 'POST') {
+          return json({ active_share_count: 0 });
+        }
+        if (req.pathname === '/api/v1/drive/trash' && req.method === 'POST') {
+          const ids = (req.body as { item_ids: string[] }).item_ids;
+          serverTrashCalls.push(...ids);
+          return json({ trashed: ids.length });
+        }
+        if (req.pathname === '/api/v1/drive/items/folders' && req.method === 'POST') {
+          return json({ code: 'name_conflict', existing_name: 'SharedFolder' }, 409);
+        }
+        return json({ title: 'Unexpected' }, 500);
+      });
+
+      // Case 1: Create a.txt offline, then trash it -> 409 collision with itm_theirs.
+      // Choosing Keep both must NEVER trash itm_theirs; it creates the conflict copy and trashes that copy.
+      const create1 = await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        { name: 'a.txt', textContent: 'mine 1' },
+        harness.driveStagingStore,
+      );
+      await enqueueDriveItemTrash(
+        harness.engine,
+        { itemId: create1.localItemId, name: 'a.txt', kind: 'file' },
+        harness.durableStore,
+        harness.driveStagingStore,
+      );
+      const conflict1 = await harness.engine.flush();
+      expect(conflict1.counts.conflict).toBe(1);
+      // Local ID must NOT be linked to itm_theirs on collision!
+      expect(await harness.driveStagingStore.resolveServerId(create1.localItemId)).toBeNull();
+
+      await resolveDriveConflictKeepBoth(
+        harness.engine,
+        harness.driveStagingStore,
+        create1.record.id,
+        {
+          durableStore: harness.durableStore,
+          localDeviceName: 'Pixel 9',
+          nowIso: '2026-12-23T12:00:00.000Z',
+        },
+      );
+      const afterKeepBoth = await harness.engine.flush();
+      expect(afterKeepBoth.counts.total).toBe(0);
+      expect(serverTrashCalls).toEqual(['itm_my_copy']);
+      expect(serverTrashCalls).not.toContain('itm_theirs');
+
+      // Case 2: Create a.txt offline, then trash it -> 409 collision -> Keep the server's
+      // must discard the queued trash follow-up cleanly without touching itm_theirs or throwing UNIQUE error.
+      const create2 = await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        { name: 'a.txt', textContent: 'mine 2' },
+        harness.driveStagingStore,
+      );
+      await enqueueDriveItemTrash(
+        harness.engine,
+        { itemId: create2.localItemId, name: 'a.txt', kind: 'file' },
+        harness.durableStore,
+        harness.driveStagingStore,
+      );
+      expect((await harness.engine.flush()).counts.conflict).toBe(1);
+      await resolveDriveConflictKeepServer(
+        harness.engine,
+        harness.driveStagingStore,
+        create2.record.id,
+      );
+      const afterKeepServer = await harness.engine.flush();
+      expect(afterKeepServer.counts.total).toBe(0);
+      expect(serverTrashCalls).toEqual(['itm_my_copy']);
+
+      // Case 3: Create a.txt offline -> 409 collision -> Keep mine rotates Idempotency-Key and replaces itm_theirs.
+      const create3 = await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        { name: 'a.txt', textContent: 'mine 3' },
+        harness.driveStagingStore,
+      );
+      const origKey = create3.record.idempotencyKey;
+      expect((await harness.engine.flush()).counts.conflict).toBe(1);
+      await resolveDriveConflictKeepMine(
+        harness.engine,
+        harness.driveStagingStore,
+        create3.record.id,
+      );
+      expect((await harness.engine.flush()).counts.total).toBe(0);
+      const replaceCall = uploadedCopies.find((c) => c.collision === 'replace');
+      expect(replaceCall?.ifMatch).toBe('"w-theirs-1"');
+      expect(replaceCall?.key).not.toBe(origKey);
+
+      // Case 4: Folder create collision -> Keep the server's links localFolderId -> fld_existing
+      // so queued child file uploads land inside fld_existing!
+      const folderCreate = await enqueueDriveFolderCreate(
+        harness.engine,
+        harness.durableStore,
+        { name: 'SharedFolder' },
+        harness.driveStagingStore,
+      );
+      await enqueueDriveFileCreate(
+        harness.engine,
+        harness.durableStore,
+        { name: 'child.txt', parentId: folderCreate.localFolderId, textContent: 'hello child' },
+        harness.driveStagingStore,
+      );
+      expect((await harness.engine.flush()).counts.conflict).toBe(1);
+      await resolveDriveConflictKeepServer(
+        harness.engine,
+        harness.driveStagingStore,
+        folderCreate.record.id,
+      );
+      const afterFolderKeepServer = await harness.engine.flush();
+      expect(afterFolderKeepServer.counts.total).toBe(0);
+      expect(await harness.driveStagingStore.resolveServerId(folderCreate.localFolderId)).toBe(
+        'fld_existing',
+      );
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('orders cross-item dependencies (move out of folder before trashing folder, rename before creating same name) and recovers Local Disk path-ETag shifts', async () => {
+    const harness = await createDriveQueueHarness();
+    try {
+      const order: string[] = [];
+      let editAttempts = 0;
+
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/drive/items/transfer' && req.method === 'POST') {
+          order.push('move');
+          return json({ items: [{ id: 'itm_f', kind: 'file', name: 'f.txt', parent_id: 'fld_b' }] });
+        }
+        if (req.pathname === '/api/v1/drive/trash/impact' && req.method === 'POST') {
+          return json({ active_share_count: 0 });
+        }
+        if (req.pathname === '/api/v1/drive/trash' && req.method === 'POST') {
+          order.push('trash_a');
+          return json({ trashed: 1 });
+        }
+        if (req.pathname === '/api/v1/drive/items/itm_shifted' && req.method === 'GET') {
+          return json({
+            id: 'itm_shifted',
+            kind: 'file',
+            name: 'doc.md',
+            parent_id: 'fld_renamed',
+            write_etag: '"w-new-path"',
+            content_sha256: sha256Hex('original content'),
+          });
+        }
+        if (req.pathname === '/api/v1/drive/items/upload' && req.method === 'POST') {
+          editAttempts += 1;
+          if (req.headers.get('if-match') === '"w-old-path"') {
+            return json({ code: 'version_conflict' }, 412);
+          }
+          if (req.headers.get('if-match') === '"w-new-path"') {
+            return json({ id: 'itm_shifted', kind: 'file', name: 'doc.md', write_etag: '"w-after-edit"' });
+          }
+          return json({ title: 'Unexpected ETag' }, 412);
+        }
+        return json({ title: 'Unexpected' }, 500);
+      });
+
+      const moveRec = await enqueueDriveItemMove(
+        harness.engine,
+        harness.durableStore,
+        {
+          itemId: 'itm_f',
+          kind: 'file',
+          name: 'f.txt',
+          sourceParentId: 'fld_a',
+          destinationId: 'fld_b',
+        },
+        harness.driveStagingStore,
+      );
+      const trashRec = await enqueueDriveItemTrash(
+        harness.engine,
+        { itemId: 'fld_a', name: 'Folder A', kind: 'folder' },
+        harness.durableStore,
+        harness.driveStagingStore,
+      );
+      expect(trashRec.dependsOnIds).toContain(moveRec.id);
+
+      // Edit with baseContentSha256 whose path ETag shifted on Local Disk after parent folder rename.
+      await enqueueDriveFileEdit(
+        harness.engine,
+        harness.durableStore,
+        {
+          itemId: 'itm_shifted',
+          name: 'doc.md',
+          parentId: 'fld_renamed',
+          textContent: 'updated content',
+          baseWriteEtag: '"w-old-path"',
+          baseContentSha256: sha256Hex('original content'),
+        },
+        harness.driveStagingStore,
+      );
+
+      const finalSnap = await harness.engine.flush();
+      expect(finalSnap.counts.total).toBe(0);
+      expect(order).toEqual(['move', 'trash_a']);
+      expect(editAttempts).toBe(2);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('stages conflict when an S3 202 job fails with source changed and rotates Idempotency-Key on retry', async () => {
+    const harness = await createDriveQueueHarness();
+    try {
+      const seenKeys: string[] = [];
+      let jobCalls = 0;
+
+      harness.setFetchHandler((req) => {
+        if (req.pathname === '/api/v1/drive/items/itm_s3' && req.method === 'PATCH') {
+          seenKeys.push(req.headers.get('idempotency-key') ?? '');
+          if (seenKeys.length === 1) {
+            return json({ job_id: 'job_fail_1' }, 202);
+          }
+          return json({ id: 'itm_s3', kind: 'file', name: 'after.txt', write_etag: '"w-ok"' }, 200);
+        }
+        if (req.pathname === '/api/v1/jobs/job_fail_1' && req.method === 'GET') {
+          jobCalls += 1;
+          return json({
+            id: 'job_fail_1',
+            status: 'failed',
+            last_error: 'A source item changed during the operation',
+          });
+        }
+        if (req.pathname === '/api/v1/drive/items/itm_s3' && req.method === 'GET') {
+          return json({
+            id: 'itm_s3',
+            kind: 'file',
+            name: 'before.txt',
+            write_etag: '"w-server-latest"',
+            last_modified_device_name: 'MacBook Pro',
+            last_modified_source: 'drive',
+          });
+        }
+        return json({ title: 'Unexpected' }, 500);
+      });
+
+      const rename = await enqueueDriveItemRename(
+        harness.engine,
+        {
+          itemId: 'itm_s3',
+          kind: 'file',
+          name: 'after.txt',
+          previousName: 'before.txt',
+          expectedWriteEtag: '"w-stale"',
+        },
+        harness.durableStore,
+        harness.driveStagingStore,
+      );
+      const conflicted = await harness.engine.flush();
+      expect(jobCalls).toBe(1);
+      expect(conflicted.counts.conflict).toBe(1);
+
+      await resolveDriveConflictKeepMine(
+        harness.engine,
+        harness.driveStagingStore,
+        rename.id,
+      );
+      const done = await harness.engine.flush();
+      expect(done.counts.total).toBe(0);
+      expect(seenKeys).toHaveLength(2);
+      expect(seenKeys[0]).not.toBe(seenKeys[1]);
+    } finally {
+      await harness.cleanup();
+    }
   });
 });

@@ -156,6 +156,8 @@ import {
 } from '../screens/drive/drive-queries';
 import { registerBackgroundAvailableOffline } from '../screens/drive/drive-offline-handlers';
 import {
+  DRIVE_QUEUE_ERROR_CODES,
+  canQueueOfflineDriveStructuralMutation,
   cancelAllWaitingMailReminders,
   createExpoBackgroundMailTaskAdapter,
   createExpoNotificationsAdapter,
@@ -1140,6 +1142,7 @@ export function RootProviders({
   const liveSignOutControllerRef = useRef<AuthSignOutController | null>(null);
   const liveMarkerStoreRef = useRef<WipeInProgressMarkerStore | null>(null);
   const liveCapabilitiesRef = useRef<MeCapabilities | null>(null);
+  const liveCapabilitiesLoadedRef = useRef(false);
   const livePushManagerRef = useRef<PushManager | null>(null);
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
   const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
@@ -1683,6 +1686,7 @@ export function RootProviders({
             setLiveCredsTemporarilyUnavailable(false);
             closeToast();
             liveCapabilitiesRef.current = null;
+            liveCapabilitiesLoadedRef.current = false;
             resetMailPreferences();
             resetSettingsSectionRequest();
             closeAllOverlayDetails();
@@ -2142,6 +2146,9 @@ export function RootProviders({
         capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
           ? capsRes.data.capabilities
           : [];
+      if (metaRes?.response.ok || capsRes?.response.ok) {
+        liveCapabilitiesLoadedRef.current = true;
+      }
       if (capsRes?.response.ok && capsRes.data) {
         liveCapabilitiesRef.current = capsRes.data as MeCapabilities;
         queryClient.setQueryData(ME_CAPABILITIES_QUERY_KEY, capsRes.data);
@@ -2153,6 +2160,21 @@ export function RootProviders({
         };
       }
       const mergedCaps = mergeCapabilities(metaCaps, userCaps);
+      if (canQueueOfflineDriveStructuralMutation(mergedCaps)) {
+        const engine = liveQueueEngineRef.current;
+        if (engine) {
+          const heldDriveRows = engine
+            .getSnapshot()
+            .items.filter(
+              (row) =>
+                row.status === 'waiting_user' &&
+                row.lastErrorCode === DRIVE_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_MUTATION_PRECONDITIONS,
+            );
+          for (const row of heldDriveRows) {
+            void engine.retryItem(row.id).catch(() => undefined);
+          }
+        }
+      }
 
       const isSameSession = () => {
         const st = liveAuthStore.getState();
@@ -2766,6 +2788,15 @@ export function RootProviders({
         binaryFiles: binaryFileStore,
         filesystem,
         pendingUploadsDir: storage.layout.pendingUploadsDir,
+        getUploadLimits: () => liveDriveLimitsRef.current,
+        getLocalDeviceName: () => getDefaultDeviceMetadata().deviceName,
+        isCapabilitiesLoaded: () => {
+          const authState = liveAuthStore.getState();
+          return (
+            liveCapabilitiesLoadedRef.current ||
+            (authState.status === 'signed_in' && authState.capabilities.length > 0)
+          );
+        },
         getCapabilities: () => {
           const authState = liveAuthStore.getState();
           return authState.status === 'signed_in' ? authState.capabilities : [];

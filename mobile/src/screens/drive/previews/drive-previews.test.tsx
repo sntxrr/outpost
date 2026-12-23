@@ -7,12 +7,23 @@ import * as GestureHandler from 'react-native-gesture-handler';
 import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { MobileRuntimeProvider, type MobileRuntimeContextValue } from '@/core';
 import {
   BottomChromeInsetProvider,
   useRegisterBottomChromeInset,
   type BottomChromeInset,
   type RegisteredBottomChromeInset,
 } from '@/layout';
+import {
+  DRIVE_PENDING_ACTIONS,
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  driveItemQueueKey,
+  registerDriveReplayRules,
+  type DriveFileEditPayload,
+} from '@/queue';
+import { createDurableDriveStagingStore, openDurableDatabase } from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { invalidateQueriesForOperationalEvent } from '@/sync/invalidation';
 import { ThemeProvider } from '@/theme';
 
@@ -200,6 +211,7 @@ interface RenderOptions {
   readonly isAvailableOffline?: boolean;
   readonly embedded?: boolean;
   readonly itemActions?: DrivePreviewItemActions;
+  readonly mobileRuntime?: MobileRuntimeContextValue;
 }
 
 const queryClients: QueryClient[] = [];
@@ -218,6 +230,7 @@ async function renderPreview({
   isAvailableOffline = false,
   embedded = false,
   itemActions,
+  mobileRuntime,
 }: RenderOptions) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   queryClients.push(queryClient);
@@ -225,28 +238,35 @@ async function renderPreview({
   const onClose = jest.fn();
   const onNavigate = jest.fn();
   const onOpenDetails = jest.fn();
-  await render(
+  const hostElement = (
+    <DrivePreviewEnvProvider value={env.env}>
+      <DrivePreviewHost
+        request={{ item, siblings }}
+        apiClient={api.apiClient}
+        isOffline={isOffline}
+        isAvailableOffline={isAvailableOffline}
+        embedded={embedded}
+        itemActions={itemActions}
+        onClose={onClose}
+        onNavigate={onNavigate}
+        onOpenDetails={onOpenDetails}
+      />
+    </DrivePreviewEnvProvider>
+  );
+  const utils = await render(
     <SafeAreaProvider initialMetrics={SAFE_AREA}>
       <ThemeProvider initialMode="light">
         <QueryClientProvider client={queryClient}>
-          <DrivePreviewEnvProvider value={env.env}>
-            <DrivePreviewHost
-              request={{ item, siblings }}
-              apiClient={api.apiClient}
-              isOffline={isOffline}
-              isAvailableOffline={isAvailableOffline}
-              embedded={embedded}
-              itemActions={itemActions}
-              onClose={onClose}
-              onNavigate={onNavigate}
-              onOpenDetails={onOpenDetails}
-            />
-          </DrivePreviewEnvProvider>
+          {mobileRuntime ? (
+            <MobileRuntimeProvider value={mobileRuntime}>{hostElement}</MobileRuntimeProvider>
+          ) : (
+            hostElement
+          )}
         </QueryClientProvider>
       </ThemeProvider>
     </SafeAreaProvider>,
   );
-  return { queryClient, api, env, onClose, onNavigate, onOpenDetails };
+  return { queryClient, api, env, onClose, onNavigate, onOpenDetails, rerender: utils.rerender, unmount: utils.unmount };
 }
 
 describe('Drive native previews', () => {
@@ -856,6 +876,200 @@ describe('Drive native previews', () => {
       expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({ initialMarkdown: '# Offline copy', readOnly: true });
       expect(screen.getByText('Offline · read only')).toBeTruthy();
       expect(api.calls).toHaveLength(0);
+    });
+
+    async function createOfflinePreviewRuntime() {
+      const durableStore = await openDurableDatabase({
+        dbPath: ':memory:',
+        driver: createNodeSqliteDriver(),
+      });
+      const driveStagingStore = createDurableDriveStagingStore({ durableStore });
+      const registry = createPendingChangesRegistry();
+      registerDriveReplayRules(registry, { durableStore, driveStagingStore });
+      const queueEngine = createPendingChangesEngine({
+        instanceUrl: 'https://outpost.example.test',
+        durableStore,
+        registry,
+        authSession: {
+          state: {
+            status: 'signed_in',
+            instanceUrl: 'https://outpost.example.test',
+            familyId: 'fam_1',
+            protocolStatus: 'compatible',
+            capabilities: [],
+          },
+          getAccessToken: async () => 'token-123',
+          refreshSession: async () => ({ status: 'transient_error', error: new Error('offline') }),
+          signOut: async () => undefined,
+        },
+        fetchImpl: jest.fn(async () => new Response(null, { status: 503 })) as unknown as typeof fetch,
+      });
+      const mobileRuntime = {
+        storage: {
+          durable: durableStore,
+          layout: { pendingUploadsDir: '/tmp/pending-uploads' },
+        },
+        queueEngine,
+        driveStagingStore,
+      } as unknown as MobileRuntimeContextValue;
+      return {
+        durableStore,
+        driveStagingStore,
+        queueEngine,
+        mobileRuntime,
+        cleanup: async () => {
+          await queueEngine.stop();
+          await durableStore.close();
+        },
+      };
+    }
+
+    it('stays read-only offline when cached bytes have no matching ETag even if listing write_etag is present', async () => {
+      const rt = await createOfflinePreviewRuntime();
+      try {
+        const disk = new Map([['file:///durable/available-offline/Ideas.md', new TextEncoder().encode('# Stale disk copy')]]);
+        const noEtagEnv = createFakeEnv({
+          disk,
+          offlineFiles: [{ ...offlineFile('itm_md', 'Ideas.md'), contentEtag: null }],
+        });
+        const staleListingItem = driveFile('itm_md', 'Ideas.md', {
+          path: 'Projects/Ideas.md',
+          write_etag: '"newer-listing-etag"',
+        });
+        await renderPreview({
+          item: staleListingItem,
+          env: noEtagEnv,
+          isOffline: true,
+          mobileRuntime: rt.mobileRuntime,
+        });
+        await screen.findByTestId('mock-md-editor');
+        expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({
+          initialMarkdown: '# Stale disk copy',
+          readOnly: true,
+        });
+      } finally {
+        await rt.cleanup();
+      }
+    });
+
+    it('queues offline Markdown edits using the cached bytes ETag and shows the queued text on reopen', async () => {
+      const rt = await createOfflinePreviewRuntime();
+      try {
+        const disk = new Map([['file:///durable/available-offline/Ideas.md', new TextEncoder().encode('# Stale disk copy')]]);
+        const withEtagEnv = createFakeEnv({
+          disk,
+          offlineFiles: [{ ...offlineFile('itm_md', 'Ideas.md'), contentEtag: '"disk-v1"' }],
+        });
+        const itemWithNewerListing = driveFile('itm_md', 'Ideas.md', {
+          path: 'Projects/Ideas.md',
+          write_etag: '"newer-listing-etag"',
+        });
+        const firstRender = await renderPreview({
+          item: itemWithNewerListing,
+          env: withEtagEnv,
+          isOffline: true,
+          mobileRuntime: rt.mobileRuntime,
+        });
+        await screen.findByTestId('mock-md-editor');
+        expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({
+          initialMarkdown: '# Stale disk copy',
+          readOnly: false,
+        });
+        const editProps = mockEditorProps[mockEditorProps.length - 1]!;
+        await act(async () => (editProps.onChangeMarkdown as (text: string) => void)('# Queued offline v2'));
+        mockFlushMarkdown.mockResolvedValueOnce('# Queued offline v2');
+        await fireEvent.press(screen.getByTestId('drive-md-preview-close'));
+        await waitFor(async () => {
+          const rows = await rt.durableStore.listPendingChangesForItem(driveItemQueueKey('itm_md'));
+          expect(rows).toHaveLength(1);
+          expect((rows[0]!.payload as DriveFileEditPayload).baseWriteEtag).toBe('"disk-v1"');
+          expect((rows[0]!.payload as DriveFileEditPayload).inlineTextContent).toBe('# Queued offline v2');
+        });
+        await act(async () => {
+          await firstRender.unmount();
+        });
+
+        await renderPreview({
+          item: itemWithNewerListing,
+          env: withEtagEnv,
+          isOffline: true,
+          mobileRuntime: rt.mobileRuntime,
+        });
+        await screen.findByTestId('mock-md-editor');
+        expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({
+          initialMarkdown: '# Queued offline v2',
+          readOnly: false,
+        });
+      } finally {
+        await rt.cleanup();
+      }
+    });
+
+    it('keeps the latest ETag across an online-to-offline transition mid-edit without rebuilding autosave', async () => {
+      const rt = await createOfflinePreviewRuntime();
+      try {
+        const transitionItem = driveFile('itm_md_live', 'Live.md', { path: 'Projects/Live.md' });
+        const transitionRender = await renderPreview({
+          item: transitionItem,
+          isOffline: false,
+          mobileRuntime: rt.mobileRuntime,
+          route: (method, path) => {
+            if (method === 'GET' && path === '/api/v1/notes/itm_md_live') {
+              return json({ ...noteDoc('# Online v1', '"v1"'), id: 'itm_md_live', name: 'Live.md' });
+            }
+            if (method === 'PUT' && path === '/api/v1/notes/itm_md_live') {
+              return json({ ...saveResult('"v2"'), id: 'itm_md_live', name: 'Live.md' });
+            }
+            return undefined;
+          },
+        });
+        await screen.findByTestId('mock-md-editor');
+        const onlineProps = mockEditorProps[mockEditorProps.length - 1]!;
+        await act(async () => (onlineProps.onChangeMarkdown as (text: string) => void)('# Online v2'));
+        mockFlushMarkdown.mockResolvedValueOnce('# Online v2');
+        await fireEvent.press(screen.getByTestId('drive-md-preview-close'));
+        await waitFor(() =>
+          expect(transitionRender.api.calls.filter((c) => c.method === 'PUT')).toHaveLength(1),
+        );
+
+        await act(async () => {
+          await transitionRender.rerender(
+            <SafeAreaProvider initialMetrics={SAFE_AREA}>
+              <ThemeProvider initialMode="light">
+                <QueryClientProvider client={transitionRender.queryClient}>
+                  <MobileRuntimeProvider value={rt.mobileRuntime}>
+                    <DrivePreviewEnvProvider value={transitionRender.env.env}>
+                      <DrivePreviewHost
+                        request={{ item: transitionItem, siblings: [transitionItem] }}
+                        apiClient={transitionRender.api.apiClient}
+                        isOffline
+                        isAvailableOffline={false}
+                        embedded={false}
+                        onClose={transitionRender.onClose}
+                        onNavigate={transitionRender.onNavigate}
+                        onOpenDetails={transitionRender.onOpenDetails}
+                      />
+                    </DrivePreviewEnvProvider>
+                  </MobileRuntimeProvider>
+                </QueryClientProvider>
+              </ThemeProvider>
+            </SafeAreaProvider>,
+          );
+        });
+        const offlineProps = mockEditorProps[mockEditorProps.length - 1]!;
+        await act(async () => (offlineProps.onChangeMarkdown as (text: string) => void)('# Offline v3'));
+        mockFlushMarkdown.mockResolvedValueOnce('# Offline v3');
+        await fireEvent.press(screen.getByTestId('drive-md-preview-close'));
+        await waitFor(async () => {
+          const rows = await rt.durableStore.listPendingChangesForItem(driveItemQueueKey('itm_md_live'));
+          expect(rows).toHaveLength(1);
+          expect(rows[0]!.action).toBe(DRIVE_PENDING_ACTIONS.FILE_EDIT);
+          expect((rows[0]!.payload as DriveFileEditPayload).baseWriteEtag).toBe('"v2"');
+          expect((rows[0]!.payload as DriveFileEditPayload).inlineTextContent).toBe('# Offline v3');
+        });
+      } finally {
+        await rt.cleanup();
+      }
     });
 
     it('uses the dedicated overlay warm slot when embedded inside OverlayDetailHost', async () => {

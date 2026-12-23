@@ -229,8 +229,14 @@ export function projectPendingDriveChanges(
   pendingItems: readonly PendingChangeRecord[],
   settlingHiddenIds?: ReadonlySet<string>,
 ): DriveItem[] {
+  // Keep failed/conflicted creates visible in the folder (so they never vanish into
+  // Sync Issues only), while ignoring failed structural deletes/moves/renames.
   const activeDrivePending = pendingItems.filter(
-    (row) => row.entityType === 'drive' && row.status !== 'failed',
+    (row) =>
+      row.entityType === 'drive' &&
+      (row.status !== 'failed' ||
+        row.action === DRIVE_PENDING_ACTIONS.FOLDER_CREATE ||
+        row.action === DRIVE_PENDING_ACTIONS.FILE_CREATE),
   );
   if (activeDrivePending.length === 0 && (!settlingHiddenIds || settlingHiddenIds.size === 0)) {
     return [...rawItems];

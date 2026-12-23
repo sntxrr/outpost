@@ -36,10 +36,12 @@ import {
 import {
   DRIVE_PENDING_ACTIONS,
   canQueueOfflineDriveStructuralMutation,
+  driveItemQueueKey,
   enqueueDriveFolderCreate,
   enqueueDriveItemMove,
   enqueueDriveItemRename,
   getDriveMutationPreconditionsNotice,
+  isLocalDriveId,
   type PendingChangesEngine,
   type PendingChangesSnapshot,
 } from '@/queue';
@@ -889,6 +891,8 @@ export function DriveScreen({
         getLiveConnection,
         queryClient,
         queueEngine,
+        durableStore,
+        driveStagingStore,
         capabilities: effectiveCapabilities,
         toastIdPrefix: 'drive-trash',
         confirmTrashImpact: runConfirmTrashImpact,
@@ -908,6 +912,8 @@ export function DriveScreen({
     [
       bumpRowResetVersions,
       clearSelection,
+      driveStagingStore,
+      durableStore,
       effectiveCapabilities,
       getLiveConnection,
       jobs.track,
@@ -954,7 +960,21 @@ export function DriveScreen({
       if (!namePrompt) {
         return;
       }
-      if (isOffline || !apiClient) {
+      const pendingItems = queueSnapshot?.items ?? [];
+      const currentParentId = isFolderScope(scope) ? scope.folderId : null;
+      const mustQueueName =
+        isOffline ||
+        !apiClient ||
+        (namePrompt.kind === 'new-folder'
+          ? isLocalDriveId(currentParentId)
+          : isLocalDriveId(namePrompt.item.id) ||
+            pendingItems.some(
+              (row) =>
+                row.entityType === 'drive' &&
+                row.itemKey === driveItemQueueKey(namePrompt.item.id),
+            ));
+
+      if (mustQueueName) {
         if (namePrompt.kind === 'new-folder') {
           if (!queueEngine || !durableStore) {
             setNameError(`${NEEDS_CONNECTION}. Try again when you’re back online.`);
@@ -968,12 +988,16 @@ export function DriveScreen({
               durableStore,
               {
                 name,
-                parentId: isFolderScope(scope) ? scope.folderId : null,
+                parentId: currentParentId,
               },
               driveStagingStore ?? undefined,
             );
             setNamePrompt(null);
-            showToast({ message: `Created folder “${name}” · Offline` });
+            showToast({
+              message: isOffline
+                ? `Created folder “${name}” · Offline`
+                : `Queued folder “${name}”`,
+            });
           } catch (error) {
             setNameError(driveErrorMessage(error, 'Could not queue new folder.'));
           } finally {
@@ -1001,12 +1025,16 @@ export function DriveScreen({
               previousName: namePrompt.item.name,
               parentId: namePrompt.item.parent_id ?? null,
               expectedWriteEtag: namePrompt.item.write_etag ?? null,
+              baseContentSha256: namePrompt.item.content_sha256 ?? null,
               ...(effectiveCapabilities !== undefined ? { capabilities: effectiveCapabilities } : {}),
             },
             durableStore ?? undefined,
+            driveStagingStore ?? undefined,
           );
           setNamePrompt(null);
-          showToast({ message: `Renamed to “${name}” · Offline` });
+          showToast({
+            message: isOffline ? `Renamed to “${name}” · Offline` : `Queued rename to “${name}”`,
+          });
         } catch (error) {
           setNameError(driveErrorMessage(error, 'Could not queue rename.'));
         } finally {
@@ -1024,7 +1052,7 @@ export function DriveScreen({
             jobs.track(result.jobId);
           }
         } else {
-          await createDriveFolder(apiClient, name, isFolderScope(scope) ? scope.folderId : null);
+          await createDriveFolder(apiClient, name, currentParentId);
         }
         setNamePrompt(null);
         await refreshDrive();
@@ -1045,6 +1073,7 @@ export function DriveScreen({
       namePrompt,
       preconditionsNotice,
       queueEngine,
+      queueSnapshot,
       refreshDrive,
       scope,
     ],
@@ -1055,7 +1084,18 @@ export function DriveScreen({
       if (!transfer) {
         return;
       }
-      if (isOffline || !apiClient) {
+      const pendingItems = queueSnapshot?.items ?? [];
+      const involvesLocalOrPending =
+        isLocalDriveId(destinationId) ||
+        transfer.items.some(
+          (item) =>
+            isLocalDriveId(item.id) ||
+            pendingItems.some(
+              (row) => row.entityType === 'drive' && row.itemKey === driveItemQueueKey(item.id),
+            ),
+        );
+
+      if (isOffline || !apiClient || (transfer.operation === 'move' && involvesLocalOrPending)) {
         if (transfer.operation !== 'move') {
           setTransferError(`${NEEDS_CONNECTION}. Try again when you’re back online.`);
           return;
@@ -1072,17 +1112,27 @@ export function DriveScreen({
         setTransferError(null);
         try {
           for (const item of transfer.items) {
-            await enqueueDriveItemMove(queueEngine, durableStore, {
-              itemId: item.id,
-              kind: item.kind,
-              name: item.name,
-              sourceParentId: item.parent_id ?? null,
-              destinationId,
-              expectedWriteEtag: item.write_etag ?? null,
-              ...(effectiveCapabilities !== undefined ? { capabilities: effectiveCapabilities } : {}),
-            });
+            await enqueueDriveItemMove(
+              queueEngine,
+              durableStore,
+              {
+                itemId: item.id,
+                kind: item.kind,
+                name: item.name,
+                sourceParentId: item.parent_id ?? null,
+                destinationId,
+                expectedWriteEtag: item.write_etag ?? null,
+                baseContentSha256: item.content_sha256 ?? null,
+                ...(effectiveCapabilities !== undefined ? { capabilities: effectiveCapabilities } : {}),
+              },
+              driveStagingStore ?? undefined,
+            );
           }
-          showToast({ message: `Moved ${selectionLabel(transfer.items)} · Offline` });
+          showToast({
+            message: isOffline
+              ? `Moved ${selectionLabel(transfer.items)} · Offline`
+              : `Queued move for ${selectionLabel(transfer.items)}`,
+          });
           setTransfer(null);
           clearSelection();
         } catch (error) {
@@ -1121,6 +1171,7 @@ export function DriveScreen({
     [
       apiClient,
       clearSelection,
+      driveStagingStore,
       durableStore,
       effectiveCapabilities,
       hasMutationPreconditions,
@@ -1128,6 +1179,7 @@ export function DriveScreen({
       jobs,
       preconditionsNotice,
       queueEngine,
+      queueSnapshot,
       refreshDrive,
       transfer,
     ],

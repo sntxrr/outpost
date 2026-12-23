@@ -283,8 +283,12 @@ describe('Files-provider shared conflict hand-off contract (#1287 / #1289 / #129
         deduplicated: 0,
         mismatchedDiscarded: 1,
         invalidDiscarded: 1,
+        deferredNewerSchema: 0,
         failed: 0,
       });
+
+      // Corrupt JSON was quarantined rather than silently deleted.
+      expect(await filesystem.exists(path.join(store.quarantineDir, 'corrupt.json'))).toBe(true);
 
       // Only the .tmp file remains in the shared hand-off container.
       expect(await store.listConflictFiles()).toHaveLength(0);
@@ -374,6 +378,133 @@ describe('Files-provider shared conflict hand-off contract (#1287 / #1289 / #129
       await engine.stop();
       await durableStore.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves hand-off entries when staged local bytes are missing or corrupt, defers newer schemaVersion, rejects cross-conflict file paths, and repairs half-ingested crash state', async () => {
+    const crossFolder = parseFilesProviderConflictEnvelope(
+      makeEnvelope({
+        conflictId: 'fp_cnf_own',
+        localVersion: {
+          ...makeEnvelope().localVersion,
+          relativePath: 'files/fp_cnf_other/local.md',
+        },
+      }),
+    );
+    expect(crossFolder.ok).toBe(false);
+
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-fp-hardening-'));
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+    const binaryFiles = createNodeBinaryFileStore();
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const driveStagingStore = createDurableDriveStagingStore({ durableStore });
+
+    try {
+      const store = createFilesProviderConflictHandoffStore({
+        handoffRootDir: path.join(tempDir, 'outpost-files-provider-conflicts'),
+        filesystem,
+        textFiles,
+        binaryFiles,
+      });
+      const pendingUploadsDir = path.join(tempDir, 'pending-uploads');
+      const ingestor = createFilesProviderConflictIngestor({
+        store,
+        durableStore,
+        driveStagingStore,
+        binaryFiles,
+        filesystem,
+        pendingUploadsDir,
+      });
+
+      // 1. Entry referencing missing local bytes must fail and stay on disk (never lose user's file).
+      const missingBytesEnv = makeEnvelope({
+        conflictId: 'fp_cnf_missing_bytes',
+        localVersion: {
+          relativePath: 'files/fp_cnf_missing_bytes/local.bin',
+          contentText: null,
+          contentSha256: sha256Hex('missing'),
+          byteSize: 7,
+          modifiedAt: '2026-12-23T12:00:00.000Z',
+          deviceName: 'iPhone 16 Pro',
+          baseWriteEtag: '"w-1"',
+        },
+        serverVersion: null,
+      });
+      await store.writeConflict(missingBytesEnv);
+
+      // 2. Entry with newer schemaVersion must stay untouched on disk.
+      await filesystem.ensureDir(store.conflictsDir);
+      const newerPath = path.join(store.conflictsDir, 'fp_cnf_future.json');
+      await writeFile(
+        newerPath,
+        JSON.stringify({ ...makeEnvelope({ conflictId: 'fp_cnf_future' }), schemaVersion: 99 }),
+        'utf8',
+      );
+
+      // 3. Simulated mid-ingestion crash: pending_changes row exists WITHOUT drive_conflicts row.
+      const crashEnv = makeEnvelope({
+        conflictId: 'fp_cnf_crash',
+        localVersion: {
+          relativePath: 'files/fp_cnf_crash/local.md',
+          contentText: 'Recovered after crash',
+          contentSha256: sha256Hex('Recovered after crash'),
+          byteSize: 21,
+          modifiedAt: '2026-12-23T12:01:00.000Z',
+          deviceName: 'iPhone 16 Pro',
+          baseWriteEtag: '"w-1"',
+        },
+        serverVersion: {
+          relativePath: null,
+          contentText: 'Server version',
+          contentSha256: sha256Hex('Server version'),
+          byteSize: 14,
+          writeEtag: '"w-server-9"',
+          modifiedAt: '2026-12-23T11:59:00.000Z',
+          lastModifiedDeviceName: 'MacBook Pro',
+          lastModifiedSource: 'drive',
+        },
+      });
+      await store.writeConflict(crashEnv, {
+        localBytes: new TextEncoder().encode('Recovered after crash'),
+      });
+      await durableStore.enqueuePendingChange({
+        id: 'chg_fp_fp_cnf_crash',
+        itemKey: 'drive:itm_doc_1',
+        entityType: 'drive',
+        entityId: 'itm_doc_1',
+        action: DRIVE_PENDING_ACTIONS.FILE_EDIT,
+        payload: { itemId: 'itm_doc_1', name: 'Spec.md' },
+        idempotencyKey: crashEnv.idempotencyKey,
+        status: 'conflict',
+      });
+
+      const res = await ingestor.ingestForAccount({
+        instanceUrl: 'https://outpost.example.test',
+        userId: 'usr_maya',
+      });
+      expect(res).toEqual({
+        ingested: 1,
+        deduplicated: 0,
+        mismatchedDiscarded: 0,
+        invalidDiscarded: 0,
+        deferredNewerSchema: 1,
+        failed: 1,
+      });
+
+      expect(await driveStagingStore.getConflictByConflictId('fp_cnf_missing_bytes')).toBeNull();
+      expect(await filesystem.exists(path.join(store.conflictsDir, 'fp_cnf_missing_bytes.json'))).toBe(true);
+      expect(await filesystem.exists(newerPath)).toBe(true);
+
+      const repaired = await driveStagingStore.getConflictByConflictId('fp_cnf_crash');
+      expect(repaired?.serverWriteEtag).toBe('"w-server-9"');
+      expect(repaired?.serverModifiedDeviceName).toBe('MacBook Pro');
+    } finally {
+      await durableStore.close();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

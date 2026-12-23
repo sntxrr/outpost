@@ -1,4 +1,4 @@
-import type { DurableStore } from './durable-db';
+import type { DurableStore, EnqueuePendingChangeInput } from './durable-db';
 
 export type DrivePendingItemKind = 'file' | 'folder';
 
@@ -125,12 +125,26 @@ export interface SaveDriveConflictInput {
 export interface DurableDriveStagingStore {
   getLink(localId: string): Promise<PendingDriveLink | null>;
   getLinkByServerId(serverId: string): Promise<PendingDriveLink | null>;
+  listLinksByServerId(serverId: string): Promise<PendingDriveLink[]>;
   resolveServerId(localId: string): Promise<string | null>;
   listLinks(): Promise<PendingDriveLink[]>;
   upsertLink(input: UpsertPendingDriveLinkInput): Promise<PendingDriveLink>;
   deleteLink(localId: string): Promise<boolean>;
+  deleteLinksByServerId(serverId: string): Promise<number>;
 
   saveConflict(input: SaveDriveConflictInput): Promise<DriveConflictSnapshot>;
+  /**
+   * Atomically persists (or repairs) both a `pending_changes` conflict row and its
+   * matching `drive_conflicts` snapshot inside a single SQLite transaction so a
+   * mid-ingestion crash can never leave half of a Files-provider conflict behind.
+   */
+  saveIngestedConflictAtomically(input: {
+    readonly pendingChange: EnqueuePendingChangeInput & {
+      readonly lastError: string | null;
+      readonly lastErrorCode: string | null;
+    };
+    readonly conflict: SaveDriveConflictInput;
+  }): Promise<DriveConflictSnapshot>;
   getConflictByPendingChangeId(pendingChangeId: string): Promise<DriveConflictSnapshot | null>;
   getConflictByConflictId(conflictId: string): Promise<DriveConflictSnapshot | null>;
   listConflicts(): Promise<DriveConflictSnapshot[]>;
@@ -314,10 +328,29 @@ export function createDurableDriveStagingStore(
       return null;
     }
     const row = await db.getFirst<RawDriveLinkRow>(
-      `SELECT ${DRIVE_LINK_COLUMNS} FROM drive_pending_links WHERE server_id = ?`,
+      `SELECT ${DRIVE_LINK_COLUMNS}
+       FROM drive_pending_links
+       WHERE server_id = ?
+       ORDER BY updated_at DESC, local_id ASC
+       LIMIT 1`,
       [clean],
     );
     return row ? decodeDriveLink(row) : null;
+  }
+
+  async function listLinksByServerId(serverId: string): Promise<PendingDriveLink[]> {
+    const clean = serverId.trim();
+    if (!clean) {
+      return [];
+    }
+    const rows = await db.getAll<RawDriveLinkRow>(
+      `SELECT ${DRIVE_LINK_COLUMNS}
+       FROM drive_pending_links
+       WHERE server_id = ?
+       ORDER BY updated_at DESC, local_id ASC`,
+      [clean],
+    );
+    return rows.map(decodeDriveLink);
   }
 
   async function upsertLink(input: UpsertPendingDriveLinkInput): Promise<PendingDriveLink> {
@@ -382,117 +415,207 @@ export function createDurableDriveStagingStore(
     });
   }
 
-  async function saveConflict(input: SaveDriveConflictInput): Promise<DriveConflictSnapshot> {
+  async function upsertConflictInTx(
+    tx: Pick<typeof db, 'getFirst' | 'run'>,
+    input: SaveDriveConflictInput,
+    timestamp: string,
+  ): Promise<DriveConflictSnapshot> {
     const pendingChangeId = requireNonEmpty(input.pendingChangeId, 'saveConflict pendingChangeId');
     const conflictId = requireNonEmpty(input.conflictId, 'saveConflict conflictId');
     const itemId = requireNonEmpty(input.itemId, 'saveConflict itemId');
     const itemName = requireNonEmpty(input.itemName, 'saveConflict itemName');
-    const timestamp = now();
+    const existing = await tx.getFirst<RawDriveConflictRow>(
+      `SELECT ${DRIVE_CONFLICT_COLUMNS} FROM drive_conflicts WHERE pending_change_id = ?`,
+      [pendingChangeId],
+    );
+    await tx.run(
+      `INSERT INTO drive_conflicts (${DRIVE_CONFLICT_COLUMNS})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (pending_change_id) DO UPDATE SET
+         conflict_id = excluded.conflict_id,
+         source = excluded.source,
+         conflict_kind = excluded.conflict_kind,
+         item_id = excluded.item_id,
+         item_kind = excluded.item_kind,
+         item_name = excluded.item_name,
+         item_path = excluded.item_path,
+         parent_id = excluded.parent_id,
+         mime_type = excluded.mime_type,
+         local_rel_path = excluded.local_rel_path,
+         local_content_text = excluded.local_content_text,
+         local_content_sha256 = excluded.local_content_sha256,
+         local_byte_size = excluded.local_byte_size,
+         local_modified_at = excluded.local_modified_at,
+         local_device_name = excluded.local_device_name,
+         server_rel_path = excluded.server_rel_path,
+         server_content_text = excluded.server_content_text,
+         server_content_sha256 = excluded.server_content_sha256,
+         server_byte_size = excluded.server_byte_size,
+         server_write_etag = excluded.server_write_etag,
+         server_modified_at = excluded.server_modified_at,
+         server_modified_device_name = excluded.server_modified_device_name,
+         server_modified_source = excluded.server_modified_source,
+         updated_at = excluded.updated_at`,
+      [
+        pendingChangeId,
+        conflictId,
+        input.source,
+        input.conflictKind,
+        itemId,
+        input.itemKind,
+        itemName,
+        input.itemPath !== undefined ? input.itemPath : (existing?.item_path ?? null),
+        input.parentId !== undefined ? input.parentId : (existing?.parent_id ?? null),
+        input.mimeType !== undefined ? input.mimeType : (existing?.mime_type ?? null),
+        input.localRelPath !== undefined ? input.localRelPath : (existing?.local_rel_path ?? null),
+        input.localContentText !== undefined
+          ? input.localContentText
+          : (existing?.local_content_text ?? null),
+        input.localContentSha256 !== undefined
+          ? input.localContentSha256
+          : (existing?.local_content_sha256 ?? null),
+        input.localByteSize !== undefined
+          ? input.localByteSize
+          : (existing?.local_byte_size ?? null),
+        input.localModifiedAt !== undefined
+          ? input.localModifiedAt
+          : (existing?.local_modified_at ?? null),
+        input.localDeviceName !== undefined
+          ? input.localDeviceName
+          : (existing?.local_device_name ?? null),
+        input.serverRelPath !== undefined
+          ? input.serverRelPath
+          : (existing?.server_rel_path ?? null),
+        input.serverContentText !== undefined
+          ? input.serverContentText
+          : (existing?.server_content_text ?? null),
+        input.serverContentSha256 !== undefined
+          ? input.serverContentSha256
+          : (existing?.server_content_sha256 ?? null),
+        input.serverByteSize !== undefined
+          ? input.serverByteSize
+          : (existing?.server_byte_size ?? null),
+        input.serverWriteEtag !== undefined
+          ? input.serverWriteEtag
+          : (existing?.server_write_etag ?? null),
+        input.serverModifiedAt !== undefined
+          ? input.serverModifiedAt
+          : (existing?.server_modified_at ?? null),
+        input.serverModifiedDeviceName !== undefined
+          ? input.serverModifiedDeviceName
+          : (existing?.server_modified_device_name ?? null),
+        normalizeModifiedSource(
+          input.serverModifiedSource !== undefined
+            ? input.serverModifiedSource
+            : existing?.server_modified_source,
+        ),
+        existing?.detected_at ?? timestamp,
+        timestamp,
+      ],
+    );
+    const row = await tx.getFirst<RawDriveConflictRow>(
+      `SELECT ${DRIVE_CONFLICT_COLUMNS} FROM drive_conflicts WHERE pending_change_id = ?`,
+      [pendingChangeId],
+    );
+    if (!row) {
+      throw new Error(`Failed to read saved drive_conflicts row: ${pendingChangeId}`);
+    }
+    return decodeDriveConflict(row);
+  }
 
+  async function saveConflict(input: SaveDriveConflictInput): Promise<DriveConflictSnapshot> {
+    const timestamp = now();
+    return db.transaction(async (tx) => upsertConflictInTx(tx, input, timestamp));
+  }
+
+  async function saveIngestedConflictAtomically(input: {
+    readonly pendingChange: EnqueuePendingChangeInput & {
+      readonly lastError: string | null;
+      readonly lastErrorCode: string | null;
+    };
+    readonly conflict: SaveDriveConflictInput;
+  }): Promise<DriveConflictSnapshot> {
+    const timestamp = now();
+    const pc = input.pendingChange;
+    const createdAt = pc.createdAt ?? timestamp;
+    const payloadJson = JSON.stringify(pc.payload === undefined ? null : pc.payload);
+    const dependsOnJson = JSON.stringify(pc.dependsOnIds ?? []);
     return db.transaction(async (tx) => {
-      const existing = await tx.getFirst<RawDriveConflictRow>(
-        `SELECT ${DRIVE_CONFLICT_COLUMNS} FROM drive_conflicts WHERE pending_change_id = ?`,
-        [pendingChangeId],
+      const existingPc = await tx.getFirst<{ readonly id: string }>(
+        'SELECT id FROM pending_changes WHERE id = ?',
+        [pc.id],
       );
-      await tx.run(
-        `INSERT INTO drive_conflicts (${DRIVE_CONFLICT_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (pending_change_id) DO UPDATE SET
-           conflict_id = excluded.conflict_id,
-           source = excluded.source,
-           conflict_kind = excluded.conflict_kind,
-           item_id = excluded.item_id,
-           item_kind = excluded.item_kind,
-           item_name = excluded.item_name,
-           item_path = excluded.item_path,
-           parent_id = excluded.parent_id,
-           mime_type = excluded.mime_type,
-           local_rel_path = excluded.local_rel_path,
-           local_content_text = excluded.local_content_text,
-           local_content_sha256 = excluded.local_content_sha256,
-           local_byte_size = excluded.local_byte_size,
-           local_modified_at = excluded.local_modified_at,
-           local_device_name = excluded.local_device_name,
-           server_rel_path = excluded.server_rel_path,
-           server_content_text = excluded.server_content_text,
-           server_content_sha256 = excluded.server_content_sha256,
-           server_byte_size = excluded.server_byte_size,
-           server_write_etag = excluded.server_write_etag,
-           server_modified_at = excluded.server_modified_at,
-           server_modified_device_name = excluded.server_modified_device_name,
-           server_modified_source = excluded.server_modified_source,
-           updated_at = excluded.updated_at`,
-        [
-          pendingChangeId,
-          conflictId,
-          input.source,
-          input.conflictKind,
-          itemId,
-          input.itemKind,
-          itemName,
-          input.itemPath !== undefined ? input.itemPath : (existing?.item_path ?? null),
-          input.parentId !== undefined ? input.parentId : (existing?.parent_id ?? null),
-          input.mimeType !== undefined ? input.mimeType : (existing?.mime_type ?? null),
-          input.localRelPath !== undefined ? input.localRelPath : (existing?.local_rel_path ?? null),
-          input.localContentText !== undefined
-            ? input.localContentText
-            : (existing?.local_content_text ?? null),
-          input.localContentSha256 !== undefined
-            ? input.localContentSha256
-            : (existing?.local_content_sha256 ?? null),
-          input.localByteSize !== undefined
-            ? input.localByteSize
-            : (existing?.local_byte_size ?? null),
-          input.localModifiedAt !== undefined
-            ? input.localModifiedAt
-            : (existing?.local_modified_at ?? null),
-          input.localDeviceName !== undefined
-            ? input.localDeviceName
-            : (existing?.local_device_name ?? null),
-          input.serverRelPath !== undefined
-            ? input.serverRelPath
-            : (existing?.server_rel_path ?? null),
-          input.serverContentText !== undefined
-            ? input.serverContentText
-            : (existing?.server_content_text ?? null),
-          input.serverContentSha256 !== undefined
-            ? input.serverContentSha256
-            : (existing?.server_content_sha256 ?? null),
-          input.serverByteSize !== undefined
-            ? input.serverByteSize
-            : (existing?.server_byte_size ?? null),
-          input.serverWriteEtag !== undefined
-            ? input.serverWriteEtag
-            : (existing?.server_write_etag ?? null),
-          input.serverModifiedAt !== undefined
-            ? input.serverModifiedAt
-            : (existing?.server_modified_at ?? null),
-          input.serverModifiedDeviceName !== undefined
-            ? input.serverModifiedDeviceName
-            : (existing?.server_modified_device_name ?? null),
-          normalizeModifiedSource(
-            input.serverModifiedSource !== undefined
-              ? input.serverModifiedSource
-              : existing?.server_modified_source,
-          ),
-          existing?.detected_at ?? timestamp,
-          timestamp,
-        ],
-      );
-      const row = await tx.getFirst<RawDriveConflictRow>(
-        `SELECT ${DRIVE_CONFLICT_COLUMNS} FROM drive_conflicts WHERE pending_change_id = ?`,
-        [pendingChangeId],
-      );
-      if (!row) {
-        throw new Error(`Failed to read saved drive_conflicts row: ${pendingChangeId}`);
+      if (!existingPc) {
+        if (durableStore.schemaVersion >= 7) {
+          await tx.run(
+            `INSERT INTO pending_changes (
+               id, item_key, entity_type, entity_id, action, payload_json,
+               idempotency_key, if_match, depends_on_json, status, attempt_count,
+               last_error, last_error_code, last_attempt_at, next_retry_at,
+               display_label, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?)`,
+            [
+              pc.id,
+              pc.itemKey,
+              pc.entityType,
+              pc.entityId,
+              pc.action,
+              payloadJson,
+              pc.idempotencyKey,
+              pc.ifMatch ?? null,
+              dependsOnJson,
+              pc.status ?? 'conflict',
+              pc.lastError,
+              pc.lastErrorCode,
+              pc.displayLabel ?? null,
+              createdAt,
+              timestamp,
+            ],
+          );
+        } else {
+          await tx.run(
+            `INSERT INTO pending_changes (
+               id, item_key, entity_type, entity_id, action, payload_json,
+               idempotency_key, if_match, status, attempt_count,
+               last_error, last_error_code, last_attempt_at, next_retry_at,
+               display_label, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?)`,
+            [
+              pc.id,
+              pc.itemKey,
+              pc.entityType,
+              pc.entityId,
+              pc.action,
+              payloadJson,
+              pc.idempotencyKey,
+              pc.ifMatch ?? null,
+              pc.status ?? 'conflict',
+              pc.lastError,
+              pc.lastErrorCode,
+              pc.displayLabel ?? null,
+              createdAt,
+              timestamp,
+            ],
+          );
+        }
+      } else {
+        await tx.run(
+          `UPDATE pending_changes
+           SET last_error = COALESCE(last_error, ?),
+               last_error_code = COALESCE(last_error_code, ?),
+               updated_at = ?
+           WHERE id = ?`,
+          [pc.lastError, pc.lastErrorCode, timestamp, pc.id],
+        );
       }
-      return decodeDriveConflict(row);
+      return upsertConflictInTx(tx, input.conflict, timestamp);
     });
   }
 
   return {
     getLink,
     getLinkByServerId,
+    listLinksByServerId,
     async resolveServerId(localId) {
       const clean = localId.trim();
       if (!clean) {
@@ -516,7 +639,16 @@ export function createDurableDriveStagingStore(
       const res = await db.run('DELETE FROM drive_pending_links WHERE local_id = ?', [clean]);
       return res.changes > 0;
     },
+    async deleteLinksByServerId(serverId) {
+      const clean = serverId.trim();
+      if (!clean) {
+        return 0;
+      }
+      const res = await db.run('DELETE FROM drive_pending_links WHERE server_id = ?', [clean]);
+      return res.changes;
+    },
     saveConflict,
+    saveIngestedConflictAtomically,
     async getConflictByPendingChangeId(pendingChangeId) {
       const clean = pendingChangeId.trim();
       if (!clean) {

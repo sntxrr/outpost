@@ -45,17 +45,17 @@ function encodeUtf8(input: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-export function sha256BytesFromUint8Array(bytes: Uint8Array): Uint8Array {
-  const bitLen = bytes.length * 8;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
+export interface IncrementalSha256Hasher {
+  update(chunk: Uint8Array): void;
+  digestBytes(): Uint8Array;
+  digestHex(): string;
+}
 
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
+/**
+ * Pure portable streaming FIPS 180-4 SHA-256 hasher so large files can be hashed
+ * in bounded chunks without loading the entire file into JS memory.
+ */
+export function createSha256Hasher(): IncrementalSha256Hasher {
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
   let h2 = 0x3c6ef372;
@@ -65,8 +65,13 @@ export function sha256BytesFromUint8Array(bytes: Uint8Array): Uint8Array {
   let h6 = 0x1f83d9ab;
   let h7 = 0x5be0cd19;
 
+  const block = new Uint8Array(64);
+  const blockView = new DataView(block.buffer);
   const w = new Uint32Array(64);
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  let blockOffset = 0;
+  let totalBytes = 0;
+
+  function processBlock(view: DataView, offset: number): void {
     for (let i = 0; i < 16; i += 1) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
@@ -115,13 +120,72 @@ export function sha256BytesFromUint8Array(bytes: Uint8Array): Uint8Array {
     h7 = (h7 + h) >>> 0;
   }
 
-  const out = new Uint8Array(32);
-  const outView = new DataView(out.buffer);
-  const words = [h0, h1, h2, h3, h4, h5, h6, h7];
-  for (let i = 0; i < words.length; i += 1) {
-    outView.setUint32(i * 4, words[i]!, false);
-  }
-  return out;
+  return {
+    update(chunk: Uint8Array) {
+      if (chunk.byteLength === 0) {
+        return;
+      }
+      totalBytes += chunk.byteLength;
+      let pos = 0;
+      if (blockOffset > 0) {
+        const take = Math.min(64 - blockOffset, chunk.byteLength);
+        block.set(chunk.subarray(0, take), blockOffset);
+        blockOffset += take;
+        pos += take;
+        if (blockOffset === 64) {
+          processBlock(blockView, 0);
+          blockOffset = 0;
+        }
+      }
+      if (pos < chunk.byteLength) {
+        const chunkView = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        while (pos + 64 <= chunk.byteLength) {
+          processBlock(chunkView, pos);
+          pos += 64;
+        }
+        if (pos < chunk.byteLength) {
+          const rem = chunk.byteLength - pos;
+          block.set(chunk.subarray(pos), 0);
+          blockOffset = rem;
+        }
+      }
+    },
+
+    digestBytes(): Uint8Array {
+      const bitLen = totalBytes * 8;
+      const padBlock = new Uint8Array(blockOffset >= 56 ? 128 : 64);
+      padBlock.set(block.subarray(0, blockOffset), 0);
+      padBlock[blockOffset] = 0x80;
+      const padView = new DataView(padBlock.buffer);
+      padView.setUint32(padBlock.length - 8, Math.floor(bitLen / 0x100000000), false);
+      padView.setUint32(padBlock.length - 4, bitLen >>> 0, false);
+      for (let off = 0; off < padBlock.length; off += 64) {
+        processBlock(padView, off);
+      }
+      const out = new Uint8Array(32);
+      const outView = new DataView(out.buffer);
+      const words = [h0, h1, h2, h3, h4, h5, h6, h7];
+      for (let i = 0; i < words.length; i += 1) {
+        outView.setUint32(i * 4, words[i]!, false);
+      }
+      return out;
+    },
+
+    digestHex(): string {
+      const digest = this.digestBytes();
+      let hex = '';
+      for (let i = 0; i < digest.length; i += 1) {
+        hex += digest[i]!.toString(16).padStart(2, '0');
+      }
+      return hex;
+    },
+  };
+}
+
+export function sha256BytesFromUint8Array(bytes: Uint8Array): Uint8Array {
+  const hasher = createSha256Hasher();
+  hasher.update(bytes);
+  return hasher.digestBytes();
 }
 
 export function sha256Bytes(input: string): Uint8Array {

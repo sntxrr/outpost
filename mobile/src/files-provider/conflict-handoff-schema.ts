@@ -114,7 +114,11 @@ export interface FilesProviderConflictEnvelope {
 
 export type ParseFilesProviderConflictResult =
   | { readonly ok: true; readonly envelope: FilesProviderConflictEnvelope }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly unsupportedNewerSchemaVersion?: boolean;
+    };
 
 const VALID_SOURCES = new Set<FilesProviderConflictSource>([
   'ios_file_provider',
@@ -197,11 +201,13 @@ export function resolveFilesProviderConflictHandoffRoot(roots: StorageRootPaths)
 
 /**
  * Validates and resolves a relative staged file path strictly inside
- * `<conflictHandoffRoot>/files/`, blocking `..`, absolute paths, or escapes.
+ * `<conflictHandoffRoot>/files/` (and inside `files/<expectedConflictId>/` when
+ * `expectedConflictId` is provided), blocking `..`, absolute paths, or escapes.
  */
 export function resolveFilesProviderConflictStagedFilePath(
   handoffRootDir: string,
   relativePath: string | null | undefined,
+  expectedConflictId?: string | null,
 ): string | null {
   const raw = relativePath?.trim();
   if (!raw) {
@@ -218,6 +224,11 @@ export function resolveFilesProviderConflictStagedFilePath(
     segments.some((seg) => !seg || seg === '.' || seg === '..')
   ) {
     return null;
+  }
+  if (expectedConflictId) {
+    if (segments.length < 3 || segments[1] !== expectedConflictId) {
+      return null;
+    }
   }
   return joinStoragePath(handoffRootDir, ...segments);
 }
@@ -239,9 +250,14 @@ export function parseFilesProviderConflictEnvelope(
     return { ok: false, reason: 'Envelope must be a JSON object' };
   }
   if (obj.schemaVersion !== FILES_PROVIDER_CONFLICT_SCHEMA_VERSION) {
+    const isNewer =
+      typeof obj.schemaVersion === 'number' &&
+      Number.isFinite(obj.schemaVersion) &&
+      obj.schemaVersion > FILES_PROVIDER_CONFLICT_SCHEMA_VERSION;
     return {
       ok: false,
       reason: `Unsupported schemaVersion: ${String(obj.schemaVersion)}`,
+      ...(isNewer ? { unsupportedNewerSchemaVersion: true } : {}),
     };
   }
 
@@ -303,8 +319,14 @@ export function parseFilesProviderConflictEnvelope(
     return { ok: false, reason: 'localVersion.modifiedAt must be an ISO-8601 timestamp' };
   }
   const localRelPath = asOptionalString(rawLocal.relativePath);
-  if (localRelPath && !resolveFilesProviderConflictStagedFilePath('/root', localRelPath)) {
-    return { ok: false, reason: 'localVersion.relativePath escapes files/ sandbox' };
+  if (
+    localRelPath &&
+    !resolveFilesProviderConflictStagedFilePath('/root', localRelPath, conflictId)
+  ) {
+    return {
+      ok: false,
+      reason: `localVersion.relativePath must stay inside files/${conflictId}/`,
+    };
   }
 
   const localVersion: FilesProviderConflictLocalVersion = {
@@ -324,8 +346,14 @@ export function parseFilesProviderConflictEnvelope(
       return { ok: false, reason: 'serverVersion must be an object when present' };
     }
     const serverRelPath = asOptionalString(rawServer.relativePath);
-    if (serverRelPath && !resolveFilesProviderConflictStagedFilePath('/root', serverRelPath)) {
-      return { ok: false, reason: 'serverVersion.relativePath escapes files/ sandbox' };
+    if (
+      serverRelPath &&
+      !resolveFilesProviderConflictStagedFilePath('/root', serverRelPath, conflictId)
+    ) {
+      return {
+        ok: false,
+        reason: `serverVersion.relativePath must stay inside files/${conflictId}/`,
+      };
     }
     const serverModifiedAt = asOptionalString(rawServer.modifiedAt);
     if (serverModifiedAt && !isValidIsoTimestamp(serverModifiedAt)) {

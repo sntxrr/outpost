@@ -372,7 +372,7 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
         updated_at TEXT NOT NULL
       );
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_pending_links_server_id
+      CREATE INDEX IF NOT EXISTS idx_drive_pending_links_server_id
         ON drive_pending_links (server_id)
         WHERE server_id IS NOT NULL;
 

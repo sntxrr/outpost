@@ -29,10 +29,13 @@ export interface WriteFilesProviderConflictFiles {
   readonly serverBytes?: Uint8Array;
 }
 
+export const FILES_PROVIDER_CONFLICT_QUARANTINE_SUBDIR = 'quarantine';
+
 export interface FilesProviderConflictHandoffStore {
   readonly handoffRootDir: string;
   readonly conflictsDir: string;
   readonly filesDir: string;
+  readonly quarantineDir: string;
   writeConflict(
     envelope: FilesProviderConflictEnvelope,
     files?: WriteFilesProviderConflictFiles,
@@ -40,6 +43,7 @@ export interface FilesProviderConflictHandoffStore {
   listConflictFiles(): Promise<FilesProviderConflictEntry[]>;
   readStagedBytes(relativePath: string): Promise<Uint8Array | null>;
   deleteConflictEntry(entry: FilesProviderConflictEntry): Promise<void>;
+  quarantineConflictEntry(entry: FilesProviderConflictEntry, reason: string): Promise<string | null>;
   clearAll(): Promise<void>;
 }
 
@@ -76,11 +80,13 @@ export function createFilesProviderConflictHandoffStore(
   const { handoffRootDir, filesystem, textFiles, binaryFiles } = options;
   const conflictsDir = joinStoragePath(handoffRootDir, FILES_PROVIDER_CONFLICTS_SUBDIR);
   const filesDir = joinStoragePath(handoffRootDir, FILES_PROVIDER_CONFLICT_FILES_SUBDIR);
+  const quarantineDir = joinStoragePath(handoffRootDir, FILES_PROVIDER_CONFLICT_QUARANTINE_SUBDIR);
 
   return {
     handoffRootDir,
     conflictsDir,
     filesDir,
+    quarantineDir,
 
     async writeConflict(envelope, files) {
       const parsed = parseFilesProviderConflictEnvelope(envelope);
@@ -96,6 +102,7 @@ export function createFilesProviderConflictHandoffStore(
         const localAbs = resolveFilesProviderConflictStagedFilePath(
           handoffRootDir,
           valid.localVersion.relativePath,
+          valid.conflictId,
         );
         if (!localAbs) {
           throw new Error('Invalid localVersion.relativePath');
@@ -111,6 +118,7 @@ export function createFilesProviderConflictHandoffStore(
         const serverAbs = resolveFilesProviderConflictStagedFilePath(
           handoffRootDir,
           valid.serverVersion.relativePath,
+          valid.conflictId,
         );
         if (!serverAbs) {
           throw new Error('Invalid serverVersion.relativePath');
@@ -121,7 +129,16 @@ export function createFilesProviderConflictHandoffStore(
 
       await filesystem.ensureDir(conflictsDir);
       const filePath = joinStoragePath(conflictsDir, `${valid.conflictId}.json`);
-      await textFiles.writeText(filePath, serializeFilesProviderConflictEnvelope(valid));
+      const serialized = serializeFilesProviderConflictEnvelope(valid);
+      // Atomic write contract: stage to `.json.tmp` and rename into place when supported
+      // so the main app never observes a half-written JSON envelope.
+      if (filesystem.moveFile) {
+        const tmpPath = `${filePath}.tmp`;
+        await textFiles.writeText(tmpPath, serialized);
+        await filesystem.moveFile(tmpPath, filePath);
+      } else {
+        await textFiles.writeText(filePath, serialized);
+      }
       return filePath;
     },
 
@@ -176,6 +193,7 @@ export function createFilesProviderConflictHandoffStore(
         const localAbs = resolveFilesProviderConflictStagedFilePath(
           handoffRootDir,
           env.localVersion.relativePath,
+          env.conflictId,
         );
         if (localAbs) {
           await filesystem.remove(localAbs).catch(() => undefined);
@@ -183,6 +201,7 @@ export function createFilesProviderConflictHandoffStore(
         const serverAbs = resolveFilesProviderConflictStagedFilePath(
           handoffRootDir,
           env.serverVersion?.relativePath,
+          env.conflictId,
         );
         if (serverAbs) {
           await filesystem.remove(serverAbs).catch(() => undefined);
@@ -194,6 +213,27 @@ export function createFilesProviderConflictHandoffStore(
           await filesystem.remove(joinStoragePath(filesDir, baseName)).catch(() => undefined);
         }
       }
+    },
+
+    async quarantineConflictEntry(entry, reason) {
+      await filesystem.ensureDir(quarantineDir);
+      const safeName = entry.fileName.replace(/[^A-Za-z0-9._-]+/g, '_') || 'malformed.json';
+      const destPath = joinStoragePath(quarantineDir, safeName);
+      if (filesystem.moveFile) {
+        await filesystem.moveFile(entry.filePath, destPath);
+      } else {
+        const raw = await textFiles.readText(entry.filePath);
+        if (raw !== null) {
+          await textFiles.writeText(destPath, raw);
+        }
+        await textFiles.deleteFile(entry.filePath);
+      }
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(
+          `[outpost-files-provider] Quarantined unreadable conflict hand-off "${safeName}": ${reason}`,
+        );
+      }
+      return destPath;
     },
 
     async clearAll() {

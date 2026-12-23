@@ -1,7 +1,7 @@
 import type { components, OutpostApiClient } from '@outpost/api-client';
 import { AlertTriangle, Code2, FileText, WifiOff } from 'lucide-react-native';
 import { useQuery } from '@tanstack/react-query';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, Pressable, StyleSheet, View } from 'react-native';
 
 import { useOptionalMobileRuntime } from '@/core';
@@ -14,12 +14,25 @@ import {
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import { openInAppLink } from '@/navigation';
-import { enqueueDriveFileEdit } from '@/queue';
+import {
+  DRIVE_PENDING_ACTIONS,
+  driveItemQueueKey,
+  enqueueDriveFileEdit,
+  type DriveFileCreatePayload,
+  type DriveFileEditPayload,
+} from '@/queue';
+import { joinStoragePath, type DurableStore } from '@/storage';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
 import type { DrivePreviewItemActions, DrivePreviewRenderProps } from '../preview-host';
-import { DrivePreviewNeedsConnectionError, loadDriveText, type DrivePreviewEnv } from './drive-file-source';
+import {
+  DrivePreviewNeedsConnectionError,
+  decodeUtf8Prefix,
+  loadDriveText,
+  toFileUri,
+  type DrivePreviewEnv,
+} from './drive-file-source';
 import {
   createMarkdownAutosave,
   type MarkdownAutosave,
@@ -52,8 +65,73 @@ interface LoadedMarkdown {
   /** Folder holding the file, and its Note folder when it is in one (attachment destination). */
   readonly parentId: string | null;
   readonly noteFolderId: string | null;
-  /** `true` when opened from the device with no connection: read-only. */
+  /** `true` when opened read-only (offline without queue, unknown cached ETag, or truncated >10 MiB). */
   readonly readOnly: boolean;
+  /** `true` when loaded from a queued offline edit/create in `Pending Changes`. */
+  readonly fromPendingQueue: boolean;
+}
+
+async function loadLatestPendingMarkdownDraft(
+  env: DrivePreviewEnv,
+  durableStore: DurableStore | null,
+  pendingUploadsDir: string | null,
+  item: DriveItem,
+): Promise<LoadedMarkdown | null> {
+  if (!durableStore) {
+    return null;
+  }
+  const rows = await durableStore
+    .listPendingChangesForItem(driveItemQueueKey(item.id))
+    .catch(() => []);
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (
+      row.action !== DRIVE_PENDING_ACTIONS.FILE_EDIT &&
+      row.action !== DRIVE_PENDING_ACTIONS.FILE_CREATE
+    ) {
+      continue;
+    }
+    const payload = row.payload as (DriveFileEditPayload | DriveFileCreatePayload) | null;
+    if (!payload) {
+      continue;
+    }
+    let text: string | null =
+      typeof payload.inlineTextContent === 'string' ? payload.inlineTextContent : null;
+    if (text === null && payload.localRelPath) {
+      const absPath =
+        pendingUploadsDir &&
+        !payload.localRelPath.startsWith('/') &&
+        !payload.localRelPath.startsWith('file://')
+          ? joinStoragePath(pendingUploadsDir, payload.localRelPath)
+          : payload.localRelPath;
+      const uri = toFileUri(absPath);
+      if (env.fileOps.exists(uri)) {
+        const bytes = await env.fileOps
+          .readPrefix(uri, OFFLINE_MARKDOWN_MAX_BYTES)
+          .catch(() => null);
+        if (bytes) {
+          text = decodeUtf8Prefix(bytes);
+        }
+      }
+    }
+    if (text !== null) {
+      const baseEtag =
+        row.action === DRIVE_PENDING_ACTIONS.FILE_EDIT
+          ? ((payload as DriveFileEditPayload).baseWriteEtag ?? row.ifMatch ?? null)
+          : null;
+      return {
+        content: text,
+        etag: baseEtag,
+        inNoteFolder: false,
+        path: item.path,
+        parentId: payload.parentId ?? item.parent_id ?? null,
+        noteFolderId: null,
+        readOnly: false,
+        fromPendingQueue: true,
+      };
+    }
+  }
+  return null;
 }
 
 async function fetchNoteDocument(apiClient: OutpostApiClient, id: string): Promise<NoteDocument> {
@@ -73,7 +151,24 @@ async function loadMarkdown(
   item: DriveItem,
   isOffline: boolean,
   canQueueOfflineEdit: boolean,
+  durableStore: DurableStore | null,
+  pendingUploadsDir: string | null,
 ): Promise<LoadedMarkdown> {
+  // Always load the newest queued local draft first so reopening a file after an
+  // offline edit (even before or after reconnect while still queued) never drops edits.
+  const pendingDraft = await loadLatestPendingMarkdownDraft(
+    env,
+    durableStore,
+    pendingUploadsDir,
+    item,
+  );
+  if (pendingDraft) {
+    return {
+      ...pendingDraft,
+      readOnly: !canQueueOfflineEdit,
+    };
+  }
+
   if (!isOffline && apiClient) {
     const doc = await fetchNoteDocument(apiClient, item.id);
     return {
@@ -84,20 +179,33 @@ async function loadMarkdown(
       parentId: doc.parent_id ?? null,
       noteFolderId: doc.note_folder_id ?? null,
       readOnly: false,
+      fromPendingQueue: false,
     };
   }
-  // Offline: read the `Available Offline` (or cached) copy. When `Pending Changes`
-  // is wired, edits queue durably as `drive.file.edit`; otherwise stay read-only.
+  // Offline: read the `Available Offline` (or cached) copy. Only allow editing when
+  // the cached bytes carry their own matching version ETag and are not truncated, so
+  // stale bytes are never paired with a newer listing ETag or truncated >10 MiB.
   const text = await loadDriveText(env, item, { isOffline: true, maxPreviewBytes: OFFLINE_MARKDOWN_MAX_BYTES });
+  const bytesEtag = text.contentEtag?.trim() || null;
+  const editableOffline = canQueueOfflineEdit && Boolean(bytesEtag) && !text.truncated;
   return {
     content: text.text,
-    etag: item.write_etag ?? null,
+    etag: bytesEtag,
     inNoteFolder: false,
     path: item.path,
     parentId: item.parent_id ?? null,
     noteFolderId: null,
-    readOnly: !canQueueOfflineEdit,
+    readOnly: !editableOffline,
+    fromPendingQueue: false,
   };
+}
+
+function useLiveRefGetter<T>(value: T): () => T {
+  const ref = useRef<T>(value);
+  useLayoutEffect(() => {
+    ref.current = value;
+  }, [value]);
+  return useCallback(() => ref.current, []);
 }
 
 export function describeSaveStatus(
@@ -144,6 +252,7 @@ export function MarkdownFilePreview({
   const queueEngine = mobileRuntime?.queueEngine ?? null;
   const durableStore = mobileRuntime?.storage?.durable ?? null;
   const driveStagingStore = mobileRuntime?.driveStagingStore ?? null;
+  const pendingUploadsDir = mobileRuntime?.storage?.layout.pendingUploadsDir ?? null;
   const canQueueOfflineEdit = queueEngine !== null && durableStore !== null;
   const { theme } = useTheme();
   const { colors, radii } = theme;
@@ -157,10 +266,28 @@ export function MarkdownFilePreview({
   // The connection when the file opened (or on Try again): a flicker never reloads the editor.
   const [openedOffline, setOpenedOffline] = useState(isOffline);
 
+  // Live getter so connection transitions mid-edit never rebuild autosave with stale ETag/text.
+  const getLiveSaveDeps = useLiveRefGetter({
+    isOffline,
+    apiClient,
+    queueEngine,
+    durableStore,
+    driveStagingStore,
+  });
+
   // Keyed outside `['drive']`, so a Drive invalidation never reloads the open editor.
   const doc = useQuery<LoadedMarkdown>({
     queryKey: ['drive-preview-markdown', item.id, openedOffline, canQueueOfflineEdit],
-    queryFn: () => loadMarkdown(env, apiClient, item, openedOffline, canQueueOfflineEdit),
+    queryFn: () =>
+      loadMarkdown(
+        env,
+        apiClient,
+        item,
+        openedOffline,
+        canQueueOfflineEdit,
+        durableStore,
+        pendingUploadsDir,
+      ),
     networkMode: 'always',
     retry: false,
     staleTime: Infinity,
@@ -184,44 +311,62 @@ export function MarkdownFilePreview({
       (error: unknown) => setConflict({ latest: null, etag: null, error: describePreviewError(error), busy: false }),
     );
   }, [apiClient, item.id]);
+  const getLoadLatest = useLiveRefGetter(loadLatest);
 
   const autosave = useMemo<MarkdownAutosave | null>(() => {
     if (!loaded || loaded.readOnly) return null;
-    const isOfflineMode = isOffline || !apiClient || !loaded.etag;
-    if (isOfflineMode) {
-      if (!queueEngine || !durableStore) return null;
-      return createMarkdownAutosave({
-        initialContent: loaded.content,
-        initialEtag: loaded.etag ?? 'offline',
-        save: async (content): Promise<MarkdownSaveResult> => {
+    const openConflict = () => {
+      setConflictHidden(false);
+      getLoadLatest()();
+    };
+    return createMarkdownAutosave({
+      initialContent: loaded.content,
+      initialEtag: loaded.etag ?? 'offline',
+      save: async (content, currentEtag): Promise<MarkdownSaveResult> => {
+        const live = getLiveSaveDeps();
+        const hasPendingForItem = live.durableStore
+          ? (
+              await live.durableStore
+                .listPendingChangesForItem(driveItemQueueKey(item.id))
+                .catch(() => [])
+            ).length > 0
+          : false;
+        const effectiveEtag = currentEtag !== 'offline' ? currentEtag : null;
+        const onlineClient = live.apiClient;
+        const mustQueue =
+          live.isOffline ||
+          !onlineClient ||
+          !effectiveEtag ||
+          loaded.fromPendingQueue ||
+          hasPendingForItem;
+
+        if (mustQueue || !onlineClient || !effectiveEtag) {
+          if (!live.queueEngine || !live.durableStore) {
+            return {
+              ok: false,
+              conflict: false,
+              message: 'No connection. Changes could not be saved offline.',
+            };
+          }
           await enqueueDriveFileEdit(
-            queueEngine,
-            durableStore,
+            live.queueEngine,
+            live.durableStore,
             {
               itemId: item.id,
               name: item.name,
               parentId: loaded.parentId,
               mimeType: 'text/markdown',
               textContent: content,
-              baseWriteEtag: loaded.etag,
+              baseWriteEtag: effectiveEtag,
             },
-            driveStagingStore ?? undefined,
+            live.driveStagingStore ?? undefined,
           );
           setSavedOfflineQueued(true);
-          return { ok: true, etag: loaded.etag ?? 'offline' };
-        },
-      });
-    }
-    const openConflict = () => {
-      setConflictHidden(false);
-      loadLatest();
-    };
-    return createMarkdownAutosave({
-      initialContent: loaded.content,
-      initialEtag: loaded.etag,
-      save: async (content, etag): Promise<MarkdownSaveResult> => {
-        const res = await apiClient.PUT('/api/v1/notes/{id}', {
-          params: { path: { id: item.id }, header: { 'If-Match': etag } },
+          return { ok: true, etag: currentEtag };
+        }
+
+        const res = await onlineClient.PUT('/api/v1/notes/{id}', {
+          params: { path: { id: item.id }, header: { 'If-Match': effectiveEtag } },
           body: { content },
         });
         if (res.data) {
@@ -235,7 +380,7 @@ export function MarkdownFilePreview({
         return { ok: false, conflict: false, message: `Couldn’t save (HTTP ${res.response.status}).` };
       },
     });
-  }, [apiClient, driveStagingStore, durableStore, isOffline, item.id, item.name, loaded, loadLatest, queueEngine]);
+  }, [getLiveSaveDeps, getLoadLatest, item.id, item.name, loaded]);
 
   const subscribe = useCallback((listener: () => void) => (autosave ? autosave.subscribe(listener) : () => undefined), [autosave]);
   const getSnapshot = useCallback(() => autosave?.snapshot() ?? null, [autosave]);

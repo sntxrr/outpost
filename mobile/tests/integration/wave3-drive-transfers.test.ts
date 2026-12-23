@@ -1017,10 +1017,8 @@ describe('Wave 3 Drive Available Offline, simple vs tus uploads, and sign-out wi
     assert.equal(afterSelfHeal.counts.total, 0);
     assert.equal((await driveStagingStore.listConflicts()).length, 0);
 
-    // Reset cached link so the next test uses stale write_etag from before server edit.
-    await driveStagingStore.deleteLink(collabV1.id);
-
-    // 4b. Diverged bytes with stale ETag -> real 412 stages conflict with server attribution!
+    // 4b. Diverged bytes with stale ETag -> fresh offline session naturally uses the
+    // newly passed baseWriteEtag (no manual link reset needed) -> real 412 stages conflict!
     const divergedEdit = await enqueueDriveFileEdit(
       engine,
       storage.durable,

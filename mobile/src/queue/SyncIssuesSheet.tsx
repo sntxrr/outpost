@@ -1,5 +1,6 @@
 import { QueryClientContext, type QueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
+import * as Sharing from 'expo-sharing';
 import {
   AlertTriangle,
   CalendarClock,
@@ -36,6 +37,7 @@ import {
 } from 'react-native';
 
 import { formatCapabilityGateMessage } from '../auth/capabilities';
+import { getDefaultDeviceMetadata } from '../auth/oauth';
 import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
@@ -47,6 +49,8 @@ import type {
   DriveConflictSnapshot,
   DurableDriveStagingStore,
 } from '../storage/durable-drive-staging';
+import { createExpoStorageFilesystem } from '../storage';
+import { joinStoragePath } from '../storage/paths';
 import type {
   DurableNotesStagingStore,
   NoteConflictSnapshot,
@@ -61,6 +65,7 @@ import {
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
   useSwipeDismissSheet,
+  type ConflictCompareExtraAction,
 } from '../surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -80,9 +85,12 @@ import {
   DRIVE_PENDING_ACTIONS,
   DRIVE_QUEUE_ERROR_CODES,
   confirmDriveTrashRevokesShares,
+  discardDrivePendingChangeWithDependents,
+  driveConflictSupportsKeepMine,
   formatDriveAttributionLabel,
   isDriveConflictRecord,
   isHeldDriveTrashShareItem,
+  listDependentDrivePendingChanges,
   resolveDriveConflictKeepBoth,
   resolveDriveConflictKeepMine,
   resolveDriveConflictKeepServer,
@@ -856,6 +864,8 @@ export interface SyncIssuesSheetProps {
     record: PendingChangeRecord,
     conflict: DriveConflictSnapshot | null,
   ) => void;
+  /** Optional handler to open a staged binary Drive conflict copy (defaults to `expo-sharing`). */
+  readonly onOpenStagedDriveFile?: (uri: string, label: string) => void | Promise<void>;
   /** Optional explicit snapshot override (primarily for tests). */
   readonly snapshot?: PendingChangesSnapshot;
   /** Explicit foreground app state (defaults to `useOptionalCoreRuntime()?.foregroundLifecycle.state ?? 'foreground'`). */
@@ -924,6 +934,7 @@ export function SyncIssuesSheet({
   driveConflicts: providedDriveConflicts,
   localDeviceName,
   onOpenDriveConflict,
+  onOpenStagedDriveFile,
   snapshot: explicitSnapshot,
   appState: explicitAppState,
   taskDescriptionConflicts: providedConflicts,
@@ -961,6 +972,22 @@ export function SyncIssuesSheet({
       ? explicitDurableStore
       : (mobileRuntime?.storage?.durable ?? null);
   const cacheStore = mobileRuntime?.storage?.cache ?? null;
+  const pendingUploadsDir = mobileRuntime?.storage?.layout.pendingUploadsDir ?? undefined;
+  const storageFilesystem = useMemo(
+    () => (pendingUploadsDir ? createExpoStorageFilesystem() : undefined),
+    [pendingUploadsDir],
+  );
+  const resolvedLocalDeviceName = useMemo(() => {
+    const explicit = localDeviceName?.trim();
+    if (explicit) {
+      return explicit;
+    }
+    try {
+      return getDefaultDeviceMetadata().deviceName;
+    } catch {
+      return 'This device';
+    }
+  }, [localDeviceName]);
 
   const subscribe = useCallback(
     (listener: () => void) => (engine ? engine.subscribe(listener) : () => undefined),
@@ -1311,13 +1338,28 @@ export function SyncIssuesSheet({
           notesStagingStore
         ) {
           await resolveNoteSyncIssueDiscard(engine, notesStagingStore, record.id);
+        } else if (record.entityType === 'drive' && driveStagingStore) {
+          await discardDrivePendingChangeWithDependents(engine, driveStagingStore, record.id, {
+            filesystem: storageFilesystem,
+            pendingUploadsDir,
+          });
         } else {
           await engine.discardItem(record.id);
         }
         invalidateDomainQueries(record.entityType);
       });
     },
-    [busyIds, engine, invalidateDomainQueries, notesStagingStore, runItemAction, stagingStore],
+    [
+      busyIds,
+      driveStagingStore,
+      engine,
+      invalidateDomainQueries,
+      notesStagingStore,
+      pendingUploadsDir,
+      runItemAction,
+      stagingStore,
+      storageFilesystem,
+    ],
   );
 
   const handleSaveAsNewTask = useCallback(
@@ -1565,12 +1607,23 @@ export function SyncIssuesSheet({
         return;
       }
       void runItemAction(record.id, 'drive_keep_server', async () => {
-        await resolveDriveConflictKeepServer(engine, driveStagingStore, record.id);
+        await resolveDriveConflictKeepServer(engine, driveStagingStore, record.id, {
+          filesystem: storageFilesystem,
+          pendingUploadsDir,
+        });
         setComparingDriveRecordId((prev) => (prev === record.id ? null : prev));
         invalidateDomainQueries('drive');
       });
     },
-    [busyIds, driveStagingStore, engine, invalidateDomainQueries, runItemAction],
+    [
+      busyIds,
+      driveStagingStore,
+      engine,
+      invalidateDomainQueries,
+      pendingUploadsDir,
+      runItemAction,
+      storageFilesystem,
+    ],
   );
 
   const handleDriveKeepBoth = useCallback(
@@ -1581,7 +1634,9 @@ export function SyncIssuesSheet({
       void runItemAction(record.id, 'drive_keep_both', async () => {
         await resolveDriveConflictKeepBoth(engine, driveStagingStore, record.id, {
           durableStore,
-          localDeviceName: localDeviceName ?? null,
+          localDeviceName: resolvedLocalDeviceName,
+          filesystem: storageFilesystem,
+          pendingUploadsDir,
         });
         setComparingDriveRecordId((prev) => (prev === record.id ? null : prev));
         invalidateDomainQueries('drive');
@@ -1593,9 +1648,27 @@ export function SyncIssuesSheet({
       durableStore,
       engine,
       invalidateDomainQueries,
-      localDeviceName,
+      pendingUploadsDir,
+      resolvedLocalDeviceName,
       runItemAction,
+      storageFilesystem,
     ],
+  );
+
+  const openStagedDriveVersion = useCallback(
+    (relPath: string, label: string) => {
+      const fullPath =
+        pendingUploadsDir && !relPath.startsWith('/') && !relPath.startsWith('file://')
+          ? joinStoragePath(pendingUploadsDir, relPath)
+          : relPath;
+      const uri = fullPath.startsWith('/') ? `file://${fullPath}` : fullPath;
+      if (onOpenStagedDriveFile) {
+        void onOpenStagedDriveFile(uri, label);
+        return;
+      }
+      void Sharing.shareAsync(uri, { dialogTitle: label }).catch(() => undefined);
+    },
+    [onOpenStagedDriveFile, pendingUploadsDir],
   );
 
   const buttonRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
@@ -1732,12 +1805,18 @@ export function SyncIssuesSheet({
         calendarSaveAsNewCandidate.event.start?.trim(),
     );
     const isSnoozeExpired = isSnoozeTimePassedRecord(record);
-    const needsDiscardConfirm = requiresDiscardConfirmation(record, kind);
+    const driveDependents =
+      record.entityType === 'drive'
+        ? listDependentDrivePendingChanges(snapshot.items, record.id)
+        : [];
+    const needsDiscardConfirm =
+      requiresDiscardConfirmation(record, kind) || driveDependents.length > 0;
     const isConfirmingDiscard = Boolean(confirmDiscardIds[record.id]);
     const noteConflict = noteConflictsByPendingId[record.id] ?? null;
     const driveConflict = driveConflictsByPendingId[record.id] ?? null;
     const noteActionsDisabled = isBusy || !engine || !notesStagingStore;
     const driveActionsDisabled = isBusy || !engine || !driveStagingStore;
+    const driveSupportsKeepMine = driveConflictSupportsKeepMine(record, driveConflict);
     const driveSupportsKeepBoth =
       record.action === DRIVE_PENDING_ACTIONS.FILE_EDIT ||
       record.action === DRIVE_PENDING_ACTIONS.FILE_CREATE ||
@@ -1767,7 +1846,8 @@ export function SyncIssuesSheet({
       : null;
     const driveServerTime = formatConflictTimestamp(driveConflict?.serverModifiedAt);
     const driveLocalTime = formatConflictTimestamp(driveConflict?.localModifiedAt);
-    const driveLocalDevice = driveConflict?.localDeviceName?.trim() || localDeviceName?.trim() || 'This device';
+    const driveLocalDevice =
+      driveConflict?.localDeviceName?.trim() || resolvedLocalDeviceName;
 
     return (
       <View
@@ -2544,15 +2624,17 @@ export function SyncIssuesSheet({
                   }
                 },
               })}
-              {renderActionButton({
-                testID: `sync-issue-drive-keep-mine-${record.id}`,
-                label: 'Keep mine',
-                accessibilityLabel: `Keep mine for ${title}`,
-                variant: 'primary',
-                disabled: driveActionsDisabled,
-                busy: busyKey === 'drive_keep_mine',
-                onPress: () => handleDriveKeepMine(record),
-              })}
+              {driveSupportsKeepMine
+                ? renderActionButton({
+                    testID: `sync-issue-drive-keep-mine-${record.id}`,
+                    label: 'Keep mine',
+                    accessibilityLabel: `Keep mine for ${title}`,
+                    variant: 'primary',
+                    disabled: driveActionsDisabled,
+                    busy: busyKey === 'drive_keep_mine',
+                    onPress: () => handleDriveKeepMine(record),
+                  })
+                : null}
               {renderActionButton({
                 testID: `sync-issue-drive-keep-server-${record.id}`,
                 label: 'Keep the server’s',
@@ -2621,7 +2703,9 @@ export function SyncIssuesSheet({
                   >
                     <Trash2 size={14} color={colors.accentFg} strokeWidth={2} />
                     <Text style={[typography.caption, styles.btnTextStrong, { color: colors.accentFg }]}>
-                      Confirm discard
+                      {driveDependents.length > 0
+                        ? `Confirm discard (+${driveDependents.length} dependent)`
+                        : 'Confirm discard'}
                     </Text>
                   </Pressable>
                   <Pressable
@@ -2821,6 +2905,37 @@ export function SyncIssuesSheet({
         comparingDriveRecord.action === DRIVE_PENDING_ACTIONS.ITEM_RENAME),
   );
 
+  const comparingDriveSupportsKeepMine = Boolean(
+    comparingDriveRecord &&
+      driveConflictSupportsKeepMine(comparingDriveRecord, comparingDriveConflict),
+  );
+  const comparingDriveBinaryOpenActions: ConflictCompareExtraAction[] = [];
+  if (comparingDriveConflict) {
+    if (comparingDriveConflict.localRelPath && !comparingDriveConflict.localContentText) {
+      const localRel = comparingDriveConflict.localRelPath;
+      comparingDriveBinaryOpenActions.push({
+        id: 'open-local-file',
+        testID: 'sync-issues-drive-open-local-file',
+        label: 'Open your version',
+        onPress: () =>
+          openStagedDriveVersion(localRel, `Your version · ${comparingDriveConflict.itemName}`),
+      });
+    }
+    if (comparingDriveConflict.serverRelPath && !comparingDriveConflict.serverContentText) {
+      const serverRel = comparingDriveConflict.serverRelPath;
+      comparingDriveBinaryOpenActions.push({
+        id: 'open-server-file',
+        testID: 'sync-issues-drive-open-server-file',
+        label: 'Open server version',
+        onPress: () =>
+          openStagedDriveVersion(
+            serverRel,
+            `Server version · ${comparingDriveConflict.itemName}`,
+          ),
+      });
+    }
+  }
+
   return (
     <SwipeDismissSheet
       visible={visible}
@@ -2878,9 +2993,7 @@ export function SyncIssuesSheet({
                 : undefined,
           })}
           localLabel={`Your version (${
-            comparingDriveConflict?.localDeviceName?.trim() ||
-            localDeviceName?.trim() ||
-            'This device'
+            comparingDriveConflict?.localDeviceName?.trim() || resolvedLocalDeviceName
           })${
             formatConflictTimestamp(comparingDriveConflict?.localModifiedAt)
               ? ` · ${formatConflictTimestamp(comparingDriveConflict?.localModifiedAt)}`
@@ -2890,9 +3003,7 @@ export function SyncIssuesSheet({
             contentText: comparingDriveConflict?.localContentText ?? null,
             modifiedAt: comparingDriveConflict?.localModifiedAt ?? null,
             deviceLabel:
-              comparingDriveConflict?.localDeviceName?.trim() ||
-              localDeviceName?.trim() ||
-              'This device',
+              comparingDriveConflict?.localDeviceName?.trim() || resolvedLocalDeviceName,
             byteSize: comparingDriveConflict?.localByteSize ?? null,
             sha256: comparingDriveConflict?.localContentSha256 ?? null,
           })}
@@ -2900,7 +3011,11 @@ export function SyncIssuesSheet({
           error={itemErrors[comparingDriveRecord.id] ?? null}
           onReloadLatest={() => handleDriveKeepServer(comparingDriveRecord)}
           reloadLabel="Keep the server’s"
-          onOverwrite={() => handleDriveKeepMine(comparingDriveRecord)}
+          onOverwrite={
+            comparingDriveSupportsKeepMine
+              ? () => handleDriveKeepMine(comparingDriveRecord)
+              : undefined
+          }
           overwriteLabel="Keep mine"
           onSaveCopy={
             comparingDriveSupportsKeepBoth
@@ -2908,6 +3023,11 @@ export function SyncIssuesSheet({
               : undefined
           }
           saveCopyLabel="Keep both"
+          extraActions={
+            comparingDriveBinaryOpenActions.length > 0
+              ? comparingDriveBinaryOpenActions
+              : undefined
+          }
           onDismiss={() => setComparingDriveRecordId(null)}
           testID="sync-issues-drive-compare-sheet"
         />

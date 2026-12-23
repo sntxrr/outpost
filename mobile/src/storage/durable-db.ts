@@ -54,6 +54,7 @@ export interface EnqueuePendingChangeInput {
 export interface UpdatePendingChangePatch {
   readonly status?: PendingChangeStatus;
   readonly payload?: unknown;
+  readonly idempotencyKey?: string;
   readonly ifMatch?: string | null;
   readonly dependsOnIds?: readonly string[];
   readonly attemptCount?: number;
@@ -415,6 +416,10 @@ class SqliteDurableStore implements DurableStore {
     if (patch.payload !== undefined) {
       assignments.push('payload_json = ?');
       params.push(serializePayload(patch.payload));
+    }
+    if (patch.idempotencyKey !== undefined) {
+      assignments.push('idempotency_key = ?');
+      params.push(patch.idempotencyKey);
     }
     if (patch.ifMatch !== undefined) {
       assignments.push('if_match = ?');

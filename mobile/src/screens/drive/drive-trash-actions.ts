@@ -5,10 +5,13 @@ import { useCallback, useLayoutEffect, useRef } from 'react';
 import type { CapabilitySource } from '@/auth/capabilities';
 import {
   canQueueOfflineDriveStructuralMutation,
+  driveItemQueueKey,
   enqueueDriveItemTrash,
   getDriveMutationPreconditionsNotice,
+  isLocalDriveId,
   type PendingChangesEngine,
 } from '@/queue';
+import type { DurableDriveStagingStore, DurableStore } from '@/storage';
 import {
   checkTrashImpact,
   confirmTrashImpactWarning,
@@ -117,6 +120,8 @@ export interface ExecuteDriveMoveToTrashOptions {
   readonly getLiveConnection: () => LiveDriveConnection;
   readonly queryClient: QueryClient;
   readonly queueEngine: PendingChangesEngine | null;
+  readonly durableStore?: DurableStore | null;
+  readonly driveStagingStore?: DurableDriveStagingStore | null;
   /** Optional server capabilities used to gate offline structural Trash on `drive_mutation_preconditions`. */
   readonly capabilities?: CapabilitySource;
   readonly toastIdPrefix: string;
@@ -170,8 +175,17 @@ export async function executeDriveMoveToTrash(
       onError: reportError,
     });
 
-  // --- Offline path ---------------------------------------------------------
-  if (isOffline || !apiClient) {
+  const queueItems = options.queueEngine?.getSnapshot().items ?? [];
+  const hasLocalOrPendingTarget = targets.some(
+    (target) =>
+      isLocalDriveId(target.id) ||
+      queueItems.some(
+        (row) => row.entityType === 'drive' && row.itemKey === driveItemQueueKey(target.id),
+      ),
+  );
+
+  // --- Offline / pending-local path -----------------------------------------
+  if (isOffline || !apiClient || hasLocalOrPendingTarget) {
     if (
       options.capabilities !== undefined &&
       !canQueueOfflineDriveStructuralMutation(options.capabilities)
@@ -203,15 +217,22 @@ export async function executeDriveMoveToTrash(
       const mutationIds: string[] = [];
       for (const target of targets) {
         const perItemShares = getCachedActiveShareCount(options.queryClient, target.id) ?? 0;
-        const record = await enqueueDriveItemTrash(queueEngine, {
-          itemId: target.id,
-          name: target.name,
-          kind: target.kind,
-          knownActiveShareCount: perItemShares,
-          confirmRevokeShares: Boolean(warning),
-          expectedWriteEtag: target.write_etag ?? null,
-          ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
-        });
+        const record = await enqueueDriveItemTrash(
+          queueEngine,
+          {
+            itemId: target.id,
+            name: target.name,
+            kind: target.kind,
+            parentId: target.parent_id ?? null,
+            knownActiveShareCount: perItemShares,
+            confirmRevokeShares: Boolean(warning),
+            expectedWriteEtag: target.write_etag ?? null,
+            baseContentSha256: target.content_sha256 ?? null,
+            ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
+          },
+          options.durableStore ?? undefined,
+          options.driveStagingStore ?? undefined,
+        );
         queuedEntries.push({ id: record.id, item: target });
         mutationIds.push(record.id);
         itemByMutationId.set(record.id, target);

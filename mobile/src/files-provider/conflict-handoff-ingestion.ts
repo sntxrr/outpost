@@ -36,6 +36,7 @@ export interface FilesProviderConflictIngestionResult {
   readonly deduplicated: number;
   readonly mismatchedDiscarded: number;
   readonly invalidDiscarded: number;
+  readonly deferredNewerSchema: number;
   readonly failed: number;
 }
 
@@ -244,98 +245,134 @@ export function createFilesProviderConflictIngestor(
     pendingUploadsDir,
   } = options;
 
-  return {
-    async ingestForAccount(account) {
-      const expectedOrigin = normalizeInstanceOrigin(account.instanceUrl);
-      const expectedUserId = account.userId.trim();
-      const entries = await store.listConflictFiles();
+  let inFlightChain: Promise<void> = Promise.resolve();
+  const processedConflictIdsByAccount = new Map<string, Set<string>>();
 
-      let ingested = 0;
-      let deduplicated = 0;
-      let mismatchedDiscarded = 0;
-      let invalidDiscarded = 0;
-      let failed = 0;
+  async function runIngestForAccount(
+    account: ActiveFilesProviderAccount,
+  ): Promise<FilesProviderConflictIngestionResult> {
+    const expectedOrigin = normalizeInstanceOrigin(account.instanceUrl);
+    const expectedUserId = account.userId.trim();
+    const accountKey = `${expectedOrigin}|${expectedUserId}`;
+    let processedConflictIds = processedConflictIdsByAccount.get(accountKey);
+    if (!processedConflictIds) {
+      processedConflictIds = new Set<string>();
+      processedConflictIdsByAccount.set(accountKey, processedConflictIds);
+    }
+    const entries = await store.listConflictFiles();
 
-      for (const entry of entries) {
-        if (!entry.parsed.ok) {
-          await store.deleteConflictEntry(entry).catch(() => undefined);
-          invalidDiscarded += 1;
+    let ingested = 0;
+    let deduplicated = 0;
+    let mismatchedDiscarded = 0;
+    let invalidDiscarded = 0;
+    let deferredNewerSchema = 0;
+    let failed = 0;
+
+    for (const entry of entries) {
+      if (!entry.parsed.ok) {
+        // Leave newer schemaVersion entries untouched on disk so an app update can
+        // ingest them; quarantine malformed/corrupt entries instead of dropping them.
+        if (entry.parsed.unsupportedNewerSchemaVersion) {
+          deferredNewerSchema += 1;
+          continue;
+        }
+        await store
+          .quarantineConflictEntry(entry, entry.parsed.reason)
+          .catch(() => undefined);
+        invalidDiscarded += 1;
+        continue;
+      }
+
+      const env = entry.parsed.envelope;
+      if (env.instanceUrl !== expectedOrigin || env.userId !== expectedUserId) {
+        await store.deleteConflictEntry(entry).catch(() => undefined);
+        mismatchedDiscarded += 1;
+        continue;
+      }
+
+      try {
+        const pendingChangeId = `chg_fp_${env.conflictId}`;
+        const existingConflict = await driveStagingStore.getConflictByConflictId(env.conflictId);
+        const existingPending = await durableStore.getPendingChangeById(pendingChangeId);
+        if ((existingConflict && existingPending) || processedConflictIds.has(env.conflictId)) {
+          await store.deleteConflictEntry(entry);
+          deduplicated += 1;
           continue;
         }
 
-        const env = entry.parsed.envelope;
-        if (env.instanceUrl !== expectedOrigin || env.userId !== expectedUserId) {
-          await store.deleteConflictEntry(entry).catch(() => undefined);
-          mismatchedDiscarded += 1;
-          continue;
-        }
+        let stagedLocalRelPath: string | null = null;
+        let stagedServerRelPath: string | null = null;
+        let localBytes: Uint8Array | null = null;
+        let serverBytes: Uint8Array | null = null;
 
-        try {
-          const pendingChangeId = `chg_fp_${env.conflictId}`;
-          const existingConflict = await driveStagingStore.getConflictByConflictId(env.conflictId);
-          const existingPending = await durableStore.getPendingChangeById(pendingChangeId);
-          if (existingConflict || existingPending) {
-            await store.deleteConflictEntry(entry);
-            deduplicated += 1;
+        if (env.localVersion.relativePath) {
+          localBytes = await store.readStagedBytes(env.localVersion.relativePath);
+          if (!localBytes) {
+            // Never stage an empty conflict or delete the hand-off entry when the
+            // user's staged bytes cannot be read.
+            failed += 1;
             continue;
           }
-
-          let stagedLocalRelPath: string | null = null;
-          let stagedServerRelPath: string | null = null;
-          let localBytes: Uint8Array | null = null;
-          let serverBytes: Uint8Array | null = null;
-
-          if (env.localVersion.relativePath) {
-            localBytes = await store.readStagedBytes(env.localVersion.relativePath);
-            if (localBytes && binaryFiles && pendingUploadsDir) {
-              const rel = `drive-conflicts/${env.conflictId}/local-${sanitizeSegment(env.itemName)}`;
-              if (filesystem) {
-                await filesystem.ensureDir(
-                  joinStoragePath(pendingUploadsDir, 'drive-conflicts', env.conflictId),
-                );
-              }
-              await binaryFiles.writeBytes(joinStoragePath(pendingUploadsDir, rel), localBytes);
-              stagedLocalRelPath = rel;
-            }
+          const actualLocalSha = sha256HexBytes(localBytes);
+          if (
+            env.localVersion.contentSha256 &&
+            actualLocalSha !== env.localVersion.contentSha256.toLowerCase()
+          ) {
+            failed += 1;
+            continue;
           }
-
-          if (env.serverVersion?.relativePath) {
-            serverBytes = await store.readStagedBytes(env.serverVersion.relativePath);
-            if (serverBytes && binaryFiles && pendingUploadsDir) {
-              const rel = `drive-conflicts/${env.conflictId}/server-${sanitizeSegment(env.itemName)}`;
-              if (filesystem) {
-                await filesystem.ensureDir(
-                  joinStoragePath(pendingUploadsDir, 'drive-conflicts', env.conflictId),
-                );
-              }
-              await binaryFiles.writeBytes(joinStoragePath(pendingUploadsDir, rel), serverBytes);
-              stagedServerRelPath = rel;
+          if (binaryFiles && pendingUploadsDir) {
+            const rel = `drive-conflicts/${env.conflictId}/local-${sanitizeSegment(env.itemName)}`;
+            if (filesystem) {
+              await filesystem.ensureDir(
+                joinStoragePath(pendingUploadsDir, 'drive-conflicts', env.conflictId),
+              );
             }
+            await binaryFiles.writeBytes(joinStoragePath(pendingUploadsDir, rel), localBytes);
+            stagedLocalRelPath = rel;
           }
+        }
 
-          const localByteSize =
-            env.localVersion.byteSize ??
-            localBytes?.byteLength ??
-            (typeof env.localVersion.contentText === 'string'
-              ? new TextEncoder().encode(env.localVersion.contentText).byteLength
-              : 0);
-          const localSha256 =
-            env.localVersion.contentSha256 ??
-            (localBytes
-              ? sha256HexBytes(localBytes)
-              : typeof env.localVersion.contentText === 'string'
-                ? sha256Hex(env.localVersion.contentText)
-                : '');
+        if (env.serverVersion?.relativePath) {
+          serverBytes = await store.readStagedBytes(env.serverVersion.relativePath);
+          if (serverBytes && binaryFiles && pendingUploadsDir) {
+            const rel = `drive-conflicts/${env.conflictId}/server-${sanitizeSegment(env.itemName)}`;
+            if (filesystem) {
+              await filesystem.ensureDir(
+                joinStoragePath(pendingUploadsDir, 'drive-conflicts', env.conflictId),
+              );
+            }
+            await binaryFiles.writeBytes(joinStoragePath(pendingUploadsDir, rel), serverBytes);
+            stagedServerRelPath = rel;
+          }
+        }
 
-          const action = mapMutationKindToAction(env.mutationKind);
-          const payload = buildPendingPayloadForEnvelope(
-            env,
-            stagedLocalRelPath,
-            localSha256,
-            localByteSize,
-          );
+        const localByteSize =
+          env.localVersion.byteSize ??
+          localBytes?.byteLength ??
+          (typeof env.localVersion.contentText === 'string'
+            ? new TextEncoder().encode(env.localVersion.contentText).byteLength
+            : 0);
+        const localSha256 =
+          env.localVersion.contentSha256 ??
+          (localBytes
+            ? sha256HexBytes(localBytes)
+            : typeof env.localVersion.contentText === 'string'
+              ? sha256Hex(env.localVersion.contentText)
+              : '');
 
-          await durableStore.enqueuePendingChange({
+        const action = mapMutationKindToAction(env.mutationKind);
+        const payload = buildPendingPayloadForEnvelope(
+          env,
+          stagedLocalRelPath,
+          localSha256,
+          localByteSize,
+        );
+
+        // Commit both pending_changes and drive_conflicts inside a single SQLite
+        // transaction (also repairing any half-written record left by an earlier crash).
+        await driveStagingStore.saveIngestedConflictAtomically({
+          pendingChange: {
             id: pendingChangeId,
             itemKey: driveItemQueueKey(env.itemId),
             entityType: 'drive',
@@ -347,13 +384,10 @@ export function createFilesProviderConflictIngestor(
             status: 'conflict',
             displayLabel: buildDisplayLabel(env),
             createdAt: env.createdAt,
-          });
-          await durableStore.updatePendingChange(pendingChangeId, {
             lastError: buildConflictErrorMessage(env),
             lastErrorCode: mapConflictKindToErrorCode(env.conflictKind),
-          });
-
-          await driveStagingStore.saveConflict({
+          },
+          conflict: {
             pendingChangeId,
             conflictId: env.conflictId,
             source: env.source,
@@ -379,27 +413,42 @@ export function createFilesProviderConflictIngestor(
             serverModifiedAt: env.serverVersion?.modifiedAt ?? null,
             serverModifiedDeviceName: env.serverVersion?.lastModifiedDeviceName ?? null,
             serverModifiedSource: env.serverVersion?.lastModifiedSource ?? null,
-          });
+          },
+        });
 
-          // Delete from shared hand-off container ONLY AFTER durable SQLite commit succeeds.
-          await store.deleteConflictEntry(entry);
-          ingested += 1;
-        } catch {
-          failed += 1;
-        }
+        // Mark processed in-memory right after SQLite commit so even if the file
+        // delete fails, a subsequent run won't resurrect a resolved conflict.
+        processedConflictIds.add(env.conflictId);
+        // Delete from shared hand-off container ONLY AFTER durable SQLite commit succeeds.
+        await store.deleteConflictEntry(entry);
+        ingested += 1;
+      } catch {
+        failed += 1;
       }
+    }
 
-      if (ingested > 0 && queueEngine) {
-        await queueEngine.refreshSnapshot().catch(() => undefined);
-      }
+    if (ingested > 0 && queueEngine) {
+      await queueEngine.refreshSnapshot().catch(() => undefined);
+    }
 
-      return {
-        ingested,
-        deduplicated,
-        mismatchedDiscarded,
-        invalidDiscarded,
-        failed,
-      };
+    return {
+      ingested,
+      deduplicated,
+      mismatchedDiscarded,
+      invalidDiscarded,
+      deferredNewerSchema,
+      failed,
+    };
+  }
+
+  return {
+    ingestForAccount(account) {
+      const run = inFlightChain.then(() => runIngestForAccount(account));
+      inFlightChain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   };
 }

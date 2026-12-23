@@ -50,6 +50,7 @@ import {
 import {
   getPendingOfflineFolderChildren,
   listCachedDriveFolders,
+  projectPendingDriveChanges,
 } from './drive-offline';
 import {
   createDriveFolder,
@@ -554,12 +555,19 @@ function DriveFolderPickerBody({
   const folders = useMemo(() => {
     const excluded = new Set(excludeIds);
     const base = isOffline ? cachedOfflineFolders : (children.data ?? []);
+    const projected = queueSnapshot
+      ? projectPendingDriveChanges(
+          base,
+          { kind: 'folder', folderId: current?.id ?? null },
+          queueSnapshot.items,
+        ).filter((item) => item.kind === 'folder')
+      : base;
     const pending = queueSnapshot
       ? getPendingOfflineFolderChildren(current?.id ?? null, queueSnapshot.items)
       : [];
     const seen = new Set<string>();
     const merged: DriveItem[] = [];
-    for (const folder of [...base, ...pending]) {
+    for (const folder of [...projected, ...pending]) {
       if (excluded.has(folder.id) || seen.has(folder.id)) {
         continue;
       }

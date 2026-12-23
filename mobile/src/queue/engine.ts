@@ -1190,6 +1190,9 @@ export function createPendingChangesEngine(
       nextRetryAt: null,
       lastError: null,
       lastErrorCode: null,
+      ...(overrides?.idempotencyKey !== undefined
+        ? { idempotencyKey: overrides.idempotencyKey }
+        : {}),
       ...(overrides?.ifMatch !== undefined ? { ifMatch: overrides.ifMatch } : {}),
       ...(overrides?.payload !== undefined ? { payload: overrides.payload } : {}),
       updatedAt: clock.nowIso(),
