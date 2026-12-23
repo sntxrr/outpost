@@ -6,6 +6,9 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /**
@@ -217,14 +220,52 @@ class DocumentsProviderStateStore(
       }
       childIds.add(merged.id)
     }
-    // Preserve any locally queued offline new-file placeholders in this folder so they
-    // remain visible until replayed to the server.
-    for (pending in listPendingWritesLocked()) {
-      if (pending.isNewPendingDocument &&
-        (pending.parentId ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID) == parentDocumentId &&
-        !childIds.contains(pending.documentId)
-      ) {
-        childIds.add(pending.documentId)
+    // Overlay local pending creates, renames, moves, and active Trash deletes so a folder
+    // refresh never temporarily reverts the user's queued offline changes (L3).
+    val pendingMutations = listPendingMutationsLocked()
+    val pendingTrashedIds = pendingMutations
+      .filter { it.kind == DocumentMutationKind.ITEM_TRASH && it.status == PendingMutationStatus.PENDING }
+      .map { resolveServerIdLocked(snapshot, it.documentId) }
+      .toSet()
+    if (pendingTrashedIds.isNotEmpty()) {
+      childIds.removeAll { it in pendingTrashedIds }
+    }
+    for (pending in pendingMutations) {
+      if (pending.status != PendingMutationStatus.PENDING) continue
+      when (pending.kind) {
+        DocumentMutationKind.FILE_CREATE,
+        DocumentMutationKind.FOLDER_CREATE -> {
+          val pParent = resolveServerIdLocked(snapshot, pending.parentId ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID)
+          if (pParent == parentDocumentId && !childIds.contains(pending.documentId)) {
+            childIds.add(pending.documentId)
+          }
+        }
+        DocumentMutationKind.ITEM_RENAME -> {
+          val resolvedId = resolveServerIdLocked(snapshot, pending.documentId)
+          snapshot.items[resolvedId]?.let { existing ->
+            snapshot.items[resolvedId] = existing.copy(name = pending.fileName)
+          }
+        }
+        DocumentMutationKind.ITEM_MOVE -> {
+          val resolvedId = resolveServerIdLocked(snapshot, pending.documentId)
+          val dstParent = resolveServerIdLocked(
+            snapshot,
+            pending.targetParentId ?: DocumentsProviderConstants.ROOT_DOCUMENT_ID
+          )
+          if (dstParent == parentDocumentId) {
+            if (!childIds.contains(resolvedId)) {
+              childIds.add(resolvedId)
+            }
+            snapshot.items[resolvedId]?.let { existing ->
+              snapshot.items[resolvedId] = existing.copy(
+                parentId = dstParent.takeIf { it != DocumentsProviderConstants.ROOT_DOCUMENT_ID }
+              )
+            }
+          } else {
+            childIds.removeAll { it == resolvedId }
+          }
+        }
+        else -> {}
       }
     }
     snapshot.listings[parentDocumentId] = ListingRecord(childIds = childIds, fetchedAtMs = fetchedAtMs)
@@ -239,7 +280,131 @@ class DocumentsProviderStateStore(
     }
   }
 
-  // MARK: - Durable Pending Writes Staging (noBackupFilesDir only)
+  // MARK: - Temp-ID -> Server-ID Mapping & Causal Output Chaining
+
+  fun recordIdMapping(localId: String, serverId: String) = synchronized(lock) {
+    if (localId.isBlank() || serverId.isBlank() || localId == serverId) return
+    val snapshot = readMetadataLocked()
+    snapshot.idMappings[localId] = serverId
+    writeMetadataLocked(snapshot)
+  }
+
+  fun resolveServerId(rawId: String?): String? = synchronized(lock) {
+    val clean = rawId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val snapshot = readMetadataLocked()
+    var cursor = clean
+    val visited = mutableSetOf<String>()
+    while (visited.add(cursor)) {
+      val mapped = snapshot.idMappings[cursor] ?: break
+      cursor = mapped
+    }
+    if (cursor.startsWith(DocumentsProviderConstants.PENDING_DOCUMENT_PREFIX)) null else cursor
+  }
+
+  fun resolveIdOrOriginal(rawId: String?): String? = synchronized(lock) {
+    val clean = rawId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    resolveServerIdLocked(readMetadataLocked(), clean)
+  }
+
+  /**
+   * Atomically records a completed mutation's server outputs (resolved server ID, updated
+   * strong `write_etag`, name, parentId, contentSha256) and chains them forward into every
+   * remaining queued [PendingDocumentMutation] referencing [localId] or [serverId].
+   */
+  fun propagateMutationCompletion(
+    localId: String,
+    serverId: String,
+    updatedWriteETag: String? = null,
+    updatedName: String? = null,
+    updatedParentId: String? = null,
+    updatedContentSha256: String? = null,
+    excludeMutationId: String? = null
+  ) = synchronized(lock) {
+    val snapshot = readMetadataLocked()
+    val normalizedETag = DocumentMetadataHelper.normalizedStrongETag(updatedWriteETag)
+    if (localId.isNotBlank() && serverId.isNotBlank() && localId != serverId) {
+      snapshot.idMappings[localId] = serverId
+    }
+    if (normalizedETag != null) {
+      snapshot.writeETags[serverId] = normalizedETag
+      if (localId != serverId) {
+        snapshot.writeETags[localId] = normalizedETag
+      }
+      snapshot.items[serverId]?.let { existing ->
+        snapshot.items[serverId] = existing.copy(
+          writeETag = normalizedETag,
+          contentSha256 = updatedContentSha256 ?: existing.contentSha256
+        )
+      }
+    }
+    writeMetadataLocked(snapshot)
+
+    // Chain outputs onto remaining queued mutations.
+    val mutations = listPendingMutationsLocked()
+    for (m in mutations) {
+      if (m.mutationId == excludeMutationId) continue
+      var changed = false
+      var next = m
+
+      val targetsThisItem = m.documentId == localId || m.documentId == serverId
+      if (targetsThisItem) {
+        if (m.documentId == localId && localId != serverId) {
+          next = next.copy(documentId = serverId)
+          changed = true
+        }
+        // Once the initial FILE_CREATE finishes and assigns a server ID, any later
+        // follow-up write queued for the same file MUST replay as FILE_EDIT (H4).
+        if (next.kind == DocumentMutationKind.FILE_CREATE && !serverId.startsWith(DocumentsProviderConstants.PENDING_DOCUMENT_PREFIX)) {
+          next = next.copy(kind = DocumentMutationKind.FILE_EDIT)
+          changed = true
+        }
+        if (normalizedETag != null && !next.isFolder) {
+          next = next.copy(baseWriteETag = normalizedETag)
+          changed = true
+        }
+        if (!updatedContentSha256.isNullOrBlank() && !next.isFolder) {
+          next = next.copy(baseContentSha256 = updatedContentSha256.lowercase())
+          changed = true
+        }
+        // Only propagate name into follow-up edits/moves/trashes (not an explicit rename's target name).
+        if (!updatedName.isNullOrBlank() && next.kind != DocumentMutationKind.ITEM_RENAME) {
+          next = next.copy(fileName = updatedName)
+          changed = true
+        } else if (!updatedName.isNullOrBlank() && next.kind == DocumentMutationKind.ITEM_RENAME) {
+          next = next.copy(previousName = updatedName)
+          changed = true
+        }
+        if (updatedParentId != null && next.kind != DocumentMutationKind.ITEM_MOVE) {
+          next = next.copy(parentId = updatedParentId.takeIf { it != DocumentsProviderConstants.ROOT_DOCUMENT_ID })
+          changed = true
+        }
+      }
+
+      if (localId != serverId) {
+        if (next.parentId == localId) {
+          next = next.copy(parentId = serverId)
+          changed = true
+        }
+        if (next.sourceParentId == localId) {
+          next = next.copy(sourceParentId = serverId)
+          changed = true
+        }
+        if (next.targetParentId == localId) {
+          next = next.copy(targetParentId = serverId)
+          changed = true
+        }
+      }
+
+      if (changed) {
+        writeAtomically(
+          stagedWriteMetadataFile(next.mutationId),
+          next.toJson().toString().toByteArray(Charsets.UTF_8)
+        )
+      }
+    }
+  }
+
+  // MARK: - Durable Unified Pending Mutations & Writes Staging (noBackupFilesDir only)
 
   fun stagedWritePayloadFile(writeId: String): File {
     pendingWritesDir.mkdirs()
@@ -256,45 +421,220 @@ class DocumentsProviderStateStore(
     return File(downloadsDir, "$prefix.bin")
   }
 
-  fun savePendingWrite(record: PendingDocumentWrite) = synchronized(lock) {
+  fun savePendingMutation(mutation: PendingDocumentMutation): PendingDocumentMutation = synchronized(lock) {
     pendingWritesDir.mkdirs()
-    // Coalesce repeated offline edits to the same documentId while preserving the
-    // original server baseWriteETag so reconnect conflict detection stays accurate.
-    val previousForDoc = listPendingWritesLocked().filter {
-      it.documentId == record.documentId && it.writeId != record.writeId
-    }
-    val preservedBaseETag = previousForDoc.firstOrNull()?.baseWriteETag ?: record.baseWriteETag
-    val effectiveRecord = if (preservedBaseETag != null && record.baseWriteETag == null) {
-      record.copy(baseWriteETag = preservedBaseETag)
-    } else {
-      record
-    }
+    val seq = if (mutation.sequence > 0L) mutation.sequence else allocateNextSequenceLocked()
+    val effective = mutation.copy(sequence = seq)
     writeAtomically(
-      stagedWriteMetadataFile(effectiveRecord.writeId),
-      effectiveRecord.toJson().toString().toByteArray(Charsets.UTF_8)
+      stagedWriteMetadataFile(effective.mutationId),
+      effective.toJson().toString().toByteArray(Charsets.UTF_8)
     )
-    for (old in previousForDoc) {
-      File(pendingWritesDir, "${old.writeId}.json").delete()
-      File(pendingWritesDir, "${old.writeId}.bin").delete()
+    effective
+  }
+
+  fun updatePendingMutation(mutation: PendingDocumentMutation): PendingDocumentMutation = synchronized(lock) {
+    pendingWritesDir.mkdirs()
+    writeAtomically(
+      stagedWriteMetadataFile(mutation.mutationId),
+      mutation.toJson().toString().toByteArray(Charsets.UTF_8)
+    )
+    mutation
+  }
+
+  fun getPendingMutation(mutationId: String): PendingDocumentMutation? = synchronized(lock) {
+    val file = File(pendingWritesDir, "$mutationId.json")
+    readJson(file)?.let(PendingDocumentMutation::fromJson)
+  }
+
+  fun listPendingMutations(): List<PendingDocumentMutation> = synchronized(lock) {
+    listPendingMutationsLocked()
+  }
+
+  fun hasPendingMutationsForDocument(documentId: String): Boolean = synchronized(lock) {
+    val snapshot = readMetadataLocked()
+    val resolvedTarget = resolveServerIdLocked(snapshot, documentId)
+    listPendingMutationsLocked().any { m ->
+      m.documentId == documentId || resolveServerIdLocked(snapshot, m.documentId) == resolvedTarget
+    }
+  }
+
+  /**
+   * Returns true if any queued mutation targets a direct or transitive descendant of
+   * [folderId] (walking cached parent chains and pending move/create parents) (M8).
+   */
+  fun hasPendingMutationsUnderFolder(folderId: String): Boolean = synchronized(lock) {
+    val snapshot = readMetadataLocked()
+    val resolvedFolder = resolveServerIdLocked(snapshot, folderId)
+    val mutations = listPendingMutationsLocked()
+    mutations.any { m ->
+      isMutationInsideFolderLocked(snapshot, mutations, m, resolvedFolder)
+    }
+  }
+
+  fun isMutationInsideFolder(
+    mutation: PendingDocumentMutation,
+    folderId: String
+  ): Boolean = synchronized(lock) {
+    val snapshot = readMetadataLocked()
+    val resolvedFolder = resolveServerIdLocked(snapshot, folderId)
+    val mutations = listPendingMutationsLocked()
+    isMutationInsideFolderLocked(snapshot, mutations, mutation, resolvedFolder)
+  }
+
+  private fun isMutationInsideFolderLocked(
+    snapshot: MetadataSnapshot,
+    allMutations: List<PendingDocumentMutation>,
+    mutation: PendingDocumentMutation,
+    resolvedFolderId: String
+  ): Boolean {
+    val candidateParents = listOfNotNull(
+      mutation.parentId,
+      mutation.sourceParentId,
+      mutation.targetParentId,
+      snapshot.items[mutation.documentId]?.parentId,
+      snapshot.items[resolveServerIdLocked(snapshot, mutation.documentId)]?.parentId
+    )
+    for (p in candidateParents) {
+      if (isSelfOrDescendantOfLocked(snapshot, allMutations, p, resolvedFolderId)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private fun isSelfOrDescendantOfLocked(
+    snapshot: MetadataSnapshot,
+    allMutations: List<PendingDocumentMutation>,
+    startId: String,
+    targetAncestorId: String
+  ): Boolean {
+    var cursor: String? = startId
+    val visited = mutableSetOf<String>()
+    while (!cursor.isNullOrBlank() && cursor != DocumentsProviderConstants.ROOT_DOCUMENT_ID) {
+      val resolved = resolveServerIdLocked(snapshot, cursor)
+      if (resolved == targetAncestorId || cursor == targetAncestorId) {
+        return true
+      }
+      if (!visited.add(resolved)) break
+      val fromCache = snapshot.items[resolved]?.parentId ?: snapshot.items[cursor]?.parentId
+      val fromMutation = allMutations.firstOrNull {
+        val mid = resolveServerIdLocked(snapshot, it.documentId)
+        mid == resolved || it.documentId == cursor
+      }?.let { it.sourceParentId ?: it.parentId }
+      cursor = fromCache ?: fromMutation
+    }
+    return false
+  }
+
+  /**
+   * Transitions any `HELD_CAPABILITY` mutations back to `PENDING` once the connected
+   * Instance advertises `drive_mutation_preconditions` (M2).
+   */
+  fun releaseCapabilityHeldMutations(): Int = synchronized(lock) {
+    var count = 0
+    for (m in listPendingMutationsLocked()) {
+      if (m.status == PendingMutationStatus.HELD_CAPABILITY) {
+        writeAtomically(
+          stagedWriteMetadataFile(m.mutationId),
+          m.copy(status = PendingMutationStatus.PENDING).toJson().toString().toByteArray(Charsets.UTF_8)
+        )
+        count += 1
+      }
+    }
+    count
+  }
+
+  fun removePendingMutation(mutationId: String) = synchronized(lock) {
+    File(pendingWritesDir, "$mutationId.json").delete()
+    File(pendingWritesDir, "$mutationId.bin").delete()
+  }
+
+  fun removePendingMutationsForDocument(documentId: String) = synchronized(lock) {
+    for (m in listPendingMutationsLocked()) {
+      if (m.documentId == documentId) {
+        File(pendingWritesDir, "${m.mutationId}.json").delete()
+        File(pendingWritesDir, "${m.mutationId}.bin").delete()
+      }
+    }
+  }
+
+  fun savePendingWrite(
+    record: PendingDocumentWrite,
+    baseContentSha256: String? = null,
+    activeInFlightMutationIds: Set<String> = emptySet()
+  ) = synchronized(lock) {
+    pendingWritesDir.mkdirs()
+    val allForDoc = listPendingMutationsLocked().filter { it.documentId == record.documentId }
+    // Coalesce repeated offline edits to the same documentId ONLY when there is no
+    // intervening structural mutation and the earlier file write is NOT currently in flight (H4).
+    val lastForDoc = allForDoc.lastOrNull()
+    val canCoalesceWith = if (lastForDoc != null &&
+      lastForDoc.isFileWrite &&
+      lastForDoc.status == PendingMutationStatus.PENDING &&
+      lastForDoc.mutationId != record.writeId &&
+      lastForDoc.mutationId !in activeInFlightMutationIds
+    ) {
+      lastForDoc
+    } else {
+      null
+    }
+
+    val cachedItem = readMetadataLocked().items[record.documentId]
+    val preservedBaseETag = canCoalesceWith?.baseWriteETag ?: record.baseWriteETag
+    // Strictly preserve the base SHA captured at open time (never re-reading a potentially
+    // refreshed cache entry at commit time!) (C1).
+    val preservedBaseSha = canCoalesceWith?.baseContentSha256 ?: baseContentSha256?.trim()?.lowercase()
+    val seq = canCoalesceWith?.sequence ?: allocateNextSequenceLocked()
+    val hasEarlierCreate = allForDoc.any { it.kind == DocumentMutationKind.FILE_CREATE }
+    val effectiveKind = when {
+      canCoalesceWith?.kind == DocumentMutationKind.FILE_CREATE -> DocumentMutationKind.FILE_CREATE
+      hasEarlierCreate -> DocumentMutationKind.FILE_EDIT
+      record.isNewPendingDocument -> DocumentMutationKind.FILE_CREATE
+      else -> DocumentMutationKind.FILE_EDIT
+    }
+    val effectiveMutation = PendingDocumentMutation(
+      mutationId = record.writeId,
+      sequence = seq,
+      kind = effectiveKind,
+      status = PendingMutationStatus.PENDING,
+      documentId = record.documentId,
+      itemKind = "file",
+      parentId = record.parentId,
+      fileName = record.fileName,
+      mimeType = cachedItem?.mimeType,
+      baseWriteETag = preservedBaseETag,
+      baseContentSha256 = preservedBaseSha,
+      byteSize = record.byteSize,
+      sha256Hex = record.sha256Hex,
+      idempotencyKey = record.idempotencyKey,
+      instanceUrl = record.instanceUrl,
+      userId = record.userId,
+      createdAtMs = record.createdAtMs
+    )
+    writeAtomically(
+      stagedWriteMetadataFile(effectiveMutation.mutationId),
+      effectiveMutation.toJson().toString().toByteArray(Charsets.UTF_8)
+    )
+    if (canCoalesceWith != null) {
+      File(pendingWritesDir, "${canCoalesceWith.mutationId}.json").delete()
+      File(pendingWritesDir, "${canCoalesceWith.mutationId}.bin").delete()
     }
   }
 
   fun getPendingWrite(writeId: String): PendingDocumentWrite? = synchronized(lock) {
-    val file = File(pendingWritesDir, "$writeId.json")
-    readJson(file)?.let(PendingDocumentWrite::fromJson)
+    getPendingMutation(writeId)?.toPendingDocumentWrite()
   }
 
   fun findPendingWriteForDocument(documentId: String): PendingDocumentWrite? = synchronized(lock) {
-    listPendingWritesLocked().lastOrNull { it.documentId == documentId }
+    listPendingMutationsLocked().lastOrNull { it.documentId == documentId && it.isFileWrite }?.toPendingDocumentWrite()
   }
 
   fun listPendingWrites(): List<PendingDocumentWrite> = synchronized(lock) {
-    listPendingWritesLocked()
+    listPendingMutationsLocked().mapNotNull { it.toPendingDocumentWrite() }
   }
 
   fun removePendingWrite(writeId: String) = synchronized(lock) {
-    File(pendingWritesDir, "$writeId.json").delete()
-    File(pendingWritesDir, "$writeId.bin").delete()
+    removePendingMutation(writeId)
   }
 
   fun clearAll() = synchronized(lock) {
@@ -313,8 +653,29 @@ class DocumentsProviderStateStore(
   private data class MetadataSnapshot(
     val items: MutableMap<String, DriveDocumentItem> = mutableMapOf(),
     val writeETags: MutableMap<String, String> = mutableMapOf(),
-    val listings: MutableMap<String, ListingRecord> = mutableMapOf()
+    val listings: MutableMap<String, ListingRecord> = mutableMapOf(),
+    val idMappings: MutableMap<String, String> = mutableMapOf(),
+    var nextMutationSequence: Long = 1L
   )
+
+  private fun allocateNextSequenceLocked(): Long {
+    val snapshot = readMetadataLocked()
+    val maxExisting = listPendingMutationsLocked().maxOfOrNull { it.sequence } ?: 0L
+    val next = maxOf(snapshot.nextMutationSequence, maxExisting + 1L)
+    snapshot.nextMutationSequence = next + 1L
+    writeMetadataLocked(snapshot)
+    return next
+  }
+
+  private fun resolveServerIdLocked(snapshot: MetadataSnapshot, id: String): String {
+    var cursor = id
+    val visited = mutableSetOf<String>()
+    while (visited.add(cursor)) {
+      val mapped = snapshot.idMappings[cursor] ?: break
+      cursor = mapped
+    }
+    return cursor
+  }
 
   private fun readMetadataLocked(): MetadataSnapshot {
     val json = readJson(metadataFile) ?: return MetadataSnapshot()
@@ -360,6 +721,18 @@ class DocumentsProviderStateStore(
       }
     }
 
+    json.optJSONObject("idMappings")?.let { mapObj ->
+      val keys = mapObj.keys()
+      while (keys.hasNext()) {
+        val key = keys.next()
+        val value = mapObj.optString(key, "").trim()
+        if (key.isNotBlank() && value.isNotEmpty()) {
+          snapshot.idMappings[key] = value
+        }
+      }
+    }
+
+    snapshot.nextMutationSequence = json.optLong("nextMutationSequence", 1L).coerceAtLeast(1L)
     return snapshot
   }
 
@@ -382,18 +755,28 @@ class DocumentsProviderStateStore(
           .put("childIds", JSONArray(v.childIds))
       )
     }
+    val idMappingsObj = JSONObject()
+    for ((k, v) in snapshot.idMappings) {
+      idMappingsObj.put(k, v)
+    }
     root.put("items", itemsObj)
     root.put("writeETags", etagsObj)
     root.put("listings", listingsObj)
+    root.put("idMappings", idMappingsObj)
+    root.put("nextMutationSequence", snapshot.nextMutationSequence)
     writeAtomically(metadataFile, root.toString().toByteArray(Charsets.UTF_8))
   }
 
-  private fun listPendingWritesLocked(): List<PendingDocumentWrite> {
+  private fun listPendingMutationsLocked(): List<PendingDocumentMutation> {
     if (!pendingWritesDir.isDirectory) return emptyList()
     val files = pendingWritesDir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
       ?: return emptyList()
-    return files.mapNotNull { readJson(it)?.let(PendingDocumentWrite::fromJson) }
-      .sortedWith(compareBy<PendingDocumentWrite> { it.createdAtMs }.thenBy { it.writeId })
+    return files.mapNotNull { readJson(it)?.let(PendingDocumentMutation::fromJson) }
+      .sortedWith(
+        compareBy<PendingDocumentMutation> { it.sequence }
+          .thenBy { it.createdAtMs }
+          .thenBy { it.mutationId }
+      )
   }
 
   private fun readJson(file: File): JSONObject? {
@@ -408,16 +791,24 @@ class DocumentsProviderStateStore(
   private fun writeAtomically(target: File, bytes: ByteArray) {
     target.parentFile?.mkdirs()
     val tmp = File(target.parentFile, "${target.name}.tmp")
-    FileOutputStream(tmp).use { out ->
-      out.write(bytes)
-      out.fd.sync()
-    }
-    if (target.exists()) {
-      target.delete()
-    }
-    if (!tmp.renameTo(target)) {
-      tmp.copyTo(target, overwrite = true)
+    try {
+      FileOutputStream(tmp).use { out ->
+        out.write(bytes)
+        out.fd.sync()
+      }
+      try {
+        Files.move(
+          tmp.toPath(),
+          target.toPath(),
+          StandardCopyOption.REPLACE_EXISTING,
+          StandardCopyOption.ATOMIC_MOVE
+        )
+      } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+      }
+    } catch (t: Throwable) {
       tmp.delete()
+      throw t
     }
   }
 

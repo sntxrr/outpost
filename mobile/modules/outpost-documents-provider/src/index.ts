@@ -2,6 +2,7 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 
 import {
   DEFAULT_DOCUMENTS_ROOT_DOCUMENT_ID,
+  type HeldDocumentsTrashShareHold,
   type NativeDocumentsProviderBridge,
 } from './types';
 
@@ -11,6 +12,9 @@ interface RawOutpostDocumentsProviderNativeModule {
   notifyRootsChanged(): Promise<boolean>;
   notifyDocumentsChanged(parentDocumentId: string | null): Promise<boolean>;
   clearState(): Promise<void>;
+  listHeldTrashShareHolds?(): Promise<HeldDocumentsTrashShareHold[]>;
+  confirmPendingTrashShareHold?(mutationId: string): Promise<boolean>;
+  cancelPendingTrashShareHold?(mutationId: string): Promise<boolean>;
 }
 
 function getNativeModule(): RawOutpostDocumentsProviderNativeModule | null {
@@ -76,6 +80,31 @@ export function createNativeDocumentsProviderBridge(): NativeDocumentsProviderBr
       }
       await mod.clearState();
     },
+
+    async listHeldTrashShareHolds(): Promise<readonly HeldDocumentsTrashShareHold[]> {
+      const mod = getNativeModule();
+      if (!mod?.listHeldTrashShareHolds) {
+        return [];
+      }
+      const list = await mod.listHeldTrashShareHolds();
+      return Array.isArray(list) ? list : [];
+    },
+
+    async confirmPendingTrashShareHold(mutationId: string): Promise<boolean> {
+      const mod = getNativeModule();
+      if (!mod?.confirmPendingTrashShareHold) {
+        return false;
+      }
+      return Boolean(await mod.confirmPendingTrashShareHold(mutationId));
+    },
+
+    async cancelPendingTrashShareHold(mutationId: string): Promise<boolean> {
+      const mod = getNativeModule();
+      if (!mod?.cancelPendingTrashShareHold) {
+        return false;
+      }
+      return Boolean(await mod.cancelPendingTrashShareHold(mutationId));
+    },
   };
 }
 
@@ -89,4 +118,7 @@ export {
   DEFAULT_DOCUMENTS_ROOT_ID,
   DEFAULT_DOCUMENTS_ROOT_TITLE,
 } from './types';
-export type { NativeDocumentsProviderBridge } from './types';
+export type {
+  HeldDocumentsTrashShareHold,
+  NativeDocumentsProviderBridge,
+} from './types';

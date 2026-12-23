@@ -25,7 +25,8 @@ object OutpostDocumentsProviderRuntime {
         stateStore = DocumentsProviderStateStore(DocumentsProviderStateStore.defaultRootDir(appContext)),
         changeNotifier = AndroidDocumentsChangeNotifier(appContext),
         writeScheduler = WorkManagerDocumentsWriteScheduler(appContext),
-        tusUploader = OutpostTusDocumentsUploader(appContext)
+        tusUploader = OutpostTusDocumentsUploader(appContext),
+        conflictHandoffStore = DocumentsConflictHandoffStore(DocumentsConflictHandoffStore.defaultRootDir(appContext))
       )
       instance = created
       return created
