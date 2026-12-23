@@ -58,6 +58,37 @@ pub enum DriveError {
     #[error("OAuth error ({error}): {description}")]
     OAuthError { error: String, description: String },
 
+    /// OAuth token refresh failed with HTTP `400 invalid_grant`, optionally carrying
+    /// a server-confirmed Outpost Drive `revocation_action` (`"wipe"` or `"lock"`).
+    #[error("OAuth invalid_grant ({description})")]
+    OAuthInvalidGrant {
+        description: String,
+        revocation_action: Option<crate::protocol::RevocationAction>,
+    },
+
+    /// `GET /api/v1/sync/changes` returned HTTP `410 Gone` (`sync_cursor_expired`),
+    /// indicating the client cursor predates the retained change-log horizon.
+    #[error(
+        "sync cursor expired (pruned_before_seq={pruned_before_seq}, latest_seq={latest_seq})"
+    )]
+    SyncCursorExpired {
+        pruned_before_seq: i64,
+        latest_seq: i64,
+    },
+
+    /// Local SQLite database operation failed.
+    #[error("storage database error: {0}")]
+    StorageDb(String),
+
+    /// Durable SQLite database has a newer forward-only schema version than this
+    /// binary supports; refuse to open rather than discarding user data.
+    #[error("durable storage schema version {found} is newer than supported version {supported}; please update Outpost Drive")]
+    StorageSchemaTooNew { found: u32, supported: u32 },
+
+    /// Server-Sent Events stream decoding or connection failure.
+    #[error("SSE stream error: {0}")]
+    Sse(String),
+
     /// Loopback callback listener failed or timed out waiting for browser redirect.
     #[error("OAuth callback failed: {0}")]
     OAuthCallback(String),
