@@ -74,7 +74,13 @@ export {
   type MobileRuntimeContextValue,
   type MobileRuntimeProviderProps,
   type MobileUserProfile,
+  type StartupStorageError,
+  type StartupStorageErrorStage,
 } from './mobile-runtime-context';
+export {
+  StorageStartupErrorBanner,
+  type StorageStartupErrorBannerProps,
+} from './StorageStartupErrorBanner';
 export {
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,

@@ -35,6 +35,16 @@ import type {
 import type { MobileSyncEngine } from '../sync';
 import type { HostHttpScheduler } from './http';
 
+export type StartupStorageErrorStage = 'boot' | 'open_storage' | 'session_start';
+
+export interface StartupStorageError {
+  readonly message: string;
+  readonly code?: string;
+  readonly stage: StartupStorageErrorStage;
+  readonly occurredAt: string;
+  readonly attemptCount: number;
+}
+
 export interface MobileUserProfile {
   readonly id: string;
   readonly email: string;
@@ -82,6 +92,14 @@ export interface MobileRuntimeContextValue {
   readonly userProfile: MobileUserProfile | null;
   readonly refreshUserProfile: () => Promise<boolean>;
   readonly retryCredentialUnlock: () => Promise<void>;
+  /** Active signed-in startup/storage failure (null once local storage opens cleanly). */
+  readonly startupStorageError?: StartupStorageError | null;
+  /** Recorded startup/storage failures for the current session, surfaced in Dev Diagnostics. */
+  readonly startupStorageErrors?: readonly StartupStorageError[];
+  /** True while a manual Retry of signed-in storage startup is in progress. */
+  readonly retryingStartupStorage?: boolean;
+  /** Retries opening local storage and starting the signed-in session (#1308). */
+  readonly retryStartupStorage?: () => void;
 }
 
 const MobileRuntimeContext = createContext<MobileRuntimeContextValue | null>(null);

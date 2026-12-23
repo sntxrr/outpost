@@ -100,7 +100,8 @@ class DurableIntakeCopier(
     private const val SNIFF_BYTES: Int = 4096
     private const val BUFFER_BYTES: Int = 16 * 1024
 
-    fun defaultIntakeDir(context: Context): File = File(context.noBackupFilesDir, INTAKE_DIR_NAME)
+    fun defaultIntakeDir(context: Context): File =
+      File(context.noBackupFilesDir ?: context.filesDir, INTAKE_DIR_NAME)
   }
 
   fun copyToDurableIntake(uri: String): CopiedIntakeFile {

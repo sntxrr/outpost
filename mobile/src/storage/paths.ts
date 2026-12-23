@@ -115,6 +115,83 @@ export function resolveAndroidNoBackupBaseDir(persistentBaseDir: string): string
   return normalized;
 }
 
+const NON_NO_BACKUP_PARENT_SEGMENTS = new Set([
+  'files',
+  'cache',
+  'Documents',
+  'Caches',
+  'Library',
+  STORAGE_ROOT_NAMESPACE,
+]);
+
+function normalizeLocalPosixPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return null;
+  }
+  let withoutScheme = trimmed;
+  if (trimmed.startsWith('file://')) {
+    withoutScheme = trimmed.slice('file://'.length);
+    try {
+      withoutScheme = decodeURIComponent(withoutScheme);
+    } catch {
+      // Keep raw path when percent-encoding is malformed.
+    }
+  } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    return null;
+  }
+
+  const resolved: string[] = [];
+  for (const segment of withoutScheme.split('/')) {
+    if (!segment || segment === '.') {
+      continue;
+    }
+    if (segment === '..') {
+      if (resolved.length > 0) {
+        resolved.pop();
+      }
+      continue;
+    }
+    resolved.push(segment);
+  }
+  const normalized = `/${resolved.join('/')}`;
+  return normalized.replace(/^\/data\/data\/([^/]+)(\/|$)/, '/data/user/0/$1$2');
+}
+
+/**
+ * Returns true when `rawPath` resides inside Android's `noBackupFilesDir` (`no_backup`).
+ * When `noBackupBaseDir` is supplied, matches strictly inside that directory; otherwise
+ * requires a canonical `no_backup` path segment that is not nested inside `files`,
+ * `cache`, `Documents`, `Caches`, `Library`, or `outpost-storage`.
+ */
+export function isAndroidNoBackupPath(
+  rawPath: string,
+  noBackupBaseDir?: string | null,
+): boolean {
+  const normalized = normalizeLocalPosixPath(rawPath);
+  if (!normalized) {
+    return false;
+  }
+  if (noBackupBaseDir && noBackupBaseDir.trim()) {
+    const normalizedBase = normalizeLocalPosixPath(noBackupBaseDir);
+    if (!normalizedBase) {
+      return false;
+    }
+    return normalized === normalizedBase || normalized.startsWith(`${normalizedBase}/`);
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  const noBackupIndex = segments.indexOf(ANDROID_NO_BACKUP_DIRNAME);
+  if (noBackupIndex < 0) {
+    return false;
+  }
+  for (let i = 0; i < noBackupIndex; i += 1) {
+    if (NON_NO_BACKUP_PARENT_SEGMENTS.has(segments[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function stripTrailingSlashes(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed) {

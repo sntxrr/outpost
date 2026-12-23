@@ -7,8 +7,10 @@ import {
   createNodeStorageFilesystem,
 } from './node-sqlite-adapter';
 import {
+  createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
+  createExpoTextFileStore,
   getDefaultExpoStorageRoots,
   type ExpoSqliteModuleLike,
 } from './expo-sqlite-adapter';
@@ -316,6 +318,153 @@ describe('Expo SQLite adapter contract', () => {
       );
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('routes every Android no_backup filesystem, text, and binary operation through native helpers without touching expo-file-system', async () => {
+    const base = 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup';
+    const intakeDir = `${base}/outpost-intake`;
+    const metaFile = `${intakeDir}/intake_1.intake.json`;
+    const blobSrc = `${base}/outpost-handoff/files/cap_1/photo.bin`;
+    const blobDest = `${base}/outpost-handoff/files/cap_2/photo.bin`;
+
+    const spies = [
+      jest.spyOn(authStoreModule, 'ensureAndroidNoBackupDirectory').mockResolvedValue(true),
+      jest
+        .spyOn(authStoreModule, 'androidNoBackupExists')
+        .mockResolvedValueOnce({ handled: true, value: true })
+        .mockResolvedValueOnce({ handled: true, value: false }),
+      jest.spyOn(authStoreModule, 'removeAndroidNoBackupPath').mockResolvedValue(true),
+      jest.spyOn(authStoreModule, 'removeAndroidNoBackupIfEmptyDir').mockResolvedValue(true),
+      jest.spyOn(authStoreModule, 'clearAndroidNoBackupDirContents').mockResolvedValue(true),
+      jest
+        .spyOn(authStoreModule, 'getAndroidNoBackupSizeBytes')
+        .mockResolvedValue({ handled: true, value: 512 }),
+      jest
+        .spyOn(authStoreModule, 'listAndroidNoBackupFiles')
+        .mockResolvedValue({ handled: true, value: ['intake_1.intake.json'] }),
+      jest.spyOn(authStoreModule, 'copyAndroidNoBackupFile').mockResolvedValue(true),
+      jest.spyOn(authStoreModule, 'moveAndroidNoBackupFile').mockResolvedValue(true),
+      jest
+        .spyOn(authStoreModule, 'readAndroidNoBackupText')
+        .mockResolvedValue({ handled: true, value: '{"id":"intake_1"}' }),
+      jest.spyOn(authStoreModule, 'writeAndroidNoBackupText').mockResolvedValue(true),
+      jest
+        .spyOn(authStoreModule, 'readAndroidNoBackupBytes')
+        .mockResolvedValue({ handled: true, value: new Uint8Array([7, 8, 9]) }),
+      jest.spyOn(authStoreModule, 'writeAndroidNoBackupBytes').mockResolvedValue(true),
+    ];
+
+    try {
+      const fsAdapter = createExpoStorageFilesystem();
+      const textStore = createExpoTextFileStore();
+      const binaryStore = createExpoBinaryFileStore();
+
+      await fsAdapter.ensureDir(intakeDir);
+      expect(await fsAdapter.exists(metaFile)).toBe(true);
+      expect(await fsAdapter.sizeBytes(intakeDir)).toBe(512);
+      expect(await fsAdapter.listFiles?.(intakeDir)).toEqual(['intake_1.intake.json']);
+      await fsAdapter.copyFile?.(blobSrc, blobDest);
+      await fsAdapter.moveFile?.(blobSrc, blobDest);
+      await fsAdapter.clearDirContents(intakeDir);
+      await fsAdapter.removeIfEmptyDir(intakeDir);
+      await fsAdapter.remove(intakeDir);
+
+      await textStore.writeText(metaFile, '{"id":"intake_1"}');
+      expect(await textStore.readText(metaFile)).toBe('{"id":"intake_1"}');
+      await textStore.deleteFile(metaFile);
+
+      await binaryStore.writeBytes(blobSrc, new Uint8Array([7, 8, 9]));
+      expect(Array.from((await binaryStore.readBytes(blobSrc)) ?? [])).toEqual([7, 8, 9]);
+      expect(await binaryStore.exists(blobSrc)).toBe(false);
+      await binaryStore.deleteFile(blobSrc);
+
+      expect(authStoreModule.ensureAndroidNoBackupDirectory).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.androidNoBackupExists).toHaveBeenNthCalledWith(1, metaFile);
+      expect(authStoreModule.androidNoBackupExists).toHaveBeenNthCalledWith(2, blobSrc);
+      expect(authStoreModule.getAndroidNoBackupSizeBytes).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.listAndroidNoBackupFiles).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.copyAndroidNoBackupFile).toHaveBeenCalledWith(blobSrc, blobDest);
+      expect(authStoreModule.moveAndroidNoBackupFile).toHaveBeenCalledWith(blobSrc, blobDest);
+      expect(authStoreModule.clearAndroidNoBackupDirContents).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.removeAndroidNoBackupIfEmptyDir).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.removeAndroidNoBackupPath).toHaveBeenCalledWith(intakeDir);
+      expect(authStoreModule.removeAndroidNoBackupPath).toHaveBeenCalledWith(metaFile);
+      expect(authStoreModule.removeAndroidNoBackupPath).toHaveBeenCalledWith(blobSrc);
+      expect(authStoreModule.writeAndroidNoBackupText).toHaveBeenCalledWith(
+        metaFile,
+        '{"id":"intake_1"}',
+      );
+      expect(authStoreModule.readAndroidNoBackupText).toHaveBeenCalledWith(metaFile);
+      expect(authStoreModule.writeAndroidNoBackupBytes).toHaveBeenCalledWith(
+        blobSrc,
+        new Uint8Array([7, 8, 9]),
+      );
+      expect(authStoreModule.readAndroidNoBackupBytes).toHaveBeenCalledWith(blobSrc);
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it('prefers OS-guaranteed native getAndroidNoBackupBaseDir when resolving Android storage roots', async () => {
+    const spy = jest
+      .spyOn(authStoreModule, 'getAndroidNoBackupBaseDir')
+      .mockResolvedValueOnce('file:///data/user/10/com.tumbleweedlabs.outpost/no_backup');
+
+    try {
+      const roots = await getDefaultExpoStorageRoots({
+        platform: 'android',
+        pathsProvider: {
+          document: { uri: 'file:///data/user/0/com.tumbleweedlabs.outpost/files/' },
+          cache: { uri: 'file:///data/user/0/com.tumbleweedlabs.outpost/cache/' },
+        },
+      });
+      expect(roots.handoffBaseDir).toBe('file:///data/user/10/com.tumbleweedlabs.outpost/no_backup');
+      expect(roots.sharedTransferStagingDir).toBe(
+        'file:///data/user/10/com.tumbleweedlabs.outpost/no_backup/outpost-transfers',
+      );
+      expect(roots.sharedMetadataDir).toBe(
+        'file:///data/user/10/com.tumbleweedlabs.outpost/no_backup/outpost-shared-meta',
+      );
+      expect(roots.intakeDir).toBe(
+        'file:///data/user/10/com.tumbleweedlabs.outpost/no_backup/outpost-intake',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('streams cross-boundary copyFile and moveFile natively without reading bytes into JS and preserves literal percent filenames', async () => {
+    const nbFile =
+      '/data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-handoff/files/cap_1/Report%20Q3.pdf';
+    const filesDest =
+      '/data/user/0/com.tumbleweedlabs.outpost/files/outpost-storage/pending-uploads/Report%20Q3.pdf';
+    const offlineSrc =
+      'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-offline/movie.mp4';
+    const availableDest =
+      'file:///data/user/0/com.tumbleweedlabs.outpost/files/outpost-storage/available-offline/movie.mp4';
+
+    const copySpy = jest.spyOn(authStoreModule, 'copyAndroidNoBackupFile').mockResolvedValue(true);
+    const moveSpy = jest.spyOn(authStoreModule, 'moveAndroidNoBackupFile').mockResolvedValue(true);
+    const readBytesSpy = jest.spyOn(authStoreModule, 'readAndroidNoBackupBytes');
+    const writeBytesSpy = jest.spyOn(authStoreModule, 'writeAndroidNoBackupBytes');
+
+    try {
+      const fsAdapter = createExpoStorageFilesystem();
+      await fsAdapter.copyFile?.(nbFile, filesDest);
+      await fsAdapter.moveFile?.(offlineSrc, availableDest);
+
+      expect(copySpy).toHaveBeenCalledWith(`file://${nbFile}`, `file://${filesDest}`);
+      expect(moveSpy).toHaveBeenCalledWith(offlineSrc, availableDest);
+      expect(readBytesSpy).not.toHaveBeenCalled();
+      expect(writeBytesSpy).not.toHaveBeenCalled();
+    } finally {
+      copySpy.mockRestore();
+      moveSpy.mockRestore();
+      readBytesSpy.mockRestore();
+      writeBytesSpy.mockRestore();
     }
   });
 });

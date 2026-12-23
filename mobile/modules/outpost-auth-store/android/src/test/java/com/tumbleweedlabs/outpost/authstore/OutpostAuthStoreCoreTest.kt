@@ -671,4 +671,265 @@ class OutpostAuthStoreCoreTest {
     store.clearShareHandoff()
     assertFalse(handoffDir.exists())
   }
+
+  @Test
+  fun noBackupFileStoreRoundTripsTextBinaryDirectoryAndFileOperations() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val store = NoBackupFileStore(noBackupDir)
+
+    val baseUri = store.getBaseDirUri()
+    assertTrue("Expected file:// URI, got $baseUri", baseUri.startsWith("file://"))
+    assertEquals(noBackupDir.canonicalFile.path, File(baseUri.removePrefix("file://")).canonicalFile.path)
+
+    // ensureDir + exists across raw path and file:// path
+    val intakeDir = File(noBackupDir, "outpost-intake")
+    val intakeDirUri = "file://${intakeDir.canonicalFile.path}"
+    assertFalse(store.exists(intakeDirUri))
+    assertTrue(store.ensureDir(intakeDirUri))
+    assertTrue(store.exists(intakeDirUri))
+    assertTrue(store.exists(intakeDir.absolutePath))
+
+    // Text write/read (UTF-8 + literal %20 filename + auto parent dir creation + overwrite + missing)
+    val metaPath = "${intakeDirUri}/nested/Report%20Q3.intake.json"
+    assertNull(store.readText(metaPath))
+    val payload1 = """{"id":"intake_1","title":"Café — 🗓️"}"""
+    store.writeText(metaPath, payload1)
+    assertTrue(store.exists(metaPath))
+    assertEquals(payload1, store.readText(metaPath))
+    assertTrue(
+      "Literal %20 filename must be preserved on disk",
+      File(intakeDir, "nested/Report%20Q3.intake.json").exists()
+    )
+    val payload2 = """{"id":"intake_1","title":"Updated"}"""
+    store.writeText(metaPath, payload2)
+    assertEquals(payload2, store.readText(metaPath))
+
+    // Binary write/read (raw + Base64 + empty + missing)
+    val binPath = "${intakeDirUri}/blobs/sample.bin"
+    assertNull(store.readBytes(binPath))
+    assertNull(store.readBytesBase64(binPath))
+    val rawBytes = byteArrayOf(0x00, 0x01, 0x7f, 0x80.toByte(), 0xff.toByte(), 0x42)
+    store.writeBytes(binPath, rawBytes)
+    assertTrue(rawBytes.contentEquals(store.readBytes(binPath)))
+    val b64 = store.readBytesBase64(binPath)
+    assertEquals(Base64Codec.encode(rawBytes), b64)
+
+    val emptyBinPath = "${intakeDirUri}/blobs/empty.bin"
+    store.writeBytesBase64(emptyBinPath, "")
+    assertTrue(store.exists(emptyBinPath))
+    assertTrue(ByteArray(0).contentEquals(store.readBytes(emptyBinPath)))
+    assertEquals("", store.readBytesBase64(emptyBinPath))
+
+    // listFiles returns sorted relative POSIX paths of regular files recursively
+    assertEquals(
+      listOf("blobs/empty.bin", "blobs/sample.bin", "nested/Report%20Q3.intake.json"),
+      store.listFiles(intakeDirUri)
+    )
+    assertEquals(emptyList<String>(), store.listFiles("${baseUri}/does-not-exist"))
+
+    // sizeBytes returns file size or recursive directory total (0 if missing)
+    assertEquals(rawBytes.size.toLong(), store.sizeBytes(binPath))
+    val expectedDirSize = payload2.toByteArray(Charsets.UTF_8).size.toLong() + rawBytes.size.toLong()
+    assertEquals(expectedDirSize, store.sizeBytes(intakeDirUri))
+    assertEquals(0L, store.sizeBytes("${baseUri}/missing-path"))
+
+    // copyFile creates parent dirs, overwrites destination, preserves source
+    val copyDest = "${baseUri}/outpost-handoff/files/cap_1/copied.bin"
+    store.copyFile(binPath, copyDest)
+    assertTrue(store.exists(binPath))
+    assertTrue(rawBytes.contentEquals(store.readBytes(copyDest)))
+    val replacementBytes = byteArrayOf(9, 8, 7)
+    store.writeBytes(binPath, replacementBytes)
+    store.copyFile(binPath, copyDest)
+    assertTrue(replacementBytes.contentEquals(store.readBytes(copyDest)))
+
+    // moveFile creates parent dirs, overwrites destination, removes source, and no-ops on same path
+    val moveDest = "${baseUri}/outpost-handoff/files/cap_2/moved.bin"
+    store.writeBytes(moveDest, byteArrayOf(1))
+    store.moveFile(copyDest, moveDest)
+    assertFalse(store.exists(copyDest))
+    assertTrue(replacementBytes.contentEquals(store.readBytes(moveDest)))
+    store.moveFile(moveDest, moveDest)
+    assertTrue(replacementBytes.contentEquals(store.readBytes(moveDest)))
+
+    // removeIfEmptyDir removes only empty directories
+    val emptyDir = "${baseUri}/outpost-handoff/files/cap_1"
+    assertTrue(store.exists(emptyDir))
+    store.removeIfEmptyDir(intakeDirUri) // non-empty -> kept
+    assertTrue(store.exists(intakeDirUri))
+    store.removeIfEmptyDir(moveDest) // regular file -> kept
+    assertTrue(store.exists(moveDest))
+    store.removeIfEmptyDir(emptyDir) // empty -> removed
+    assertFalse(store.exists(emptyDir))
+    store.removeIfEmptyDir("${baseUri}/never-existed") // missing -> no-op
+
+    // clearDirContents empties directory while keeping the directory itself (and creates if missing)
+    store.clearDirContents(intakeDirUri)
+    assertTrue(store.exists(intakeDirUri))
+    assertEquals(emptyList<String>(), store.listFiles(intakeDirUri))
+    assertEquals(0L, store.sizeBytes(intakeDirUri))
+    val freshClearedDir = "${baseUri}/outpost-transfers/fresh"
+    store.clearDirContents(freshClearedDir)
+    assertTrue(store.exists(freshClearedDir))
+
+    // remove deletes files and directories recursively and no-ops on missing paths
+    store.remove("${baseUri}/outpost-handoff")
+    assertFalse(store.exists("${baseUri}/outpost-handoff"))
+    store.remove("${baseUri}/outpost-handoff") // idempotent no-op
+  }
+
+  @Test
+  fun noBackupFileStoreEnforcesStrictPathConfinementAndRejectsSymlinkEscapes() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val siblingFilesDir = File(tempDir, "files").apply { mkdirs() }
+    val externalSecret = File(siblingFilesDir, "secret.txt").apply { writeText("keep-me") }
+    val store = NoBackupFileStore(noBackupDir)
+    val baseUri = store.getBaseDirUri()
+
+    fun assertRejected(label: String, block: () -> Unit) {
+      var threw = false
+      try {
+        block()
+      } catch (_: NoBackupPathException) {
+        threw = true
+      }
+      assertTrue("Expected NoBackupPathException for $label", threw)
+    }
+
+    val escapedSibling = "file://${externalSecret.canonicalFile.path}"
+    val escapedTraversal = "${baseUri}/../files/secret.txt"
+    val escapedPrefixCollision = File(tempDir, "no_backup_other/evil.txt").absolutePath
+
+    assertRejected("ensureDir outside") { store.ensureDir(siblingFilesDir.absolutePath) }
+    assertRejected("exists outside") { store.exists(escapedSibling) }
+    assertRejected("exists traversal") { store.exists(escapedTraversal) }
+    assertRejected("exists prefix collision") { store.exists(escapedPrefixCollision) }
+    assertRejected("readText outside") { store.readText(escapedSibling) }
+    assertRejected("writeText traversal") { store.writeText(escapedTraversal, "pwn") }
+    assertRejected("readBytes outside") { store.readBytes(escapedSibling) }
+    assertRejected("writeBytes outside") { store.writeBytes(escapedSibling, byteArrayOf(1)) }
+    assertRejected("remove outside") { store.remove(escapedSibling) }
+    assertRejected("removeIfEmptyDir outside") { store.removeIfEmptyDir(siblingFilesDir.absolutePath) }
+    assertRejected("clearDirContents outside") { store.clearDirContents(siblingFilesDir.absolutePath) }
+    assertRejected("sizeBytes outside") { store.sizeBytes(escapedSibling) }
+    assertRejected("listFiles outside") { store.listFiles(siblingFilesDir.absolutePath) }
+    assertRejected("content:// URI") { store.readText("content://example/item") }
+    assertRejected("empty path") { store.exists("   ") }
+
+    val insideFile = "${baseUri}/outpost-intake/a.txt"
+    store.writeText(insideFile, "ok")
+    assertRejected("copyFile src outside") { store.copyFile(escapedSibling, "${baseUri}/outpost-intake/b.txt") }
+    assertRejected("copyFile dest outside") { store.copyFile(insideFile, escapedSibling) }
+    assertRejected("moveFile src outside") { store.moveFile(escapedSibling, "${baseUri}/outpost-intake/b.txt") }
+    assertRejected("moveFile dest outside") { store.moveFile(insideFile, escapedSibling) }
+
+    // Destructive and file-targeted operations MUST NOT target the noBackupFilesDir root itself.
+    assertRejected("remove root") { store.remove(baseUri) }
+    assertRejected("removeIfEmptyDir root") { store.removeIfEmptyDir(baseUri) }
+    assertRejected("clearDirContents root") { store.clearDirContents(baseUri) }
+    assertRejected("writeText root") { store.writeText(baseUri, "nope") }
+    assertRejected("readText root") { store.readText(baseUri) }
+
+    // Symlink pointing outside noBackupFilesDir must never expose or delete the external target.
+    val linkParent = File(noBackupDir, "outpost-intake/sub").apply { mkdirs() }
+    val symlink = File(linkParent, "escape-link")
+    java.nio.file.Files.createSymbolicLink(symlink.toPath(), siblingFilesDir.toPath())
+    assertRejected("readText via symlink escape") {
+      store.readText("${baseUri}/outpost-intake/sub/escape-link/secret.txt")
+    }
+    assertRejected("remove symlink target outside") {
+      store.remove("${baseUri}/outpost-intake/sub/escape-link")
+    }
+
+    // Removing the parent directory inside no_backup unlinks the symlink without touching externalSecret.
+    store.remove("${baseUri}/outpost-intake/sub")
+    assertFalse(symlink.exists())
+    assertTrue("External target must remain untouched", externalSecret.exists())
+    assertEquals("keep-me", externalSecret.readText())
+
+    // Removing an inbound symlink inside no_backup deletes only the symlink, preserving its target.
+    val realTarget = File(noBackupDir, "outpost-intake/real.txt").apply {
+      parentFile?.mkdirs()
+      writeText("preserve-target")
+    }
+    val inboundLink = File(noBackupDir, "outpost-intake/inbound-link.txt")
+    java.nio.file.Files.createSymbolicLink(inboundLink.toPath(), realTarget.toPath())
+    store.remove("${baseUri}/outpost-intake/inbound-link.txt")
+    assertFalse(inboundLink.exists())
+    assertTrue(realTarget.exists())
+    assertEquals("preserve-target", realTarget.readText())
+  }
+
+  @Test
+  fun noBackupFileStoreStreamsCrossBoundaryCopiesAndMovesOnlyBetweenNoBackupAndAllowedPeers() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val filesDir = File(tempDir, "files").apply { mkdirs() }
+    val cacheDir = File(tempDir, "cache").apply { mkdirs() }
+    val outsideDir = File(tempDir, "outside").apply { mkdirs() }
+
+    val store = NoBackupFileStore(
+      baseDir = noBackupDir,
+      allowedTransferPeerDirs = listOf(filesDir, cacheDir)
+    )
+    val nbBase = store.getBaseDirUri()
+    val filesBase = "file://${filesDir.canonicalFile.path}"
+    val cacheBase = "file://${cacheDir.canonicalFile.path}"
+    val outsideBase = "file://${outsideDir.canonicalFile.path}"
+
+    // no_backup -> filesDir copy (e.g. Mail share attachment staging)
+    val handoffSrc = "${nbBase}/outpost-handoff/files/cap_1/Report%20Q3.pdf"
+    val pendingDest = "${filesBase}/outpost-storage/pending-uploads/Report%20Q3.pdf"
+    store.writeBytes(handoffSrc, byteArrayOf(10, 20, 30, 40))
+    store.copyFile(handoffSrc, pendingDest)
+    assertTrue(store.exists(handoffSrc))
+    assertTrue(
+      byteArrayOf(10, 20, 30, 40).contentEquals(
+        File(filesDir, "outpost-storage/pending-uploads/Report%20Q3.pdf").readBytes()
+      )
+    )
+
+    // no_backup -> filesDir move (e.g. Available Offline relocation)
+    val offlineSrc = "${nbBase}/outpost-offline/video.mp4"
+    val availableDest = "${filesBase}/outpost-storage/available-offline/video.mp4"
+    store.writeBytes(offlineSrc, byteArrayOf(1, 2, 3, 4, 5))
+    store.moveFile(offlineSrc, availableDest)
+    assertFalse(store.exists(offlineSrc))
+    assertTrue(
+      byteArrayOf(1, 2, 3, 4, 5).contentEquals(
+        File(filesDir, "outpost-storage/available-offline/video.mp4").readBytes()
+      )
+    )
+
+    // cacheDir -> no_backup copy
+    val cacheFile = File(cacheDir, "tmp.bin").apply { writeBytes(byteArrayOf(7, 7)) }
+    val nbDest = "${nbBase}/outpost-transfers/staged.bin"
+    store.copyFile("${cacheBase}/tmp.bin", nbDest)
+    assertTrue(cacheFile.exists())
+    assertTrue(byteArrayOf(7, 7).contentEquals(store.readBytes(nbDest)))
+
+    // Reject peer-to-peer transfers where neither end is in no_backup, and reject outside paths.
+    fun assertRejected(label: String, block: () -> Unit) {
+      var threw = false
+      try {
+        block()
+      } catch (_: NoBackupPathException) {
+        threw = true
+      }
+      assertTrue("Expected NoBackupPathException for $label", threw)
+    }
+
+    assertRejected("filesDir -> filesDir copy") {
+      store.copyFile(pendingDest, "${filesBase}/outpost-storage/dup.pdf")
+    }
+    assertRejected("filesDir -> cacheDir move") {
+      store.moveFile(pendingDest, "${cacheBase}/moved.pdf")
+    }
+    assertRejected("no_backup -> outside copy") {
+      store.copyFile(handoffSrc, "${outsideBase}/leak.pdf")
+    }
+    assertRejected("outside -> no_backup copy") {
+      File(outsideDir, "ext.bin").writeBytes(byteArrayOf(9))
+      store.copyFile("${outsideBase}/ext.bin", "${nbBase}/outpost-transfers/ext.bin")
+    }
+  }
 }

@@ -33,8 +33,25 @@ interface RawOutpostAuthStoreNativeModule {
   setScreenPrivacyEnabled?(enabled: boolean): Promise<void>;
   copyContentUriToDurableIntake?(uri: string): Promise<Record<string, unknown>>;
   clearDurableIntake?(): Promise<void>;
+  getNoBackupBaseDir?(): Promise<string>;
   ensureNoBackupDirectory?(rawPath: string): Promise<boolean>;
+  readNoBackupText?(rawPath: string): Promise<string | null>;
+  writeNoBackupText?(rawPath: string, content: string): Promise<void>;
+  readNoBackupBytes?(rawPath: string): Promise<string | null>;
+  writeNoBackupBytes?(rawPath: string, base64Content: string): Promise<void>;
+  noBackupExists?(rawPath: string): Promise<boolean>;
+  removeNoBackupPath?(rawPath: string): Promise<void>;
+  removeNoBackupIfEmptyDir?(rawPath: string): Promise<void>;
+  clearNoBackupDirContents?(rawPath: string): Promise<void>;
+  getNoBackupSizeBytes?(rawPath: string): Promise<number>;
+  listNoBackupFiles?(rawPath: string): Promise<string[]>;
+  copyNoBackupFile?(srcRawPath: string, destRawPath: string): Promise<void>;
+  moveNoBackupFile?(srcRawPath: string, destRawPath: string): Promise<void>;
 }
+
+export type AndroidNoBackupOpResult<T> =
+  | { readonly handled: true; readonly value: T }
+  | { readonly handled: false };
 
 export interface NativeCopiedIntakeFile {
   readonly id: string;
@@ -296,6 +313,79 @@ export async function setAndroidScreenPrivacyEnabled(enabled: boolean): Promise<
   }
 }
 
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeUint8ArrayToBase64(bytes: Uint8Array): string {
+  if (bytes.length === 0) {
+    return '';
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1]! : 0;
+    const b2 = hasB2 ? bytes[i + 2]! : 0;
+    out += BASE64_ALPHABET[b0 >> 2];
+    out += BASE64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
+    out += hasB1 ? BASE64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : '=';
+    out += hasB2 ? BASE64_ALPHABET[b2 & 0x3f] : '=';
+  }
+  return out;
+}
+
+function decodeBase64ToUint8Array(raw: string): Uint8Array {
+  const clean = raw.trim();
+  if (clean.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (clean.length % 4 !== 0) {
+    throw new Error('Invalid Base64 length from native no_backup binary read.');
+  }
+  let padding = 0;
+  if (clean.endsWith('==')) {
+    padding = 2;
+  } else if (clean.endsWith('=')) {
+    padding = 1;
+  }
+  const out = new Uint8Array((clean.length / 4) * 3 - padding);
+  let outIdx = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = BASE64_ALPHABET.indexOf(clean[i]!);
+    const c1 = BASE64_ALPHABET.indexOf(clean[i + 1]!);
+    const c2Char = clean[i + 2]!;
+    const c3Char = clean[i + 3]!;
+    const c2 = c2Char === '=' ? 0 : BASE64_ALPHABET.indexOf(c2Char);
+    const c3 = c3Char === '=' ? 0 : BASE64_ALPHABET.indexOf(c3Char);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      throw new Error('Invalid Base64 character from native no_backup binary read.');
+    }
+    const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    out[outIdx++] = (triple >> 16) & 0xff;
+    if (c2Char !== '=') {
+      out[outIdx++] = (triple >> 8) & 0xff;
+    }
+    if (c3Char !== '=') {
+      out[outIdx++] = triple & 0xff;
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves Android's OS-guaranteed `context.noBackupFilesDir` as a `file://` URI.
+ * Returns `null` when unavailable (iOS/web/Jest).
+ */
+export async function getAndroidNoBackupBaseDir(): Promise<string | null> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.getNoBackupBaseDir !== 'function') {
+    return null;
+  }
+  const uri = await mod.getNoBackupBaseDir();
+  return typeof uri === 'string' && uri.trim().length > 0 ? uri : null;
+}
+
 /**
  * Ensures a directory inside Android's `context.noBackupFilesDir` exists natively.
  * Required because `expo-file-system`'s `FilePermissionService` only allows creating
@@ -308,6 +398,138 @@ export async function ensureAndroidNoBackupDirectory(dirPath: string): Promise<b
     return false;
   }
   await mod.ensureNoBackupDirectory(dirPath);
+  return true;
+}
+
+export async function readAndroidNoBackupText(
+  filePath: string,
+): Promise<AndroidNoBackupOpResult<string | null>> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.readNoBackupText !== 'function') {
+    return { handled: false };
+  }
+  const value = await mod.readNoBackupText(filePath);
+  return { handled: true, value: value ?? null };
+}
+
+export async function writeAndroidNoBackupText(
+  filePath: string,
+  content: string,
+): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.writeNoBackupText !== 'function') {
+    return false;
+  }
+  await mod.writeNoBackupText(filePath, content);
+  return true;
+}
+
+export async function readAndroidNoBackupBytes(
+  filePath: string,
+): Promise<AndroidNoBackupOpResult<Uint8Array | null>> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.readNoBackupBytes !== 'function') {
+    return { handled: false };
+  }
+  const base64 = await mod.readNoBackupBytes(filePath);
+  if (base64 === null || base64 === undefined) {
+    return { handled: true, value: null };
+  }
+  return { handled: true, value: decodeBase64ToUint8Array(base64) };
+}
+
+export async function writeAndroidNoBackupBytes(
+  filePath: string,
+  bytes: Uint8Array,
+): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.writeNoBackupBytes !== 'function') {
+    return false;
+  }
+  await mod.writeNoBackupBytes(filePath, encodeUint8ArrayToBase64(bytes));
+  return true;
+}
+
+export async function androidNoBackupExists(
+  targetPath: string,
+): Promise<AndroidNoBackupOpResult<boolean>> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.noBackupExists !== 'function') {
+    return { handled: false };
+  }
+  return { handled: true, value: Boolean(await mod.noBackupExists(targetPath)) };
+}
+
+export async function removeAndroidNoBackupPath(targetPath: string): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.removeNoBackupPath !== 'function') {
+    return false;
+  }
+  await mod.removeNoBackupPath(targetPath);
+  return true;
+}
+
+export async function removeAndroidNoBackupIfEmptyDir(dirPath: string): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.removeNoBackupIfEmptyDir !== 'function') {
+    return false;
+  }
+  await mod.removeNoBackupIfEmptyDir(dirPath);
+  return true;
+}
+
+export async function clearAndroidNoBackupDirContents(dirPath: string): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.clearNoBackupDirContents !== 'function') {
+    return false;
+  }
+  await mod.clearNoBackupDirContents(dirPath);
+  return true;
+}
+
+export async function getAndroidNoBackupSizeBytes(
+  targetPath: string,
+): Promise<AndroidNoBackupOpResult<number>> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.getNoBackupSizeBytes !== 'function') {
+    return { handled: false };
+  }
+  const value = await mod.getNoBackupSizeBytes(targetPath);
+  return { handled: true, value: typeof value === 'number' && Number.isFinite(value) ? value : 0 };
+}
+
+export async function listAndroidNoBackupFiles(
+  dirPath: string,
+): Promise<AndroidNoBackupOpResult<string[]>> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.listNoBackupFiles !== 'function') {
+    return { handled: false };
+  }
+  const files = await mod.listNoBackupFiles(dirPath);
+  return { handled: true, value: Array.isArray(files) ? files : [] };
+}
+
+export async function copyAndroidNoBackupFile(
+  srcPath: string,
+  destPath: string,
+): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.copyNoBackupFile !== 'function') {
+    return false;
+  }
+  await mod.copyNoBackupFile(srcPath, destPath);
+  return true;
+}
+
+export async function moveAndroidNoBackupFile(
+  srcPath: string,
+  destPath: string,
+): Promise<boolean> {
+  const mod = getNativeModule();
+  if (!mod || typeof mod.moveNoBackupFile !== 'function') {
+    return false;
+  }
+  await mod.moveNoBackupFile(srcPath, destPath);
   return true;
 }
 

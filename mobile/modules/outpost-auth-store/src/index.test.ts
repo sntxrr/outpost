@@ -1,4 +1,21 @@
-import { createMemoryAuthStoreBridge, createNativeAuthStoreBridge } from './index';
+import {
+  androidNoBackupExists,
+  clearAndroidNoBackupDirContents,
+  copyAndroidNoBackupFile,
+  createMemoryAuthStoreBridge,
+  createNativeAuthStoreBridge,
+  ensureAndroidNoBackupDirectory,
+  getAndroidNoBackupBaseDir,
+  getAndroidNoBackupSizeBytes,
+  listAndroidNoBackupFiles,
+  moveAndroidNoBackupFile,
+  readAndroidNoBackupBytes,
+  readAndroidNoBackupText,
+  removeAndroidNoBackupIfEmptyDir,
+  removeAndroidNoBackupPath,
+  writeAndroidNoBackupBytes,
+  writeAndroidNoBackupText,
+} from './index';
 
 // `jest.mock` is hoisted above the import, so the bridge sees this fake module.
 const mockRefresh = jest.fn();
@@ -11,6 +28,20 @@ const mockSetSharedAppLock = jest.fn();
 const mockGetSharedDriveFolders = jest.fn();
 const mockSetSharedDriveFolders = jest.fn();
 const mockClearSharedMetadata = jest.fn();
+const mockGetNoBackupBaseDir = jest.fn();
+const mockEnsureNoBackupDirectory = jest.fn();
+const mockReadNoBackupText = jest.fn();
+const mockWriteNoBackupText = jest.fn();
+const mockReadNoBackupBytes = jest.fn();
+const mockWriteNoBackupBytes = jest.fn();
+const mockNoBackupExists = jest.fn();
+const mockRemoveNoBackupPath = jest.fn();
+const mockRemoveNoBackupIfEmptyDir = jest.fn();
+const mockClearNoBackupDirContents = jest.fn();
+const mockGetNoBackupSizeBytes = jest.fn();
+const mockListNoBackupFiles = jest.fn();
+const mockCopyNoBackupFile = jest.fn();
+const mockMoveNoBackupFile = jest.fn();
 
 jest.mock('expo-modules-core', () => ({
   requireOptionalNativeModule: () => ({
@@ -24,6 +55,20 @@ jest.mock('expo-modules-core', () => ({
     getSharedDriveFolders: mockGetSharedDriveFolders,
     setSharedDriveFolders: mockSetSharedDriveFolders,
     clearSharedMetadata: mockClearSharedMetadata,
+    getNoBackupBaseDir: mockGetNoBackupBaseDir,
+    ensureNoBackupDirectory: mockEnsureNoBackupDirectory,
+    readNoBackupText: mockReadNoBackupText,
+    writeNoBackupText: mockWriteNoBackupText,
+    readNoBackupBytes: mockReadNoBackupBytes,
+    writeNoBackupBytes: mockWriteNoBackupBytes,
+    noBackupExists: mockNoBackupExists,
+    removeNoBackupPath: mockRemoveNoBackupPath,
+    removeNoBackupIfEmptyDir: mockRemoveNoBackupIfEmptyDir,
+    clearNoBackupDirContents: mockClearNoBackupDirContents,
+    getNoBackupSizeBytes: mockGetNoBackupSizeBytes,
+    listNoBackupFiles: mockListNoBackupFiles,
+    copyNoBackupFile: mockCopyNoBackupFile,
+    moveNoBackupFile: mockMoveNoBackupFile,
   }),
 }));
 
@@ -39,6 +84,20 @@ describe('createNativeAuthStoreBridge', () => {
     mockGetSharedDriveFolders.mockReset();
     mockSetSharedDriveFolders.mockReset();
     mockClearSharedMetadata.mockReset();
+    mockGetNoBackupBaseDir.mockReset();
+    mockEnsureNoBackupDirectory.mockReset();
+    mockReadNoBackupText.mockReset();
+    mockWriteNoBackupText.mockReset();
+    mockReadNoBackupBytes.mockReset();
+    mockWriteNoBackupBytes.mockReset();
+    mockNoBackupExists.mockReset();
+    mockRemoveNoBackupPath.mockReset();
+    mockRemoveNoBackupIfEmptyDir.mockReset();
+    mockClearNoBackupDirContents.mockReset();
+    mockGetNoBackupSizeBytes.mockReset();
+    mockListNoBackupFiles.mockReset();
+    mockCopyNoBackupFile.mockReset();
+    mockMoveNoBackupFile.mockReset();
   });
 
   it('hands the background lock limit to the native refresh and reads back lock_timeout', async () => {
@@ -139,5 +198,79 @@ describe('createNativeAuthStoreBridge', () => {
     expect(await bridge.getSharedCapabilities?.()).toBeNull();
     expect(await bridge.getSharedAppLock?.()).toEqual({ appLockEnabled: false });
     expect(await bridge.getSharedDriveFolders?.()).toBeNull();
+  });
+
+  it('bridges all Android no_backup filesystem, text, and binary helpers cleanly', async () => {
+    const base = 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup';
+    const fileUri = `${base}/outpost-intake/sample.json`;
+    const binUri = `${base}/outpost-handoff/files/cap_1/photo.bin`;
+    const destUri = `${base}/outpost-handoff/files/cap_2/photo.bin`;
+
+    mockGetNoBackupBaseDir.mockResolvedValue(base);
+    mockEnsureNoBackupDirectory.mockResolvedValue(true);
+    mockReadNoBackupText.mockResolvedValueOnce('{"ok":true}').mockResolvedValueOnce(null);
+    mockWriteNoBackupText.mockResolvedValue(undefined);
+    mockReadNoBackupBytes
+      .mockResolvedValueOnce('AAEC/w==') // [0, 1, 2, 255]
+      .mockResolvedValueOnce('')
+      .mockResolvedValueOnce(null);
+    mockWriteNoBackupBytes.mockResolvedValue(undefined);
+    mockNoBackupExists.mockResolvedValue(true);
+    mockRemoveNoBackupPath.mockResolvedValue(undefined);
+    mockRemoveNoBackupIfEmptyDir.mockResolvedValue(undefined);
+    mockClearNoBackupDirContents.mockResolvedValue(undefined);
+    mockGetNoBackupSizeBytes.mockResolvedValue(1234);
+    mockListNoBackupFiles.mockResolvedValue(['a.json', 'sub/b.ics']);
+    mockCopyNoBackupFile.mockResolvedValue(undefined);
+    mockMoveNoBackupFile.mockResolvedValue(undefined);
+
+    expect(await getAndroidNoBackupBaseDir()).toBe(base);
+    expect(await ensureAndroidNoBackupDirectory(`${base}/outpost-intake`)).toBe(true);
+
+    expect(await readAndroidNoBackupText(fileUri)).toEqual({
+      handled: true,
+      value: '{"ok":true}',
+    });
+    expect(await readAndroidNoBackupText(`${base}/missing.json`)).toEqual({
+      handled: true,
+      value: null,
+    });
+    expect(await writeAndroidNoBackupText(fileUri, '{"v":2}')).toBe(true);
+    expect(mockWriteNoBackupText).toHaveBeenCalledWith(fileUri, '{"v":2}');
+
+    const readBin = await readAndroidNoBackupBytes(binUri);
+    expect(readBin.handled).toBe(true);
+    if (readBin.handled) {
+      expect(Array.from(readBin.value ?? [])).toEqual([0, 1, 2, 255]);
+    }
+    const readEmptyBin = await readAndroidNoBackupBytes(binUri);
+    expect(readEmptyBin.handled).toBe(true);
+    if (readEmptyBin.handled) {
+      expect(Array.from(readEmptyBin.value ?? [])).toEqual([]);
+    }
+    expect(await readAndroidNoBackupBytes(`${base}/missing.bin`)).toEqual({
+      handled: true,
+      value: null,
+    });
+
+    expect(await writeAndroidNoBackupBytes(binUri, new Uint8Array([0, 1, 2, 255]))).toBe(true);
+    expect(mockWriteNoBackupBytes).toHaveBeenCalledWith(binUri, 'AAEC/w==');
+
+    expect(await androidNoBackupExists(fileUri)).toEqual({ handled: true, value: true });
+    expect(await removeAndroidNoBackupPath(fileUri)).toBe(true);
+    expect(await removeAndroidNoBackupIfEmptyDir(`${base}/outpost-intake`)).toBe(true);
+    expect(await clearAndroidNoBackupDirContents(`${base}/outpost-intake`)).toBe(true);
+    expect(await getAndroidNoBackupSizeBytes(`${base}/outpost-intake`)).toEqual({
+      handled: true,
+      value: 1234,
+    });
+    expect(await listAndroidNoBackupFiles(`${base}/outpost-intake`)).toEqual({
+      handled: true,
+      value: ['a.json', 'sub/b.ics'],
+    });
+    expect(await copyAndroidNoBackupFile(binUri, destUri)).toBe(true);
+    expect(mockCopyNoBackupFile).toHaveBeenCalledWith(binUri, destUri);
+    expect(await moveAndroidNoBackupFile(binUri, destUri)).toBe(true);
+    expect(mockMoveNoBackupFile).toHaveBeenCalledWith(binUri, destUri);
   });
 });

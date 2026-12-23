@@ -9,6 +9,7 @@ import {
 import React, { useCallback, useSyncExternalStore } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import type { StartupStorageError } from '../../core/mobile-runtime-context';
 import type { PendingChangesEngine } from '../../queue/engine';
 import type { PendingChangesRegistry, PendingChangesSnapshot } from '../../queue/types';
 import { WaitingToSendRow } from '../../queue/WaitingToSendRow';
@@ -57,6 +58,14 @@ export interface DevSyncDiagnosticsScreenProps {
   readonly onDiscardItem?: (id: string) => void | Promise<unknown>;
   /** Dev-only trigger to enqueue and flush a test change through the real queue engine. */
   readonly onEnqueueTestChange?: () => void | Promise<unknown>;
+  /** Active signed-in startup/storage failure, if local storage failed to open (#1308). */
+  readonly startupStorageError?: StartupStorageError | null;
+  /** Recent startup/storage failure records captured during this session (#1308). */
+  readonly startupStorageErrors?: readonly StartupStorageError[];
+  /** True while a startup storage retry is in flight. */
+  readonly retryingStartupStorage?: boolean;
+  /** Retries opening signed-in local storage and starting sync/queue engines. */
+  readonly onRetryStartupStorage?: () => void;
 }
 
 const DEFAULT_SYNC_SNAPSHOT: SyncEngineSnapshot = {
@@ -124,6 +133,10 @@ export function DevSyncDiagnosticsScreen({
   onRetryItem,
   onDiscardItem,
   onEnqueueTestChange,
+  startupStorageError = null,
+  startupStorageErrors,
+  retryingStartupStorage = false,
+  onRetryStartupStorage,
 }: DevSyncDiagnosticsScreenProps) {
   const isEnabled = enabled ?? isDevDiagnosticsEnabled();
 
@@ -190,6 +203,9 @@ export function DevSyncDiagnosticsScreen({
   const reachabilityText = sync.reachability.reason
     ? `${sync.reachability.status} (${sync.reachability.reason})`
     : sync.reachability.status;
+
+  const recordedStartupErrors: readonly StartupStorageError[] =
+    startupStorageErrors ?? (startupStorageError ? [startupStorageError] : []);
 
   const statusToneColor = (status: PendingChangeStatus): string => {
     switch (status) {
@@ -398,6 +414,95 @@ export function DevSyncDiagnosticsScreen({
         <HairlineDivider />
 
         <WaitingToSendRow snapshot={queue} onRetry={handleRetryAll} />
+
+        <SurfaceSection
+          title="Startup & storage"
+          description="Local storage initialization and signed-in session startup status."
+          grouped
+        >
+          {renderMetricRow(
+            'Status',
+            startupStorageError ? `Failed (${startupStorageError.stage})` : 'OK',
+            'diag-storage-status',
+            recordedStartupErrors.length === 0 && !(startupStorageError && onRetryStartupStorage),
+            startupStorageError ? colors.statusErr : colors.statusOk,
+          )}
+          {startupStorageError && onRetryStartupStorage ? (
+            <View
+              style={[
+                styles.toolbarRow,
+                {
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                  paddingVertical: spacing.sm,
+                  borderBottomWidth: recordedStartupErrors.length > 0 ? 1 : 0,
+                  borderBottomColor: colors.borderHairline,
+                  gap: spacing.sm,
+                },
+              ]}
+            >
+              <Pressable
+                testID="diag-retry-startup-storage"
+                onPress={onRetryStartupStorage}
+                disabled={retryingStartupStorage}
+                accessibilityRole="button"
+                accessibilityLabel="Retry opening local storage"
+                accessibilityState={{ disabled: retryingStartupStorage }}
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    borderRadius: radii.xs,
+                    borderColor: colors.borderHairline,
+                    backgroundColor:
+                      pressed && !retryingStartupStorage ? colors.bgHover : colors.bgSubtle,
+                    opacity: retryingStartupStorage ? 0.6 : 1,
+                  },
+                ]}
+              >
+                <RotateCcw size={13} color={colors.accentText} strokeWidth={2} />
+                <Text style={[typography.caption, styles.actionText, { color: colors.accentText }]}>
+                  {retryingStartupStorage ? 'Retrying…' : 'Retry storage boot'}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {recordedStartupErrors.length === 0 ? (
+            <SurfaceCard testID="diag-startup-errors-empty" isLast>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                No startup or storage errors recorded.
+              </Text>
+            </SurfaceCard>
+          ) : (
+            recordedStartupErrors.map((entry, idx) => (
+              <SurfaceCard
+                key={`${entry.occurredAt}-${entry.attemptCount}-${idx}`}
+                testID={`diag-startup-error-${idx}`}
+                isLast={idx === recordedStartupErrors.length - 1}
+              >
+                <View style={{ gap: spacing.xs }}>
+                  <View style={styles.itemHeaderRow}>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.monoSmall, styles.itemAction, { color: colors.statusErr }]}
+                    >
+                      {entry.code ? `${entry.stage} · ${entry.code}` : entry.stage}
+                    </Text>
+                    <Text
+                      style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
+                    >
+                      {`Attempts: ${entry.attemptCount}`}
+                    </Text>
+                  </View>
+                  <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                    {entry.message}
+                  </Text>
+                  <Text style={[typography.monoSmall, { color: colors.textMuted }]}>
+                    {entry.occurredAt}
+                  </Text>
+                </View>
+              </SurfaceCard>
+            ))
+          )}
+        </SurfaceSection>
 
         <SurfaceSection
           title="Sync engine"
