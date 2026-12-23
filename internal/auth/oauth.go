@@ -35,11 +35,14 @@ const (
 
 	ClientIDDesktop = "outpost-desktop"
 	ClientIDMobile  = "outpost-mobile"
+	ClientIDDrive   = "outpost-drive"
 
-	ScopeRead  = "workspace:read"
-	ScopeWrite = "workspace:write"
-	ScopeDAV   = "dav"
-	ScopeAdmin = "admin"
+	ScopeRead       = "workspace:read"
+	ScopeWrite      = "workspace:write"
+	ScopeDriveRead  = "drive:read"
+	ScopeDriveWrite = "drive:write"
+	ScopeDAV        = "dav"
+	ScopeAdmin      = "admin"
 
 	maxOAuthDeviceNameBytes     = 128
 	maxOAuthDevicePlatformBytes = 32
@@ -371,26 +374,14 @@ func sanitizeBoundedUTF8(raw string, maxBytes int) string {
 	return b.String()
 }
 
-// NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
-// given client ID and purpose ("api" or "mcp"). The first-party mobile client
-// ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
-// and offline_access — never admin, dav, or mcp.
-func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error) {
-	if purpose == "mcp" {
-		return NormalizeOAuthScopesForPurpose("mcp", raw)
-	}
-	if clientID != ClientIDMobile {
-		return NormalizeOAuthScopesForPurpose(purpose, raw)
-	}
+func normalizeAllowedOAuthScopes(raw, defaultScope string, allowed ...string) (string, error) {
 	if raw == "" {
-		raw = ScopeRead
+		raw = defaultScope
 	}
 	seen := make(map[string]bool)
 	var scopes []string
 	for _, scope := range strings.Split(raw, " ") {
-		switch scope {
-		case ScopeRead, ScopeWrite, "offline_access":
-		default:
+		if !slices.Contains(allowed, scope) {
 			return "", ErrOAuthScope
 		}
 		if !seen[scope] {
@@ -399,6 +390,27 @@ func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error
 		}
 	}
 	return strings.Join(scopes, " "), nil
+}
+
+// NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
+// given client ID and purpose ("api" or "mcp"). The first-party mobile client
+// ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
+// and offline_access — never admin, dav, drive:*, or mcp. The first-party Drive
+// client ("outpost-drive") is strictly limited to drive:read, drive:write, and
+// offline_access (defaulting omitted scope to drive:read), and drive:* scopes
+// are never issued to any other client.
+func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error) {
+	if purpose == "mcp" {
+		return NormalizeOAuthScopesForPurpose("mcp", raw)
+	}
+	switch clientID {
+	case ClientIDMobile:
+		return normalizeAllowedOAuthScopes(raw, ScopeRead, ScopeRead, ScopeWrite, "offline_access")
+	case ClientIDDrive:
+		return normalizeAllowedOAuthScopes(raw, ScopeDriveRead, ScopeDriveRead, ScopeDriveWrite, "offline_access")
+	default:
+		return NormalizeOAuthScopesForPurpose(purpose, raw)
+	}
 }
 
 // NormalizeOAuthScopesForPurpose validates and normalizes OAuth scopes for the
@@ -1316,6 +1328,9 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	if err != nil || row.Purpose != "api" || strings.TrimSpace(row.Resource) != "" || hasOAuthScope(row.Scopes, ScopeMCP) {
 		return nil, authctx.ErrUnauthenticated
 	}
+	if _, err := NormalizeOAuthScopesForClient(row.ClientID, "api", row.Scopes); err != nil {
+		return nil, authctx.ErrUnauthenticated
+	}
 	expires, err := parseTimestamp(row.ExpiresAt)
 	if err != nil || !s.clock.Now().Before(expires) {
 		return nil, authctx.ErrUnauthenticated
@@ -1327,7 +1342,7 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}
 	return &authctx.Principal{
 		UserID: row.UserID, WorkspaceID: row.WorkspaceID, AuthKind: authctx.AuthKindOAuthBearer,
-		TokenID: hash, OAuthFamilyID: row.FamilyID, ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
+		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
 		IsAdmin: row.IsAdmin != 0 && hasOAuthScope(row.Scopes, ScopeAdmin),
 	}, nil
 }

@@ -50,9 +50,17 @@ type mobilePairingExchangeOutput struct {
 func mobilePairingExchangeRequestMiddleware(api huma.API) func(ctx huma.Context, next func(huma.Context)) {
 	return func(ctx huma.Context, next func(huma.Context)) {
 		r, _ := humachi.Unwrap(ctx)
+		if prob := checkDualProtocolHeadersProblem(r); prob != nil {
+			writeHumaProblem(api, ctx, prob)
+			return
+		}
 		// Reject stale or malformed X-Outpost-Mobile-Protocol header before
 		// body decoding or pairing code consumption.
 		if prob := checkOptionalMobileProtocolHeaderProblem(r); prob != nil {
+			writeHumaProblem(api, ctx, prob)
+			return
+		}
+		if prob := checkOptionalDriveProtocolHeaderProblem(r); prob != nil {
 			writeHumaProblem(api, ctx, prob)
 			return
 		}

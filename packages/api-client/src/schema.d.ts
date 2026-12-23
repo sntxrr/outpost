@@ -8820,6 +8820,11 @@ export interface components {
             existing_name?: string;
             /**
              * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
+            /**
+             * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
              */
             min_mobile_protocol_revision?: number;
@@ -11428,6 +11433,11 @@ export interface components {
             api_version: string;
             /** @description Named Instance-level capabilities supported by this server. */
             capabilities: string[];
+            /**
+             * Format: int64
+             * @description Current whole-number Outpost Drive protocol revision supported by this Instance.
+             */
+            drive_protocol_revision: number;
             /** @description True when signed-out Users can request a password reset email from /login. */
             forgot_password_enabled: boolean;
             /** @description Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP. */
@@ -11442,6 +11452,11 @@ export interface components {
             login_modes: string[] | null;
             /** @description Minimum client API version supported by this Instance. */
             min_client_api_version: string;
+            /**
+             * Format: int64
+             * @description Lowest Outpost Drive protocol revision this Instance accepts before returning app_too_old.
+             */
+            min_drive_protocol_revision: number;
             /**
              * Format: int64
              * @description Lowest mobile protocol revision this Instance accepts before returning app_too_old.
@@ -11468,6 +11483,11 @@ export interface components {
              * @enum {string}
              */
             sign_in_refused_reason?: "https_required" | "untrusted_proxy" | "public_url_not_https";
+            /**
+             * Format: int64
+             * @description Outpost Drive protocol revision below which Outpost Drive clients show an update-soon warning.
+             */
+            warn_drive_protocol_revision: number;
             /**
              * Format: int64
              * @description Mobile protocol revision below which apps show an update-soon warning.
@@ -12657,6 +12677,11 @@ export interface components {
             detail?: string;
             /** @description Field-level validation errors for 422 responses. */
             errors?: components["schemas"]["FieldError"][] | null;
+            /**
+             * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
             /**
              * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -14097,6 +14122,11 @@ export interface components {
              * @description Latest known workspace_changes sequence number for this Workspace.
              */
             latest_seq: number;
+            /**
+             * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
             /**
              * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -45921,7 +45951,7 @@ export interface operations {
                 code_challenge: string;
                 /** @description Must be S256. */
                 code_challenge_method: string;
-                /** @description Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients. */
+                /** @description Space-separated scopes. Defaults to workspace:read for desktop/mobile apps, drive:read for outpost-drive, or mcp for MCP clients. */
                 scope?: string;
                 /** @description RFC 8707 canonical MCP resource URL for MCP clients. */
                 resource?: string;
@@ -45935,10 +45965,14 @@ export interface operations {
                 app_version?: string;
                 /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients. */
                 mobile_protocol_revision?: string;
+                /** @description Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol); checked pre-auth when present. */
+                drive_protocol_revision?: string;
             };
             header?: {
                 /** @description Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted. */
                 "X-Outpost-Mobile-Protocol"?: string;
+                /** @description Optional integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive. */
+                "X-Outpost-Drive-Protocol"?: string;
             };
             path?: never;
             cookie?: never;
@@ -45971,6 +46005,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -45984,6 +46019,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -45997,6 +46033,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46010,6 +46047,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46023,6 +46061,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46062,6 +46101,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46093,6 +46133,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46106,6 +46147,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46382,6 +46424,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46395,6 +46438,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46417,6 +46461,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46430,6 +46475,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46443,6 +46489,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46482,6 +46529,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46495,6 +46543,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46508,6 +46557,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46520,6 +46570,8 @@ export interface operations {
             header?: {
                 /** @description Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients. */
                 "X-Outpost-Mobile-Protocol"?: string;
+                /** @description Integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive before token validation (unless supplied via drive_protocol_revision). */
+                "X-Outpost-Drive-Protocol"?: string;
             };
             path?: never;
             cookie?: never;
@@ -46535,6 +46587,8 @@ export interface operations {
                     code_verifier?: string;
                     device_name?: string;
                     device_platform?: string;
+                    /** @description Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol) and checked before token validation. */
+                    drive_protocol_revision?: string;
                     grant_type: string;
                     /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients. */
                     mobile_protocol_revision?: string;
@@ -46564,6 +46618,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46577,6 +46632,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46590,6 +46646,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -46603,6 +46660,7 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
                     };
                 };
@@ -56603,6 +56661,11 @@ export interface operations {
                         existing_name?: string;
                         /**
                          * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
+                        /**
+                         * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
                          */
                         min_mobile_protocol_revision?: number;
@@ -56642,6 +56705,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -56823,6 +56891,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -57040,6 +57113,11 @@ export interface operations {
                         existing_name?: string;
                         /**
                          * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
+                        /**
+                         * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
                          */
                         min_mobile_protocol_revision?: number;
@@ -57079,6 +57157,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.

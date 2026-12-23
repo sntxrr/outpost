@@ -330,3 +330,46 @@ func TestSubscribeOrderedDeliveryUnsubscribeAndConcurrency(t *testing.T) {
 		t.Fatalf("persistent subscriber received %d notifications, want %d", got, workers*iterations)
 	}
 }
+
+func TestEnforceDrivePillarsAndDriveScopedListChanges(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	svc, _, _ := newTestSyncService(t)
+
+	if got := wsync.EnforceDrivePillars(nil, true); !slices.Equal(got, []string{wsync.PillarDrive}) {
+		t.Fatalf("EnforceDrivePillars(nil, true) = %v, want [drive]", got)
+	}
+	if got := wsync.EnforceDrivePillars([]string{"mail", "calendar"}, true); !slices.Equal(got, []string{wsync.PillarDrive}) {
+		t.Fatalf("EnforceDrivePillars([mail,calendar], true) = %v, want [drive]", got)
+	}
+	if got := wsync.EnforceDrivePillars([]string{"mail"}, false); !slices.Equal(got, []string{"mail"}) {
+		t.Fatalf("EnforceDrivePillars([mail], false) = %v, want [mail]", got)
+	}
+
+	if _, err := svc.AppendChange(ctx, wsync.AppendInput{WorkspaceID: "ws_1", Pillar: "mail", ResourceType: "message", ResourceID: "msg_1", Op: wsync.OpUpsert}); err != nil {
+		t.Fatalf("AppendChange(mail): %v", err)
+	}
+	d1, err := svc.AppendChange(ctx, wsync.AppendInput{WorkspaceID: "ws_1", Pillar: wsync.PillarDrive, ResourceType: "item", ResourceID: "itm_1", Op: wsync.OpUpsert})
+	if err != nil {
+		t.Fatalf("AppendChange(drive): %v", err)
+	}
+	if _, err := svc.AppendChange(ctx, wsync.AppendInput{WorkspaceID: "ws_1", Pillar: "notes", ResourceType: "note", ResourceID: "itm_note", Op: wsync.OpUpsert}); err != nil {
+		t.Fatalf("AppendChange(notes): %v", err)
+	}
+
+	for _, requested := range [][]string{nil, {"mail"}, {"mail", "notes", "drive"}} {
+		res, err := svc.ListChanges(ctx, wsync.ListParams{
+			WorkspaceID: "ws_1",
+			Since:       0,
+			Pillars:     requested,
+			DriveScoped: true,
+		})
+		if err != nil {
+			t.Fatalf("ListChanges(requested=%v): %v", requested, err)
+		}
+		if len(res.Items) != 1 || res.Items[0].Seq != d1.Seq || res.Items[0].Pillar != wsync.PillarDrive {
+			t.Fatalf("ListChanges(requested=%v) items = %+v, want only drive seq=%d", requested, res.Items, d1.Seq)
+		}
+	}
+}

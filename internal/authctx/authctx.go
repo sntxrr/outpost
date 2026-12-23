@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,7 @@ type Principal struct {
 	AuthKind               AuthKind
 	TokenID                string
 	OAuthFamilyID          string
+	OAuthClientID          string
 	MCPCredentialKind      MCPCredentialKind
 	MCPCredentialID        string
 	MCPRequired            MCPPermissionRequirement
@@ -85,6 +87,23 @@ func (p *Principal) HasScope(scope string) bool {
 	}
 	for _, s := range p.Scopes {
 		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDriveScoped reports whether the Principal is an OAuth Bearer credential
+// bound to the least-privilege Outpost Drive client or any drive:* scope.
+func (p *Principal) IsDriveScoped() bool {
+	if p == nil || p.AuthKind != AuthKindOAuthBearer {
+		return false
+	}
+	if p.OAuthClientID == "outpost-drive" {
+		return true
+	}
+	for _, s := range p.Scopes {
+		if strings.HasPrefix(s, "drive:") {
 			return true
 		}
 	}

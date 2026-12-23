@@ -108,6 +108,7 @@ type configOptions struct {
 	modelDownloadClient          *http.Client
 	modelCatalogOverride         []embeddings.CatalogModel
 	mobileProtocol               func() version.MobileProtocolPolicy
+	driveProtocol                func() version.DriveProtocolPolicy
 	plainHTTP                    bool
 }
 
@@ -277,6 +278,12 @@ func WithMobileProtocolPolicy(fn func() version.MobileProtocolPolicy) Option {
 	return func(o *configOptions) { o.mobileProtocol = fn }
 }
 
+// WithDriveProtocolPolicy overrides the server's Outpost Drive protocol
+// revision policy for this TestInstance without mutating process globals.
+func WithDriveProtocolPolicy(fn func() version.DriveProtocolPolicy) Option {
+	return func(o *configOptions) { o.driveProtocol = fn }
+}
+
 // NewTestInstance spins up a fully wired, parallel-safe Outpost Instance backed
 // by a temp SQLite database, FakeClock, local TLS httptest.Server (by default),
 // and captured JSON log sink.
@@ -377,6 +384,7 @@ func NewTestInstance(t testing.TB, opts ...Option) *TestInstance {
 		ModelDownloadClient:          cfg.modelDownloadClient,
 		ModelCatalogOverride:         cfg.modelCatalogOverride,
 		MobileProtocol:               cfg.mobileProtocol,
+		DriveProtocol:                cfg.driveProtocol,
 	})
 	if err != nil {
 		t.Fatalf("testutil.NewTestInstance: app.New error = %v", err)

@@ -101,8 +101,12 @@ func (s *Service) checkOAuthPrincipal(ctx context.Context, q *sqlcgen.Queries, p
 	row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: p.TokenID, Kind: "access"})
 	if err == nil && row.Purpose == "api" && strings.TrimSpace(row.Resource) == "" && !hasOAuthScope(row.Scopes, ScopeMCP) &&
 		row.UserID == p.UserID && row.WorkspaceID == p.WorkspaceID &&
-		row.FamilyID == p.OAuthFamilyID && row.ExpiresAt > db.FormatTime(s.clock.Now()) {
-		return nil
+		row.FamilyID == p.OAuthFamilyID &&
+		(p.OAuthClientID == "" || row.ClientID == p.OAuthClientID) &&
+		row.ExpiresAt > db.FormatTime(s.clock.Now()) {
+		if _, serr := NormalizeOAuthScopesForClient(row.ClientID, "api", row.Scopes); serr == nil {
+			return nil
+		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

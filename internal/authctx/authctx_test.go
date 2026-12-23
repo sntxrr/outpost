@@ -84,3 +84,30 @@ func TestPrincipalAuthKindMCPAndWithMCPRequired(t *testing.T) {
 		t.Fatal("nil Principal.WithMCPRequired must return nil")
 	}
 }
+
+func TestPrincipalIsDriveScoped(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		p    *authctx.Principal
+		want bool
+	}{
+		{name: "nil principal", p: nil, want: false},
+		{name: "session principal", p: &authctx.Principal{AuthKind: authctx.AuthKindSession}, want: false},
+		{name: "mcp principal", p: &authctx.Principal{AuthKind: authctx.AuthKindMCP, Scopes: []string{"mcp"}}, want: false},
+		{name: "workspace bearer principal", p: &authctx.Principal{AuthKind: authctx.AuthKindOAuthBearer, OAuthClientID: "outpost-desktop", Scopes: []string{"workspace:read", "workspace:write"}}, want: false},
+		{name: "drive:read bearer principal", p: &authctx.Principal{AuthKind: authctx.AuthKindOAuthBearer, OAuthClientID: "outpost-drive", Scopes: []string{"drive:read"}}, want: true},
+		{name: "drive:write bearer principal", p: &authctx.Principal{AuthKind: authctx.AuthKindOAuthBearer, OAuthClientID: "outpost-drive", Scopes: []string{"drive:write"}}, want: true},
+		{name: "outpost-drive client with only offline_access", p: &authctx.Principal{AuthKind: authctx.AuthKindOAuthBearer, OAuthClientID: "outpost-drive", Scopes: []string{"offline_access"}}, want: true},
+		{name: "drive scope without client id still drive scoped", p: &authctx.Principal{AuthKind: authctx.AuthKindOAuthBearer, Scopes: []string{"drive:read"}}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.p.IsDriveScoped(); got != tc.want {
+				t.Fatalf("IsDriveScoped() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

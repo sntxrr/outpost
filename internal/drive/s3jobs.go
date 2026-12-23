@@ -19,7 +19,10 @@ const (
 	s3SeedJobKind     = "drive.s3_seed"
 )
 
-var ErrStorageBusy = errors.New("drive: a storage job is already active")
+var (
+	ErrStorageBusy      = errors.New("drive: a storage job is already active")
+	ErrPurgeScopeDenied = errors.New("drive: permanent trash purge is not permitted for this OAuth token")
+)
 
 type S3Action string
 
@@ -381,7 +384,7 @@ func (m *s3StorageBackend) restoreParents(ctx context.Context, desired string) (
 	return parent, parents, nil
 }
 
-func (s *Service) RetryS3Job(ctx context.Context, workspaceID, jobID string) error {
+func (s *Service) RetryS3Job(ctx context.Context, workspaceID, jobID string, allowPurge bool) error {
 	unlock := s.lockWorkspace(workspaceID)
 	defer unlock()
 	if s.jobs == nil {
@@ -397,6 +400,9 @@ func (s *Service) RetryS3Job(ctx context.Context, workspaceID, jobID string) err
 	var payload s3MutationPayload
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
 		return err
+	}
+	if !allowPurge && (payload.Action == S3Purge || payload.Action == S3Empty) {
+		return ErrPurgeScopeDenied
 	}
 	target, remote, err := s.resolveS3WorkspaceForRead(ctx, workspaceID)
 	if err != nil {
