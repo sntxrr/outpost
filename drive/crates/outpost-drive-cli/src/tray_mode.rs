@@ -342,6 +342,7 @@ pub struct TrayModeController {
     probe: Arc<dyn OmarchyProbe>,
     leases: PluginLeaseRegistry,
     snapshot_tx: watch::Sender<TrayModeSnapshot>,
+    initial_probe_done_tx: watch::Sender<bool>,
     refresh_notify: Arc<Notify>,
 }
 
@@ -366,6 +367,7 @@ impl TrayModeController {
             leases.active_plugin_ids(),
         );
         let (snapshot_tx, _) = watch::channel(initial);
+        let (initial_probe_done_tx, _) = watch::channel(configured_mode != TrayModeName::Auto);
         Arc::new(Self {
             state: Mutex::new(TrayModeMutableState {
                 configured_mode,
@@ -376,6 +378,7 @@ impl TrayModeController {
             probe,
             leases,
             snapshot_tx,
+            initial_probe_done_tx,
             refresh_notify: Arc::new(Notify::new()),
         })
     }
@@ -388,6 +391,13 @@ impl TrayModeController {
     /// Subscribes to live [`TrayModeSnapshot`] changes.
     pub fn subscribe(&self) -> watch::Receiver<TrayModeSnapshot> {
         self.snapshot_tx.subscribe()
+    }
+
+    /// Subscribes to completion of the initial asynchronous `omarchy-shell` probe
+    /// (already `true` when `tray.mode != auto`). Consumed by `outpost-drive-tray`
+    /// so the generic SNI tray never flashes briefly on Omarchy before probe settlement.
+    pub fn subscribe_initial_probe(&self) -> watch::Receiver<bool> {
+        self.initial_probe_done_tx.subscribe()
     }
 
     /// Fast, non-blocking refresh using fresh IPC leases + `shell.json` + the last
@@ -439,6 +449,14 @@ impl TrayModeController {
             &self.leases,
         );
         let changed = self.publish_snapshot(next.clone());
+        self.initial_probe_done_tx.send_if_modified(|done| {
+            if !*done {
+                *done = true;
+                true
+            } else {
+                false
+            }
+        });
         (next, changed)
     }
 
@@ -465,6 +483,16 @@ impl TrayModeController {
             guard.configured_mode = mode;
         }
         let res = self.refresh_fast();
+        if mode != TrayModeName::Auto {
+            self.initial_probe_done_tx.send_if_modified(|done| {
+                if !*done {
+                    *done = true;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         self.notify_change();
         res
     }
