@@ -185,6 +185,12 @@ impl ksni::Tray for OutpostKsniTray {
         self.presentation().icon_name.to_string()
     }
 
+    fn attention_icon_name(&self) -> String {
+        // GNOME AppIndicator reads ONLY `AttentionIconName` when Status == NeedsAttention
+        // and does not fall back to `IconName`; mirror the active warning icon here.
+        self.icon_name()
+    }
+
     fn icon_theme_path(&self) -> String {
         self.icon_theme_path.clone()
     }

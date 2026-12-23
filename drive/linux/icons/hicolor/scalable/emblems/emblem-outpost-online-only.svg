@@ -2,7 +2,7 @@
   <style id="current-color-scheme" type="text/css">
     .ColorScheme-Text { color: currentColor; }
   </style>
-  <g class="ColorScheme-Text" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M4.6 12.25h7.05a2.6 2.6 0 0 0 .42-5.17 3.65 3.65 0 0 0-7.03-1.03A2.75 2.75 0 0 0 4.6 12.25Z"/>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <path fill-rule="evenodd" d="M4.5 13h7.15a3.35 3.35 0 0 0 .54-6.65A4.4 4.4 0 0 0 3.74 5.1 3.5 3.5 0 0 0 4.5 13Zm0-1.5a2 2 0 0 1-.28-3.98l.67-.1.14-.66a2.9 2.9 0 0 1 5.63-.36l.19.65.67.07a1.85 1.85 0 0 1-.22 3.68H4.5Z"/>
   </g>
 </svg>

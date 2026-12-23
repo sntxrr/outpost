@@ -40,19 +40,13 @@ impl FolderOpener for XdgFolderOpener {
             .stderr(Stdio::null())
             .spawn()?;
 
-        // Reap the short-lived `xdg-open` launcher in the background without blocking
-        // the daemon or tray D-Bus loop.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
+        // Always reap `xdg-open` on a detached OS thread (never Tokio `spawn_blocking`)
+        // so daemon Quit / SIGTERM never blocks waiting on a foreground file-manager window.
+        let _ = std::thread::Builder::new()
+            .name("outpost-xdg-open-reap".to_string())
+            .spawn(move || {
                 let _ = child.wait();
             });
-        } else {
-            let _ = std::thread::Builder::new()
-                .name("outpost-xdg-open-reap".to_string())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-        }
         Ok(())
     }
 }
@@ -64,7 +58,11 @@ mod tests {
 
     #[test]
     fn xdg_folder_opener_spawns_argv_binary_without_blocking() {
-        let opener = XdgFolderOpener::new("/bin/true");
+        let true_bin = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("expected /bin/true or /usr/bin/true on Unix");
+        let opener = XdgFolderOpener::new(true_bin);
         opener.open_folder(Path::new("/tmp")).unwrap();
     }
 

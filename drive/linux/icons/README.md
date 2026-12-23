@@ -4,20 +4,24 @@ Shared theme-aware SVG icons installed into `/usr/share/icons/hicolor/scalable/`
 
 ## File-manager emblems (`hicolor/scalable/emblems/`)
 
-All emblems follow the calm circle-family design using `currentColor` and KDE `<style id="current-color-scheme">` classes (`ColorScheme-Text` / `ColorScheme-NegativeText`) with zero hardcoded opaque colors so they adapt cleanly across Light and Dark themes.
+All emblems follow the calm circle-family design using pure filled paths (zero SVG strokes so GTK3/GTK4/GNOME Shell symbolic recoloring and KDE `KIconLoader` both render crisp geometry) with `currentColor` and KDE `<style id="current-color-scheme">` classes (`ColorScheme-Text` / `ColorScheme-NegativeText`) and zero hardcoded opaque colors.
 
-| `PathSyncState` / `ItemSyncState` | Emblem icon name | Visual |
-| --- | --- | --- |
-| `online_only` | `emblem-outpost-online-only` | Subtle cloud outline |
-| `downloading` | `emblem-outpost-downloading` | Circle with down arrow |
-| `uploading` / `pending_changes` | `emblem-outpost-uploading` | Circle with up arrow |
-| `available_offline` | `emblem-outpost-available-offline` | Circle with check |
-| `conflict` / `error` | `emblem-outpost-conflict` | Warning triangle |
-| `cached` / `ignored` / `outside_mount` | *(none)* | No badge |
+Each of the 5 states ships both the canonical name (for KDE Dolphin #1302 and IPC) and a `-symbolic` variant (for GTK file managers Nautilus, Nemo, and Caja #1301, where GTK recolors icons ending in `-symbolic` to follow Light and Dark desktop themes).
 
-Canonical Rust mapping: `outpost_drive_tray::emblem_name_for_state` (matching `outpost_drive_ipc::PathSyncState::emblem_name`).
+| `PathSyncState` / `ItemSyncState` | Canonical emblem (Dolphin / IPC) | GTK symbolic emblem (Nautilus/Nemo/Caja) | Visual |
+| --- | --- | --- | --- |
+| `online_only` | `emblem-outpost-online-only` | `emblem-outpost-online-only-symbolic` | Subtle cloud outline |
+| `downloading` | `emblem-outpost-downloading` | `emblem-outpost-downloading-symbolic` | Circle with down arrow |
+| `uploading` / `pending_changes` | `emblem-outpost-uploading` | `emblem-outpost-uploading-symbolic` | Circle with up arrow |
+| `available_offline` | `emblem-outpost-available-offline` | `emblem-outpost-available-offline-symbolic` | Circle with check |
+| `conflict` / `error` | `emblem-outpost-conflict` | `emblem-outpost-conflict-symbolic` | Warning triangle |
+| `cached` / `ignored` / `outside_mount` | *(none)* | *(none)* | No badge |
+
+Canonical Rust mappings: `outpost_drive_tray::emblem_name_for_state` (matching `outpost_drive_ipc::PathSyncState::emblem_name`) and `outpost_drive_tray::symbolic_emblem_name_for_state`.
 
 ## Symbolic tray icons (`hicolor/scalable/status/`)
+
+All symbolic tray icons use pure filled paths (`fill="currentColor"`, zero strokes) so GNOME Shell, GTK3/AppIndicator, and KDE Plasma recolor them reliably in Light and Dark panels.
 
 | State | Icon name |
 | --- | --- |

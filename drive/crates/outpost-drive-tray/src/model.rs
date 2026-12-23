@@ -174,6 +174,7 @@ impl TrayPresentation {
             && !snapshot.locked
             && !snapshot.paused
             && (snapshot.sync_state == "syncing"
+                || snapshot.sync_state == "verifying_revocation"
                 || snapshot.active_transfers > 0
                 || (snapshot.online && snapshot.pending_changes_count > 0));
 
@@ -194,15 +195,8 @@ impl TrayPresentation {
         };
 
         let status_summary = build_status_summary(snapshot, blocking_update);
-        let tooltip_description = if let Some(headline) = snapshot
-            .update_headline
-            .as_deref()
-            .filter(|_| !blocking_update)
-        {
-            format!("{status_summary} ({headline})")
-        } else {
-            status_summary.clone()
-        };
+        let tooltip_description =
+            build_tooltip_description(snapshot, &status_summary, blocking_update);
 
         let mut menu = Vec::with_capacity(9);
 
@@ -219,12 +213,18 @@ impl TrayPresentation {
             command: None,
         });
 
-        // Optional clickable banner when a non-blocking update notice is active alongside
-        // normal status (or blocking update wants a direct click-through to details).
+        // Optional clickable banner when an update notice is active.
         if blocking_update || warning_update || info_update {
-            let banner_label = match snapshot.update_headline.as_deref() {
-                Some(h) if !h.trim().is_empty() => format!("Needs update: {}", h.trim()),
-                _ => "Needs update".to_string(),
+            let banner_label = if blocking_update || warning_update {
+                match snapshot.update_headline.as_deref() {
+                    Some(h) if !h.trim().is_empty() => format!("Needs update: {}", h.trim()),
+                    _ => "Needs update".to_string(),
+                }
+            } else {
+                match snapshot.update_headline.as_deref() {
+                    Some(h) if !h.trim().is_empty() => h.trim().to_string(),
+                    _ => "Update available".to_string(),
+                }
             };
             menu.push(TrayMenuSpecItem::Action {
                 label: banner_label,
@@ -340,6 +340,9 @@ fn build_status_summary(snapshot: &TraySnapshot, blocking_update: bool) -> Strin
     if snapshot.paused {
         return "Sync paused".to_string();
     }
+    if snapshot.sync_state == "verifying_revocation" {
+        return "Verifying session...".to_string();
+    }
     if snapshot.sync_state == "error" {
         return "Sync error".to_string();
     }
@@ -367,6 +370,42 @@ fn build_status_summary(snapshot: &TraySnapshot, blocking_update: bool) -> Strin
         };
     }
     "Up to date".to_string()
+}
+
+fn build_tooltip_description(
+    snapshot: &TraySnapshot,
+    status_summary: &str,
+    blocking_update: bool,
+) -> String {
+    if snapshot.locked {
+        if let Some(reason) = snapshot
+            .lock_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{status_summary} ({reason})");
+        }
+    }
+    if snapshot.sync_state == "error" {
+        if let Some(err) = snapshot
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{status_summary}: {err}");
+        }
+    }
+    if let Some(headline) = snapshot
+        .update_headline
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !blocking_update)
+    {
+        return format!("{status_summary} ({headline})");
+    }
+    status_summary.to_string()
 }
 
 /// Formats the `"Open <mountpoint>"` menu item label, collapsing `home_dir` prefix to `~`.
@@ -625,5 +664,34 @@ mod tests {
             escape_dbusmenu_label("Open /mnt/user_drive/Outpost_Drive"),
             "Open /mnt/user__drive/Outpost__Drive"
         );
+    }
+
+    #[test]
+    fn informational_update_notice_and_verifying_revocation_and_error_tooltips() {
+        let mut info_snap = signed_in_idle_snapshot();
+        info_snap.update_severity = Some(NoticeSeverity::Info);
+        info_snap.update_headline = Some("Update Outpost Drive".to_string());
+        info_snap.needs_update = false;
+        let pres_info = TrayPresentation::from_snapshot(&info_snap, Some(Path::new("/home/alice")));
+        assert_eq!(pres_info.icon_name, TRAY_ICON_IDLE);
+        assert_eq!(pres_info.status_level, TrayStatusLevel::Active);
+        assert!(action_items(&pres_info).contains(&(
+            "Update Outpost Drive",
+            true,
+            Some(&TrayCommand::OpenUi { tab: UiTab::Status })
+        )));
+
+        let mut verifying = signed_in_idle_snapshot();
+        verifying.sync_state = "verifying_revocation".to_string();
+        let pres_verify =
+            TrayPresentation::from_snapshot(&verifying, Some(Path::new("/home/alice")));
+        assert_eq!(pres_verify.status_summary, "Verifying session...");
+        assert_eq!(pres_verify.icon_name, TRAY_ICON_SYNCING);
+
+        let mut errored = signed_in_idle_snapshot();
+        errored.sync_state = "error".to_string();
+        errored.last_error = Some("disk full".to_string());
+        let pres_err = TrayPresentation::from_snapshot(&errored, Some(Path::new("/home/alice")));
+        assert_eq!(pres_err.tooltip_description, "Sync error: disk full");
     }
 }

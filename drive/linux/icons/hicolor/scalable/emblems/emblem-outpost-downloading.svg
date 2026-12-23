@@ -2,9 +2,8 @@
   <style id="current-color-scheme" type="text/css">
     .ColorScheme-Text { color: currentColor; }
   </style>
-  <g class="ColorScheme-Text" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="8" cy="8" r="6.25"/>
-    <path d="M8 4.75v6.25"/>
-    <path d="M5.5 8.75L8 11.25l2.5-2.5"/>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <path fill-rule="evenodd" d="M8 1.25a6.75 6.75 0 1 0 0 13.5 6.75 6.75 0 0 0 0-13.5Zm0 1.5a5.25 5.25 0 1 1 0 10.5 5.25 5.25 0 0 1 0-10.5Z"/>
+    <path d="M7.25 4.5h1.5v4.65l1.47-1.47 1.06 1.06L8 12.02 4.72 8.74l1.06-1.06 1.47 1.47V4.5Z"/>
   </g>
 </svg>

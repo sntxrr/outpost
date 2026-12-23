@@ -196,6 +196,7 @@ struct DaemonState {
     /// delivered immediately once the Offline Manager registers its IPC lease.
     pending_open_ui_tab: Mutex<Option<UiTab>>,
     publisher: RwLock<Option<IpcEventPublisher>>,
+    tray_snapshot_lock: Mutex<()>,
     tray_state_tx: watch::Sender<TraySnapshot>,
     sync_wake: Arc<Notify>,
 }
@@ -274,15 +275,17 @@ impl DaemonState {
             pending_changes_count,
             conflicts_count,
         });
-        self.sync_tray_snapshot_with_counts(pending_changes_count, conflicts_count);
+        self.sync_tray_snapshot();
     }
 
     fn sync_tray_snapshot(&self) {
+        // Serialize reading state/counts and publishing to the watch channel so
+        // concurrent publishers can never overwrite a newer snapshot with an older one.
+        let _guard = self
+            .tray_snapshot_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (pending_changes_count, conflicts_count) = self.storage_counts();
-        self.sync_tray_snapshot_with_counts(pending_changes_count, conflicts_count);
-    }
-
-    fn sync_tray_snapshot_with_counts(&self, pending_changes_count: usize, conflicts_count: usize) {
         let mounted = self.mounted.load(Ordering::SeqCst);
         let snap = self
             .counters
@@ -333,29 +336,31 @@ impl DaemonState {
     }
 
     fn set_sync_paused(&self, pause: bool) -> SyncControlResult {
-        let mut effective_paused = pause;
-        if let Ok(mut c) = self.counters.write() {
-            if !c.signed_in || c.locked {
-                effective_paused = c.paused;
-            } else if pause {
-                c.paused = true;
-                c.state = "paused".to_string();
-            } else {
-                c.paused = false;
-                c.state = "syncing".to_string();
+        let (effective_paused, should_wake, message) = match self.counters.write() {
+            Ok(mut c) => {
+                if c.locked {
+                    (c.paused, false, "Account is locked")
+                } else if !c.signed_in {
+                    (c.paused, false, "Not signed in")
+                } else if pause {
+                    c.paused = true;
+                    c.state = "paused".to_string();
+                    (true, false, "Sync paused")
+                } else {
+                    c.paused = false;
+                    c.state = "syncing".to_string();
+                    (false, true, "Sync resumed")
+                }
             }
-        }
-        if !effective_paused {
+            Err(_) => (pause, false, "Internal lock error"),
+        };
+        if should_wake {
             self.sync_wake.notify_one();
         }
         self.publish_status_changed();
         SyncControlResult {
             paused: effective_paused,
-            message: if effective_paused {
-                "Sync paused".to_string()
-            } else {
-                "Sync resumed".to_string()
-            },
+            message: message.to_string(),
         }
     }
 
@@ -1747,6 +1752,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         registered_roots: Mutex::new(BTreeMap::new()),
         pending_open_ui_tab: Mutex::new(None),
         publisher: RwLock::new(None),
+        tray_snapshot_lock: Mutex::new(()),
         tray_state_tx,
         sync_wake: Arc::new(Notify::new()),
     });
@@ -2180,6 +2186,12 @@ async fn run_sync_supervisor(
                         "idle".to_string()
                     };
                     c.last_error = None;
+                    if c.updates.as_ref().is_some_and(|u| {
+                        u.compatibility.state
+                            == outpost_drive_core::updates::CompatibilityState::ClientTooOld
+                    }) {
+                        c.updates = None;
+                    }
                 }
                 daemon.publish_status_changed();
                 stream
@@ -2422,6 +2434,11 @@ fn spawn_replay_task(
     tokio::spawn(async move {
         let _ = acct.offline_engine.replay_all(&access_token).await;
         let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut c) = daemon.counters.write() {
+                if !c.paused && c.online && !c.locked && c.signed_in && c.state == "syncing" {
+                    c.state = "idle".to_string();
+                }
+            }
             daemon.publish_status_changed();
         })
         .await;
@@ -2656,20 +2673,41 @@ fn spawn_tray_command_dispatcher(
             };
             match cmd {
                 TrayCommand::OpenUi { tab } => {
-                    let open_opts = OpenUiOptions::new(
-                        tab,
-                        daemon.socket_path.clone(),
-                        Some(daemon.omarchy_shell_bin.clone()),
-                        None,
-                    );
-                    tokio::spawn(async move {
-                        if let Err(err) = run_open_ui(&open_opts).await {
-                            eprintln!(
-                                "outpost-drive: tray open-ui ({}) failed: {err}",
-                                tab.as_str()
-                            );
-                        }
-                    });
+                    // Spawn short-lived `outpost-drive open-ui` helper as a child process
+                    // and reap it on a detached OS thread so blocking `flock`/`omarchy-shell`
+                    // calls never tie up Tokio workers, never stall shutdown, and never leave
+                    // zombie UI processes in the resident daemon.
+                    let exe =
+                        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("outpost-drive"));
+                    let socket = daemon.socket_path.clone();
+                    let omarchy_bin = daemon.omarchy_shell_bin.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("outpost-open-ui-reap".to_string())
+                        .spawn(move || {
+                            match std::process::Command::new(&exe)
+                                .arg("--socket")
+                                .arg(&socket)
+                                .arg("open-ui")
+                                .arg("--tab")
+                                .arg(tab.as_str())
+                                .arg("--omarchy-shell-bin")
+                                .arg(&omarchy_bin)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                            {
+                                Ok(mut child) => {
+                                    let _ = child.wait();
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "outpost-drive: tray open-ui ({}) failed: {err}",
+                                        tab.as_str()
+                                    );
+                                }
+                            }
+                        });
                 }
                 TrayCommand::TogglePause { pause } => {
                     let daemon_ref = Arc::clone(&daemon);

@@ -80,6 +80,24 @@ mod linux_dbus_tests {
     const MENU_PATH: &str = "/MenuBar";
     const MENU_IFACE: &str = "com.canonical.dbusmenu";
 
+    #[zbus::proxy(
+        interface = "org.kde.StatusNotifierItem",
+        default_path = "/StatusNotifierItem"
+    )]
+    trait SniSignals {
+        #[zbus(signal)]
+        fn new_icon(&self) -> zbus::Result<()>;
+
+        #[zbus(signal)]
+        fn new_status(&self, status: String) -> zbus::Result<()>;
+    }
+
+    #[zbus::proxy(interface = "com.canonical.dbusmenu", default_path = "/MenuBar")]
+    trait DbusMenuSignals {
+        #[zbus(signal)]
+        fn layout_updated(&self, revision: u32, parent: i32) -> zbus::Result<()>;
+    }
+
     type MenuLayoutNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
     struct MockStatusNotifierWatcher {
@@ -399,25 +417,39 @@ mod linux_dbus_tests {
             }
         );
 
-        // 5. Push paused state -> verify live IconName & menu toggle switch to Resume Sync.
+        // 5. Push paused state -> wait on real org.kde.StatusNotifierItem.NewIcon signal
+        //    (ksni emits ItemsPropertiesUpdated + NewIcon when menu labels & icon change in place).
+        use futures_util::StreamExt;
+        let sni_proxy = SniSignalsProxy::builder(&client_conn)
+            .destination(service.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut icon_updates = sni_proxy.receive_new_icon().await.unwrap();
+        let menu_proxy = DbusMenuSignalsProxy::builder(&client_conn)
+            .destination(service.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut layout_updates = menu_proxy.receive_layout_updated().await.unwrap();
+
         let mut paused = signed_in_idle_snapshot();
         paused.paused = true;
         paused.sync_state = "paused".to_string();
         state_tx.send(paused).unwrap();
 
-        // Wait on dbusmenu LayoutUpdated / live property update via a D-Bus roundtrip loop
-        // bounded by timeout (no blind sleep).
-        let resume_id = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let items = fetch_dbusmenu_items(&client_conn, &service).await;
-                if let Some(resume) = items.iter().find(|i| i.label == "Resume Sync") {
-                    break resume.id;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("timed out waiting for Resume Sync menu update");
+        tokio::time::timeout(Duration::from_secs(5), icon_updates.next())
+            .await
+            .expect("timed out waiting for SNI NewIcon on pause")
+            .expect("NewIcon stream ended");
+        let paused_items = fetch_dbusmenu_items(&client_conn, &service).await;
+        let resume_id = paused_items
+            .iter()
+            .find(|i| i.label == "Resume Sync")
+            .expect("Resume Sync missing after NewIcon")
+            .id;
         assert_eq!(
             get_sni_string_prop(&client_conn, &service, "IconName").await,
             TRAY_ICON_PAUSED
@@ -432,29 +464,29 @@ mod linux_dbus_tests {
             TrayCommand::TogglePause { pause: false }
         );
 
-        // 6. Push conflicts state -> verify NeedsAttention, warning icon, alert item -> Conflicts tab!
+        // 6. Push conflicts state -> verify NeedsAttention, warning IconName AND AttentionIconName
+        //    (required by GNOME AppIndicator!), and alert menu item -> Conflicts tab!
         let mut conflicted = signed_in_idle_snapshot();
         conflicted.conflicts_count = 2;
         state_tx.send(conflicted).unwrap();
 
-        let conflict_item = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let items = fetch_dbusmenu_items(&client_conn, &service).await;
-                if let Some(item) = items
-                    .into_iter()
-                    .find(|i| i.label == "2 Conflicts — Resolve")
-                {
-                    break item;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("timed out waiting for Conflicts menu item");
+        tokio::time::timeout(Duration::from_secs(5), layout_updates.next())
+            .await
+            .expect("timed out waiting for dbusmenu LayoutUpdated on conflicts")
+            .expect("LayoutUpdated stream ended");
+        let conflict_items = fetch_dbusmenu_items(&client_conn, &service).await;
+        let conflict_item = conflict_items
+            .into_iter()
+            .find(|i| i.label == "2 Conflicts — Resolve")
+            .expect("Conflicts menu item missing after LayoutUpdated");
         assert_eq!(conflict_item.icon_name, EMBLEM_CONFLICT);
         assert_eq!(conflict_item.disposition, "alert");
         assert_eq!(
             get_sni_string_prop(&client_conn, &service, "IconName").await,
+            TRAY_ICON_WARNING
+        );
+        assert_eq!(
+            get_sni_string_prop(&client_conn, &service, "AttentionIconName").await,
             TRAY_ICON_WARNING
         );
         assert_eq!(
@@ -473,9 +505,37 @@ mod linux_dbus_tests {
             }
         );
 
-        // 7. Click Quit and confirm clean D-Bus SNI unregistration on shutdown!
-        let items_now = fetch_dbusmenu_items(&client_conn, &service).await;
-        let quit_now = items_now.iter().find(|i| i.label == "Quit").unwrap();
+        // 7. Push locked state -> verify NeedsAttention, warning AttentionIconName,
+        //    Locked summary, and disabled Pause/Open folder items.
+        let mut locked = signed_in_idle_snapshot();
+        locked.signed_in = false;
+        locked.locked = true;
+        locked.mounted = false;
+        locked.sync_state = "locked".to_string();
+        state_tx.send(locked).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), layout_updates.next())
+            .await
+            .expect("timed out waiting for dbusmenu LayoutUpdated on locked")
+            .expect("LayoutUpdated stream ended");
+        assert_eq!(
+            get_sni_string_prop(&client_conn, &service, "Status").await,
+            "NeedsAttention"
+        );
+        assert_eq!(
+            get_sni_string_prop(&client_conn, &service, "AttentionIconName").await,
+            TRAY_ICON_WARNING
+        );
+        let locked_items = fetch_dbusmenu_items(&client_conn, &service).await;
+        assert!(locked_items
+            .iter()
+            .any(|i| i.label.starts_with("Locked") && !i.enabled));
+        assert!(locked_items
+            .iter()
+            .any(|i| i.label == "Pause Sync" && !i.enabled));
+
+        // 8. Click Quit and confirm clean D-Bus SNI unregistration on shutdown!
+        let quit_now = locked_items.iter().find(|i| i.label == "Quit").unwrap();
         click_dbusmenu_item(&client_conn, &service, quit_now.id).await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), host.command_rx.recv())
