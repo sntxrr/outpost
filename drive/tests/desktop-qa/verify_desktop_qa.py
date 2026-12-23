@@ -683,14 +683,12 @@ def run_verification(outpost_bin: Path, outpost_drive_bin: Path, repo_root: Path
             server_data_dir=server.data_dir,
         )
 
-        # Verify honest `.obsidian` server-API behavior + local-disk rescan completeness.
-        assert seed_res.obsidian_api_probe_status == 422, (
-            f"expected REST POST /api/v1/drive/items/folders(.obsidian) to return 422 "
-            f"(invalid_name / external_tool policy in internal/drive/local.go), got "
-            f"{seed_res.obsidian_api_probe_status}: {seed_res.obsidian_api_probe_body!r}"
+        # Verify `.obsidian` folder & dotfiles seed directly over REST API (ADR-0039).
+        assert seed_res.obsidian_api_probe_status in (200, 201), (
+            f"expected REST POST /api/v1/drive/items/folders(.obsidian) to succeed (200/201), "
+            f"got {seed_res.obsidian_api_probe_status}: {seed_res.obsidian_api_probe_body!r}"
         )
-        assert "invalid_name" in seed_res.obsidian_api_probe_body
-        assert seed_res.obsidian_seeding_mode == "local_disk_rescan"
+        assert seed_res.obsidian_seeding_mode == "rest_api"
         assert set(seed_res.obsidian_seeded_paths) == set(fixtures.OBSIDIAN_VAULT_FILES.keys())
         for rel, meta in seed_res.large_media.items():
             assert meta["size_bytes"] > 10 * 1024 * 1024, f"{rel} must exceed 10 MiB"
