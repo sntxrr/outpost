@@ -36,6 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebkit2gtk-4.1-dev \
     make \
     ninja-build \
+    nodejs \
+    npm \
     openssl \
     patchelf \
     pkg-config \
@@ -47,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     qt6-declarative-dev \
     qt6-declarative-dev-tools \
     shellcheck \
+    xvfb \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
