@@ -60,6 +60,7 @@ import {
 } from './contracts';
 import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import {
+  COLD_LAUNCH_HYDRATION_TIMEOUT_MS,
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   resolveNativeTransferStorageDirs,
@@ -559,9 +560,9 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
         filesystem,
       });
       await seedStorage.cache.saveQuerySnapshot({
-        queryHash: '["cached","item"]',
-        queryKey: ['cached', 'item'],
-        data: { title: 'Instant offline snapshot' },
+        queryHash: '["tasks","list","today","UTC"]',
+        queryKey: ['tasks', 'list', 'today', 'UTC'],
+        data: [{ id: 'tsk_cached', title: 'Instant offline snapshot' }],
         dataUpdatedAt: Date.now(),
         etag: null,
         latestSeq: null,
@@ -586,7 +587,12 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
         const authStore = useOptionalAuthStore();
         const mobileRuntime = useOptionalMobileRuntime();
         const qc = useQueryClient();
-        const cachedData = qc.getQueryData<{ title: string }>(['cached', 'item']);
+        const cachedData = qc.getQueryData<readonly { title: string }[]>([
+          'tasks',
+          'list',
+          'today',
+          'UTC',
+        ]);
 
         return (
           <View>
@@ -595,7 +601,7 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
             <Text testID="live-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
             <Text testID="live-sync">{mobileRuntime?.syncEngine ? 'wired' : 'missing'}</Text>
             <Text testID="live-queue">{mobileRuntime?.queueEngine ? 'wired' : 'missing'}</Text>
-            <Text testID="live-cached-title">{cachedData?.title ?? 'empty'}</Text>
+            <Text testID="live-cached-title">{cachedData?.[0]?.title ?? 'empty'}</Text>
           </View>
         );
       }
@@ -2690,6 +2696,506 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
 
       await view.unmount();
     } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('holds splash (ready=false) until storage opens and compact snapshots hydrate when signedInUserId is persisted, rendering cached data on the very first frame (#1313)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-cold-launch-hydrate-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const baseDriver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      const inboxKey = ['mail', 'list', 'unified:all_inboxes', 'grouped', 'default'] as const;
+      const seedStorage = await openMobileStorage({
+        roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_1' },
+        driver: baseDriver,
+        filesystem,
+      });
+      await seedStorage.cache.saveQuerySnapshot({
+        queryHash: JSON.stringify(inboxKey),
+        queryKey: inboxKey,
+        data: {
+          pages: [{ items: [{ id: 'thr_first_frame', subject: 'First frame cached mail' }] }],
+          pageParams: [undefined],
+        },
+        dataUpdatedAt: Date.now(),
+        etag: null,
+        latestSeq: null,
+        persistedAt: new Date().toISOString(),
+      });
+      await seedStorage.close();
+
+      const timeline: string[] = [];
+      let releaseCacheOpen!: () => void;
+      const cacheOpenGate = new Promise<void>((resolve) => {
+        releaseCacheOpen = resolve;
+      });
+      let markCacheOpenStarted!: () => void;
+      const cacheOpenStarted = new Promise<void>((resolve) => {
+        markCacheOpenStarted = resolve;
+      });
+
+      const gatedDriver = {
+        ...baseDriver,
+        open: async (filePath: string) => {
+          if (filePath.endsWith('cache.db')) {
+            timeline.push('cache_open_start');
+            markCacheOpenStarted();
+            await cacheOpenGate;
+            timeline.push('cache_open_done');
+          }
+          return baseDriver.open(filePath);
+        },
+      };
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      let firstFrameSubject: string | null = null;
+      let onReadyCount = 0;
+
+      function FirstFrameScreen() {
+        const qc = useQueryClient();
+        const data = qc.getQueryData<{
+          readonly pages: readonly { readonly items: readonly { readonly subject: string }[] }[];
+        }>(inboxKey);
+        const subject = data?.pages?.[0]?.items?.[0]?.subject ?? 'empty';
+        if (firstFrameSubject === null) {
+          firstFrameSubject = subject;
+          timeline.push(`first_frame:${subject}`);
+        }
+        return <Text testID="first-frame-mail">{subject}</Text>;
+      }
+
+      function SplashHoldProbe() {
+        const runtime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="splash-ready">{runtime?.ready ? 'ready' : 'holding'}</Text>
+            <AuthGate loadingFallback={<Text testID="splash-holding">holding</Text>}>
+              <FirstFrameScreen />
+            </AuthGate>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: gatedDriver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enablePushManager: false,
+              enableBadgeSync: false,
+              enableBackgroundMailTask: false,
+              onReady: () => {
+                onReadyCount += 1;
+                timeline.push('on_ready');
+              },
+            }}
+          >
+            <SplashHoldProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Storage open is in flight -> splash MUST stay held (ready=false) and FirstFrameScreen unmounted.
+      await cacheOpenStarted;
+      expect(screen.getByTestId('splash-ready').props.children).toBe('holding');
+      expect(screen.getByTestId('splash-holding')).toBeTruthy();
+      expect(screen.queryByTestId('first-frame-mail')).toBeNull();
+      expect(onReadyCount).toBe(0);
+
+      // Release cache.db open -> compact snapshot hydrates BEFORE ready flips to true.
+      releaseCacheOpen();
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('splash-ready').props.children).toBe('ready');
+          expect(screen.getByTestId('first-frame-mail').props.children).toBe(
+            'First frame cached mail',
+          );
+        },
+        { timeout: 5000 },
+      );
+
+      expect(onReadyCount).toBe(1);
+      expect(firstFrameSubject).toBe('First frame cached mail');
+      expect(timeline).toEqual([
+        'cache_open_start',
+        'cache_open_done',
+        'on_ready',
+        'first_frame:First frame cached mail',
+      ]);
+
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('releases the cold-launch splash screen at the ~1.5s fail-safe cap when storage stalls, and falls through immediately on storage errors (#1313)', async () => {
+    expect(COLD_LAUNCH_HYDRATION_TIMEOUT_MS).toBe(1_500);
+
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-cold-launch-timeout-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const baseDriver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      jest.useFakeTimers({
+        doNotFake: ['setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask'],
+      });
+
+      let releaseStalledOpen!: () => void;
+      const stalledOpenGate = new Promise<void>((resolve) => {
+        releaseStalledOpen = resolve;
+      });
+      let markStalledStarted!: () => void;
+      const stalledStarted = new Promise<void>((resolve) => {
+        markStalledStarted = resolve;
+      });
+
+      const stalledDriver = {
+        ...baseDriver,
+        open: async (filePath: string) => {
+          if (filePath.endsWith('cache.db')) {
+            markStalledStarted();
+            await stalledOpenGate;
+            throw new Error('late storage failure after timeout');
+          }
+          return baseDriver.open(filePath);
+        },
+      };
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      let onReadyCount = 0;
+
+      function TimeoutProbe() {
+        const runtime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="timeout-ready">{runtime?.ready ? 'ready' : 'holding'}</Text>
+            <AuthGate>
+              <AppShell activeRoute="email" onNavigate={() => undefined}>
+                <Text testID="timeout-shell">mounted</Text>
+              </AppShell>
+            </AuthGate>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: stalledDriver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enablePushManager: false,
+              enableBadgeSync: false,
+              enableBackgroundMailTask: false,
+              onReady: () => {
+                onReadyCount += 1;
+              },
+            }}
+          >
+            <TimeoutProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await stalledStarted;
+      expect(screen.getByTestId('timeout-ready').props.children).toBe('holding');
+      expect(onReadyCount).toBe(0);
+
+      // Advance just short of the 1.5s fail-safe cap -> still holding.
+      await act(async () => {
+        jest.advanceTimersByTime(COLD_LAUNCH_HYDRATION_TIMEOUT_MS - 1);
+      });
+      expect(screen.getByTestId('timeout-ready').props.children).toBe('holding');
+      expect(onReadyCount).toBe(0);
+
+      // Crossing 1.5s releases splash cleanly so launch never hangs.
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(screen.getByTestId('timeout-ready').props.children).toBe('ready');
+      expect(screen.getByTestId('timeout-shell')).toBeTruthy();
+      expect(onReadyCount).toBe(1);
+
+      // Late storage rejection still surfaces the recovery banner cleanly and never double-fires onReady.
+      await act(async () => {
+        releaseStalledOpen();
+        await Promise.resolve();
+      });
+      jest.useRealTimers();
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('storage-startup-error-banner')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      expect(onReadyCount).toBe(1);
+
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+      consoleErrorSpy.mockRestore();
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('does not hold splash for the 1.5s cap when signedInUserId is not persisted in session metadata (#1313)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-cold-launch-nouser-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      jest.useFakeTimers({
+        doNotFake: ['setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask'],
+      });
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      let onReadyCount = 0;
+
+      function NoUserProbe() {
+        const runtime = useOptionalMobileRuntime();
+        return <Text testID="nouser-ready">{runtime?.ready ? 'ready' : 'holding'}</Text>;
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enablePushManager: false,
+              enableBadgeSync: false,
+              enableBackgroundMailTask: false,
+              onReady: () => {
+                onReadyCount += 1;
+              },
+            }}
+          >
+            <NoUserProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Without advancing the 1.5s timer at all, boot releases ready immediately because
+      // signedInUserId is unknown until /api/v1/me responds.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('nouser-ready').props.children).toBe('ready');
+        },
+        { timeout: 5000 },
+      );
+      expect(onReadyCount).toBe(1);
+
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('releases splash immediately on storage-open error without waiting for the 1.5s fail-safe cap (L11)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-cold-launch-immediate-err-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const realFs = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_root_1',
+        userId: 'usr_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      jest.useFakeTimers({
+        doNotFake: ['setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask'],
+      });
+
+      const failingDriver = {
+        ...driver,
+        open: jest.fn(async () => {
+          throw new Error('SQLITE_CANTOPEN: immediate failure');
+        }),
+      };
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord(),
+        initialInstallMarker: true,
+      });
+      const fakeLifecycle = createFakeForegroundSource('background');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      let onReadyCount = 0;
+
+      function ImmediateErrorProbe() {
+        const runtime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="imm-err-ready">{runtime?.ready ? 'ready' : 'holding'}</Text>
+            <AuthGate>
+              <AppShell activeRoute="email" onNavigate={() => undefined}>
+                <Text testID="imm-err-shell">mounted</Text>
+              </AppShell>
+            </AuthGate>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: failingDriver,
+              filesystem: realFs,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enablePushManager: false,
+              enableBadgeSync: false,
+              enableBackgroundMailTask: false,
+              onReady: () => {
+                onReadyCount += 1;
+              },
+            }}
+          >
+            <ImmediateErrorProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Without advancing the 1.5s fail-safe timer, immediate storage open failure
+      // releases splash and renders StorageStartupErrorBanner right away.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('imm-err-ready').props.children).toBe('ready');
+          expect(screen.getByTestId('storage-startup-error-banner')).toBeTruthy();
+        },
+        { timeout: 5000 },
+      );
+      expect(onReadyCount).toBe(1);
+
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+      consoleErrorSpy.mockRestore();
       queryClient.clear();
       await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
     }

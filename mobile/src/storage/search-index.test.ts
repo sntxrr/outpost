@@ -44,6 +44,7 @@ import {
   searchNotesOffline,
   searchOfflineUnified,
   searchTasksOffline,
+  touchOfflineNoteOpened,
   upsertCalendarEventsFromDocuments,
   upsertCalendarOccurrences,
   upsertCalendarSearchItems,
@@ -81,51 +82,51 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('bumps CACHE_SCHEMA_VERSION to 4 and triggers clean cache-only rebuild from v3 without touching durable.db', async () => {
-    expect(CACHE_SCHEMA_VERSION).toBe(4);
+  it('bumps CACHE_SCHEMA_VERSION to 5 and triggers clean cache-only rebuild from v4 without touching durable.db', async () => {
+    expect(CACHE_SCHEMA_VERSION).toBe(5);
 
     const driver = createNodeSqliteDriver();
     const filesystem = createNodeStorageFilesystem();
     const scope = { instanceUrl: 'https://outpost.example.test', userId: 'usr_maya' };
-
-    const v3 = await openMobileStorage({
-      roots,
-      scope,
-      driver,
-      filesystem,
-      cacheSchemaVersion: 3,
-    });
-    try {
-      await v3.durable.enqueuePendingChange({
-        id: 'chg_durable_v3_survives',
-        itemKey: 'mail:draft_1',
-        entityType: 'mail_draft',
-        entityId: 'draft_1',
-        action: 'mail.send',
-        payload: { subject: 'Must survive cache v3->v4 rebuild' },
-        idempotencyKey: 'idem-v3-v4',
-      });
-      await v3.cache.setSyncCursor('55');
-    } finally {
-      await v3.close();
-    }
 
     const v4 = await openMobileStorage({
       roots,
       scope,
       driver,
       filesystem,
+      cacheSchemaVersion: 4,
     });
     try {
-      expect(v4.cacheRebuiltOnOpen).toBe(true);
-      expect(v4.previousCacheSchemaVersion).toBe(3);
-      expect(v4.cache.schemaVersion).toBe(4);
-      expect(await v4.cache.getSyncCursor()).toBeNull();
-      expect((await v4.durable.getPendingChangeById('chg_durable_v3_survives'))?.id).toBe(
-        'chg_durable_v3_survives',
+      await v4.durable.enqueuePendingChange({
+        id: 'chg_durable_v4_survives',
+        itemKey: 'mail:draft_1',
+        entityType: 'mail_draft',
+        entityId: 'draft_1',
+        action: 'mail.send',
+        payload: { subject: 'Must survive cache v4->v5 rebuild' },
+        idempotencyKey: 'idem-v4-v5',
+      });
+      await v4.cache.setSyncCursor('55');
+    } finally {
+      await v4.close();
+    }
+
+    const v5 = await openMobileStorage({
+      roots,
+      scope,
+      driver,
+      filesystem,
+    });
+    try {
+      expect(v5.cacheRebuiltOnOpen).toBe(true);
+      expect(v5.previousCacheSchemaVersion).toBe(4);
+      expect(v5.cache.schemaVersion).toBe(5);
+      expect(await v5.cache.getSyncCursor()).toBeNull();
+      expect((await v5.durable.getPendingChangeById('chg_durable_v4_survives'))?.id).toBe(
+        'chg_durable_v4_survives',
       );
 
-      const tables = await v4.cache.withDatabase(async (db) => {
+      const tables = await v5.cache.withDatabase(async (db) => {
         const rows = await db.getAll<{ name: string }>(
           `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
         );
@@ -148,10 +149,70 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
           'tasks_search_fts',
           'recent_searches',
           'recent_opened_items',
+          'mail_cached_conversations',
+          'mail_cached_conversation_folders',
+          'mail_cached_messages',
+          'calendar_cached_occurrences',
+          'calendar_cached_events',
+          'contacts_cached_items',
+          'drive_cached_items',
         ]),
       );
+
+      // Verify `last_opened_ms` column exists on `notes_offline_text`, persists across
+      // re-upserts, and governs LRU eviction (never-opened oldest-modified first, then
+      // least-recently-opened first).
+      await upsertNotesOfflineText(v5.cache, [
+        {
+          noteId: 'nte_old_opened',
+          title: 'Old Opened',
+          name: 'old-opened.md',
+          path: 'Notes/old-opened.md',
+          content: 'a'.repeat(100),
+          modifiedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          noteId: 'nte_mid_never',
+          title: 'Mid Never',
+          name: 'mid-never.md',
+          path: 'Notes/mid-never.md',
+          content: 'b'.repeat(100),
+          modifiedAt: '2026-06-01T00:00:00.000Z',
+        },
+        {
+          noteId: 'nte_new_opened_earlier',
+          title: 'New Opened Earlier',
+          name: 'new-opened-earlier.md',
+          path: 'Notes/new-opened-earlier.md',
+          content: 'c'.repeat(100),
+          modifiedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ]);
+
+      expect(await touchOfflineNoteOpened(v5.cache, 'nte_old_opened', 2_000)).toBe(true);
+      expect(await touchOfflineNoteOpened(v5.cache, 'nte_new_opened_earlier', 1_000)).toBe(true);
+      expect(await touchOfflineNoteOpened(v5.cache, 'nte_missing', 3_000)).toBe(false);
+
+      // Re-upserting without lastOpenedMs preserves existing last_opened_ms.
+      await upsertNotesOfflineText(v5.cache, [
+        {
+          noteId: 'nte_old_opened',
+          title: 'Old Opened Updated',
+          name: 'old-opened.md',
+          path: 'Notes/old-opened.md',
+          content: 'a'.repeat(100),
+          modifiedAt: '2026-01-02T00:00:00.000Z',
+        },
+      ]);
+      expect((await getOfflineNoteText(v5.cache, 'nte_old_opened'))?.lastOpenedMs).toBe(2_000);
+
+      // Evicting to 100 bytes drops never-opened first (`nte_mid_never`), then least-recently-opened
+      // (`nte_new_opened_earlier`), protecting the most recently opened note (`nte_old_opened`).
+      const evicted = await upsertNotesOfflineText(v5.cache, [], { maxBytes: 100 });
+      expect(evicted.evictedIds).toEqual(['nte_mid_never', 'nte_new_opened_earlier']);
+      expect(await getOfflineNoteText(v5.cache, 'nte_old_opened')).not.toBeNull();
     } finally {
-      await v3.close();
+      await v5.close();
     }
   });
 
@@ -2116,7 +2177,7 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
     }
   });
 
-  it('indexes Mail snippet text, full Note Markdown, and Drive names/paths/tags in cache.db v4 FTS5 and reconciles Notes/Drive tombstones and moves', async () => {
+  it('indexes Mail snippet text, full Note Markdown, and Drive names/paths/tags in cache.db v5 FTS5 and reconciles Notes/Drive tombstones and moves', async () => {
     const driver = createNodeSqliteDriver();
     const { store } = await openCacheDatabase({
       dbPath: path.join(tempDir, 'cache-v4-fts5.db'),

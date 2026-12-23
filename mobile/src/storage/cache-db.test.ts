@@ -143,7 +143,7 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       await v2.store.close();
     }
 
-    // Rebuilding from v2 -> v3 -> v4 (CACHE_SCHEMA_VERSION) clears cache cleanly while preserving durable DB.
+    // Rebuilding from v2 -> v3 -> v4 -> v5 (CACHE_SCHEMA_VERSION) clears cache cleanly while preserving durable DB.
     const v3 = await openCacheDatabase({
       dbPath: cachePath,
       driver,
@@ -164,6 +164,7 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     const v4 = await openCacheDatabase({
       dbPath: cachePath,
       driver,
+      schemaVersion: 4,
     });
     expect(v4.rebuilt).toBe(true);
     expect(v4.previousSchemaVersion).toBe(3);
@@ -175,6 +176,22 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       expect((await v4.store.getSyncCursor())?.lastSeq).toBe('405');
     } finally {
       await v4.store.close();
+    }
+
+    const v5 = await openCacheDatabase({
+      dbPath: cachePath,
+      driver,
+    });
+    expect(v5.rebuilt).toBe(true);
+    expect(v5.previousSchemaVersion).toBe(4);
+    expect(v5.store.schemaVersion).toBe(5);
+    try {
+      expect(await v5.store.getSyncCursor()).toBeNull();
+      expect(await v5.store.listQuerySnapshots()).toEqual([]);
+      await v5.store.setSyncCursor('505');
+      expect((await v5.store.getSyncCursor())?.lastSeq).toBe('505');
+    } finally {
+      await v5.store.close();
     }
 
     // Sibling durable DB is completely intact.
@@ -277,7 +294,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
     try {
       const client1 = new QueryClient();
-      const persistence = attachQueryCachePersistence(client1, store);
+      const persistence = attachQueryCachePersistence(client1, store, {
+        shouldPersistQuery: () => true,
+      });
 
       const customMapKey = ['custom', 'entry-map'] as const;
       const tagsKey = ['custom', 'tag-set'] as const;
@@ -303,7 +322,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
 
       // Cold restart hydration into a brand-new QueryClient
       const client2 = new QueryClient();
-      const hydrated = await hydrateQueryClientFromCache(client2, store);
+      const hydrated = await hydrateQueryClientFromCache(client2, store, {
+        shouldHydrateQueryKey: () => true,
+      });
       expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 0 });
 
       const restoredMap = client2.getQueryData<Map<string, unknown>>(customMapKey);
@@ -329,7 +350,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     const { store } = await openCacheDatabase({ dbPath: path.join(tempDir, 'photo-cache.db'), driver });
     try {
       const writer = new QueryClient();
-      const persistence = attachQueryCachePersistence(writer, store);
+      const persistence = attachQueryCachePersistence(writer, store, {
+        shouldPersistQuery: () => true,
+      });
       const entry = { source: 'contact', address: 'ada@example.com', photo_url: '/api/v1/contacts/cnt_1/photo' };
       const recordKey = ['mail', 'sender-photos', 'ada'] as const;
       const legacyMapKey = ['calendar', 'attendee-photos', 'ada'] as const;
@@ -341,7 +364,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       await persistence.dispose();
 
       const reader = new QueryClient();
-      const hydrated = await hydrateQueryClientFromCache(reader, store);
+      const hydrated = await hydrateQueryClientFromCache(reader, store, {
+        shouldHydrateQueryKey: () => true,
+      });
       expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 1 });
       expect(reader.getQueryData(recordKey)).toEqual({ 'email:ada@example.com': entry });
       const converted = reader.getQueryData(legacyMapKey);
@@ -484,7 +509,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     try {
       const saveSpy = jest.spyOn(store, 'saveQuerySnapshot');
       const client = new QueryClient();
-      const persistence = attachQueryCachePersistence(client, store);
+      const persistence = attachQueryCachePersistence(client, store, {
+        shouldPersistQuery: () => true,
+      });
       const key = ['me', 'dedup'] as const;
 
       client.setQueryData(key, { name: 'Maya' }, { updatedAt: 1_766_080_000_000 });
@@ -696,7 +723,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
 
     const client = new QueryClient();
-    const persistence = attachQueryCachePersistence(client, store);
+    const persistence = attachQueryCachePersistence(client, store, {
+      shouldPersistQuery: () => true,
+    });
     try {
       const batchSpy = jest.spyOn(store, 'saveQuerySnapshots');
 

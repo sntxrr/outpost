@@ -1,6 +1,12 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient } from '@tanstack/react-query';
 
+import { getCachedContact, openCacheDatabase } from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import {
   contactsQueryKeys,
   prefetchAllContactsToCache,
@@ -137,5 +143,97 @@ describe('prefetchAllContactsToCache (#2 eager contact caching on sign-in)', () 
     expect(second.detailsHydrated).toBe(0);
     expect(second.detailsSkippedFresh).toBe(2);
     expect(detailFetches).toEqual([]);
+  });
+
+  it('persists contact details in contacts_cached_items and skips re-downloading unchanged etags on cold launch (M2)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-contacts-cold-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+
+    try {
+      const books: AddressBook[] = [
+        {
+          id: 'ab_1',
+          name: 'Personal',
+          slug: 'personal',
+          writable: true,
+          photos_writable: true,
+          dav_exposed: true,
+          contact_count: 1,
+          color: '#2563EB',
+        },
+      ];
+      const summary1: ContactSummary = {
+        id: 'cnt_1',
+        address_book_id: 'ab_1',
+        display_name: 'Ada Lovelace',
+        first_name: 'Ada',
+        last_name: 'Lovelace',
+        organization: '',
+        email: 'ada@example.test',
+        etag: 'etag_1',
+      };
+      const detail1: ContactDetail = {
+        ...summary1,
+        has_photo: false,
+        details: [{ kind: 'EMAIL', line: 1, label: 'Work', value: 'ada@example.test' }],
+      };
+
+      const detailFetches: string[] = [];
+      const fakeApiClient = {
+        GET: jest.fn(async (route: string, opts?: { params?: { path?: { id?: string } } }) => {
+          if (route === '/api/v1/address-books') {
+            return okResponse({ items: books });
+          }
+          if (route === '/api/v1/address-books/{id}/groups') {
+            return okResponse({ items: [] });
+          }
+          if (route === '/api/v1/contacts/index') {
+            return okResponse({ total: 1, sections: [{ letter: 'A', count: 1 }] });
+          }
+          if (route === '/api/v1/address-books/{id}/contacts') {
+            return okResponse({ items: [summary1], has_more: false, next_cursor: null });
+          }
+          if (route === '/api/v1/contacts/{id}') {
+            const id = opts?.params?.path?.id ?? '';
+            detailFetches.push(id);
+            return okResponse(detail1, detail1.etag);
+          }
+          throw new Error(`Unexpected GET ${route}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      const firstClient = new QueryClient();
+      const first = await prefetchAllContactsToCache({
+        apiClient: fakeApiClient,
+        queryClient: firstClient,
+        cacheStore,
+        hasUnifiedContacts: false,
+      });
+      expect(first.detailsHydrated).toBe(1);
+      expect(detailFetches).toEqual(['cnt_1']);
+      expect((await getCachedContact(cacheStore, 'cnt_1'))?.etag).toBe('etag_1');
+      firstClient.clear();
+
+      // Simulate cold launch: brand-new empty QueryClient (no contact detail snapshots in RAM),
+      // same cache.db -> etag match in contacts_cached_items skips GET /api/v1/contacts/{id}.
+      detailFetches.length = 0;
+      const coldClient = new QueryClient();
+      const second = await prefetchAllContactsToCache({
+        apiClient: fakeApiClient,
+        queryClient: coldClient,
+        cacheStore,
+        hasUnifiedContacts: false,
+      });
+      expect(second.detailsHydrated).toBe(0);
+      expect(second.detailsSkippedFresh).toBe(1);
+      expect(detailFetches).toEqual([]);
+      coldClient.clear();
+    } finally {
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

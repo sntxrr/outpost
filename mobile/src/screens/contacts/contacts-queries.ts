@@ -19,6 +19,8 @@ import type { ComposerRecipient } from '@/navigation';
 import {
   evictContactSearchItems,
   evictContactSearchItemsByAddressBook,
+  getCachedContact,
+  upsertCachedContacts,
   upsertContactFromDetail,
   upsertContactsFromSummaries,
   type CacheStore,
@@ -1589,6 +1591,18 @@ export async function fetchContactDetail(
 
   if (cacheStore) {
     await upsertContactFromDetail(cacheStore, card).catch(() => undefined);
+    await upsertCachedContacts(cacheStore, [
+      {
+        contactId: card.id,
+        addressBookId: card.address_book_id,
+        displayName: card.display_name,
+        firstName: card.first_name,
+        lastName: card.last_name,
+        summary: card,
+        detail: { card, etag },
+        etag: etag || null,
+      },
+    ]).catch(() => undefined);
   }
 
   return { card, etag };
@@ -1869,8 +1883,35 @@ export function useContactDetailQuery(
 ) {
   return useQuery({
     queryKey: contactsQueryKeys.detail(contactId ?? ''),
-    queryFn: () => fetchContactDetail(apiClient!, contactId!, cacheStore),
-    enabled: apiClient !== null && Boolean(contactId) && enabled,
+    queryFn: async () => {
+      if (apiClient) {
+        try {
+          return await fetchContactDetail(apiClient, contactId!, cacheStore);
+        } catch (error) {
+          if (cacheStore) {
+            const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
+              cacheStore,
+              contactId!,
+            ).catch(() => null);
+            if (cached?.detail) {
+              return cached.detail;
+            }
+          }
+          throw error;
+        }
+      }
+      if (cacheStore) {
+        const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
+          cacheStore,
+          contactId!,
+        ).catch(() => null);
+        if (cached?.detail) {
+          return cached.detail;
+        }
+      }
+      throw new Error('Contact detail is not available offline.');
+    },
+    enabled: (apiClient !== null || cacheStore != null) && Boolean(contactId) && enabled,
     staleTime: 60_000,
     retry: false,
   });
@@ -2030,6 +2071,16 @@ export async function prefetchAllContactsToCache(
         if (existing && summary.etag && existing.etag === summary.etag) {
           detailsSkippedFresh += 1;
           continue;
+        }
+        if (cacheStore && summary.etag) {
+          const cached = await getCachedContact<ContactSummary, ContactDetailResult>(
+            cacheStore,
+            summary.id,
+          ).catch(() => null);
+          if (cached?.detail && cached.etag === summary.etag) {
+            detailsSkippedFresh += 1;
+            continue;
+          }
         }
         try {
           const detail = await fetchContactDetail(apiClient, summary.id, cacheStore);
