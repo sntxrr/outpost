@@ -2,6 +2,9 @@ import { Camera, FileUp, Image as ImageIcon } from 'lucide-react-native';
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { enqueueDriveFileCreate } from '@/queue';
+import { createExpoBinaryFileStore, createExpoStorageFilesystem } from '@/storage';
+import { showToast } from '@/surfaces';
 
 import {
   DriveCollisionPromptSheet,
@@ -84,6 +87,7 @@ export function DriveTransfersHost({
     const enqueuePicked = async (
       runPicker: () => Promise<readonly PickedDriveUploadAsset[]>,
       folderId: string | null,
+      isOfflineNow: boolean,
     ) => {
       try {
         const assets = await runPicker();
@@ -99,7 +103,36 @@ export function DriveTransfersHost({
               .catch(() => undefined);
           }
         }
+        const queueEngine = mobileRuntimeRef.current?.queueEngine ?? null;
+        const durableStore = mobileRuntimeRef.current?.storage?.durable ?? null;
+        const pendingUploadsDir =
+          mobileRuntimeRef.current?.storage?.layout.pendingUploadsDir ?? undefined;
+        const driveStagingStore = mobileRuntimeRef.current?.driveStagingStore ?? undefined;
+
         for (const asset of assets) {
+          if (isOfflineNow && queueEngine && durableStore && pendingUploadsDir) {
+            const binaryFiles = createExpoBinaryFileStore();
+            const filesystem = createExpoStorageFilesystem();
+            const bytes = await binaryFiles.readBytes(asset.uri);
+            if (bytes) {
+              await enqueueDriveFileCreate(
+                queueEngine,
+                durableStore,
+                {
+                  name: asset.name,
+                  parentId: folderId,
+                  mimeType: asset.mimeType ?? null,
+                  bytes,
+                  binaryFiles,
+                  filesystem,
+                  pendingUploadsDir,
+                },
+                driveStagingStore,
+              );
+              showToast({ message: `Queued “${asset.name}” · Offline` });
+              continue;
+            }
+          }
           await manager.enqueueUpload({
             sourceUri: asset.uri,
             fileName: asset.name,
@@ -120,47 +153,59 @@ export function DriveTransfersHost({
 
     const unregister = registerDriveExtensions({
       TransfersIndicator: Indicator,
-      newMenuEntries: ({ folderId, isOffline }) => [
-        {
-          key: 'camera',
-          label: 'Take photo or video',
-          icon: (color) => <Camera size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.captureCamera ?? defaultCaptureCamera,
-              folderId,
-            );
+      newMenuEntries: ({ folderId, isOffline }) => {
+        const canQueueOfflineUpload = Boolean(
+          mobileRuntimeRef.current?.queueEngine &&
+            mobileRuntimeRef.current?.storage?.durable &&
+            mobileRuntimeRef.current?.storage?.layout.pendingUploadsDir,
+        );
+        const disabledOffline = isOffline && !canQueueOfflineUpload;
+        const offlineHint = disabledOffline ? NEEDS_CONNECTION : undefined;
+        return [
+          {
+            key: 'camera',
+            label: 'Take photo or video',
+            icon: (color) => <Camera size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.captureCamera ?? defaultCaptureCamera,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-        {
-          key: 'photo-library',
-          label: 'Photo library',
-          icon: (color) => <ImageIcon size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.pickLibrary ?? defaultPickLibrary,
-              folderId,
-            );
+          {
+            key: 'photo-library',
+            label: 'Photo library',
+            icon: (color) => <ImageIcon size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.pickLibrary ?? defaultPickLibrary,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-        {
-          key: 'browse-files',
-          label: 'Browse files',
-          icon: (color) => <FileUp size={18} color={color} />,
-          disabled: isOffline,
-          hint: isOffline ? NEEDS_CONNECTION : undefined,
-          onPress: () => {
-            void enqueuePicked(
-              pickersRef.current?.pickDocuments ?? defaultPickDocuments,
-              folderId,
-            );
+          {
+            key: 'browse-files',
+            label: 'Browse files',
+            icon: (color) => <FileUp size={18} color={color} />,
+            disabled: disabledOffline,
+            hint: offlineHint,
+            onPress: () => {
+              void enqueuePicked(
+                pickersRef.current?.pickDocuments ?? defaultPickDocuments,
+                folderId,
+                isOffline,
+              );
+            },
           },
-        },
-      ],
+        ];
+      },
       ...availableOfflineHandlers(manager, {
         getShowHidden: () => showHiddenRef.current,
         confirmFolder: (request) =>

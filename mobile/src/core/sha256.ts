@@ -45,8 +45,7 @@ function encodeUtf8(input: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-export function sha256Bytes(input: string): Uint8Array {
-  const bytes = encodeUtf8(input);
+export function sha256BytesFromUint8Array(bytes: Uint8Array): Uint8Array {
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
   const padded = new Uint8Array(paddedLen);
@@ -125,11 +124,19 @@ export function sha256Bytes(input: string): Uint8Array {
   return out;
 }
 
-export function sha256Hex(input: string): string {
-  const bytes = sha256Bytes(input);
+export function sha256Bytes(input: string): Uint8Array {
+  return sha256BytesFromUint8Array(encodeUtf8(input));
+}
+
+export function sha256HexBytes(bytes: Uint8Array): string {
+  const digest = sha256BytesFromUint8Array(bytes);
   let hex = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i]!.toString(16).padStart(2, '0');
+  for (let i = 0; i < digest.length; i += 1) {
+    hex += digest[i]!.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+export function sha256Hex(input: string): string {
+  return sha256HexBytes(encodeUtf8(input));
 }

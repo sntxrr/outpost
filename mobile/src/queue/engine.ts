@@ -856,15 +856,18 @@ export function createPendingChangesEngine(
 
     const items = await durableStore.listPendingChanges();
     const nowMs = clock.now();
+    const activeRowIds = new Set(items.map((row) => row.id));
     const seenItemKeys = new Set<string>();
     const readyHeads: PendingChangeRecord[] = [];
     let earliestNextRetryMs = Infinity;
 
-    // Strict per-item FIFO + zero head-of-line blocking across distinct itemKeys:
+    // Strict per-item FIFO + causal dependency ordering + zero head-of-line blocking
+    // across independent subtrees:
     // Only the lowest-seq row per itemKey is inspected. If that head is stuck
-    // (`conflict`, `failed`, `waiting_user`), in-flight, or waiting for backoff,
-    // later rows for the SAME itemKey wait behind it while ALL OTHER itemKeys
-    // continue draining immediately.
+    // (`conflict`, `failed`, `waiting_user`), in-flight, waiting for backoff, or
+    // waiting on an unsatisfied causal dependency (`dependsOnIds` still in the queue),
+    // later rows for the SAME itemKey (and dependents) wait while ALL OTHER independent
+    // itemKeys continue draining immediately.
     for (const row of items) {
       if (seenItemKeys.has(row.itemKey)) {
         continue;
@@ -875,6 +878,12 @@ export function createPendingChangesEngine(
         continue;
       }
       if (row.status !== 'pending') {
+        continue;
+      }
+      if (
+        row.dependsOnIds.length > 0 &&
+        row.dependsOnIds.some((depId) => depId !== row.id && activeRowIds.has(depId))
+      ) {
         continue;
       }
       if (row.nextRetryAt !== null) {
@@ -1094,6 +1103,7 @@ export function createPendingChangesEngine(
               payload: input.payload,
               idempotencyKey,
               ifMatch: input.ifMatch ?? null,
+              dependsOnIds: input.dependsOnIds,
               status: 'pending',
               displayLabel: input.displayLabel ?? null,
               createdAt,
@@ -1119,6 +1129,7 @@ export function createPendingChangesEngine(
           payload: input.payload,
           idempotencyKey,
           ifMatch: input.ifMatch ?? null,
+          dependsOnIds: input.dependsOnIds,
           status: 'pending',
           displayLabel: input.displayLabel ?? null,
           createdAt,

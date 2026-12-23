@@ -498,6 +498,10 @@ describe('named capability gating (ADR-0037)', () => {
       MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
       MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
       MOBILE_CAPABILITIES.DRIVE_OAUTH,
+      MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST,
+      MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS,
+      MOBILE_CAPABILITIES.DRIVE_DEVICE_ATTRIBUTION,
+      MOBILE_CAPABILITIES.DRIVE_CONTENT_SHA256,
     ]);
     for (const cap of Object.values(MOBILE_CAPABILITIES)) {
       if (postWave4Capabilities.has(cap)) {
@@ -538,12 +542,25 @@ describe('named capability gating (ADR-0037)', () => {
     expect(onFloorServer.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(false);
   });
 
-  it('registers Outpost Drive Wave 1 drive_oauth mapped to Outpost 1.1.0', () => {
-    expect(MOBILE_CAPABILITIES.DRIVE_OAUTH).toBe('drive_oauth');
-    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.DRIVE_OAUTH]).toBe('1.1.0');
-    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.DRIVE_OAUTH)).toBe('1.1.0');
-    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.DRIVE_OAUTH)).toBe(
-      'Needs Outpost server 1.1.0 or later',
-    );
+  it('registers Outpost Drive Wave 1 capabilities mapped to Outpost 1.1.0', () => {
+    const driveWave1Capabilities = [
+      MOBILE_CAPABILITIES.DRIVE_OAUTH,
+      MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST,
+      MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS,
+      MOBILE_CAPABILITIES.DRIVE_DEVICE_ATTRIBUTION,
+      MOBILE_CAPABILITIES.DRIVE_CONTENT_SHA256,
+    ] as const;
+    expect(driveWave1Capabilities).toEqual([
+      'drive_oauth',
+      'drive_recursive_list',
+      'drive_mutation_preconditions',
+      'drive_device_attribution',
+      'drive_content_sha256',
+    ]);
+    for (const cap of driveWave1Capabilities) {
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.1.0');
+      expect(getCapabilityMinServerVersion(cap)).toBe('1.1.0');
+      expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.1.0 or later');
+    }
   });
 });

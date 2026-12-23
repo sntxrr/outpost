@@ -2,7 +2,13 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import type { QueryClient } from '@tanstack/react-query';
 import { useCallback, useLayoutEffect, useRef } from 'react';
 
-import { enqueueDriveItemTrash, type PendingChangesEngine } from '@/queue';
+import type { CapabilitySource } from '@/auth/capabilities';
+import {
+  canQueueOfflineDriveStructuralMutation,
+  enqueueDriveItemTrash,
+  getDriveMutationPreconditionsNotice,
+  type PendingChangesEngine,
+} from '@/queue';
 import {
   checkTrashImpact,
   confirmTrashImpactWarning,
@@ -111,6 +117,8 @@ export interface ExecuteDriveMoveToTrashOptions {
   readonly getLiveConnection: () => LiveDriveConnection;
   readonly queryClient: QueryClient;
   readonly queueEngine: PendingChangesEngine | null;
+  /** Optional server capabilities used to gate offline structural Trash on `drive_mutation_preconditions`. */
+  readonly capabilities?: CapabilitySource;
   readonly toastIdPrefix: string;
   readonly confirmTrashImpact?: (warning: TrashImpactWarning) => Promise<boolean>;
   readonly onTrackJob?: (jobId: string) => void;
@@ -164,6 +172,14 @@ export async function executeDriveMoveToTrash(
 
   // --- Offline path ---------------------------------------------------------
   if (isOffline || !apiClient) {
+    if (
+      options.capabilities !== undefined &&
+      !canQueueOfflineDriveStructuralMutation(options.capabilities)
+    ) {
+      showToast({ message: getDriveMutationPreconditionsNotice(), tone: 'error' });
+      options.onResetRows?.(ids);
+      return false;
+    }
     const { queueEngine } = options;
     if (!queueEngine) {
       showToast({ message: `${NEEDS_CONNECTION}. Try again when you’re back online.`, tone: 'error' });
@@ -193,6 +209,8 @@ export async function executeDriveMoveToTrash(
           kind: target.kind,
           knownActiveShareCount: perItemShares,
           confirmRevokeShares: Boolean(warning),
+          expectedWriteEtag: target.write_etag ?? null,
+          ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
         });
         queuedEntries.push({ id: record.id, item: target });
         mutationIds.push(record.id);

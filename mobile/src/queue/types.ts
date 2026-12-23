@@ -258,6 +258,12 @@ export interface EnqueuePendingActionInput<TPayload = unknown> {
   readonly idempotencyKey?: string;
   /** Optional HTTP `If-Match` precondition ETag captured at enqueue time. */
   readonly ifMatch?: string | null;
+  /**
+   * Optional causal dependency IDs (`pending_changes.id`) that must succeed and leave
+   * the queue before this mutation can replay (e.g. Drive parent folder create before
+   * child upload/subfolder/move). Independent subtrees never block on unrelated items.
+   */
+  readonly dependsOnIds?: readonly string[];
   /** Optional human-readable label displayed in diagnostics and "Waiting to send" views. */
   readonly displayLabel?: string | null;
   /**

@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState, Pressable, StyleSheet, View } from 'react-native';
 
+import { useOptionalMobileRuntime } from '@/core';
 import {
   createMobileMarkdownEditorHost,
   MarkdownEditorSheet,
@@ -13,6 +14,7 @@ import {
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import { openInAppLink } from '@/navigation';
+import { enqueueDriveFileEdit } from '@/queue';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
@@ -70,6 +72,7 @@ async function loadMarkdown(
   apiClient: OutpostApiClient | null,
   item: DriveItem,
   isOffline: boolean,
+  canQueueOfflineEdit: boolean,
 ): Promise<LoadedMarkdown> {
   if (!isOffline && apiClient) {
     const doc = await fetchNoteDocument(apiClient, item.id);
@@ -83,28 +86,33 @@ async function loadMarkdown(
       readOnly: false,
     };
   }
-  // Offline: read the `Available Offline` (or cached) copy. Edits need a connection.
+  // Offline: read the `Available Offline` (or cached) copy. When `Pending Changes`
+  // is wired, edits queue durably as `drive.file.edit`; otherwise stay read-only.
   const text = await loadDriveText(env, item, { isOffline: true, maxPreviewBytes: OFFLINE_MARKDOWN_MAX_BYTES });
   return {
     content: text.text,
-    etag: null,
+    etag: item.write_etag ?? null,
     inNoteFolder: false,
     path: item.path,
     parentId: item.parent_id ?? null,
     noteFolderId: null,
-    readOnly: true,
+    readOnly: !canQueueOfflineEdit,
   };
 }
 
-export function describeSaveStatus(snapshot: MarkdownAutosaveSnapshot | null, readOnly: boolean): string | null {
+export function describeSaveStatus(
+  snapshot: MarkdownAutosaveSnapshot | null,
+  readOnly: boolean,
+  queuedOffline = false,
+): string | null {
   if (readOnly) return 'Offline · read only';
   switch (snapshot?.status) {
     case 'saving':
-      return 'Saving…';
+      return queuedOffline ? 'Saving offline…' : 'Saving…';
     case 'dirty':
       return 'Edited';
     case 'saved':
-      return 'Saved';
+      return queuedOffline ? 'Saved offline · Waiting to sync' : 'Saved';
     case 'conflict':
       return 'Changed somewhere else';
     case 'failed':
@@ -132,6 +140,11 @@ export function MarkdownFilePreview({
 }: DrivePreviewRenderProps) {
   const { item } = request;
   const env = useDrivePreviewEnv();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queueEngine = mobileRuntime?.queueEngine ?? null;
+  const durableStore = mobileRuntime?.storage?.durable ?? null;
+  const driveStagingStore = mobileRuntime?.driveStagingStore ?? null;
+  const canQueueOfflineEdit = queueEngine !== null && durableStore !== null;
   const { theme } = useTheme();
   const { colors, radii } = theme;
   const editorRef = useRef<MarkdownEditorSheetHandle>(null);
@@ -146,8 +159,8 @@ export function MarkdownFilePreview({
 
   // Keyed outside `['drive']`, so a Drive invalidation never reloads the open editor.
   const doc = useQuery<LoadedMarkdown>({
-    queryKey: ['drive-preview-markdown', item.id, openedOffline],
-    queryFn: () => loadMarkdown(env, apiClient, item, openedOffline),
+    queryKey: ['drive-preview-markdown', item.id, openedOffline, canQueueOfflineEdit],
+    queryFn: () => loadMarkdown(env, apiClient, item, openedOffline, canQueueOfflineEdit),
     networkMode: 'always',
     retry: false,
     staleTime: Infinity,
@@ -156,6 +169,7 @@ export function MarkdownFilePreview({
     refetchOnReconnect: false,
   });
   const loaded = doc.data ?? null;
+  const [savedOfflineQueued, setSavedOfflineQueued] = useState(false);
 
   // Set when the user chose to throw away unsaved edits: unmount must not save them.
   const discardedRef = useRef(false);
@@ -172,7 +186,32 @@ export function MarkdownFilePreview({
   }, [apiClient, item.id]);
 
   const autosave = useMemo<MarkdownAutosave | null>(() => {
-    if (!loaded || loaded.readOnly || !loaded.etag || !apiClient) return null;
+    if (!loaded || loaded.readOnly) return null;
+    const isOfflineMode = isOffline || !apiClient || !loaded.etag;
+    if (isOfflineMode) {
+      if (!queueEngine || !durableStore) return null;
+      return createMarkdownAutosave({
+        initialContent: loaded.content,
+        initialEtag: loaded.etag ?? 'offline',
+        save: async (content): Promise<MarkdownSaveResult> => {
+          await enqueueDriveFileEdit(
+            queueEngine,
+            durableStore,
+            {
+              itemId: item.id,
+              name: item.name,
+              parentId: loaded.parentId,
+              mimeType: 'text/markdown',
+              textContent: content,
+              baseWriteEtag: loaded.etag,
+            },
+            driveStagingStore ?? undefined,
+          );
+          setSavedOfflineQueued(true);
+          return { ok: true, etag: loaded.etag ?? 'offline' };
+        },
+      });
+    }
     const openConflict = () => {
       setConflictHidden(false);
       loadLatest();
@@ -185,7 +224,10 @@ export function MarkdownFilePreview({
           params: { path: { id: item.id }, header: { 'If-Match': etag } },
           body: { content },
         });
-        if (res.data) return { ok: true, etag: res.data.etag };
+        if (res.data) {
+          setSavedOfflineQueued(false);
+          return { ok: true, etag: res.data.etag };
+        }
         if (res.response.status === 412) {
           openConflict();
           return { ok: false, conflict: true };
@@ -193,7 +235,7 @@ export function MarkdownFilePreview({
         return { ok: false, conflict: false, message: `Couldn’t save (HTTP ${res.response.status}).` };
       },
     });
-  }, [apiClient, item.id, loaded, loadLatest]);
+  }, [apiClient, driveStagingStore, durableStore, isOffline, item.id, item.name, loaded, loadLatest, queueEngine]);
 
   const subscribe = useCallback((listener: () => void) => (autosave ? autosave.subscribe(listener) : () => undefined), [autosave]);
   const getSnapshot = useCallback(() => autosave?.snapshot() ?? null, [autosave]);
@@ -463,7 +505,7 @@ export function MarkdownFilePreview({
   return (
     <PreviewFrame
       item={item}
-      subtitle={loaded ? describeSaveStatus(snapshot, loaded.readOnly) : null}
+      subtitle={loaded ? describeSaveStatus(snapshot, loaded.readOnly, savedOfflineQueued || isOffline) : null}
       onClose={() => void close()}
       onOpenDetails={onOpenDetails}
       onShare={shareMarkdown}

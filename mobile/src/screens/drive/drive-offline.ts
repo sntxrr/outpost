@@ -3,16 +3,24 @@ import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-q
 import { useCallback, useMemo } from 'react';
 
 import {
+  DRIVE_PENDING_ACTIONS,
+  type DriveFileCreatePayload,
+  type DriveFolderCreatePayload,
+  type DriveItemMovePayload,
+  type DriveItemRenamePayload,
+} from '@/queue';
+import {
   createDurableAvailableOfflineStore,
   getDriveSearchItemsByIds,
   type AvailableOfflineMark,
   type CacheStore,
   type DurableAvailableOfflineStore,
   type DurableStore,
+  type PendingChangeRecord,
 } from '@/storage';
 
 import { getDriveExtensions } from './drive-extensions';
-import type { DriveItem } from './drive-logic';
+import type { DriveItem, DriveScope } from './drive-logic';
 import { fetchDriveItem } from './drive-queries';
 
 /**
@@ -208,4 +216,229 @@ export function useAvailableOfflineItemsQuery(options: {
       };
     },
   });
+}
+
+/**
+ * Overlays queued offline Drive mutations from `Pending Changes` onto a Drive listing
+ * so offline folder creates, file uploads, renames, moves, and Trash deletes appear
+ * immediately in the UI without waiting for reconnect (#1287).
+ */
+export function projectPendingDriveChanges(
+  rawItems: readonly DriveItem[],
+  scope: DriveScope,
+  pendingItems: readonly PendingChangeRecord[],
+  settlingHiddenIds?: ReadonlySet<string>,
+): DriveItem[] {
+  const activeDrivePending = pendingItems.filter(
+    (row) => row.entityType === 'drive' && row.status !== 'failed',
+  );
+  if (activeDrivePending.length === 0 && (!settlingHiddenIds || settlingHiddenIds.size === 0)) {
+    return [...rawItems];
+  }
+
+  const trashedIds = new Set<string>(settlingHiddenIds ?? []);
+  const renamedNameById = new Map<string, string>();
+  const movedDestById = new Map<string, string | null>();
+  const movedMetaById = new Map<string, { readonly name: string; readonly kind: 'file' | 'folder'; readonly modifiedAt: string }>();
+  const createdFolders: DriveItem[] = [];
+  const createdFiles: DriveItem[] = [];
+
+  for (const row of activeDrivePending) {
+    switch (row.action) {
+      case DRIVE_PENDING_ACTIONS.ITEM_TRASH:
+        trashedIds.add(row.entityId);
+        break;
+      case DRIVE_PENDING_ACTIONS.ITEM_RENAME: {
+        const payload = row.payload as DriveItemRenamePayload | null;
+        if (payload?.name) {
+          renamedNameById.set(row.entityId, payload.name);
+        }
+        break;
+      }
+      case DRIVE_PENDING_ACTIONS.ITEM_MOVE: {
+        const payload = row.payload as DriveItemMovePayload | null;
+        if (payload) {
+          movedDestById.set(row.entityId, payload.destinationId ?? null);
+          movedMetaById.set(row.entityId, {
+            name: renamedNameById.get(row.entityId) ?? payload.name,
+            kind: payload.kind,
+            modifiedAt: payload.localModifiedAt,
+          });
+        }
+        break;
+      }
+      case DRIVE_PENDING_ACTIONS.FOLDER_CREATE: {
+        const payload = row.payload as DriveFolderCreatePayload | null;
+        if (payload?.localFolderId && payload.name) {
+          createdFolders.push({
+            id: payload.localFolderId,
+            kind: 'folder',
+            name: payload.name,
+            path: payload.name,
+            hidden: payload.name.startsWith('.'),
+            starred: false,
+            size_bytes: 0,
+            ...(payload.parentId ? { parent_id: payload.parentId } : {}),
+            modified_at: payload.localModifiedAt,
+          });
+        }
+        break;
+      }
+      case DRIVE_PENDING_ACTIONS.FILE_CREATE: {
+        const payload = row.payload as DriveFileCreatePayload | null;
+        if (payload?.localItemId && payload.name) {
+          createdFiles.push({
+            id: payload.localItemId,
+            kind: 'file',
+            name: payload.name,
+            path: payload.name,
+            hidden: payload.name.startsWith('.'),
+            starred: false,
+            size_bytes: payload.byteSize,
+            ...(payload.parentId ? { parent_id: payload.parentId } : {}),
+            ...(payload.mimeType ? { mime_type: payload.mimeType } : {}),
+            modified_at: payload.localModifiedAt,
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  const currentFolderId = scope.kind === 'folder' ? scope.folderId : undefined;
+  const out: DriveItem[] = [];
+  const presentIds = new Set<string>();
+
+  for (const item of rawItems) {
+    if (trashedIds.has(item.id)) {
+      continue;
+    }
+    if (scope.kind === 'folder' && movedDestById.has(item.id)) {
+      const dest = movedDestById.get(item.id) ?? null;
+      if (dest !== (currentFolderId ?? null)) {
+        continue;
+      }
+    }
+    const nextName = renamedNameById.get(item.id);
+    const projected = nextName && nextName !== item.name ? { ...item, name: nextName } : item;
+    out.push(projected);
+    presentIds.add(projected.id);
+  }
+
+  if (scope.kind === 'folder') {
+    const targetParent = currentFolderId ?? null;
+    for (const synthetic of [...createdFolders, ...createdFiles]) {
+      if (trashedIds.has(synthetic.id) || presentIds.has(synthetic.id)) {
+        continue;
+      }
+      const effectiveParent = movedDestById.has(synthetic.id)
+        ? (movedDestById.get(synthetic.id) ?? null)
+        : (synthetic.parent_id ?? null);
+      if (effectiveParent !== targetParent) {
+        continue;
+      }
+      const nextName = renamedNameById.get(synthetic.id);
+      out.push(nextName ? { ...synthetic, name: nextName } : synthetic);
+      presentIds.add(synthetic.id);
+    }
+
+    for (const [movedId, dest] of movedDestById.entries()) {
+      if (dest !== targetParent || trashedIds.has(movedId) || presentIds.has(movedId)) {
+        continue;
+      }
+      const meta = movedMetaById.get(movedId);
+      if (!meta) {
+        continue;
+      }
+      out.push({
+        id: movedId,
+        kind: meta.kind,
+        name: renamedNameById.get(movedId) ?? meta.name,
+        path: renamedNameById.get(movedId) ?? meta.name,
+        hidden: meta.name.startsWith('.'),
+        starred: false,
+        size_bytes: 0,
+        ...(targetParent ? { parent_id: targetParent } : {}),
+        modified_at: meta.modifiedAt,
+      });
+      presentIds.add(movedId);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Returns locally created offline folders whose current parent matches `parentId`,
+ * so `DriveFolderPickerSheet` can browse and target offline-created folders when moving items.
+ */
+export function getPendingOfflineFolderChildren(
+  parentId: string | null,
+  pendingItems: readonly PendingChangeRecord[],
+): DriveItem[] {
+  const projected = projectPendingDriveChanges([], { kind: 'folder', folderId: parentId }, pendingItems);
+  return projected.filter((item) => item.kind === 'folder');
+}
+
+/**
+ * Reads cached subfolders under `parentId` from `cache.db` (`drive_search_items`)
+ * for offline folder-picker browsing.
+ */
+export async function listCachedDriveFolders(
+  cacheStore: CacheStore | null | undefined,
+  parentId: string | null,
+  showHidden: boolean,
+): Promise<DriveItem[]> {
+  if (!cacheStore) {
+    return [];
+  }
+  try {
+    const rows = await cacheStore.withDatabase((db) =>
+      parentId === null
+        ? db.getAll<{
+            readonly item_id: string;
+            readonly parent_id: string | null;
+            readonly name: string;
+            readonly path: string;
+            readonly starred: number;
+            readonly hidden: number;
+            readonly modified_at: string;
+          }>(
+            `SELECT item_id, parent_id, name, path, starred, hidden, modified_at
+             FROM drive_search_items
+             WHERE kind = 'folder' AND (parent_id IS NULL OR parent_id = '')
+               ${showHidden ? '' : 'AND hidden = 0'}
+             ORDER BY LOWER(name) ASC`,
+          )
+        : db.getAll<{
+            readonly item_id: string;
+            readonly parent_id: string | null;
+            readonly name: string;
+            readonly path: string;
+            readonly starred: number;
+            readonly hidden: number;
+            readonly modified_at: string;
+          }>(
+            `SELECT item_id, parent_id, name, path, starred, hidden, modified_at
+             FROM drive_search_items
+             WHERE kind = 'folder' AND parent_id = ?
+               ${showHidden ? '' : 'AND hidden = 0'}
+             ORDER BY LOWER(name) ASC`,
+            [parentId],
+          ),
+    );
+    return rows.map((row) => ({
+      id: row.item_id,
+      kind: 'folder',
+      name: row.name,
+      path: row.path,
+      hidden: Boolean(row.hidden),
+      starred: Boolean(row.starred),
+      size_bytes: 0,
+      ...(row.parent_id ? { parent_id: row.parent_id } : {}),
+      ...(row.modified_at ? { modified_at: row.modified_at } : {}),
+    }));
+  } catch {
+    return [];
+  }
 }

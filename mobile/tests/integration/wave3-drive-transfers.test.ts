@@ -14,6 +14,7 @@ import {
   createFileWipeInProgressMarkerStore,
   registerDeviceWipeParticipants,
 } from '../../src/auth/wipe';
+import { sha256Hex } from '../../src/core/sha256';
 import type {
   RegisterTerminalWipeOptions,
   TerminalWipeCallback,
@@ -21,6 +22,28 @@ import type {
   TerminalWipeEvent,
   TerminalWipeStage,
 } from '../../src/core/contracts';
+import {
+  FILES_PROVIDER_CONFLICT_SCHEMA_VERSION,
+  resolveFilesProviderConflictHandoffRoot,
+} from '../../src/files-provider/conflict-handoff-schema';
+import { createFilesProviderConflictHandoffStore } from '../../src/files-provider/conflict-handoff-storage';
+import { createFilesProviderConflictIngestor } from '../../src/files-provider/conflict-handoff-ingestion';
+import {
+  DRIVE_QUEUE_ERROR_CODES,
+  confirmDriveTrashRevokesShares,
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  enqueueDriveFileCreate,
+  enqueueDriveFileEdit,
+  enqueueDriveFolderCreate,
+  enqueueDriveItemMove,
+  enqueueDriveItemRename,
+  enqueueDriveItemTrash,
+  isHeldDriveTrashShareItem,
+  registerDriveReplayRules,
+  resolveDriveConflictKeepBoth,
+  resolveDriveConflictKeepMine,
+} from '../../src/queue';
 import {
   createDriveTransferManager,
   createHttpDriveTransferTransport,
@@ -36,6 +59,7 @@ import {
 } from '../../src/screens/drive/drive-transfer-policy';
 import {
   createDurableAvailableOfflineStore,
+  createDurableDriveStagingStore,
   createDurableUploadJobsStore,
   openMobileStorage,
   type MobileStorage,
@@ -756,5 +780,368 @@ describe('Wave 3 Drive Available Offline, simple vs tus uploads, and sign-out wi
 
     unregisterWipe();
     queryClient.clear();
+  });
+
+  it('proves unified offline Drive causal chain, write_etag chaining, 412 self-heal vs attribution conflict resolution, Share-Link Trash hold, and Files-provider conflict hand-off against live TLS outpost (#1287)', async (t) => {
+    const server = await startTestOutpostServer({ signal: t.signal });
+    const device = await createTempMobileStorageRoots();
+    t.after(async () => {
+      await device.cleanup();
+      await server.stop();
+    });
+
+    const session = await server.bootstrapMobileSession({
+      email: 'drive-unified-offline@example.test',
+      username: 'driveunified',
+    });
+
+    // 1. Verify server advertises Outpost Drive Wave 1 capabilities identically on /meta and /me/capabilities.
+    const meta = requireData(await session.apiClient.GET('/api/v1/meta'));
+    const caps = requireData(await session.apiClient.GET('/api/v1/me/capabilities'));
+    for (const cap of [
+      MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS,
+      MOBILE_CAPABILITIES.DRIVE_CONTENT_SHA256,
+      MOBILE_CAPABILITIES.DRIVE_DEVICE_ATTRIBUTION,
+      MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST,
+    ]) {
+      assert.ok(meta.capabilities.includes(cap), `/meta missing ${cap}`);
+      assert.ok(caps.capabilities.includes(cap), `/me/capabilities missing ${cap}`);
+    }
+
+    const storage = await openMobileStorage({
+      roots: device.roots,
+      scope: { instanceUrl: server.baseUrl, userId: session.userId },
+      driver: createNodeSqliteDriver(),
+      filesystem: createNodeStorageFilesystem(),
+    });
+    t.after(() => storage.close());
+
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const textFiles = createNodeTextFileStore();
+    const driveStagingStore = createDurableDriveStagingStore({ durableStore: storage.durable });
+
+    const registry = createPendingChangesRegistry();
+    registerDriveReplayRules(registry, {
+      durableStore: storage.durable,
+      driveStagingStore,
+      binaryFiles,
+      filesystem,
+      pendingUploadsDir: storage.layout.pendingUploadsDir,
+      getCapabilities: () => caps.capabilities,
+      getLocalDeviceName: () => 'Pixel 9',
+    });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: server.baseUrl,
+      durableStore: storage.durable,
+      cacheStore: storage.cache,
+      registry,
+      authSession: {
+        state: {
+          status: 'signed_in',
+          instanceUrl: server.baseUrl,
+          familyId: session.familyId,
+          userId: session.userId,
+          protocolStatus: 'compatible',
+          capabilities: caps.capabilities,
+        },
+        getAccessToken: async () => session.accessToken,
+        refreshSession: async () => ({
+          status: 'ok',
+          accessToken: session.accessToken,
+          accessExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+        }),
+        signOut: async () => undefined,
+      },
+      fetchImpl: fetch,
+    });
+    t.after(() => engine.stop());
+
+    // 2. Queue a full causal offline chain while stopped:
+    //    folder OfflineRoot -> subfolder Sub -> file plan.md -> edit -> rename -> move to OfflineRoot.
+    const rootFolder = await enqueueDriveFolderCreate(
+      engine,
+      storage.durable,
+      { name: 'OfflineRoot' },
+      driveStagingStore,
+    );
+    const subFolder = await enqueueDriveFolderCreate(
+      engine,
+      storage.durable,
+      { name: 'Sub', parentId: rootFolder.localFolderId },
+      driveStagingStore,
+    );
+    const planFile = await enqueueDriveFileCreate(
+      engine,
+      storage.durable,
+      {
+        name: 'plan.md',
+        parentId: subFolder.localFolderId,
+        textContent: 'initial offline body',
+        mimeType: 'text/markdown',
+      },
+      driveStagingStore,
+    );
+    await enqueueDriveFileEdit(
+      engine,
+      storage.durable,
+      {
+        itemId: planFile.localItemId,
+        name: 'plan.md',
+        parentId: subFolder.localFolderId,
+        textContent: 'edited offline body',
+        mimeType: 'text/markdown',
+      },
+      driveStagingStore,
+    );
+    await enqueueDriveItemRename(
+      engine,
+      {
+        itemId: planFile.localItemId,
+        kind: 'file',
+        name: 'plan-final.md',
+        previousName: 'plan.md',
+        parentId: subFolder.localFolderId,
+      },
+      storage.durable,
+    );
+    await enqueueDriveItemMove(engine, storage.durable, {
+      itemId: planFile.localItemId,
+      kind: 'file',
+      name: 'plan-final.md',
+      sourceParentId: subFolder.localFolderId,
+      destinationId: rootFolder.localFolderId,
+    });
+
+    await engine.start();
+    const afterChain = await engine.flush();
+    assert.equal(afterChain.counts.total, 0, JSON.stringify(afterChain.items));
+
+    const realRootId = await driveStagingStore.resolveServerId(rootFolder.localFolderId);
+    const realPlanId = await driveStagingStore.resolveServerId(planFile.localItemId);
+    assert.ok(realRootId);
+    assert.ok(realPlanId);
+
+    const livePlan = requireData(
+      await session.apiClient.GET('/api/v1/drive/items/{id}', {
+        params: { path: { id: realPlanId! } },
+      }),
+    );
+    assert.equal(livePlan.name, 'plan-final.md');
+    assert.equal(livePlan.parent_id, realRootId);
+    assert.equal(livePlan.content_sha256, sha256Hex('edited offline body'));
+    assert.equal(livePlan.last_modified_source, 'mobile');
+    assert.equal(
+      new TextDecoder().decode(await downloadItemBytes(server, session, realPlanId!)),
+      'edited offline body',
+    );
+
+    // 3. Active Share Link Trash-impact hold + confirmation against real server.
+    const shareRes = await session.apiClient.POST('/api/v1/shares', {
+      params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
+      body: { item_id: realPlanId! },
+    });
+    assert.equal(shareRes.response.status, 201);
+
+    const queuedTrash = await enqueueDriveItemTrash(engine, {
+      itemId: realPlanId!,
+      name: 'plan-final.md',
+      kind: 'file',
+      expectedWriteEtag: livePlan.write_etag ?? null,
+    });
+    const heldSnap = await engine.flush();
+    assert.equal(heldSnap.counts.waitingUser, 1);
+    assert.equal(heldSnap.items[0]!.id, queuedTrash.id);
+    assert.equal(heldSnap.items[0]!.lastErrorCode, DRIVE_QUEUE_ERROR_CODES.DELETE_ACTIVE_SHARE_HOLD);
+    assert.equal(isHeldDriveTrashShareItem(heldSnap.items[0]!), true);
+
+    await confirmDriveTrashRevokesShares(engine, queuedTrash.id);
+    const afterTrash = await engine.flush();
+    assert.equal(afterTrash.counts.total, 0);
+    const trashedCheck = await session.apiClient.GET('/api/v1/drive/items/{id}', {
+      params: { path: { id: realPlanId! } },
+    });
+    assert.equal(trashedCheck.response.status, 404);
+
+    // 4. Real 412 version_conflict: self-heal identical edits, then stage genuine conflict with
+    //    real server attribution and resolve via Keep both & Keep mine.
+    const uploadV1 = await fetch(
+      `${server.baseUrl}/api/v1/drive/items/upload?name=${encodeURIComponent('collab.md')}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Outpost-Mobile-Protocol': '1',
+        },
+        body: new TextEncoder().encode('v1 base'),
+      },
+    );
+    assert.equal(uploadV1.status, 201);
+    const collabV1 = (await uploadV1.json()) as { id: string; write_etag: string };
+    assert.ok(collabV1.write_etag);
+
+    // Another client updates collab.md remotely -> bumps write_etag on server.
+    const uploadV2 = await fetch(
+      `${server.baseUrl}/api/v1/drive/items/upload?name=${encodeURIComponent('collab.md')}&collision=replace`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': 'application/octet-stream',
+          'If-Match': collabV1.write_etag,
+          'X-Outpost-Mobile-Protocol': '1',
+        },
+        body: new TextEncoder().encode('v2 from server'),
+      },
+    );
+    assert.equal(uploadV2.status, 200);
+    const collabV2 = (await uploadV2.json()) as { id: string; write_etag: string };
+    assert.notEqual(collabV2.write_etag, collabV1.write_etag);
+
+    // 4a. Identical bytes with stale ETag -> 412 self-heals cleanly via content_sha256!
+    await enqueueDriveFileEdit(
+      engine,
+      storage.durable,
+      {
+        itemId: collabV1.id,
+        name: 'collab.md',
+        mimeType: 'text/markdown',
+        textContent: 'v2 from server',
+        baseWriteEtag: collabV1.write_etag,
+      },
+      driveStagingStore,
+    );
+    const afterSelfHeal = await engine.flush();
+    assert.equal(afterSelfHeal.counts.total, 0);
+    assert.equal((await driveStagingStore.listConflicts()).length, 0);
+
+    // Reset cached link so the next test uses stale write_etag from before server edit.
+    await driveStagingStore.deleteLink(collabV1.id);
+
+    // 4b. Diverged bytes with stale ETag -> real 412 stages conflict with server attribution!
+    const divergedEdit = await enqueueDriveFileEdit(
+      engine,
+      storage.durable,
+      {
+        itemId: collabV1.id,
+        name: 'collab.md',
+        mimeType: 'text/markdown',
+        textContent: 'v2 from phone offline',
+        baseWriteEtag: collabV1.write_etag,
+        localModifiedAt: '2026-12-23T10:05:00.000Z',
+        localDeviceName: 'Pixel 9',
+      },
+      driveStagingStore,
+    );
+    const conflictSnap = await engine.flush();
+    assert.equal(conflictSnap.counts.conflict, 1);
+    const stagedConflict = await driveStagingStore.getConflictByPendingChangeId(divergedEdit.id);
+    assert.ok(stagedConflict);
+    assert.equal(stagedConflict!.conflictKind, 'version_conflict');
+    assert.equal(stagedConflict!.serverContentText, 'v2 from server');
+    assert.equal(stagedConflict!.localContentText, 'v2 from phone offline');
+    assert.equal(stagedConflict!.serverWriteEtag, collabV2.write_etag);
+    assert.equal(stagedConflict!.serverModifiedSource, 'mobile');
+
+    // Keep both preserves original server file AND uploads canonical conflict copy!
+    const keepBoth = await resolveDriveConflictKeepBoth(
+      engine,
+      driveStagingStore,
+      divergedEdit.id,
+      {
+        durableStore: storage.durable,
+        localDeviceName: 'Pixel 9',
+        nowIso: '2026-12-23T10:10:00.000Z',
+      },
+    );
+    assert.equal(keepBoth?.conflictCopyName, 'collab (Conflict from Pixel 9 2026-12-23).md');
+    const afterKeepBoth = await engine.flush();
+    assert.equal(afterKeepBoth.counts.total, 0);
+    assert.equal(
+      new TextDecoder().decode(await downloadItemBytes(server, session, collabV1.id)),
+      'v2 from server',
+    );
+    const rootListing = requireData(
+      await session.apiClient.GET('/api/v1/drive/items', { params: { query: { view: 'folder' } } }),
+    );
+    const conflictCopyItem = (rootListing.items ?? []).find(
+      (i) => i.name === 'collab (Conflict from Pixel 9 2026-12-23).md',
+    );
+    assert.ok(conflictCopyItem, 'Expected Keep both conflict copy on server');
+    assert.equal(
+      new TextDecoder().decode(await downloadItemBytes(server, session, conflictCopyItem!.id)),
+      'v2 from phone offline',
+    );
+
+    // 5. Shared Files-provider conflict hand-off ingests and resolves via Keep mine against real server!
+    const handoffRootDir = resolveFilesProviderConflictHandoffRoot(device.roots);
+    const handoffStore = createFilesProviderConflictHandoffStore({
+      handoffRootDir,
+      filesystem,
+      textFiles,
+      binaryFiles,
+    });
+    const fpText = 'edited in iOS Files app';
+    await handoffStore.writeConflict(
+      {
+        schemaVersion: FILES_PROVIDER_CONFLICT_SCHEMA_VERSION,
+        conflictId: 'live_fp_cnf_1',
+        instanceUrl: server.baseUrl,
+        userId: session.userId,
+        source: 'ios_file_provider',
+        conflictKind: 'version_conflict',
+        mutationKind: 'file_edit',
+        itemId: collabV1.id,
+        itemKind: 'file',
+        itemName: 'collab.md',
+        mimeType: 'text/markdown',
+        idempotencyKey: newIdempotencyKey(),
+        createdAt: '2026-12-23T10:12:00.000Z',
+        localVersion: {
+          relativePath: 'files/live_fp_cnf_1/local-collab.md',
+          contentText: fpText,
+          contentSha256: sha256Hex(fpText),
+          byteSize: fpText.length,
+          modifiedAt: '2026-12-23T10:11:00.000Z',
+          deviceName: 'iPhone 16 Pro',
+          baseWriteEtag: collabV1.write_etag,
+        },
+        serverVersion: {
+          contentText: 'v2 from server',
+          contentSha256: sha256Hex('v2 from server'),
+          byteSize: 14,
+          writeEtag: collabV2.write_etag,
+          modifiedAt: '2026-12-23T10:00:00.000Z',
+          lastModifiedDeviceName: 'MacBook Pro',
+          lastModifiedSource: 'drive',
+        },
+      },
+      { localBytes: new TextEncoder().encode(fpText) },
+    );
+
+    const ingestor = createFilesProviderConflictIngestor({
+      store: handoffStore,
+      durableStore: storage.durable,
+      driveStagingStore,
+      queueEngine: engine,
+      binaryFiles,
+      filesystem,
+      pendingUploadsDir: storage.layout.pendingUploadsDir,
+    });
+    const ingested = await ingestor.ingestForAccount({
+      instanceUrl: server.baseUrl,
+      userId: session.userId,
+    });
+    assert.equal(ingested.ingested, 1);
+
+    await resolveDriveConflictKeepMine(engine, driveStagingStore, 'chg_fp_live_fp_cnf_1');
+    const afterKeepMine = await engine.flush();
+    assert.equal(afterKeepMine.counts.total, 0);
+    assert.equal(
+      new TextDecoder().decode(await downloadItemBytes(server, session, collabV1.id)),
+      fpText,
+    );
   });
 });
