@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -193,18 +194,26 @@ func TestDriveRenamePreconditionsAndIdempotencyLocal(t *testing.T) {
 	concHeaders := apiclient.SameOriginHeaders(f.TI)
 	concHeaders["If-Match"] = renamed.WriteETag
 	concHeaders["Idempotency-Key"] = concKey
+	type httpResult struct {
+		res *http.Response
+		raw []byte
+	}
+	concResults := make([]httpResult, 4)
 	var wg sync.WaitGroup
-	results := make([]drive.RenameResult, 4)
-	for i := range results {
+	for i := range concResults {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			r, b := apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+file.ID, map[string]string{"name": "report-concurrent.txt"}, f.AliceCookie, concHeaders)
-			apiclient.AssertStatus(t, r, b, http.StatusOK, "")
-			results[idx] = apiclient.Decode[drive.RenameResult](t, b)
+			concResults[idx] = httpResult{res: r, raw: b}
 		}(i)
 	}
 	wg.Wait()
+	results := make([]drive.RenameResult, len(concResults))
+	for i, got := range concResults {
+		apiclient.AssertStatus(t, got.res, got.raw, http.StatusOK, "")
+		results[i] = apiclient.Decode[drive.RenameResult](t, got.raw)
+	}
 	for i := 1; i < len(results); i++ {
 		if results[i].Name != "report-concurrent.txt" || results[i].WriteETag != results[0].WriteETag {
 			t.Fatalf("concurrent replay[%d] = %+v, want %+v", i, results[i], results[0])
@@ -765,27 +774,34 @@ func TestDriveMutationIdempotencyConcurrencyRestartAndExpiry(t *testing.T) {
 		"expected_write_etag": map[string]string{file.ID: live.WriteETag},
 	}
 
+	type httpResult struct {
+		res *http.Response
+		raw []byte
+	}
+	concResults := make([]httpResult, 4)
 	var wg sync.WaitGroup
-	jobIDs := make([]string, 4)
-	locs := make([]string, 4)
-	for i := range jobIDs {
+	for i := range concResults {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, driveTrashPath, trashBody, f.AliceCookie, headers)
-			apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
-			var accepted struct {
-				JobID string `json:"job_id"`
-			}
-			if err := json.Unmarshal(raw, &accepted); err != nil {
-				t.Errorf("decode 202[%d]: %v (%s)", idx, err, raw)
-				return
-			}
-			jobIDs[idx] = accepted.JobID
-			locs[idx] = res.Header.Get("Location")
+			concResults[idx] = httpResult{res: res, raw: raw}
 		}(i)
 	}
 	wg.Wait()
+	jobIDs := make([]string, len(concResults))
+	locs := make([]string, len(concResults))
+	for i, got := range concResults {
+		apiclient.AssertStatus(t, got.res, got.raw, http.StatusAccepted, "")
+		var accepted struct {
+			JobID string `json:"job_id"`
+		}
+		if err := json.Unmarshal(got.raw, &accepted); err != nil {
+			t.Fatalf("decode 202[%d]: %v (%s)", i, err, got.raw)
+		}
+		jobIDs[i] = accepted.JobID
+		locs[i] = got.res.Header.Get("Location")
+	}
 	for i := 1; i < len(jobIDs); i++ {
 		if jobIDs[i] == "" || jobIDs[i] != jobIDs[0] || locs[i] != locs[0] {
 			t.Fatalf("concurrent S3 trash replay[%d] = (%q, %q), want (%q, %q)", i, jobIDs[i], locs[i], jobIDs[0], locs[0])
@@ -819,4 +835,227 @@ func TestDriveMutationIdempotencyConcurrencyRestartAndExpiry(t *testing.T) {
 	ti2.Clock.Advance(24 * time.Hour)
 	res, raw = apiclient.DoJSON(t, ti2, http.MethodPost, driveTrashPath, trashBody, f.AliceCookie, restartHeaders)
 	apiclient.AssertStatus(t, res, raw, http.StatusNotFound, "not_found")
+}
+
+func TestDriveMutationPreconditionsCriticEdgeCases(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserDriveFixture(t)
+	createOrdinaryDriveFolders(t, f)
+	ctx := t.Context()
+	root := f.TI.WorkspaceStoragePath(t, f.Alice.WorkspaceID)
+	folders := listDrive(t, f.TI, f.AliceCookie, "").Items
+	files := driveItemNamed(t, folders, "Files")
+	photos := driveItemNamed(t, folders, "Photos")
+	notes := driveItemNamed(t, folders, "Notes")
+
+	// 1. Partial Local batch failure (drive_partial_mutation) MUST NOT record the Idempotency-Key.
+	f1, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, files.ID, "partial-1.txt", strings.NewReader("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, files.ID, "partial-2.txt", strings.NewReader("two"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-occupy .trash/<f2.ID> so item 1 moves to Trash and item 2 fails mid-batch.
+	blockerPath := filepath.Join(root, ".trash", f2.ID)
+	apiclient.WriteFixtureFile(t, blockerPath, []byte("blocker"))
+
+	partialKey := uuid.NewString()
+	partialHeaders := apiclient.SameOriginHeaders(f.TI)
+	partialHeaders["Idempotency-Key"] = partialKey
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids": []string{f1.ID, f2.ID},
+	}, f.AliceCookie, partialHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusInternalServerError, "drive_partial_mutation")
+
+	// Remove the blocker and retry ONLY f2 with the same partialKey: must succeed (NOT replay a fake 204 or 422 idempotency_key_reused).
+	if err := os.Remove(blockerPath); err != nil {
+		t.Fatal(err)
+	}
+	liveF2 := getDriveItem(t, f.TI, f.AliceCookie, f2.ID)
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids":            []string{f2.ID},
+		"expected_write_etag": map[string]string{f2.ID: liveF2.WriteETag},
+	}, f.AliceCookie, partialHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusNoContent, "")
+
+	// 2. Rename and Move replay preserve link_updates when incoming Note wikilinks were rewritten.
+	subNotes := driveCreateFolder(t, f, notes.ID, "SubNotes", nil)
+	targetNote, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, notes.ID, "Target.md", strings.NewReader("# Target\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, notes.ID, "Referrer.md", strings.NewReader("See [rel](Target.md)\n")); err != nil {
+		t.Fatal(err)
+	}
+	liveTarget := getDriveItem(t, f.TI, f.AliceCookie, targetNote.ID)
+
+	renameLinkKey := uuid.NewString()
+	renameLinkHeaders := apiclient.SameOriginHeaders(f.TI)
+	renameLinkHeaders["If-Match"] = liveTarget.WriteETag
+	renameLinkHeaders["Idempotency-Key"] = renameLinkKey
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+targetNote.ID, map[string]string{"name": "RenamedTarget.md"}, f.AliceCookie, renameLinkHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	firstRename := apiclient.Decode[drive.RenameResult](t, raw)
+	if firstRename.LinkUpdates == nil || firstRename.LinkUpdates.Updated != 1 {
+		t.Fatalf("expected rename link_updates.updated=1, got %+v", firstRename.LinkUpdates)
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+targetNote.ID, map[string]string{"name": "RenamedTarget.md"}, f.AliceCookie, renameLinkHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	replayRename := apiclient.Decode[drive.RenameResult](t, raw)
+	if replayRename.LinkUpdates == nil || replayRename.LinkUpdates.Updated != 1 {
+		t.Fatalf("expected replayed rename link_updates.updated=1, got %+v", replayRename.LinkUpdates)
+	}
+
+	moveLinkKey := uuid.NewString()
+	moveLinkHeaders := apiclient.SameOriginHeaders(f.TI)
+	moveLinkHeaders["Idempotency-Key"] = moveLinkKey
+	moveLinkBody := map[string]any{
+		"destination_id":      subNotes.ID,
+		"item_ids":            []string{targetNote.ID},
+		"operation":           "move",
+		"expected_write_etag": map[string]string{targetNote.ID: firstRename.WriteETag},
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", moveLinkBody, f.AliceCookie, moveLinkHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	firstMove := apiclient.Decode[drive.TransferResult](t, raw)
+	if firstMove.LinkUpdates == nil || firstMove.LinkUpdates.Updated != 1 {
+		t.Fatalf("expected move link_updates.updated=1, got %+v", firstMove.LinkUpdates)
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", moveLinkBody, f.AliceCookie, moveLinkHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	replayMove := apiclient.Decode[drive.TransferResult](t, raw)
+	if replayMove.LinkUpdates == nil || replayMove.LinkUpdates.Updated != 1 {
+		t.Fatalf("expected replayed move link_updates.updated=1, got %+v", replayMove.LinkUpdates)
+	}
+
+	// 3. Trashing a folder plus an already-missing child WITHOUT expected_write_etag still succeeds.
+	staleFolder := driveCreateFolder(t, f, files.ID, "StaleFolder", nil)
+	staleChild, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, staleFolder.ID, "gone.txt", strings.NewReader("bye"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "Files", "StaleFolder", "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids": []string{staleFolder.ID, staleChild.ID},
+	}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNoContent, "")
+
+	// 4. Concurrent Local copy retries with identical Idempotency-Key return 200 with the same copied ID (never 409).
+	copySrc, err := f.TI.Instance.Drive().CreateFile(ctx, f.Alice.WorkspaceID, files.ID, "concurrent-copy.txt", strings.NewReader("copy payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveCopySrc := getDriveItem(t, f.TI, f.AliceCookie, copySrc.ID)
+	copyKey := uuid.NewString()
+	copyHeaders := apiclient.SameOriginHeaders(f.TI)
+	copyHeaders["Idempotency-Key"] = copyKey
+	copyBody := map[string]any{
+		"destination_id":      photos.ID,
+		"item_ids":            []string{copySrc.ID},
+		"operation":           "copy",
+		"expected_write_etag": map[string]string{copySrc.ID: liveCopySrc.WriteETag},
+	}
+	type httpResult struct {
+		res *http.Response
+		raw []byte
+	}
+	copyResults := make([]httpResult, 4)
+	var wg sync.WaitGroup
+	for i := range copyResults {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r, b := apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", copyBody, f.AliceCookie, copyHeaders)
+			copyResults[idx] = httpResult{res: r, raw: b}
+		}(i)
+	}
+	wg.Wait()
+	var copiedID string
+	for i, got := range copyResults {
+		apiclient.AssertStatus(t, got.res, got.raw, http.StatusOK, "")
+		dec := apiclient.Decode[drive.TransferResult](t, got.raw)
+		if len(dec.Items) != 1 || dec.Items[0].ID == "" {
+			t.Fatalf("concurrent copy[%d] unexpected items: %+v", i, dec)
+		}
+		if copiedID == "" {
+			copiedID = dec.Items[0].ID
+		} else if dec.Items[0].ID != copiedID {
+			t.Fatalf("concurrent copy[%d] created duplicate ID %q, want %q", i, dec.Items[0].ID, copiedID)
+		}
+	}
+
+	// 5. Replay after session logout is rejected with 401 unauthenticated.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/auth/logout", nil, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNoContent, "")
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", copyBody, f.AliceCookie, copyHeaders)
+	apiclient.AssertStatus(t, res, raw, http.StatusUnauthorized, "unauthenticated")
+}
+
+func TestDriveCopyPreconditionsAndIdempotencyS3(t *testing.T) {
+	t.Parallel()
+	const bucket = "copy-precond-bucket"
+	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, bucket)
+	baseTime := time.Date(2026, 4, 16, 12, 0, 0, 0, time.UTC)
+	s3.Put(bucket, "ws/Files/src.txt", []byte("s3 copy v1"), baseTime)
+	s3.Put(bucket, "ws/Archive/", nil, baseTime)
+
+	f := newSingleUserDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, bucket, "ws")
+	rootItems := listDrive(t, f.TI, f.AliceCookie, "").Items
+	files := driveItemNamed(t, rootItems, "Files")
+	archive := driveItemNamed(t, rootItems, "Archive")
+	src := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+files.ID).Items, "src.txt")
+	liveSrc := getDriveItem(t, f.TI, f.AliceCookie, src.ID)
+
+	// Stale expected_write_etag rejects S3 copy with 412 before enqueuing.
+	s3.Put(bucket, "ws/Files/src.txt", []byte("s3 copy v2"), baseTime.Add(time.Minute))
+	jobsBefore := countDriveS3Jobs(t, f.TI, f.Alice.WorkspaceID)
+	copyKey := uuid.NewString()
+	headers := apiclient.SameOriginHeaders(f.TI)
+	headers["Idempotency-Key"] = copyKey
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id":      archive.ID,
+		"item_ids":            []string{src.ID},
+		"operation":           "copy",
+		"expected_write_etag": map[string]string{src.ID: liveSrc.WriteETag},
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, res, raw, http.StatusPreconditionFailed, "version_conflict")
+	if got := countDriveS3Jobs(t, f.TI, f.Alice.WorkspaceID); got != jobsBefore {
+		t.Fatalf("stale S3 copy enqueued a job: before=%d after=%d", jobsBefore, got)
+	}
+
+	// Fresh expected_write_etag + Idempotency-Key enqueues 1 job and replays the same 202 + job_id.
+	freshSrc := getDriveItem(t, f.TI, f.AliceCookie, src.ID)
+	copyBody := map[string]any{
+		"destination_id":      archive.ID,
+		"item_ids":            []string{src.ID},
+		"operation":           "copy",
+		"expected_write_etag": map[string]string{src.ID: freshSrc.WriteETag},
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", copyBody, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
+	firstLoc := res.Header.Get("Location")
+	var firstAccepted struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(raw, &firstAccepted); err != nil || firstAccepted.JobID == "" {
+		t.Fatalf("unexpected S3 copy 202: %s", raw)
+	}
+	waitDriveJobStatus(t, f.TI, f.AliceCookie, firstLoc, "succeeded")
+
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer", copyBody, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
+	var replayAccepted struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(raw, &replayAccepted); err != nil || replayAccepted.JobID != firstAccepted.JobID || res.Header.Get("Location") != firstLoc {
+		t.Fatalf("S3 copy replay mismatch: loc=%q body=%s want=(%q, %q)", res.Header.Get("Location"), raw, firstLoc, firstAccepted.JobID)
+	}
+	if got := countDriveS3Jobs(t, f.TI, f.Alice.WorkspaceID); got != jobsBefore+1 {
+		t.Fatalf("expected 1 S3 copy job, got %d (before=%d)", got, jobsBefore)
+	}
 }

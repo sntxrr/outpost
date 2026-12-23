@@ -146,7 +146,7 @@ func driveMutationIdempotencyOptions[T any](
 		return &drive.MutationOutcome[T]{}, nil
 	}
 
-	opts.Remember = func(ctx context.Context, q *sqlcgen.Queries, outcome drive.MutationOutcome[T]) error {
+	buildRememberReq := func(outcome drive.MutationOutcome[T]) (httpx.RememberRequest, error) {
 		var (
 			status  int
 			headers http.Header
@@ -163,9 +163,9 @@ func driveMutationIdempotencyOptions[T any](
 		}
 		raw, err := json.Marshal(env)
 		if err != nil {
-			return err
+			return httpx.RememberRequest{}, err
 		}
-		return engine.Remember(ctx, q, httpx.RememberRequest{
+		return httpx.RememberRequest{
 			UserID:             principal.UserID,
 			Key:                cacheKey,
 			RequestHash:        requestHash,
@@ -173,7 +173,23 @@ func driveMutationIdempotencyOptions[T any](
 			Status:             status,
 			Headers:            headers,
 			Body:               raw,
-		})
+		}, nil
+	}
+
+	opts.Remember = func(ctx context.Context, q *sqlcgen.Queries, outcome drive.MutationOutcome[T]) error {
+		req, err := buildRememberReq(outcome)
+		if err != nil {
+			return err
+		}
+		return engine.Remember(ctx, q, req)
+	}
+
+	opts.UpdateRemember = func(ctx context.Context, q *sqlcgen.Queries, outcome drive.MutationOutcome[T]) error {
+		req, err := buildRememberReq(outcome)
+		if err != nil {
+			return err
+		}
+		return engine.UpdateResponse(ctx, q, req)
 	}
 
 	return opts, nil

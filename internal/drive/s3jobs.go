@@ -63,21 +63,21 @@ type s3MutationPayload struct {
 }
 
 type s3MutationPlan struct {
-	ItemID                     string
-	Source                     string
-	Target                     string
-	Folder                     bool
-	Parents                    []string
-	Objects                    []s3MutationObject
-	Skipped                    int
-	TrashToken                 string
-	OriginalPath               string
-	Published                  bool
-	Name                       string
-	ExplicitTags               map[string][]string `json:",omitempty"`
-	ExplicitTagsSnapshotted    bool                `json:",omitempty"`
-	ExpectedWriteETag          string              `json:",omitempty"`
-	ExpectedDescendantWriteETags map[string]string `json:",omitempty"`
+	ItemID                       string
+	Source                       string
+	Target                       string
+	Folder                       bool
+	Parents                      []string
+	Objects                      []s3MutationObject
+	Skipped                      int
+	TrashToken                   string
+	OriginalPath                 string
+	Published                    bool
+	Name                         string
+	ExplicitTags                 map[string][]string `json:",omitempty"`
+	ExplicitTagsSnapshotted      bool                `json:",omitempty"`
+	ExpectedWriteETag            string              `json:",omitempty"`
+	ExpectedDescendantWriteETags map[string]string   `json:",omitempty"`
 }
 
 type s3MutationObject struct {

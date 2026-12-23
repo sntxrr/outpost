@@ -43,6 +43,10 @@ type MutationOptions[T any] struct {
 	// Remember persists the encrypted idempotency response inside the exact
 	// same SQLite write transaction as the local index commit or S3 job enqueue.
 	Remember func(context.Context, *sqlcgen.Queries, MutationOutcome[T]) error
+
+	// UpdateRemember refreshes an already-committed idempotency response after
+	// post-commit incoming link rewrites finish under the Workspace lock.
+	UpdateRemember func(context.Context, *sqlcgen.Queries, MutationOutcome[T]) error
 }
 
 func checkLocalWriteETag(workspaceID string, row sqlcgen.DriveItem, info fs.FileInfo, expected string) error {

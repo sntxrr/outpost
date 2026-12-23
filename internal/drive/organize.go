@@ -93,6 +93,15 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 	if err != nil {
 		return MutationOutcome[RenameResult]{}, err
 	}
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[RenameResult]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
 	var replay *MutationOutcome[RenameResult]
 	var unchanged Item
 	var links moveLinkReport
@@ -160,14 +169,24 @@ func (s *Service) renameLocal(ctx context.Context, workspaceID, itemID, rawName 
 				return err
 			}
 		}
+		if err := m.moveItemWithPrecondition(ctx, parent, parent, parentPath, row, name, true, opts.IfMatch); err != nil {
+			return err
+		}
 		if opts.Remember != nil {
 			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
 				return opts.Remember(ctx, q, MutationOutcome[RenameResult]{
 					Immediate: RenameResult{Item: firstItem(items), LinkUpdates: links.result()},
 				})
 			}
+			if opts.UpdateRemember != nil {
+				m.afterLinks = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+					return opts.UpdateRemember(ctx, q, MutationOutcome[RenameResult]{
+						Immediate: RenameResult{Item: firstItem(items), LinkUpdates: links.result()},
+					})
+				}
+			}
 		}
-		return m.moveObservedItem(ctx, parent, parent, parentPath, row, name, true, info, "")
+		return nil
 	})
 	if replay != nil {
 		return *replay, err
@@ -225,6 +244,15 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 	if copyItems {
 		return s.copySelection(ctx, workspaceID, folderID, ids, opts)
 	}
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[TransferResult]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
 	var replay *MutationOutcome[TransferResult]
 	var links moveLinkReport
 	items, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
@@ -275,16 +303,23 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 				}
 			}
 		}
+		for _, plan := range plans {
+			if err := m.moveItemWithPrecondition(ctx, plan.source, dest, destPath, plan.row, plan.name, false, opts.ExpectedWriteETags[plan.row.ID]); err != nil {
+				return err
+			}
+		}
 		if opts.Remember != nil {
 			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
 				return opts.Remember(ctx, q, MutationOutcome[TransferResult]{
 					Immediate: TransferResult{Items: items, LinkUpdates: links.result()},
 				})
 			}
-		}
-		for _, plan := range plans {
-			if err := m.moveObservedItem(ctx, plan.source, dest, destPath, plan.row, plan.name, false, plan.info, ""); err != nil {
-				return err
+			if opts.UpdateRemember != nil {
+				m.afterLinks = func(ctx context.Context, q *sqlcgen.Queries, items []Item) error {
+					return opts.UpdateRemember(ctx, q, MutationOutcome[TransferResult]{
+						Immediate: TransferResult{Items: items, LinkUpdates: links.result()},
+					})
+				}
 			}
 		}
 		return nil
@@ -295,11 +330,17 @@ func (s *Service) transferLocal(ctx context.Context, workspaceID, folderID strin
 	return MutationOutcome[TransferResult]{Immediate: TransferResult{Items: items, LinkUpdates: links.result()}}, err
 }
 
+type expectedDescendantCheck struct {
+	row      sqlcgen.DriveItem
+	expected string
+}
+
 type transferItem struct {
-	row    sqlcgen.DriveItem
-	name   string
-	source *os.Root
-	info   fs.FileInfo
+	row                 sqlcgen.DriveItem
+	name                string
+	source              *os.Root
+	info                fs.FileInfo
+	expectedDescendants []expectedDescendantCheck
 }
 
 func closeTransferSources(items []transferItem) {
@@ -393,9 +434,18 @@ func liveItem(parent *os.Root, row sqlcgen.DriveItem) (fs.FileInfo, error) {
 }
 
 func (m *storageMutation) moveItem(ctx context.Context, source, dest *os.Root, destPath string, row sqlcgen.DriveItem, name string, sameParent bool) error {
+	return m.moveItemWithPrecondition(ctx, source, dest, destPath, row, name, sameParent, "")
+}
+
+func (m *storageMutation) moveItemWithPrecondition(ctx context.Context, source, dest *os.Root, destPath string, row sqlcgen.DriveItem, name string, sameParent bool, expectedWriteETag string) error {
 	info, err := liveItem(source, row)
 	if err != nil {
 		return err
+	}
+	if expectedWriteETag != "" {
+		if err := checkLocalWriteETag(m.workspaceID, row, info, expectedWriteETag); err != nil {
+			return err
+		}
 	}
 	return m.moveObservedItem(ctx, source, dest, destPath, row, name, sameParent, info, "")
 }

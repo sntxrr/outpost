@@ -140,6 +140,15 @@ func (s *Service) trashLocal(ctx context.Context, workspaceID string, ids []stri
 	if len(ids) == 0 || len(ids) > MaxTransferItems {
 		return MutationOutcome[struct{}]{}, ErrInvalidSelection
 	}
+	if opts.Before != nil {
+		replayed, err := opts.Before(ctx)
+		if err != nil {
+			return MutationOutcome[struct{}]{}, err
+		}
+		if replayed != nil {
+			return *replayed, nil
+		}
+	}
 	var replay *MutationOutcome[struct{}]
 	_, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
 		if opts.Before != nil {
@@ -166,15 +175,15 @@ func (s *Service) trashLocal(ctx context.Context, workspaceID string, ids []stri
 			return err
 		}
 		defer dest.Close()
-		if opts.Remember != nil {
-			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, _ []Item) error {
-				return opts.Remember(ctx, q, MutationOutcome[struct{}]{})
-			}
-		}
 		expiresAt := s.clock.Now().Add(s.trashRetention).Unix()
 		for _, item := range selection {
 			if err := s.trashItem(ctx, m, dest, item, expiresAt, opts.ExpectedWriteETags[item.row.ID]); err != nil {
 				return err
+			}
+		}
+		if opts.Remember != nil {
+			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, _ []Item) error {
+				return opts.Remember(ctx, q, MutationOutcome[struct{}]{})
 			}
 		}
 		return nil
@@ -202,6 +211,33 @@ func (m *storageMutation) planTrash(ctx context.Context, ids []string, expectedW
 		paths[row.RelPath] = struct{}{}
 		items = append(items, transferItem{row: row})
 	}
+	// Collapse selected descendants into their selected ancestor folders first,
+	// retaining only descendants that carry an explicit expected_write_etag so
+	// we still verify them without opening unnecessary handles or failing on
+	// already-missing children when no precondition was requested.
+	var collapsedChecks []expectedDescendantCheck
+	items = slices.DeleteFunc(items, func(item transferItem) bool {
+		if !underSkippedPath(path.Dir(item.row.RelPath), paths) {
+			return false
+		}
+		if expected := expectedWriteETags[item.row.ID]; expected != "" {
+			collapsedChecks = append(collapsedChecks, expectedDescendantCheck{
+				row:      item.row,
+				expected: expected,
+			})
+		}
+		return true
+	})
+	for _, check := range collapsedChecks {
+		if err := m.checkLocalItemWriteETag(check.row, check.expected); err != nil {
+			return nil, err
+		}
+		for i := range items {
+			if items[i].row.Kind == "folder" && strings.HasPrefix(check.row.RelPath, items[i].row.RelPath+"/") {
+				items[i].expectedDescendants = append(items[i].expectedDescendants, check)
+			}
+		}
+	}
 	for i := range items {
 		item := &items[i]
 		var err error
@@ -220,19 +256,23 @@ func (m *storageMutation) planTrash(ctx context.Context, ids []string, expectedW
 			}
 		}
 	}
-	// When both a folder and its descendant are selected, the folder
-	// already contains the descendant's bytes and index rows. Preconditions
-	// on selected descendants were checked above before collapsing.
-	items = slices.DeleteFunc(items, func(item transferItem) bool {
-		if underSkippedPath(path.Dir(item.row.RelPath), paths) {
-			if item.source != nil {
-				_ = item.source.Close()
-			}
-			return true
-		}
-		return false
-	})
 	return items, nil
+}
+
+func (m *storageMutation) checkLocalItemWriteETag(row sqlcgen.DriveItem, expected string) error {
+	if expected == "" {
+		return nil
+	}
+	parent, err := m.openFolder(path.Dir(row.RelPath))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	info, err := liveItem(parent, row)
+	if err != nil {
+		return err
+	}
+	return checkLocalWriteETag(m.workspaceID, row, info, expected)
 }
 
 func (s *Service) trashItem(ctx context.Context, m *storageMutation, dest *os.Root, item transferItem, expiresAt int64, expectedWriteETag string) error {
@@ -247,6 +287,11 @@ func (s *Service) trashItem(ctx context.Context, m *storageMutation, dest *os.Ro
 	}
 	if expectedWriteETag != "" {
 		if err := checkLocalWriteETag(m.workspaceID, row, live, expectedWriteETag); err != nil {
+			return err
+		}
+	}
+	for _, check := range item.expectedDescendants {
+		if err := m.checkLocalItemWriteETag(check.row, check.expected); err != nil {
 			return err
 		}
 	}
