@@ -27,6 +27,7 @@ const {
   ANDROID_WEBCAL_SCHEMES,
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
+  IOS_BACKGROUND_TASK_IDENTIFIERS,
   IOS_EXTENSION_KEYS,
   IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAIL_CLIENT_ENTITLEMENT,
@@ -1001,6 +1002,22 @@ export function validatePrebuiltIosPlistAndEntitlements({
           `${variant} iOS Info.plist declares unexpected UIBackgroundModes entry "${String(mode)}"`,
         );
       }
+    }
+
+    const bgTaskIds = Array.isArray(mainInfo.BGTaskSchedulerPermittedIdentifiers)
+      ? mainInfo.BGTaskSchedulerPermittedIdentifiers
+      : [];
+    for (const requiredId of IOS_BACKGROUND_TASK_IDENTIFIERS) {
+      if (!bgTaskIds.includes(requiredId)) {
+        errors.push(
+          `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must include "${requiredId}"`,
+        );
+      }
+    }
+    if (bgTaskIds.includes('com.expo.modules.backgroundtask.processing')) {
+      errors.push(
+        `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must not include legacy "com.expo.modules.backgroundtask.processing"`,
+      );
     }
 
     const faceIdUsage = mainInfo.NSFaceIDUsageDescription;

@@ -8,6 +8,7 @@ import {
   ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_REQUIRED_PERMISSIONS,
   IOS_ALLOWED_BACKGROUND_MODES,
+  IOS_BACKGROUND_TASK_IDENTIFIERS,
   IOS_MAIL_CLIENT_ENTITLEMENT,
   IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   loadIdentityManifest,
@@ -210,6 +211,7 @@ ${extraServices}
 function buildValidMainInfoPlistXml(options?: {
   variant?: 'production' | 'development';
   backgroundModes?: string[];
+  bgTaskIdentifiers?: string[];
   appGroup?: string;
   keychainGroup?: string;
   scheme?: string;
@@ -224,6 +226,7 @@ function buildValidMainInfoPlistXml(options?: {
   const bundleId =
     variant === 'production' ? 'com.tumbleweedlabs.outpost' : 'com.tumbleweedlabs.outpost.dev';
   const modes = options?.backgroundModes ?? [...IOS_ALLOWED_BACKGROUND_MODES];
+  const bgTaskIdentifiers = options?.bgTaskIdentifiers ?? [...IOS_BACKGROUND_TASK_IDENTIFIERS];
   const appGroup = options?.appGroup ?? `group.${bundleId}`;
   const keychainGroup = options?.keychainGroup ?? `$(AppIdentifierPrefix)${bundleId}`;
   const scheme = options?.scheme ?? bundleId;
@@ -302,6 +305,10 @@ ${inPlaceBlock}
   <key>UIBackgroundModes</key>
   <array>
 ${modes.map((m) => `    <string>${m}</string>`).join('\n')}
+  </array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+${bgTaskIdentifiers.map((id) => `    <string>${id}</string>`).join('\n')}
   </array>
 ${faceIdBlock}
   <key>OutpostOAuthClientId</key>
@@ -1092,14 +1099,35 @@ describe('mobile/scripts/check-prebuilt-manifest.mjs', () => {
 
       const missingMode = validatePrebuiltIosPlistAndEntitlements({
         mainInfoPlistXml: buildValidMainInfoPlistXml({
-          backgroundModes: ['processing', 'audio'],
+          backgroundModes: ['processing', 'audio', 'remote-notification'],
         }),
         mainEntitlementsXml: buildValidMainEntitlementsXml(),
         nseInfoPlistXml: buildValidNseInfoPlistXml(),
         nseEntitlementsXml: buildValidNseEntitlementsXml(),
         identity: prodIdentityWithTeam,
       });
-      expect(missingMode.some((e) => e.includes('remote-notification'))).toBe(true);
+      expect(missingMode.some((e) => e.includes('"fetch"'))).toBe(true);
+
+      const missingBgTaskIds = validatePrebuiltIosPlistAndEntitlements({
+        mainInfoPlistXml: buildValidMainInfoPlistXml({
+          bgTaskIdentifiers: ['com.expo.modules.backgroundtask.processing'],
+        }),
+        mainEntitlementsXml: buildValidMainEntitlementsXml(),
+        nseInfoPlistXml: buildValidNseInfoPlistXml(),
+        nseEntitlementsXml: buildValidNseEntitlementsXml(),
+        identity: prodIdentityWithTeam,
+      });
+      expect(
+        missingBgTaskIds.some((e) => e.includes('com.tumbleweedlabs.outpost.background.refresh')),
+      ).toBe(true);
+      expect(
+        missingBgTaskIds.some((e) =>
+          e.includes('com.tumbleweedlabs.outpost.background.processing'),
+        ),
+      ).toBe(true);
+      expect(
+        missingBgTaskIds.some((e) => e.includes('com.expo.modules.backgroundtask.processing')),
+      ).toBe(true);
     });
 
     it('enforces a contextual NSFaceIDUsageDescription on prebuilt iOS main Info.plist (#1239)', () => {

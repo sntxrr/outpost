@@ -164,11 +164,13 @@ Connect (OIDC) provider (e.g., Authentik, Keycloak, Okta) on their server;
 this Review Instance uses built-in email/password sign-in only.
 
 GUIDELINES 2.5.4 / 2.5.5 / 2.5.6
-- Background Modes: Only remote-notification (silent zero-content push wakeups
-  and cross-device notification sweeps), processing (BGProcessingTask queued-mail
-  flush and periodic delta refresh), and audio (lock-screen playback of Drive
-  audio files) are declared. Resumable tus uploads and Available Offline
-  downloads use background URLSession, which needs no UIBackgroundModes entry.
+- Background Modes: Only remote-notification (silent zero-content push wakeups,
+  cross-device notification sweeps, and new-mail cache wakes), fetch
+  (BGAppRefreshTask short daytime battery refreshes), processing
+  (BGProcessingTask heavier overnight/charging backfill and queued-mail flush),
+  and audio (lock-screen playback of Drive audio files) are declared. Resumable
+  tus uploads and Available Offline downloads use background URLSession, which
+  needs no UIBackgroundModes entry.
 - IPv6: All requests use hostname HTTPS URLs via Apple URLSession; the Review
   Instance serves dual-stack IPv4 + IPv6 (AAAA).
 - WebKit: HTML email viewing and first-party editors use WKWebView; OAuth uses

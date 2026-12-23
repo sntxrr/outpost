@@ -1,20 +1,34 @@
 const { AndroidConfig, withAndroidManifest, withInfoPlist } = require('@expo/config-plugins');
 
 /**
- * Matches expo-background-task's native BGTaskScheduler worker identifier
- * (`BackgroundTaskConstants.BackgroundWorkerIdentifier` in ExpoBackgroundTask).
+ * Native iOS BGTaskScheduler identifiers owned by `outpost-background-refresh`:
+ * - `IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER`: short (~30s) daytime battery
+ *   `BGAppRefreshTask` bursts keeping folder lists, counts, and newest mail fresh.
+ * - `IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER`: heavier overnight/charging
+ *   `BGProcessingTask` backfill and queued-mail / Pending Changes flush.
  */
-const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER = 'com.expo.modules.backgroundtask.processing';
+const IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER =
+  'com.tumbleweedlabs.outpost.background.refresh';
+const IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER =
+  'com.tumbleweedlabs.outpost.background.processing';
+const IOS_BACKGROUND_TASK_IDENTIFIERS = [
+  IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER,
+  IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER,
+];
+const LEGACY_EXPO_BACKGROUND_TASK_IDENTIFIER = 'com.expo.modules.backgroundtask.processing';
 
 /**
- * `processing` runs the background queued-mail flush and periodic refresh.
+ * `processing` runs heavier overnight/charging `BGProcessingTask` backfill and
+ * queued-mail flush.
+ * `fetch` runs short (~30s) daytime battery `BGAppRefreshTask` refreshes so
+ * Outpost stays fresh during the day on iPhone and iPad (Spec #1276 / #1318).
  * `audio` keeps Drive audio playing on the lock screen (expo-audio, Wave 3).
- * `remote-notification` handles silent APNs push challenges and cross-device
- * notification sweeps (Wave 4).
+ * `remote-notification` handles silent APNs push challenges, cross-device
+ * notification sweeps, and new-mail background cache wakes (Wave 4 / Spec #1276).
  * Background `tus` uploads and `Available Offline` downloads use background
  * URLSessions, which need no UIBackgroundModes entry.
  */
-const IOS_ALLOWED_BACKGROUND_MODES = ['processing', 'audio', 'remote-notification'];
+const IOS_ALLOWED_BACKGROUND_MODES = ['processing', 'fetch', 'audio', 'remote-notification'];
 
 const IOS_CAMERA_USAGE_DESCRIPTION =
   'Outpost uses the camera to scan Mobile Pairing QR codes and capture photos for emails and contacts.';
@@ -104,14 +118,21 @@ function mergeUniqueStrings(existing, required) {
 
 function applyIosBackgroundAndPermissionInfoPlist(infoPlist) {
   // Strip any undeclared UIBackgroundModes added by third-party Expo plugins
-  // (such as legacy `fetch` from expo-task-manager) and keep strictly the
-  // modes Outpost declares and justifies for App Review.
+  // and keep strictly the modes Outpost declares and justifies for App Review.
   const allowedModes = new Set(IOS_ALLOWED_BACKGROUND_MODES);
   let backgroundModes = Array.isArray(infoPlist.UIBackgroundModes)
     ? infoPlist.UIBackgroundModes.filter((mode) => typeof mode === 'string' && allowedModes.has(mode))
     : [];
   for (const mode of IOS_ALLOWED_BACKGROUND_MODES) {
     backgroundModes = mergeUniqueStrings(backgroundModes, mode);
+  }
+  let bgTaskIdentifiers = Array.isArray(infoPlist.BGTaskSchedulerPermittedIdentifiers)
+    ? infoPlist.BGTaskSchedulerPermittedIdentifiers.filter(
+        (id) => typeof id === 'string' && id !== LEGACY_EXPO_BACKGROUND_TASK_IDENTIFIER,
+      )
+    : [];
+  for (const identifier of IOS_BACKGROUND_TASK_IDENTIFIERS) {
+    bgTaskIdentifiers = mergeUniqueStrings(bgTaskIdentifiers, identifier);
   }
   let querySchemes = infoPlist.LSApplicationQueriesSchemes;
   for (const scheme of IOS_MAPS_QUERY_SCHEMES) {
@@ -120,10 +141,7 @@ function applyIosBackgroundAndPermissionInfoPlist(infoPlist) {
   return {
     ...infoPlist,
     UIBackgroundModes: backgroundModes,
-    BGTaskSchedulerPermittedIdentifiers: mergeUniqueStrings(
-      infoPlist.BGTaskSchedulerPermittedIdentifiers,
-      IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
-    ),
+    BGTaskSchedulerPermittedIdentifiers: bgTaskIdentifiers,
     LSApplicationQueriesSchemes: querySchemes,
     NSCameraUsageDescription: IOS_CAMERA_USAGE_DESCRIPTION,
     NSPhotoLibraryUsageDescription: IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
@@ -231,7 +249,9 @@ module.exports = {
   ANDROID_LINK_INTENT_QUERIES,
   ANDROID_REQUIRED_PERMISSIONS,
   IOS_ALLOWED_BACKGROUND_MODES,
-  IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER,
+  IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER,
+  IOS_BACKGROUND_TASK_IDENTIFIERS,
   IOS_CAMERA_USAGE_DESCRIPTION,
   IOS_FACE_ID_USAGE_DESCRIPTION,
   IOS_MAPS_QUERY_SCHEMES,

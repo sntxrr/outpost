@@ -263,21 +263,32 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('group.com.tumbleweedlabs.outpost'))).toBe(true);
   });
 
-  it('rejects iOS Info.plist missing BGTaskSchedulerPermittedIdentifiers, undeclared UIBackgroundModes, or missing usage strings', () => {
+  it('rejects iOS Info.plist missing BGTaskSchedulerPermittedIdentifiers, stale expo-background-task identifier, undeclared UIBackgroundModes, or missing usage strings', () => {
     const errors = validateIosWave1InfoPlist(
       {
-        UIBackgroundModes: ['fetch'],
-        BGTaskSchedulerPermittedIdentifiers: [],
+        UIBackgroundModes: ['location'],
+        BGTaskSchedulerPermittedIdentifiers: ['com.expo.modules.backgroundtask.processing'],
       },
       'production',
     );
     expect(errors.some((err: string) => err.includes('"processing"'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('"fetch"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('"audio"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('"remote-notification"'))).toBe(true);
-    expect(errors.some((err: string) => err.includes('fetch'))).toBe(true);
-    expect(errors.some((err: string) => err.includes('BGTaskSchedulerPermittedIdentifiers'))).toBe(
-      true,
-    );
+    expect(errors.some((err: string) => err.includes('location'))).toBe(true);
+    expect(
+      errors.some((err: string) =>
+        err.includes('com.tumbleweedlabs.outpost.background.refresh'),
+      ),
+    ).toBe(true);
+    expect(
+      errors.some((err: string) =>
+        err.includes('com.tumbleweedlabs.outpost.background.processing'),
+      ),
+    ).toBe(true);
+    expect(
+      errors.some((err: string) => err.includes('com.expo.modules.backgroundtask.processing')),
+    ).toBe(true);
     expect(errors.some((err: string) => err.includes('NSCameraUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSPhotoLibraryUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSMicrophoneUsageDescription'))).toBe(true);

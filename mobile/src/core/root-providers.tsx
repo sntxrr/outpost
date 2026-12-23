@@ -422,10 +422,11 @@ export function createReactNativeForegroundLifecycleSource(): ForegroundLifecycl
 
 const DEFAULT_FOREGROUND_SOURCE = createReactNativeForegroundLifecycleSource();
 
-// Define the expo-background-task handler synchronously at JS bundle startup on
-// native iOS/Android so headless background wakeups find the task already defined
-// before any React components mount (ADR-0036 / #1089). Never touches notification
-// permissions at module load time.
+// Define the background refresh & mail-send handler synchronously at JS bundle
+// startup on native iOS/Android so headless background wakeups (iOS
+// BGAppRefreshTask/BGProcessingTask and Android PeriodicWorkRequest) find the
+// task already defined before any React components mount (ADR-0036 / #1089 / #1318).
+// Never touches notification permissions at module load time.
 if (
   (Platform.OS === 'ios' || Platform.OS === 'android') &&
   typeof process?.env?.JEST_WORKER_ID === 'undefined'
@@ -438,7 +439,7 @@ if (
       ? T
       : never;
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const backgroundTask = require('expo-background-task') as Parameters<
+    const backgroundTask = require('../../modules/outpost-background-refresh/src') as Parameters<
       typeof createExpoBackgroundMailTaskAdapter
     >[0] extends { readonly backgroundTask?: infer T }
       ? T
@@ -508,13 +509,13 @@ export interface LiveMobileRuntimeConfig {
   readonly protocolPolicy?: AppProtocolPolicy;
   /** Subscribe to `expo-network` OS connectivity hints (default `true`). */
   readonly enableNetworkListener?: boolean;
-  /** Register the 24h `expo-background-task` queued-mail flush worker when signed in (default `true`). */
+  /** Register Outpost's native background refresh & 24h queued-mail flush worker when signed in (default `true`). */
   readonly enableBackgroundMailTask?: boolean;
   /** Eagerly pre-cache all Contacts (list + full detail records) on sign-in (default `true`). */
   readonly enableContactsPrefetch?: boolean;
   /** Eagerly hydrate offline Markdown note text (`500 MiB` store) on sign-in & cache rebuilds (default `true`). */
   readonly enableNotesPrefetch?: boolean;
-  /** Injectable `expo-background-task` / `expo-task-manager` adapter for tests. */
+  /** Injectable `outpost-background-refresh` / `expo-task-manager` adapter for tests. */
   readonly backgroundTaskAdapter?: BackgroundMailSendTaskAdapter;
   /** Injectable `expo-notifications` adapter for contextual ~2h waiting-mail reminders. */
   readonly notificationsAdapter?: WaitingReminderNotificationsAdapter;
@@ -3186,14 +3187,30 @@ export function RootProviders({
         }
       }
 
-      // Unified background refresh (#1158): while this runtime is in memory, each
-      // wakeup also catches up on server changes, refreshes the text the User sees
-      // first, and flushes Pending Changes before the queued-mail send pass.
+      // Unified background refresh (#1158 / #1318): while this runtime is in memory,
+      // foreground wakeups defer cleanly to the active foreground sync engine (ADR-0036),
+      // and background wakeups catch up on server changes, refresh cached data, and
+      // flush safe Pending Changes before the queued-mail send pass.
+      const activeSyncEngine = syncEngine;
       setActiveBackgroundRefreshProvider(() => {
         if (cancelled || liveStorageRef.current !== storage) {
           return null;
         }
         return {
+          isForeground: () => foregroundLifecycleSource.getState() === 'foreground',
+          onDeferToForeground: () => {
+            if (!activeSyncEngine) {
+              return;
+            }
+            const sseState = activeSyncEngine.getSnapshot().sseState;
+            if (
+              sseState !== 'connected' &&
+              sseState !== 'catching_up' &&
+              sseState !== 'connecting'
+            ) {
+              activeSyncEngine.triggerSyncNow();
+            }
+          },
           begin: () => {
             backgroundGate.begin();
             // Sign-in refreshes started by this wakeup's requests (token reads,
