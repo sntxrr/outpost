@@ -62,6 +62,7 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 		"address_book_trash",
 		"calendar_guest_status",
 		"calendar_response_idempotency",
+		"calendar_trash",
 		"drive_folder_summary",
 		"drive_write_etag",
 		"external_lookups_preference",

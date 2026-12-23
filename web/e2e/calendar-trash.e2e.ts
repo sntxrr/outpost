@@ -56,9 +56,9 @@ test('moves Calendar events and recurring series to Trash, searches in:trash, re
   // Delete entire recurring series -> moves to Trash.
   await page.getByRole('button', { name: 'Daily Sync', exact: true }).first().click();
   await page.getByRole('button', { name: 'Delete event' }).click();
-  const confirmSeries = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const confirmSeries = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirmSeries.getByRole('radio', { name: 'Entire series' }).check();
-  await confirmSeries.getByRole('button', { name: 'Delete series', exact: true }).click();
+  await confirmSeries.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Daily Sync', exact: true })).toHaveCount(0);
 
   // Normal search hides trashed events; in:trash search finds them.
@@ -552,4 +552,155 @@ test('moves a local Calendar to recoverable bundle Trash, keeps pre-trashed even
   await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
 
   expect(clientErrors).toEqual([]);
+});
+
+test('moves recurring occurrence and following deletes to Calendar Trash, searches in:trash, re-attaches when parent intact, and falls back when parent edited', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Work' });
+  await post(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Daily Standup',
+    start: '2027-03-15T09:00:00',
+    end: '2027-03-15T09:30:00',
+    timezone: 'UTC',
+    recurrence: { frequency: 'daily', count: 5 },
+  });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  const standup = page.getByRole('button', { name: 'Daily Standup', exact: true });
+  await expect(standup).toHaveCount(5);
+
+  // 1. Delete "This occurrence" (Tue Mar 16) -> dialog says Move to Trash with zero permanent caveats, Undo restores it.
+  await standup.nth(1).click();
+  await page.getByRole('button', { name: 'Delete event' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId('calendar-delete-trash-note')).toHaveText('This moves this occurrence to Trash for 30 days.');
+  await expect(dialog).not.toContainText(/permanent/i);
+  await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(standup).toHaveCount(4);
+  const occToast = page.getByTestId('toast').filter({ hasText: 'Moved "Daily Standup" to Trash' });
+  await expect(occToast).toBeVisible();
+  await occToast.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(standup).toHaveCount(5);
+
+  // 2. Delete "This and following occurrences" (Thu Mar 18..Fri Mar 19) -> verify in Trash & in:trash search -> restore re-attaches.
+  await standup.nth(3).click();
+  await page.getByRole('button', { name: 'Delete event' }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('radio', { name: 'This and following occurrences' }).check();
+  await expect(dialog.getByTestId('calendar-delete-trash-note')).toHaveText('This moves this and all following occurrences to Trash for 30 days.');
+  await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(standup).toHaveCount(3);
+
+  // Search in:trash finds the deleted following tail.
+  await searchIn(page, 'calendar', 'in:trash Standup');
+  await expect(page.locator('#calendar-search-results')).toContainText('Daily Standup');
+  await expect(page.locator('#calendar-search-results')).toContainText('In Trash');
+  await page.locator('#calendar-search-results').getByRole('button', { name: /Daily Standup/ }).click();
+
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  const followRow = page.getByTestId('calendar-trash-list').locator('[data-testid^="calendar-trash-row-"]');
+  await expect(followRow).toHaveCount(1);
+  await expect(followRow).toContainText('Daily Standup');
+  await expect(followRow).toContainText('Recurring');
+  await followRow.getByRole('button', { name: 'Restore Daily Standup', exact: true }).click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+
+  await page.getByTestId('calendar-trash-back').click();
+  await expect(standup).toHaveCount(5);
+
+  // 3. Delete "This occurrence", edit parent series title, then restore -> falls back to standalone Event alongside renamed series!
+  await standup.nth(1).click();
+  await page.getByRole('button', { name: 'Delete event' }).click();
+  await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(standup).toHaveCount(4);
+
+  await standup.nth(0).click();
+  await page.getByRole('button', { name: 'Edit event' }).click();
+  const editScope = page.getByRole('dialog', { name: 'Edit recurring event' });
+  await editScope.getByRole('radio', { name: 'Entire series' }).check();
+  await editScope.getByRole('button', { name: 'Continue' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit series' });
+  await editor.getByLabel('Event title').fill('Renamed Standup');
+  await editor.getByRole('button', { name: 'Save series', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Renamed Standup', exact: true })).toHaveCount(4);
+
+  await page.getByTestId('calendar-trash-nav').click();
+  const occRow = page.getByTestId('calendar-trash-list').locator('[data-testid^="calendar-trash-row-"]');
+  await expect(occRow).toHaveCount(1);
+  await expect(occRow).toContainText('Daily Standup');
+  await occRow.getByRole('button', { name: 'Restore Daily Standup', exact: true }).click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+
+  await page.getByTestId('calendar-trash-back').click();
+  await expect(page.getByRole('button', { name: 'Renamed Standup', exact: true })).toHaveCount(4);
+  await expect(page.getByRole('button', { name: 'Daily Standup', exact: true })).toHaveCount(1);
+});
+
+test('chains ETags when two occurrences of one recurring series are deleted back-to-back while the first DELETE is in flight', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Work' });
+  await post(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Rapid Standup',
+    start: '2027-03-15T09:00:00',
+    end: '2027-03-15T09:30:00',
+    timezone: 'UTC',
+    recurrence: { frequency: 'daily', count: 4 },
+  });
+
+  let holdFirstDelete = true;
+  let firstDeleteSaw!: () => void;
+  const firstDeleteStarted = new Promise<void>((resolve) => { firstDeleteSaw = resolve; });
+  let releaseFirstDelete!: () => void;
+  const firstDeleteReleased = new Promise<void>((resolve) => { releaseFirstDelete = resolve; });
+  const deleteStatuses: number[] = [];
+
+  await page.route('**/api/v1/calendar/events/*', async (route) => {
+    if (route.request().method() !== 'DELETE') {
+      await route.continue();
+      return;
+    }
+    if (holdFirstDelete) {
+      holdFirstDelete = false;
+      firstDeleteSaw();
+      await firstDeleteReleased;
+    }
+    const response = await route.fetch();
+    deleteStatuses.push(response.status());
+    await route.fulfill({ response });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  const standup = page.getByRole('button', { name: 'Rapid Standup', exact: true });
+  await expect(standup).toHaveCount(4);
+
+  // Delete Tuesday's occurrence (first DELETE is held in flight; Tuesday hides optimistically immediately!).
+  await standup.nth(1).click();
+  await page.getByRole('button', { name: 'Delete event' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
+  await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await firstDeleteStarted;
+  await expect(standup).toHaveCount(3);
+
+  // Immediately delete Wednesday's occurrence while Tuesday's DELETE is still in flight.
+  await standup.nth(1).click();
+  await page.getByRole('button', { name: 'Delete event' }).click();
+  await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(standup).toHaveCount(2);
+
+  // Release the first DELETE -> queue refreshes ETag before sending second DELETE; both return 204!
+  releaseFirstDelete();
+  await expect.poll(() => deleteStatuses).toEqual([204, 204]);
+  await expect(standup).toHaveCount(2);
+
+  // Both occurrences coexist in Calendar Trash with the "One occurrence" badge.
+  await page.getByTestId('calendar-trash-nav').click();
+  const rows = page.getByTestId('calendar-trash-list').locator('[data-testid^="calendar-trash-row-"]');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText('One occurrence');
+  await expect(rows.nth(1)).toContainText('One occurrence');
 });

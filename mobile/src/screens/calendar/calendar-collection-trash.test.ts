@@ -8,6 +8,7 @@ import {
   fetchCalendarCollectionTrashDetail,
   fetchCalendarCollectionTrashListIfSupported,
   mergeCalendarTrashEntries,
+  resolveRecurringDeleteScopeCopy,
   restoreCalendarCollectionTrashItem,
   supportsCalendarTrash,
   type CalendarCollectionTrashSummaryResource,
@@ -39,6 +40,23 @@ describe('calendar-collection-trash helpers (ADR-0037)', () => {
     expect(supportsCalendarTrash([MOBILE_CAPABILITIES.MOBILE_OAUTH])).toBe(false);
     expect(supportsCalendarTrash(undefined)).toBe(false);
     expect(supportsCalendarTrash(null)).toBe(false);
+  });
+
+  it('capability-gates recurring scope-delete Trash copy against calendar_trash (ADR-0037)', () => {
+    const modern = resolveRecurringDeleteScopeCopy([MOBILE_CAPABILITIES.CALENDAR_TRASH]);
+    expect(modern.partialScopesMoveToTrash).toBe(true);
+    expect(modern.title).toBe('Move repeating event to Trash');
+    expect(modern.subtitle).toMatch(/Calendar Trash for 30 days/i);
+    expect(modern.subtitle).not.toMatch(/permanent/i);
+    expect(modern.occurrenceLabel).toBe('This event only');
+    expect(modern.followingLabel).toBe('This and following events');
+    expect(modern.seriesLabel).toBe('All events');
+
+    const legacy = resolveRecurringDeleteScopeCopy([MOBILE_CAPABILITIES.MOBILE_OAUTH]);
+    expect(legacy.partialScopesMoveToTrash).toBe(false);
+    expect(legacy.title).toBe('Delete repeating event');
+    expect(legacy.subtitle).toMatch(/permanently/i);
+    expect(legacy.subtitle).toMatch(/All events/i);
   });
 
   it('merges trashed Calendar bundles and events newest-deleted first with bundles winning timestamp ties', () => {

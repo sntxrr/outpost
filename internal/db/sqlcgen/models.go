@@ -196,6 +196,10 @@ type CalendarEventTrash struct {
 	EmailLinkJson       string         `json:"email_link_json"`
 	InvitationJson      string         `json:"invitation_json"`
 	DeletedAt           string         `json:"deleted_at"`
+	TrashKind           string         `json:"trash_kind"`
+	ParentEventID       string         `json:"parent_event_id"`
+	RecurrenceID        string         `json:"recurrence_id"`
+	RecurrenceMetaJson  string         `json:"recurrence_meta_json"`
 }
 
 type CalendarFt struct {

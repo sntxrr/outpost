@@ -1035,4 +1035,173 @@ describe('Ticket #1215 — CalendarScreen offline cancel-by-ID Undo, online Tras
       expect(screen.getAllByTestId('calendar-agenda-event-evt_standup_series')).toHaveLength(1);
     });
   });
+
+  it('capability-gates recurring scope-delete Trash copy on calendar_trash and restores partial X-Outpost-Trash-Id on Undo (#1323)', async () => {
+    const restoreCalls: string[] = [];
+    const occ1: CalendarEventResource = {
+      id: 'evt_standup_cap',
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: 'Daily Standup',
+      start: '2026-12-09T14:00:00Z',
+      end: '2026-12-09T14:30:00Z',
+      recurrence_id: '2026-12-09T14:00:00Z',
+      editable_start: true,
+      recurring: true,
+      etag: '"standup-cap-1"',
+      has_guests: false,
+    };
+    const occ2: CalendarEventResource = {
+      ...occ1,
+      start: '2026-12-10T14:00:00Z',
+      end: '2026-12-10T14:30:00Z',
+      recurrence_id: '2026-12-10T14:00:00Z',
+    };
+    let liveOccurrences: CalendarEventResource[] = [occ1, occ2];
+    const doc1 = makeSyncedSoloDoc({
+      id: occ1.id,
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: occ1.summary,
+      start: occ1.start,
+      end: occ1.end,
+      recurring: true,
+      recurrence_id: occ1.recurrence_id,
+      has_guests: false,
+      participation: undefined,
+      attendees: [],
+      attendee_statuses: [],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/calendars') {
+          return { data: { items: [LOCAL_WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (reqPath === '/api/v1/calendar/occurrences') {
+          return { data: { items: liveOccurrences, incomplete: false }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (reqPath === '/api/v1/calendar/events/{id}') {
+          return { data: doc1, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async () => {
+        liveOccurrences = [occ2];
+        const headers = new Headers({ 'X-Outpost-Trash-Id': 'evt_partial_trash_99' });
+        return { data: undefined, response: { ok: true, status: 204, headers } };
+      }),
+      POST: jest.fn(async (reqPath: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (reqPath === '/api/v1/calendar/trash/{id}/restore') {
+          restoreCalls.push(opts?.params?.path?.id ?? '');
+          liveOccurrences = [occ1, occ2];
+          return { data: doc1, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: undefined, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1. Without calendar_trash -> honest permanent-delete caveat in recurring scope sheet.
+    await renderWithHost(
+      <CalendarScreen
+        apiClient={apiClient}
+        capabilities={['mobile_oauth']}
+        initialDate="2026-12-09"
+        initialView="agenda"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+    );
+    const legacyRows = await screen.findAllByTestId('calendar-agenda-event-evt_standup_cap');
+    await fireEvent(legacyRows[0]!, 'longPress');
+    await fireEvent.press(await screen.findByTestId('calendar-agenda-action-sheet-action-delete'));
+    expect(await screen.findByText('Delete repeating event')).toBeTruthy();
+    expect(screen.getByText(/removes them permanently on this server/i)).toBeTruthy();
+  });
+
+  it('shows Move to Trash copy and restores partial X-Outpost-Trash-Id on Undo when calendar_trash is advertised (#1323)', async () => {
+    const restoreCalls: string[] = [];
+    const occ1: CalendarEventResource = {
+      id: 'evt_standup_cap2',
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: 'Daily Standup',
+      start: '2026-12-09T14:00:00Z',
+      end: '2026-12-09T14:30:00Z',
+      recurrence_id: '2026-12-09T14:00:00Z',
+      editable_start: true,
+      recurring: true,
+      etag: '"standup-cap-2"',
+      has_guests: false,
+    };
+    const occ2: CalendarEventResource = {
+      ...occ1,
+      start: '2026-12-10T14:00:00Z',
+      end: '2026-12-10T14:30:00Z',
+      recurrence_id: '2026-12-10T14:00:00Z',
+    };
+    let liveOccurrences: CalendarEventResource[] = [occ1, occ2];
+    const doc1 = makeSyncedSoloDoc({
+      id: occ1.id,
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: occ1.summary,
+      start: occ1.start,
+      end: occ1.end,
+      recurring: true,
+      recurrence_id: occ1.recurrence_id,
+      has_guests: false,
+      participation: undefined,
+      attendees: [],
+      attendee_statuses: [],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/calendars') {
+          return { data: { items: [LOCAL_WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (reqPath === '/api/v1/calendar/occurrences') {
+          return { data: { items: liveOccurrences, incomplete: false }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (reqPath === '/api/v1/calendar/events/{id}') {
+          return { data: doc1, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async () => {
+        liveOccurrences = [occ2];
+        const headers = new Headers({ 'X-Outpost-Trash-Id': 'evt_partial_trash_99' });
+        return { data: undefined, response: { ok: true, status: 204, headers } };
+      }),
+      POST: jest.fn(async (reqPath: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (reqPath === '/api/v1/calendar/trash/{id}/restore') {
+          restoreCalls.push(opts?.params?.path?.id ?? '');
+          liveOccurrences = [occ1, occ2];
+          return { data: doc1, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: undefined, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithHost(
+      <CalendarScreen
+        apiClient={apiClient}
+        capabilities={['mobile_oauth', 'calendar_trash']}
+        initialDate="2026-12-09"
+        initialView="agenda"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+    );
+    const modernRows = await screen.findAllByTestId('calendar-agenda-event-evt_standup_cap2');
+    await fireEvent(modernRows[0]!, 'longPress');
+    await fireEvent.press(await screen.findByTestId('calendar-agenda-action-sheet-action-delete'));
+    expect(await screen.findByText('Move repeating event to Trash')).toBeTruthy();
+    expect(screen.getByText(/Calendar Trash for 30 days/i)).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-delete-scope-occurrence'));
+
+    expect(await screen.findByLabelText('Moved "Daily Standup" to Trash')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('toast-action'));
+
+    await waitFor(() => {
+      expect(restoreCalls).toEqual(['evt_partial_trash_99']);
+    });
+  });
 });

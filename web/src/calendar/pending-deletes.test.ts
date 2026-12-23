@@ -11,6 +11,7 @@ import {
   createCalendarDeleteQueue,
   deletePending,
   deleteWithUndo,
+  sendCalendarDeleteImmediate,
   type CalendarDeleteTransport,
   type PendingDelete,
 } from './pending-deletes';
@@ -325,5 +326,41 @@ describe('Calendar ETag-chaining delete queue', () => {
     });
 
     coordinator.dispose();
+  });
+
+  it('sendCalendarDeleteImmediate chains ETags and returns distinct X-Outpost-Trash-Id values for overlapping occurrence deletes', async () => {
+    const firstGate = createDeferred();
+    let etag = '"v1"';
+    const seenETags: string[] = [];
+    const queue = createCalendarDeleteQueue({
+      getEventETag: async () => etag,
+      deleteEvent: async (item, reqETag) => {
+        seenETags.push(reqETag);
+        if (item.recurrenceID === '2027-03-16') {
+          await firstGate.promise;
+          etag = '"v2"';
+          return 'evt_trash_1';
+        }
+        etag = '"v3"';
+        return 'evt_trash_2';
+      },
+      deleteEventKeepalive: () => {},
+    });
+
+    const p1 = sendCalendarDeleteImmediate(
+      { id: 'series-fast', etag: '"v1"', scope: 'occurrence', recurrenceID: '2027-03-16' },
+      async () => {},
+      queue,
+    );
+    const p2 = sendCalendarDeleteImmediate(
+      { id: 'series-fast', etag: '"v1"', scope: 'occurrence', recurrenceID: '2027-03-17' },
+      async () => {},
+      queue,
+    );
+
+    firstGate.resolve();
+    const [id1, id2] = await Promise.all([p1, p2]);
+    expect(seenETags).toEqual(['"v1"', '"v2"']);
+    expect([id1, id2]).toEqual(['evt_trash_1', 'evt_trash_2']);
   });
 });

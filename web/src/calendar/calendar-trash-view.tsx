@@ -52,6 +52,9 @@ export interface TrashedCalendarEventItem {
   calendar_name: string;
   calendar_color: string;
   calendar_trash_id?: string;
+  trash_kind?: 'event' | 'occurrence' | 'following';
+  parent_event_id?: string;
+  recurrence_id?: string;
   summary: string;
   starts_at: string;
   ends_at?: string;
@@ -474,6 +477,16 @@ export function CalendarTrashView({
                         <span className="calendar-trash-badge">
                           <Repeat size={12} aria-hidden="true" />
                           <span>Recurring</span>
+                        </span>
+                      )}
+                      {item.trash_kind === 'occurrence' && (
+                        <span className="calendar-trash-badge">
+                          <span>One occurrence</span>
+                        </span>
+                      )}
+                      {item.trash_kind === 'following' && (
+                        <span className="calendar-trash-badge">
+                          <span>This &amp; following</span>
                         </span>
                       )}
                     </div>

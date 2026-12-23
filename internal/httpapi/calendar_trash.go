@@ -24,6 +24,9 @@ type CalendarTrashItemResource struct {
 	CalendarName    string `json:"calendar_name"`
 	CalendarColor   string `json:"calendar_color"`
 	CalendarTrashID string `json:"calendar_trash_id,omitempty"`
+	TrashKind       string `json:"trash_kind,omitempty" enum:"event,occurrence,following"`
+	ParentEventID   string `json:"parent_event_id,omitempty"`
+	RecurrenceID    string `json:"recurrence_id,omitempty"`
 	Summary         string `json:"summary"`
 	StartsAt        string `json:"starts_at"`
 	EndsAt          string `json:"ends_at,omitempty"`
@@ -106,6 +109,9 @@ func calendarTrashItemFromDomain(item agenda.TrashEventItem) CalendarTrashItemRe
 		CalendarName:    item.CalendarName,
 		CalendarColor:   item.CalendarColor,
 		CalendarTrashID: item.CalendarTrashID,
+		TrashKind:       item.TrashKind,
+		ParentEventID:   item.ParentEventID,
+		RecurrenceID:    item.RecurrenceID,
 		Summary:         item.Summary,
 		StartsAt:        item.StartsAt,
 		EndsAt:          item.EndsAt,

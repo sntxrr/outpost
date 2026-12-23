@@ -2259,9 +2259,18 @@ function CalendarScreenInner({
     );
   }, []);
 
+  const restoreOptimisticHideKey = useCallback((hideKey: string) => {
+    setOptimisticEventHides((prev) =>
+      prev.some((entry) => entry.key === hideKey)
+        ? prev.filter((entry) => entry.key !== hideKey)
+        : prev,
+    );
+  }, []);
+
   const handleEventDeleted = useCallback(
     (info: {
       readonly eventId: string;
+      readonly trashId?: string | null;
       readonly title?: string;
       readonly series?: boolean;
       readonly scope?: CalendarEventEditScope;
@@ -2291,11 +2300,12 @@ function CalendarScreenInner({
         hideEntry,
       ]);
 
+      const restoreTargetId = info.trashId ?? info.eventId;
       const restoreOnServer = async () => {
-        restoreOptimisticallyDeletedEvent(info.eventId);
+        restoreOptimisticHideKey(hideEntry.key);
         const live = getLiveConnection();
         if (!live.apiClient || live.isOffline) return;
-        await restoreCalendarTrashItem(live.apiClient, info.eventId);
+        await restoreCalendarTrashItem(live.apiClient, restoreTargetId);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
@@ -2305,14 +2315,14 @@ function CalendarScreenInner({
       if (info.queuedOffline) {
         if (info.mutationId && queueEngine) {
           showOfflineDeleteToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
             queueEngine,
             mutationIds: info.mutationId,
             onCancelled: () => {
-              restoreOptimisticallyDeletedEvent(info.eventId);
+              restoreOptimisticHideKey(hideEntry.key);
             },
             onNeedsServerRestore: restoreOnServer,
             onUndoError: (err) => {
@@ -2325,7 +2335,7 @@ function CalendarScreenInner({
           return;
         }
         showTrashToast({
-          id: `calendar-delete-${info.eventId}`,
+          id: `calendar-delete-${restoreTargetId}`,
           title: info.title,
           series: info.series,
           singularLabel: 'event',
@@ -2338,14 +2348,14 @@ function CalendarScreenInner({
         if (info.notifyAttendees) {
           // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
           showTrashToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
           });
         } else if (getLiveConnection().apiClient) {
           showTrashToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
@@ -2362,6 +2372,10 @@ function CalendarScreenInner({
             },
           });
         }
+      } else if (info.scope === 'occurrence' || info.scope === 'following') {
+        showToast({
+          message: info.scope === 'following' ? 'Following events deleted' : 'Event deleted',
+        });
       }
     },
     [
@@ -2369,7 +2383,7 @@ function CalendarScreenInner({
       occurrencesQuery.dataUpdatedAt,
       queryClient,
       queueEngine,
-      restoreOptimisticallyDeletedEvent,
+      restoreOptimisticHideKey,
     ],
   );
 

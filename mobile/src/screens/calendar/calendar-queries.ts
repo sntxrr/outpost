@@ -86,6 +86,7 @@ export {
   fetchCalendarCollectionTrashList,
   fetchCalendarCollectionTrashListIfSupported,
   mergeCalendarTrashEntries,
+  resolveRecurringDeleteScopeCopy,
   restoreCalendarCollectionTrashItem,
   supportsCalendarTrash,
   type CalendarCollectionTrashDetailResource,
@@ -93,6 +94,7 @@ export {
   type CalendarCollectionTrashRestoreOutputBody,
   type CalendarCollectionTrashSummaryResource,
   type CalendarTrashEntry,
+  type RecurringDeleteScopeCopy,
 } from './calendar-collection-trash';
 
 export { CALENDAR_QUERY_KEYS };
@@ -712,7 +714,7 @@ export async function deleteCalendarEvent(
     readonly sendInvitationsFrom?: string;
     readonly sendInvitationsTo?: readonly string[];
   },
-): Promise<void> {
+): Promise<{ readonly trashId: string | null }> {
   const query: {
     scope?: CalendarEventEditScope;
     recurrence_id?: string;
@@ -741,6 +743,8 @@ export async function deleteCalendarEvent(
     },
   });
   checkResponse(result);
+  const trashId = result.response?.headers?.get?.('X-Outpost-Trash-Id')?.trim() || null;
+  return { trashId };
 }
 
 /** Answers a Calendar invitation online (`POST /api/v1/calendar/events/{id}/response`). */

@@ -52,7 +52,7 @@ import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
 import { formatSeriesTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { findShellCreateMenuAnchor, findShellPrimaryCreateTrigger } from '../shell/chrome';
-import { calendarDeleteQuery, deletePending, deleteWithUndo, usePendingDeletes, type PendingDelete } from './pending-deletes';
+import { deletePending, deleteWithUndo, sendCalendarDeleteImmediate, usePendingDeletes, type PendingDelete } from './pending-deletes';
 import { nextWholeHourRange, wallTime } from './quick-time';
 import { CalendarSearchPanel, hitKey, type CalendarSearchHit } from './search';
 import { ContextMenu } from '../components/ui/context-menu';
@@ -1346,9 +1346,11 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     },
   });
 
-  // Standalone events and entire recurring series move immediately to Trash
-  // with an Undo toast backed by Restore. Single-occurrence (EXDATE) and
-  // following-split deletes remain non-trash edits with ETag-chained undo.
+  // Standalone events, entire recurring series, single occurrences, and
+  // following-occurrence tails all move immediately to Calendar Trash with an
+  // Undo toast backed by Restore (using X-Outpost-Trash-Id for partial deletes).
+  // Deletes that send guest cancellation emails hold for the 5s Undo window so
+  // Undo prevents sending cancellation emails.
   function deleteEvent(item: PendingDelete) {
     const activeDraft = useCalendarEventDraft.getState().session;
     if (activeDraft?.userID === userID && activeDraft.selection !== 'new' && activeDraft.selection.id === item.id) {
@@ -1358,9 +1360,8 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     selectedEvent.current = undefined;
     closeForms();
 
-    const movesToTrash = !item.scope || item.scope === 'series';
     const sendsCancellations = Boolean(item.sendFrom && item.sendTo?.length);
-    if (!movesToTrash || sendsCancellations) {
+    if (sendsCancellations) {
       deleteWithUndo(item, async () => {
         client.removeQueries({ queryKey: ['calendar', userID, 'event', item.id] });
         await client.invalidateQueries({ queryKey: ['calendar', userID] });
@@ -1369,25 +1370,36 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       return;
     }
 
+    const isPartialScope = item.scope === 'occurrence' || item.scope === 'following';
+    const settleAfterDelete = async () => {
+      client.removeQueries({ queryKey: ['calendar', userID, 'event', item.id] });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['calendar', userID] }),
+        client.invalidateQueries({ queryKey: ['tasks', userID] }),
+      ]).catch(() => {});
+    };
     void (async () => {
+      let trashID = isPartialScope ? '' : item.id;
       try {
-        checkResponse(await apiClient.DELETE('/api/v1/calendar/events/{id}', {
-          params: { path: { id: item.id }, query: calendarDeleteQuery(item), header: { 'If-Match': item.etag } },
-        }));
+        const headerTrashID = await sendCalendarDeleteImmediate(item, settleAfterDelete);
+        if (headerTrashID) {
+          trashID = headerTrashID;
+        }
       } catch (failure) {
         showToast({
           message: 'Could not delete the event',
           detail: failure instanceof Error ? failure.message : undefined,
           tone: 'error',
         });
-        await client.invalidateQueries({ queryKey: ['calendar', userID] }).catch(() => {});
         return;
       }
-      client.removeQueries({ queryKey: ['calendar', userID, 'event', item.id] });
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['calendar', userID] }),
-        client.invalidateQueries({ queryKey: ['tasks', userID] }),
-      ]).catch(() => {});
+      if (isPartialScope && !trashID) {
+        showToast({
+          message: item.scope === 'following' ? 'Following events deleted' : 'Event deleted',
+          detail: 'This recurrence rule could not be saved to Trash.',
+        });
+        return;
+      }
       const deletedTasks = item.followingTasksAction === 'delete';
       const trashCopy = item.scope === 'series'
         ? formatSeriesTrashToast(item.title)
@@ -1397,18 +1409,20 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         detail: deletedTasks
           ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
           : undefined,
-        action: {
-          label: 'Undo',
-          run: () => {
-            void restoreTrashMutation.mutateAsync({ eventID: item.id, silent: true }).catch((failure) => {
-              showToast({
-                message: 'Could not restore the event',
-                detail: failure instanceof Error ? failure.message : undefined,
-                tone: 'error',
+        ...(trashID ? {
+          action: {
+            label: 'Undo',
+            run: () => {
+              void restoreTrashMutation.mutateAsync({ eventID: trashID, silent: true }).catch((failure) => {
+                showToast({
+                  message: 'Could not restore the event',
+                  detail: failure instanceof Error ? failure.message : undefined,
+                  tone: 'error',
+                });
               });
-            });
+            },
           },
-        },
+        } : {}),
       });
     })();
   }

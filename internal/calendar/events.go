@@ -297,7 +297,7 @@ func (s *Service) EditEventWithLink(ctx context.Context, p *authctx.Principal, o
 				return err
 			}
 		} else {
-			result, err = s.changeEventTx(ctx, q, origin, row, scope, &fields, destinationCalendarID, EventFollowActionKeep)
+			result, _, err = s.changeEventTx(ctx, q, origin, row, scope, &fields, destinationCalendarID, EventFollowActionKeep)
 			if err != nil {
 				return err
 			}
@@ -337,6 +337,12 @@ func (s *Service) EditEventWithLink(ctx context.Context, p *authctx.Principal, o
 	return out, err
 }
 
+// DeleteEventResult reports the Calendar Trash ID created when a delete moved
+// a whole event, whole series, single occurrence, or following tail to Trash.
+type DeleteEventResult struct {
+	TrashID string
+}
+
 // DeleteEvent deletes an event (or one/following occurrences of a recurring
 // series) with ETag matching, defaulting following tasks to keep.
 func (s *Service) DeleteEvent(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch string, scope EventScope) error {
@@ -347,17 +353,26 @@ func (s *Service) DeleteEvent(ctx context.Context, p *authctx.Principal, origin 
 // recurring series) with ETag matching and applies followAction to Tasks
 // following the event on whole-event or whole-series deletes.
 func (s *Service) DeleteEventWithAction(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch string, scope EventScope, followAction EventFollowAction) error {
+	_, err := s.DeleteEventWithResult(ctx, p, origin, eventID, ifMatch, scope, followAction)
+	return err
+}
+
+// DeleteEventWithResult deletes an event (or one/following occurrences of a
+// recurring series) with ETag matching and returns the created Calendar Trash
+// ID when the deleted event or partial recurrence entered Calendar Trash.
+func (s *Service) DeleteEventWithResult(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch string, scope EventScope, followAction EventFollowAction) (DeleteEventResult, error) {
+	var res DeleteEventResult
 	if err := origin.Validate(); err != nil {
-		return err
+		return res, err
 	}
 	switch followAction {
 	case "", EventFollowActionKeep:
 		followAction = EventFollowActionKeep
 	case EventFollowActionDelete:
 	default:
-		return httpx.NewProblem(422, "invalid_following_tasks_action", "following_tasks_action must be keep or delete.")
+		return res, httpx.NewProblem(422, "invalid_following_tasks_action", "following_tasks_action must be keep or delete.")
 	}
-	return s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
+	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
 		row, err := q.GetCalendarEvent(ctx, sqlcgen.GetCalendarEventParams{WorkspaceID: workspace, ID: eventID})
 		if err != nil {
 			return err
@@ -373,9 +388,11 @@ func (s *Service) DeleteEventWithAction(ctx context.Context, p *authctx.Principa
 		if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, workspace, row.ID, row.Ical); err != nil {
 			return err
 		}
-		_, err = s.changeEventTx(ctx, q, origin, row, scope, nil, nil, followAction)
+		_, trashID, err := s.changeEventTx(ctx, q, origin, row, scope, nil, nil, followAction)
+		res.TrashID = trashID
 		return err
 	})
+	return res, err
 }
 
 // DuplicateEventTx duplicates an event or whole series into calendarID inside
@@ -882,85 +899,149 @@ func (s *Service) deleteEventTxWithSession(ctx context.Context, q *sqlcgen.Queri
 	return nil
 }
 
-func (s *Service) changeEventTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, row sqlcgen.CalendarEvent, scope EventScope, fields *Fields, destination *string, followAction EventFollowAction) (sqlcgen.CalendarEvent, error) {
+func (s *Service) changeEventTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, row sqlcgen.CalendarEvent, scope EventScope, fields *Fields, destination *string, followAction EventFollowAction) (sqlcgen.CalendarEvent, string, error) {
 	if scope.Scope == "" && row.Recurring {
-		return row, FieldsError(ErrRecurring)
+		return row, "", FieldsError(ErrRecurring)
 	}
 	scoped := scope.Scope == "occurrence" || scope.Scope == "following"
 	if scoped != (scope.RecurrenceID != "") {
-		return row, httpx.NewProblem(422, "invalid_recurrence_scope", "Supply an occurrence identity for this or following occurrences only.")
+		return row, "", httpx.NewProblem(422, "invalid_recurrence_scope", "Supply an occurrence identity for this or following occurrences only.")
 	}
 	calendarID := row.CalendarID
 	if destination != nil {
 		calendarID = *destination
 	}
 	org := s.newOrganizerSession(row.WorkspaceID, origin)
+	wholeTrashID := func() string {
+		if origin.TrashesOnDelete() {
+			return row.ID
+		}
+		return ""
+	}
 	switch scope.Scope {
 	case "occurrence":
 		if calendarID != row.CalendarID {
-			return row, httpx.NewProblem(422, "invalid_recurrence_scope", "Choose following occurrences or the whole series to move it to another Calendar.")
+			return row, "", httpx.NewProblem(422, "invalid_recurrence_scope", "Choose following occurrences or the whole series to move it to another Calendar.")
+		}
+		var snap *partialTrashSnapshot
+		if fields == nil && origin.TrashesOnDelete() {
+			// Best-effort snapshot before mutating: ChangeOccurrence below is
+			// the authoritative check so an unexpected snapshot failure never
+			// blocks a valid occurrence delete.
+			if built, snapErr := prepareOccurrenceTrashSnapshot(ctx, row.Ical, scope.RecurrenceID); snapErr == nil {
+				snap = built
+			}
 		}
 		payload, err := ChangeOccurrence(ctx, row.Ical, scope.RecurrenceID, fields)
 		if err != nil {
 			if fields == nil && errors.Is(err, ErrDeleteStandaloneEvent) {
-				return row, s.deleteEventTxWithSession(ctx, q, origin, org, row, followAction)
+				return row, wholeTrashID(), s.deleteEventTxWithSession(ctx, q, origin, org, row, followAction)
 			}
-			return row, OccurrenceError(err)
+			return row, "", OccurrenceError(err)
 		}
-		return s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, payload)
+		updated, err := s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, payload)
+		if err != nil {
+			return updated, "", err
+		}
+		if fields == nil && origin.TrashesOnDelete() && snap != nil {
+			trashID, err := s.insertPartialTrashTx(ctx, q, row, *snap)
+			if err != nil {
+				return updated, "", err
+			}
+			return updated, trashID, nil
+		}
+		return updated, "", nil
 	case "following":
 		past, future, err := SplitSeries(ctx, row.Ical, scope.RecurrenceID, fields)
 		if err != nil {
-			return row, OccurrenceError(err)
+			return row, "", OccurrenceError(err)
+		}
+		if fields == nil {
+			if past == nil {
+				return row, wholeTrashID(), s.deleteEventTxWithSession(ctx, q, origin, org, row, EventFollowActionKeep)
+			}
+			var snap *partialTrashSnapshot
+			if origin.TrashesOnDelete() && future != nil {
+				if built, snapErr := prepareFollowingTrashSnapshot(ctx, row.Ical, past.Raw, *future, scope.RecurrenceID); snapErr == nil {
+					snap = built
+				} else {
+					// Preserve the valid future tail in Trash even if re-attach
+					// metadata could not be built (restorable via tail fallback).
+					snap = &partialTrashSnapshot{
+						Kind:         TrashKindFollowing,
+						RecurrenceID: scope.RecurrenceID,
+						Payload:      *future,
+						Meta: partialTrashMeta{
+							ParentUID:   future.UID,
+							CanReattach: false,
+						},
+					}
+				}
+			}
+			updated, err := s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, *past)
+			if err != nil {
+				return updated, "", err
+			}
+			if origin.TrashesOnDelete() && snap != nil {
+				trashID, err := s.insertPartialTrashTx(ctx, q, row, *snap)
+				if err != nil {
+					return updated, "", err
+				}
+				return updated, trashID, nil
+			}
+			return updated, "", nil
 		}
 		if past == nil {
 			if future == nil {
-				return row, s.deleteEventTxWithSession(ctx, q, origin, org, row, EventFollowActionKeep)
+				return row, wholeTrashID(), s.deleteEventTxWithSession(ctx, q, origin, org, row, EventFollowActionKeep)
 			}
-			return s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, *future)
+			updated, err := s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, *future)
+			return updated, "", err
 		}
 		if future == nil {
-			return s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, *past)
+			updated, err := s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, *past)
+			return updated, "", err
 		}
 		if !origin.AllowsReadOnlyCalendar() {
 			if err := RequireWritableCalendarTx(ctx, q, row.WorkspaceID, calendarID); err != nil {
-				return row, err
+				return row, "", err
 			}
 		}
 		if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, row.WorkspaceID, row.ID, row.Ical, past.Raw, future.Raw); err != nil {
-			return row, err
+			return row, "", err
 		}
 		newID, err := id.New(id.PrefixEvent)
 		if err != nil {
-			return row, err
+			return row, "", err
 		}
 		next, err := Duplicate(future.Raw, newID)
 		if err != nil {
-			return row, FieldsError(err)
+			return row, "", FieldsError(err)
 		}
 		pastRow, err := s.replaceEventTxInternal(ctx, q, origin, org, row, row.CalendarID, *past, false)
 		if err != nil {
-			return row, err
+			return row, "", err
 		}
 		futureRow, err := s.insertEventTxInternal(ctx, q, origin, org, row.WorkspaceID, calendarID, newID, "", next, false)
 		if err != nil {
-			return row, err
+			return row, "", err
 		}
 		if hook := s.getEventFollowHook(); hook != nil {
 			if err := hook.OnCalendarEventSplitTx(ctx, q, origin, pastRow, futureRow); err != nil {
-				return futureRow, err
+				return futureRow, "", err
 			}
 		}
-		return futureRow, nil
+		return futureRow, "", nil
 	default:
 		if fields == nil {
-			return row, s.deleteEventTxWithSession(ctx, q, origin, org, row, followAction)
+			return row, wholeTrashID(), s.deleteEventTxWithSession(ctx, q, origin, org, row, followAction)
 		}
 		payload, err := Patch(row.Ical, *fields, scope.Scope == "series")
 		if err != nil {
-			return row, FieldsError(err)
+			return row, "", FieldsError(err)
 		}
-		return s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, payload)
+		updated, err := s.replaceEventTxWithSession(ctx, q, origin, org, row, calendarID, payload)
+		return updated, "", err
 	}
 }
 

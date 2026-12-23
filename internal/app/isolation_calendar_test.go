@@ -274,3 +274,48 @@ func TestLocalCalendarBundleTrashRelinksFollowingTask(t *testing.T) {
 		t.Fatalf("following task after local Calendar restore = %+v, want relinked to event %s", afterRestore, evt.ID)
 	}
 }
+
+func TestCalendarPartialTrashWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	cal := createCalendarHTTP(t, f)
+	series := createCalendarEventHTTP(t, f, map[string]string{
+		"calendar_id": cal.ID,
+		"icalendar":   searchSeries,
+	}, "")
+
+	// Alice deletes a single occurrence -> receives X-Outpost-Trash-Id != series.ID.
+	delHeaders := sameOriginHeaders(f.ti)
+	delHeaders["If-Match"] = series.ETag
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete,
+		calendarEventsPath+"/"+series.ID+"?scope=occurrence&recurrence_id="+url.QueryEscape("2027-03-10T23:30:00Z"),
+		nil, f.aliceCookie, delHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	trashID := resp.Header.Get("X-Outpost-Trash-Id")
+	if trashID == "" || trashID == series.ID {
+		t.Fatalf("expected unique X-Outpost-Trash-Id header, got %q (series=%q)", trashID, series.ID)
+	}
+
+	// Bob and Admin cannot restore or permanently delete Alice's partial Trash entry.
+	for _, actor := range []struct {
+		name   string
+		cookie *http.Cookie
+	}{
+		{"bob", f.bobCookie},
+		{"admin", f.adminCookie},
+	} {
+		resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/"+trashID+"/restore", nil, actor.cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+		resp, body = doJSONReq(t, f.ti, http.MethodDelete, "/api/v1/calendar/trash/"+trashID, nil, actor.cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+
+	// Alice can restore her partial occurrence cleanly back into the parent series.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/"+trashID+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	restored := decodeIsolation[httpapi.CalendarEventDocument](t, body)
+	if restored.ID != series.ID {
+		t.Fatalf("expected Alice restore to re-attach into parent %s, got %s", series.ID, restored.ID)
+	}
+}

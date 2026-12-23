@@ -525,6 +525,22 @@ export function CalendarTrashView({
                   </Text>
                 </View>
               ) : null}
+              {item.trash_kind === 'occurrence' || item.trash_kind === 'following' ? (
+                <View
+                  style={[
+                    styles.recurringBadge,
+                    {
+                      borderRadius: radii.xs,
+                      backgroundColor: colors.bgSubtle,
+                      borderColor: colors.borderHairline,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.badgeText, { color: colors.textSecondary }]}>
+                    {item.trash_kind === 'occurrence' ? 'One occurrence' : 'This & following'}
+                  </Text>
+                </View>
+              ) : null}
             </View>
 
             {when ? (

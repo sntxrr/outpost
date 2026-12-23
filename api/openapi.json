@@ -3146,6 +3146,12 @@
           "location": {
             "type": "string"
           },
+          "parent_event_id": {
+            "type": "string"
+          },
+          "recurrence_id": {
+            "type": "string"
+          },
           "recurring": {
             "type": "boolean"
           },
@@ -3153,6 +3159,14 @@
             "type": "string"
           },
           "summary": {
+            "type": "string"
+          },
+          "trash_kind": {
+            "enum": [
+              "event",
+              "occurrence",
+              "following"
+            ],
             "type": "string"
           }
         },
@@ -33970,7 +33984,15 @@
         ],
         "responses": {
           "204": {
-            "description": "No Content"
+            "description": "No Content",
+            "headers": {
+              "X-Outpost-Trash-Id": {
+                "schema": {
+                  "description": "Calendar Trash entry ID created by this delete, when the deleted event or partial recurrence moved to Calendar Trash.",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {

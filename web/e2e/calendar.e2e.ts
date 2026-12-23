@@ -537,9 +537,9 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await expect(workout).toHaveCount(3);
   await workout.nth(1).click();
   await page.getByRole('button', { name: 'Delete event' }).click();
-  const confirm = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
-  const remove = confirm.getByRole('button', { name: 'Delete series', exact: true });
+  const remove = confirm.getByRole('button', { name: 'Move to Trash', exact: true });
   await expect(remove).toHaveAttribute('data-tone', 'danger');
   await remove.click();
   await expect(workout).toHaveCount(0);
@@ -563,12 +563,13 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await workout.nth(0).focus();
   await page.keyboard.press('Backspace');
   await confirm.locator('input[value="occurrence"]').check();
-  await confirm.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await confirm.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(workout).toHaveCount(2);
   await expect(page.locator('.calendar-event[data-occurrence^="2027-03-15"]')).toHaveCount(0);
+  await expect(toast('Moved "Workout" to Trash')).toBeVisible();
   await page.keyboard.press('z');
   await expect(workout).toHaveCount(3);
-  await expect(toast('Event deleted')).toHaveCount(0);
+  await expect(toast('Moved "Workout" to Trash')).toHaveCount(0);
 
   // The Delete key does nothing once the selected event is out of view.
   await workout.nth(0).click();
@@ -579,7 +580,7 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await expect(page.locator(openOverlays)).toHaveCount(0);
   await expect(page.getByTestId('toast')).toHaveCount(0);
   await page.getByRole('button', { name: 'Previous period' }).click();
-  expect(deletes).toHaveLength(3);
+  expect(deletes).toHaveLength(4);
 
   // Nothing asked for the deleted event again.
   await page.reload();
@@ -759,10 +760,10 @@ test('authors and changes a recurring Calendar series from a later occurrence', 
 
   await occurrence.nth(3).click();
   await details.getByRole('button', { name: 'Delete event', exact: true }).click();
-  const confirm = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
-  await expect(confirm.getByText('This deletes every occurrence in the series.')).toBeVisible();
-  await confirm.getByRole('button', { name: 'Delete series', exact: true }).click();
+  await expect(confirm.getByText('This moves every occurrence in the series to Trash for 30 days.')).toBeVisible();
+  await confirm.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(occurrence).toHaveCount(0);
 });
 
@@ -805,17 +806,17 @@ test('changes and removes single and following Calendar occurrences', async ({ p
   await expect(workshop).toHaveCount(2);
   await expect(exception).toHaveCount(1);
 
-  const remove = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const remove = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await exception.click();
   await page.getByRole('dialog', { name: 'Workshop exception' }).getByRole('button', { name: 'Delete event' }).click();
   await expect(remove.getByRole('radio', { name: 'This occurrence', exact: true })).toBeChecked();
-  await remove.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(exception).toHaveCount(0);
 
   await future.nth(1).click();
   await page.getByRole('dialog', { name: 'Future workshop' }).getByRole('button', { name: 'Delete event' }).click();
   await remove.getByRole('radio', { name: 'This and following occurrences' }).check();
-  await remove.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(future).toHaveCount(1);
   await expect(workshop).toHaveCount(2);
 });
@@ -2193,10 +2194,10 @@ test('supports right-click actions on Calendar events across views with read-onl
     'https://us02web.zoom.us/j/555444333',
   );
   await seriesMenu.getByRole('menuitem', { name: 'Delete', exact: true }).click();
-  const deleteScope = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const deleteScope = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await expect(deleteScope).toBeVisible();
   await expect(deleteScope.getByRole('radio', { name: 'This occurrence' })).toBeChecked();
-  await deleteScope.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await deleteScope.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(deleteScope).toBeHidden();
   await expect(syncCards).toHaveCount(2);
 

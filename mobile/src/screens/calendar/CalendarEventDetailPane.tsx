@@ -126,6 +126,10 @@ import {
 } from '@/theme';
 
 import {
+  resolveRecurringDeleteScopeCopy,
+  supportsCalendarTrash,
+} from './calendar-collection-trash';
+import {
   canDeleteEventImmediately,
   eventHasExternalGuests,
   extractEmailGuestsRecipients,
@@ -336,6 +340,7 @@ export interface CalendarEventDetailPaneProps {
   /** Invoked immediately after the event is deleted (online or queued offline). */
   readonly onDeleted?: (info: {
     readonly eventId: string;
+    readonly trashId?: string | null;
     readonly title?: string;
     readonly series?: boolean;
     readonly scope?: CalendarEventEditScope;
@@ -783,6 +788,11 @@ export function CalendarEventDetailPane({
     capabilities,
     MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY,
   );
+  const canUseCalendarTrash = supportsCalendarTrash(capabilities);
+  const recurringDeleteCopy = useMemo(
+    () => resolveRecurringDeleteScopeCopy(capabilities),
+    [capabilities],
+  );
   const isRecurring = Boolean(activeDoc?.recurring);
   const hasInvitationControls = isReceived;
   const [queuedRsvp, setQueuedRsvp] = useState<{
@@ -1208,7 +1218,7 @@ export function CalendarEventDetailPane({
         // N1: Deleting a recurring event without an explicit recurrenceId targets the series.
         const resolvedDeleteScope: CalendarEventEditScope | undefined =
           options.scope ?? (isRecurring ? 'series' : undefined);
-        await deleteCalendarEvent(apiClient, activeDoc.id, {
+        const deleteResult = await deleteCalendarEvent(apiClient, activeDoc.id, {
           ifMatch: activeDoc.etag,
           scope: resolvedDeleteScope,
           recurrenceId: resolvedRecurrenceId,
@@ -1226,22 +1236,29 @@ export function CalendarEventDetailPane({
         void queryClient?.cancelQueries({
           queryKey: ['calendar', 'event', activeDoc.id],
         });
-        const movedToTrash = !resolvedDeleteScope || resolvedDeleteScope === 'series';
+        const isWholeDelete = !resolvedDeleteScope || resolvedDeleteScope === 'series';
+        const resolvedTrashId = deleteResult.trashId ?? (isWholeDelete ? activeDoc.id : null);
+        const movedToTrash = isWholeDelete || (canUseCalendarTrash && Boolean(resolvedTrashId));
         const isSeriesDelete = Boolean(isRecurring && resolvedDeleteScope === 'series');
         const notifyAttendees = Boolean(options.notifyAttendees);
         const deletedLinkedTasks = options.followingTasksAction === 'delete';
+        if (!suppressDeleteToast && !movedToTrash && (resolvedDeleteScope === 'occurrence' || resolvedDeleteScope === 'following')) {
+          showToast({
+            message: resolvedDeleteScope === 'following' ? 'Following events deleted' : 'Event deleted',
+          });
+        }
         if (!suppressDeleteToast && movedToTrash) {
           if (notifyAttendees) {
             // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
             showTrashToast({
-              id: `calendar-delete-${activeDoc.id}`,
+              id: `calendar-delete-${resolvedTrashId ?? activeDoc.id}`,
               title: activeDoc.summary,
               series: isSeriesDelete,
               singularLabel: 'event',
             });
           } else {
             showTrashToast({
-              id: `calendar-delete-${activeDoc.id}`,
+              id: `calendar-delete-${resolvedTrashId ?? activeDoc.id}`,
               title: activeDoc.summary,
               series: isSeriesDelete,
               singularLabel: 'event',
@@ -1251,7 +1268,7 @@ export function CalendarEventDetailPane({
               onUndo: async () => {
                 const live = getLiveConnection();
                 if (!live.apiClient) return;
-                await restoreCalendarTrashItem(live.apiClient, activeDoc.id);
+                await restoreCalendarTrashItem(live.apiClient, resolvedTrashId ?? activeDoc.id);
                 onRestored?.(activeDoc.id);
                 await invalidateCalendar();
               },
@@ -1266,6 +1283,9 @@ export function CalendarEventDetailPane({
         }
         onDeleted?.({
           eventId: activeDoc.id,
+          ...(resolvedTrashId && resolvedTrashId !== activeDoc.id
+            ? { trashId: resolvedTrashId }
+            : {}),
           title: activeDoc.summary,
           series: isSeriesDelete,
           scope: resolvedDeleteScope,
@@ -1287,6 +1307,7 @@ export function CalendarEventDetailPane({
       activeDoc,
       apiClient,
       busyAction,
+      canUseCalendarTrash,
       docScopeKey,
       externalGuestEmails,
       getLiveConnection,
@@ -3155,7 +3176,8 @@ export function CalendarEventDetailPane({
       {/* Recurring delete scope via ActionSheet */}
       <ActionSheet
         visible={deletePromptMode === 'recurring_scope'}
-        title="Delete repeating event"
+        title={recurringDeleteCopy.title}
+        subtitle={recurringDeleteCopy.subtitle}
         showCancel
         testID="calendar-delete"
         sheetTestID="calendar-delete-modal"
@@ -3164,21 +3186,21 @@ export function CalendarEventDetailPane({
           {
             id: 'occurrence',
             testID: 'calendar-delete-scope-occurrence',
-            label: 'This event only',
+            label: recurringDeleteCopy.occurrenceLabel,
             dismissOnPress: false,
             onPress: () => advanceDeleteFlow('occurrence'),
           },
           {
             id: 'following',
             testID: 'calendar-delete-scope-following',
-            label: 'This and following events',
+            label: recurringDeleteCopy.followingLabel,
             dismissOnPress: false,
             onPress: () => advanceDeleteFlow('following'),
           },
           {
             id: 'series',
             testID: 'calendar-delete-scope-series',
-            label: 'All events',
+            label: recurringDeleteCopy.seriesLabel,
             dismissOnPress: false,
             onPress: () => advanceDeleteFlow('series'),
           },

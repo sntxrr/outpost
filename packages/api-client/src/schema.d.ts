@@ -7883,9 +7883,13 @@ export interface components {
             ends_at?: string;
             id: string;
             location?: string;
+            parent_event_id?: string;
+            recurrence_id?: string;
             recurring?: boolean;
             starts_at: string;
             summary: string;
+            /** @enum {string} */
+            trash_kind?: "event" | "occurrence" | "following";
         };
         CalendarTrashListBody: {
             /** @description True when additional items exist beyond this page. */
@@ -21732,6 +21736,7 @@ export interface operations {
             /** @description No Content */
             204: {
                 headers: {
+                    "X-Outpost-Trash-Id"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
