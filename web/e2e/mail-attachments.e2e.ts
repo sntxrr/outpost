@@ -53,18 +53,45 @@ test('lists attachments, previews them in the lightbox without running their scr
   // A type no viewer can show offers only Download.
   await expect(list.getByRole('button', { name: 'Preview ../tools.bin', exact: true })).toHaveCount(0);
 
-  // Preview opens the Drive lightbox on the attachment.
+  // Preview opens the shared full-screen Web File Previewer on the attachment.
   await list.getByRole('button', { name: 'Preview trail.png', exact: true }).click();
   const lightbox = page.getByTestId('drive-lightbox');
   await expect(lightbox.getByRole('heading', { level: 1, name: 'trail.png', exact: true })).toBeVisible();
   await expect(lightbox.getByText('1 of 7', { exact: true })).toBeVisible();
+  const box = await lightbox.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return { width: Math.round(rect.width), height: Math.round(rect.height), vw: window.innerWidth, vh: window.innerHeight };
+  });
+  expect(Math.abs(box.width - box.vw)).toBeLessThanOrEqual(1);
+  expect(Math.abs(box.height - box.vh)).toBeLessThanOrEqual(1);
+  // Mail previewer shows Mail-only Save to Drive and omits Drive-only Details / Add to Tasks controls.
+  await expect(lightbox.getByRole('button', { name: 'Save to Drive', exact: true })).toBeVisible();
+  await expect(lightbox.getByRole('button', { name: 'Details', exact: true })).toHaveCount(0);
+  await expect(lightbox.getByTestId('drive-lightbox-add-to-tasks')).toHaveCount(0);
+
   const photo = lightbox.getByRole('img', { name: 'trail.png', exact: true });
   await expect.poll(() => photo.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1);
+  // Zoom controls work on Mail attachment images too.
+  await lightbox.getByRole('button', { name: 'Zoom in', exact: true }).click();
+  await expect(lightbox.getByTestId('preview-zoom-level')).toHaveText('110%');
+  await lightbox.getByRole('button', { name: 'Fit', exact: true }).click();
+  await expect(lightbox.getByTestId('preview-zoom-level')).toHaveText('100%');
 
-  // The PDF loads through pdf.js with byte ranges.
+  // The PDF loads through pdf.js with byte ranges in continuous vertical scroll.
   await page.keyboard.press('ArrowRight');
   await expect(lightbox.getByRole('heading', { level: 1, name: 'route.pdf', exact: true })).toBeVisible();
+  await expect(lightbox.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
   await expect(lightbox.getByRole('img', { name: 'PDF page 1', exact: true })).toBeVisible();
+  await expect(lightbox.getByRole('img', { name: 'PDF page 2', exact: true })).toBeVisible();
+  await expect(lightbox.getByRole('button', { name: 'Next page' })).toHaveCount(0);
+
+  // Save to Drive directly from the previewer top bar.
+  await lightbox.getByRole('button', { name: 'Save to Drive', exact: true }).click();
+  const saveDialog = page.getByTestId('mail-save-to-drive');
+  await expect(saveDialog).toBeVisible();
+  await saveDialog.getByRole('button', { name: 'Save here', exact: true }).click();
+  await expect(saveDialog).toHaveCount(0);
+  await expect(lightbox.getByTestId('mail-preview-saved-notice')).toContainText('Saved route.pdf to Drive.');
 
   await page.keyboard.press('ArrowRight');
   const csv = lightbox.getByRole('table', { name: 'splits.csv (CSV table)' });

@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
-import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchIn, test, trackCSPViolations } from './instance';
+import { admin, driveMenuItem, expect, openUserMenu, post, previewPDF, searchableMultiPagePDF, searchIn, test, trackCSPViolations } from './instance';
 import type { components } from '../src/api/schema';
 
 test.describe('Drive downloads', () => {
@@ -1797,12 +1797,19 @@ test.describe('Drive', () => {
     const pdfRange = await pdfRangePromise;
     expect(pdfRange.request().headers()['if-match']).toBe(pdfRange.headers()['etag']);
     expect(Number(pdfRange.headers()['content-length'])).toBeLessThan(pdf.length);
+    const lightboxBox = await lightbox.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return { width: Math.round(rect.width), height: Math.round(rect.height), vw: window.innerWidth, vh: window.innerHeight };
+    });
+    expect(Math.abs(lightboxBox.width - lightboxBox.vw)).toBeLessThanOrEqual(1);
+    expect(Math.abs(lightboxBox.height - lightboxBox.vh)).toBeLessThanOrEqual(1);
+    await expect(lightbox.getByRole('button', { name: 'Next page' })).toHaveCount(0);
+    await expect(lightbox.getByRole('button', { name: 'Previous page' })).toHaveCount(0);
+    await expect(lightbox.getByTestId('preview-pdf-page-indicator')).toHaveText('Page 1 of 2');
     const pagePixel = (number: number) => lightbox.getByRole('img', { name: `PDF page ${number}`, exact: true })
       .evaluate((canvas: HTMLCanvasElement) => Array.from(canvas.getContext('2d')!.getImageData(4, 4, 1, 1).data));
-    expect(await pagePixel(1)).toEqual([0, 0, 255, 255]);
-    await lightbox.getByRole('button', { name: 'Next page' }).click();
-    await expect(lightbox.getByText('Page 2 of 2', { exact: true })).toBeVisible();
-    expect(await pagePixel(2)).toEqual([255, 0, 0, 255]);
+    await expect.poll(() => pagePixel(1)).toEqual([0, 0, 255, 255]);
+    await expect.poll(() => pagePixel(2)).toEqual([255, 0, 0, 255]);
     expect(pdfAssets.some((url) => url.includes('pdf.worker'))).toBe(true);
     expect(pdfAssets.some((url) => url.endsWith('/standard_fonts/FoxitSymbol.pfb'))).toBe(true);
     await closePreview();
@@ -1873,6 +1880,226 @@ test.describe('Drive', () => {
     await lightbox.getByRole('button', { name: 'Download', exact: true }).last().click();
     expect((await download).suggestedFilename()).toBe('legacy.avi');
     expect(cspViolations).toEqual([]);
+  });
+
+  test('renders full-screen continuous-scroll PDFs with TextLayer selection, all-page Ctrl+F search, and keyboard/wheel zoom for PDFs and images', async ({ page, context, origin, dataDir }) => {
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    const dir = join(dataDir, 'storage', 'users', 'drive-smoke', 'Files', 'PdfViewer');
+    await mkdir(dir, { recursive: true });
+
+    const pdf = searchableMultiPagePDF([
+      'Page One: Outpost Continuous Scroll Alpha',
+      { lines: ['Page Two: Outpost Middle budget', 'report Section Beta'] },
+      'Page Three: Outpost Final Needle Gamma',
+      { lines: ['Rotated Landscape Heading'], rotate: 90 },
+    ]);
+    const samplePNG = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAK0lEQVR4nGP8z8Dwn4EIwESMolGF1qA2Go1Go9FoNBqNRqPRaDQajUYjSgEA18ED/b6N8l0AAAAASUVORK5CYII=',
+      'base64',
+    );
+    await writeFile(join(dir, '01-annual-review.pdf'), pdf);
+    await writeFile(join(dir, '02-diagram.png'), samplePNG);
+    await post(context, origin, '/drive/rescan');
+    await expect.poll(async () => {
+      const recent = await context.request.get(origin + '/api/v1/drive/items', { params: { view: 'recent' } });
+      return recent.ok() ? ((await recent.json()) as { items: { name: string }[] }).items.map(({ name }) => name) : [];
+    }).toEqual(expect.arrayContaining(['01-annual-review.pdf', '02-diagram.png']));
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/drive');
+    await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
+    await page.getByRole('table', { name: 'Files list' }).getByRole('link', { name: 'PdfViewer', exact: true }).click();
+    const files = page.getByRole('table', { name: 'PdfViewer list', exact: true });
+
+    await files.getByRole('link', { name: '01-annual-review.pdf', exact: true }).click();
+    const lightbox = page.getByTestId('drive-lightbox');
+    await expect(lightbox).toBeVisible();
+
+    // Full-screen 100vw × 100dvh geometry, footer pinned at the bottom, and no heavy PDF chrome.
+    const layout = await lightbox.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const header = el.querySelector<HTMLElement>('.drive-lightbox-header')!.getBoundingClientRect();
+      const body = el.querySelector<HTMLElement>('.drive-lightbox-body')!.getBoundingClientRect();
+      const footer = el.querySelector<HTMLElement>('.drive-lightbox-footer')!.getBoundingClientRect();
+      return {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        headerBottom: Math.round(header.bottom),
+        bodyTop: Math.round(body.top),
+        bodyBottom: Math.round(body.bottom),
+        footerTop: Math.round(footer.top),
+        footerBottom: Math.round(footer.bottom),
+      };
+    });
+    expect(Math.abs(layout.width - layout.vw)).toBeLessThanOrEqual(1);
+    expect(Math.abs(layout.height - layout.vh)).toBeLessThanOrEqual(1);
+    expect(layout.footerTop).toBeGreaterThanOrEqual(layout.bodyBottom - 1);
+    expect(layout.footerBottom).toBeGreaterThanOrEqual(layout.vh - 2);
+    expect(layout.bodyTop).toBeLessThan(layout.footerTop);
+    await expect(lightbox.getByRole('button', { name: /Next page|Previous page|Rotate|Outline|Thumbnails/i })).toHaveCount(0);
+
+    // Passive page indicator starts at Page 1 of 4 and TextLayer exposes selectable text.
+    const indicator = lightbox.getByTestId('preview-pdf-page-indicator');
+    await expect(indicator).toHaveText('Page 1 of 4');
+    const textLayer1 = lightbox.getByTestId('pdf-text-layer-1');
+    await expect(textLayer1).toContainText('Outpost Continuous Scroll Alpha');
+    const selectedText = await textLayer1.evaluate((layer) => {
+      const range = document.createRange();
+      range.selectNodeContents(layer);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      const text = sel?.toString() ?? '';
+      sel?.removeAllRanges();
+      return text;
+    });
+    expect(selectedText).toContain('Outpost Continuous Scroll Alpha');
+
+    // Continuous vertical scroll updates passive Page X of N indicator.
+    const scroller = lightbox.getByTestId('preview-pdf-scroller');
+    await scroller.evaluate((el) => {
+      const page2 = el.querySelector<HTMLElement>('[data-page-number="2"]');
+      page2?.scrollIntoView({ block: 'start' });
+    });
+    await expect(indicator).toHaveText('Page 2 of 4');
+
+    // Rotated (/Rotate 90) page aligns TextLayer span into the right side of the landscape page (rotated top).
+    await scroller.evaluate((el) => {
+      const page4 = el.querySelector<HTMLElement>('[data-page-number="4"]');
+      page4?.scrollIntoView({ block: 'start' });
+    });
+    await expect(indicator).toHaveText('Page 4 of 4');
+    const textLayer4 = lightbox.getByTestId('pdf-text-layer-4');
+    await expect(textLayer4).toHaveAttribute('data-main-rotation', '90');
+    await expect(textLayer4).toContainText('Rotated Landscape Heading');
+    const rotatedSpanX = await textLayer4.evaluate((layer) => {
+      const slotRect = layer.closest<HTMLElement>('[data-page-number="4"]')!.getBoundingClientRect();
+      const span = Array.from(layer.querySelectorAll('span')).find((s) => s.textContent?.includes('Rotated Landscape Heading'));
+      if (!span) return -1;
+      return (span.getBoundingClientRect().left - slotRect.left) / slotRect.width;
+    });
+    // In a /Rotate 90 page, PDF y=700 (near top of unrotated portrait) lands on the right half (>0.65 width).
+    expect(rotatedSpanX).toBeGreaterThan(0.65);
+
+    await scroller.evaluate((el) => { el.scrollTop = 0; });
+    await expect(indicator).toHaveText('Page 1 of 4');
+
+    // In-viewer Ctrl+F searches across ALL 4 pages (even offscreen page 3), steps, scrolls, and highlights.
+    await page.keyboard.press('Control+f');
+    const findBar = lightbox.getByTestId('preview-pdf-find-bar');
+    await expect(findBar).toBeVisible();
+    const findInput = findBar.getByRole('searchbox', { name: 'Find in PDF' });
+    await expect(findInput).toBeFocused();
+    await findInput.fill('Outpost');
+    const count = findBar.getByTestId('preview-pdf-find-count');
+    await expect(count).toHaveText('1 of 3');
+
+    // Zooming while scrolled away from an active match must keep the current page instead of snapping back to page 1.
+    await scroller.evaluate((el) => {
+      const page3 = el.querySelector<HTMLElement>('[data-page-number="3"]');
+      page3?.scrollIntoView({ block: 'start' });
+    });
+    await expect(indicator).toHaveText('Page 3 of 4');
+    await lightbox.getByRole('button', { name: 'Zoom in', exact: true }).click();
+    await expect(lightbox.getByTestId('preview-zoom-level')).toHaveText('110%');
+    await expect(indicator).toHaveText('Page 3 of 4');
+    await lightbox.getByRole('button', { name: 'Fit', exact: true }).click();
+    await expect(indicator).toHaveText('Page 3 of 4');
+
+    // Phrase wrapped across a line break ("budget\nreport") is still found and highlighted.
+    await findInput.fill('budget report');
+    await expect(count).toHaveText('1 of 1');
+    await expect(indicator).toHaveText('Page 2 of 4');
+    await expect(lightbox.locator('[data-page-number="2"] mark.preview-pdf-match[data-active="true"]').first()).toBeVisible();
+
+    // Multi-page match stepping forward and backward.
+    await findInput.fill('Outpost');
+    await expect(count).toHaveText('1 of 3');
+    await page.keyboard.press('Enter');
+    await expect(count).toHaveText('2 of 3');
+    await expect(indicator).toHaveText('Page 2 of 4');
+    await findBar.getByRole('button', { name: 'Next match', exact: true }).click();
+    await expect(count).toHaveText('3 of 3');
+    await expect(indicator).toHaveText('Page 3 of 4');
+    const activeMark = lightbox.locator('[data-page-number="3"] mark.preview-pdf-match[data-active="true"]');
+    await expect(activeMark).toBeVisible();
+    await expect(activeMark).toHaveText('Outpost');
+
+    await findBar.getByRole('button', { name: 'Previous match', exact: true }).click();
+    await expect(count).toHaveText('2 of 3');
+    await expect(indicator).toHaveText('Page 2 of 4');
+
+    // First Escape closes only the Find bar; previewer stays open and keeps keyboard nav working.
+    await page.keyboard.press('Escape');
+    await expect(findBar).toHaveCount(0);
+    await expect(lightbox).toBeVisible();
+
+    // Document zoom via buttons, Ctrl+Plus/Minus/0, and Ctrl+wheel (including over header) preserves page position.
+    const zoomReadout = lightbox.getByTestId('preview-zoom-level');
+    const fitBtn = lightbox.getByRole('button', { name: 'Fit', exact: true });
+    const page1Slot = lightbox.locator('[data-page-number="1"]');
+    await expect(zoomReadout).toHaveText('100%');
+    await expect(fitBtn).toHaveAttribute('aria-pressed', 'true');
+    const basePdfWidth = (await page1Slot.boundingBox())!.width;
+
+    await lightbox.getByRole('button', { name: 'Zoom in', exact: true }).click();
+    await expect(zoomReadout).toHaveText('110%');
+    await expect(fitBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect.poll(async () => (await page1Slot.boundingBox())!.width).toBeGreaterThan(basePdfWidth);
+    // Zooming on page 2 keeps page 2 in view rather than dropping back to page 1.
+    await expect(indicator).toHaveText('Page 2 of 4');
+
+    await page.keyboard.press('Control+Equal');
+    await expect(zoomReadout).toHaveText('125%');
+    await page.keyboard.press('Control+Minus');
+    await expect(zoomReadout).toHaveText('110%');
+
+    // Ctrl + wheel over the header also zooms the PDF instead of the browser page.
+    const headerWheelPrevented = await lightbox.locator('.drive-lightbox-header').evaluate((el) => {
+      const ev = new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(headerWheelPrevented).toBe(true);
+    await expect(zoomReadout).not.toHaveText('110%');
+
+    await page.keyboard.press('Control+0');
+    await expect(zoomReadout).toHaveText('100%');
+    await expect(fitBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Clicking the PDF and stepping to the next image preserves keyboard navigation both ways.
+    await scroller.click();
+    await page.keyboard.press('ArrowRight');
+    await expect(lightbox.getByRole('heading', { level: 1, name: '02-diagram.png', exact: true })).toBeVisible();
+    const img = lightbox.getByRole('img', { name: '02-diagram.png', exact: true });
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(32);
+    const baseImgWidth = (await img.boundingBox())!.width;
+
+    await page.keyboard.press('Control+Equal');
+    await expect(zoomReadout).toHaveText('110%');
+    await lightbox.getByRole('button', { name: 'Zoom in', exact: true }).click();
+    await expect(zoomReadout).toHaveText('125%');
+    await expect.poll(async () => (await img.boundingBox())!.width).toBeGreaterThan(baseImgWidth);
+
+    const imgWheelPrevented = await lightbox.locator('.drive-lightbox-stage').evaluate((el) => {
+      const ev = new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(imgWheelPrevented).toBe(true);
+
+    await fitBtn.click();
+    await expect(zoomReadout).toHaveText('100%');
+    await expect(fitBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // ArrowLeft immediately steps back to the PDF (focus was not lost to <body>).
+    await page.keyboard.press('ArrowLeft');
+    await expect(lightbox.getByRole('heading', { level: 1, name: '01-annual-review.pdf', exact: true })).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(lightbox).toBeHidden();
   });
 
   test('searches Drive with slash focus, filters, sorting, safe highlights, and editor guards', async ({ page, context, origin, dataDir }) => {
