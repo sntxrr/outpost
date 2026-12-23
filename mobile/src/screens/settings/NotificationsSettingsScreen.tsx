@@ -499,6 +499,49 @@ export function formatNotificationRelativeTime(
   return new Date(ts).toLocaleDateString();
 }
 
+export type NotificationDeviceAttentionPillKind =
+  | 'pending'
+  | 'needs_reregister'
+  | 'system_alerts_off'
+  | 'paused';
+
+export type NotificationDeviceAttentionPillTone = 'warn' | 'err' | 'muted';
+
+export interface NotificationDeviceAttentionPill {
+  readonly kind: NotificationDeviceAttentionPillKind;
+  readonly label: string;
+  readonly tone: NotificationDeviceAttentionPillTone;
+}
+
+/**
+ * Returns every independent attention pill for a mobile device (1:1 parity with Web)
+ * so `Paused` never masks `Pending`, `Needs re-register`, or `System alerts off`.
+ */
+export function getNotificationDeviceAttentionPills(
+  device: Pick<
+    NotificationDeviceItem,
+    'kind' | 'enabled' | 'registrationState' | 'osNotificationsEnabled'
+  >,
+): readonly NotificationDeviceAttentionPill[] {
+  if (device.kind === 'browser') {
+    return [];
+  }
+  const pills: NotificationDeviceAttentionPill[] = [];
+  if (device.registrationState === 'pending') {
+    pills.push({ kind: 'pending', label: 'Pending', tone: 'warn' });
+  }
+  if (device.registrationState === 'needs_reregister') {
+    pills.push({ kind: 'needs_reregister', label: 'Needs re-register', tone: 'err' });
+  }
+  if (device.osNotificationsEnabled === false) {
+    pills.push({ kind: 'system_alerts_off', label: 'System alerts off', tone: 'warn' });
+  }
+  if (!device.enabled) {
+    pills.push({ kind: 'paused', label: 'Paused', tone: 'muted' });
+  }
+  return pills;
+}
+
 export function formatNotificationDeviceKind(kind: NotificationDeviceKind): string {
   switch (kind) {
     case 'ios':
@@ -3412,6 +3455,7 @@ export function NotificationsSettingsScreen({
                     ? `Last push ${formatNotificationRelativeTime(device.lastPushAt, referenceNowMs)}`
                     : null,
                 ].filter(Boolean);
+                const attentionPills = getNotificationDeviceAttentionPills(device);
 
                 return (
                   <SurfaceCard
@@ -3453,59 +3497,39 @@ export function NotificationsSettingsScreen({
                                 </Text>
                               </View>
                             ) : null}
-                            {device.kind !== 'browser' && !device.enabled ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.borderHairline,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.textMuted }]}>
-                                  Paused
-                                </Text>
-                              </View>
-                            ) : null}
-                            {device.kind !== 'browser' &&
-                            device.registrationState === 'needs_reregister' ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.statusErr,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.statusErr }]}>
-                                  Needs re-register
-                                </Text>
-                              </View>
-                            ) : null}
-                            {device.kind !== 'browser' &&
-                            device.registrationState === 'pending' ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.statusWarn,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.statusWarn }]}>
-                                  Pending
-                                </Text>
-                              </View>
-                            ) : null}
+                            {attentionPills.map((pill) => {
+                              const pillBorderColor =
+                                pill.tone === 'err'
+                                  ? colors.statusErr
+                                  : pill.tone === 'warn'
+                                    ? colors.statusWarn
+                                    : colors.borderHairline;
+                              const pillTextColor =
+                                pill.tone === 'err'
+                                  ? colors.statusErr
+                                  : pill.tone === 'warn'
+                                    ? colors.statusWarn
+                                    : colors.textMuted;
+                              return (
+                                <View
+                                  key={pill.kind}
+                                  testID={`notifications-device-pill-${pill.kind}-${device.id}`}
+                                  style={[
+                                    styles.badge,
+                                    {
+                                      borderRadius: radii.xs,
+                                      backgroundColor: colors.bgSubtle,
+                                      borderWidth: 1,
+                                      borderColor: pillBorderColor,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={[typography.micro, { color: pillTextColor }]}>
+                                    {pill.label}
+                                  </Text>
+                                </View>
+                              );
+                            })}
                           </View>
 
                           <Text style={[typography.caption, { color: colors.textSecondary }]}>

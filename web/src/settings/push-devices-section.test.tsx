@@ -181,6 +181,148 @@ describe('PushDevicesSection rendering', () => {
     expect(html).not.toContain('data-testid="push-devices-show-all"');
   });
 
+  it('renders independent bordered attention pills next to mobile device names without Paused masking warnings and preserves helper sentences', () => {
+    const devices: PushDeviceItem[] = [
+      makeDevice({
+        id: 'b-browser',
+        kind: 'browser',
+        device_label: 'Chrome on macOS',
+        current: true,
+        enabled: false,
+      }),
+      makeDevice({
+        id: 'm-healthy',
+        kind: 'ios',
+        device_label: 'Healthy iPhone',
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        last_push_at: '2026-12-20T18:00:00.000Z',
+      }),
+      makeDevice({
+        id: 'm-pending',
+        kind: 'android',
+        device_label: 'Pending Pixel',
+        enabled: true,
+        registration_state: 'pending',
+        os_notifications_enabled: true,
+        last_push_at: '2026-12-20T17:00:00.000Z',
+      }),
+      makeDevice({
+        id: 'm-reregister',
+        kind: 'ios',
+        device_label: 'Stale iPad',
+        enabled: true,
+        registration_state: 'needs_reregister',
+        os_notifications_enabled: true,
+        last_push_at: '2026-12-20T16:00:00.000Z',
+      }),
+      makeDevice({
+        id: 'm-os-off',
+        kind: 'android',
+        device_label: 'Muted Galaxy',
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: false,
+        last_push_at: '2026-12-20T15:00:00.000Z',
+      }),
+      makeDevice({
+        id: 'm-paused-only',
+        kind: 'ios',
+        device_label: 'Paused iPhone',
+        enabled: false,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        last_push_at: '2026-12-20T14:00:00.000Z',
+      }),
+    ];
+
+    const html = renderDevicesSection({ devices });
+
+    const rowFor = (id: string) => {
+      const match = html.match(new RegExp(`<li[^>]*data-device-id="${id}"[\\s\\S]*?</li>`));
+      expect(match?.[0], `row for ${id}`).toBeTruthy();
+      return match![0];
+    };
+
+    // Browser and healthy mobile devices render no attention pills.
+    expect(rowFor('b-browser')).not.toContain('data-testid="push-device-pill"');
+    expect(rowFor('m-healthy')).not.toContain('data-testid="push-device-pill"');
+    expect(rowFor('m-healthy')).not.toContain('data-testid="push-device-status"');
+
+    // Pending -> yellow warning pill + plain-English helper sentence.
+    const pendingRow = rowFor('m-pending');
+    expect(pendingRow).toContain('data-pill="pending"');
+    expect(pendingRow).toContain('data-tone="warn"');
+    expect(pendingRow).toContain('>Pending</span>');
+    expect(pendingRow).toContain('Finishing push setup…');
+
+    // Needs re-register -> red error pill + plain-English helper sentence.
+    const reregisterRow = rowFor('m-reregister');
+    expect(reregisterRow).toContain('data-pill="needs_reregister"');
+    expect(reregisterRow).toContain('data-tone="err"');
+    expect(reregisterRow).toContain('>Needs re-register</span>');
+    expect(reregisterRow).toContain('Reconnects next time app opens');
+
+    // System alerts off -> yellow warning pill + plain-English helper sentence.
+    const osOffRow = rowFor('m-os-off');
+    expect(osOffRow).toContain('data-pill="system_alerts_off"');
+    expect(osOffRow).toContain('data-tone="warn"');
+    expect(osOffRow).toContain('>System alerts off</span>');
+    expect(osOffRow).toContain('System notifications turned off on device');
+
+    // Paused only -> muted pill + plain-English helper sentence.
+    const pausedRow = rowFor('m-paused-only');
+    expect(pausedRow).toContain('data-pill="paused"');
+    expect(pausedRow).toContain('data-tone="muted"');
+    expect(pausedRow).toContain('>Paused</span>');
+    expect(pausedRow).toContain('Notifications paused');
+  });
+
+  it('never lets Paused mask Pending, Needs re-register, or System alerts off pills', () => {
+    const devices: PushDeviceItem[] = [
+      makeDevice({
+        id: 'm-paused-pending-osoff',
+        kind: 'android',
+        device_label: 'Paused Pending Galaxy',
+        enabled: false,
+        registration_state: 'pending',
+        os_notifications_enabled: false,
+        last_push_at: '2026-12-20T18:00:00.000Z',
+      }),
+      makeDevice({
+        id: 'm-paused-reregister-osoff',
+        kind: 'ios',
+        device_label: 'Paused Stale iPhone',
+        enabled: false,
+        registration_state: 'needs_reregister',
+        os_notifications_enabled: false,
+        last_push_at: '2026-12-20T17:00:00.000Z',
+      }),
+    ];
+
+    const html = renderDevicesSection({ devices });
+    const rowFor = (id: string) => {
+      const match = html.match(new RegExp(`<li[^>]*data-device-id="${id}"[\\s\\S]*?</li>`));
+      expect(match?.[0], `row for ${id}`).toBeTruthy();
+      return match![0];
+    };
+
+    const first = rowFor('m-paused-pending-osoff');
+    expect(first.match(/data-testid="push-device-pill"/g) ?? []).toHaveLength(3);
+    expect(first).toContain('data-pill="pending"');
+    expect(first).toContain('data-pill="system_alerts_off"');
+    expect(first).toContain('data-pill="paused"');
+    expect(first).toContain('data-testid="push-device-status"');
+
+    const second = rowFor('m-paused-reregister-osoff');
+    expect(second.match(/data-testid="push-device-pill"/g) ?? []).toHaveLength(3);
+    expect(second).toContain('data-pill="needs_reregister"');
+    expect(second).toContain('data-pill="system_alerts_off"');
+    expect(second).toContain('data-pill="paused"');
+    expect(second).toContain('data-testid="push-device-status"');
+  });
+
   it('renders Show all toggle when more than 5 non-current devices exist', () => {
     const devices: PushDeviceItem[] = [
       makeDevice({ id: 'curr', kind: 'browser', device_label: 'Current Browser', current: true }),
