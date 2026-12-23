@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import shutil
 import socket
@@ -49,12 +50,14 @@ STATUS_BATCH_MAX_BYTES = 200 * 1024
 ACTION_BATCH_MAX_BYTES = 450 * 1024
 STATUS_ENTRY_OVERHEAD_BYTES = 320
 MAX_CACHE_ENTRIES = 16384
-MAX_PRE_CONNECT_FILES = 512
+MAX_PRE_CONNECT_FILES = MAX_CACHE_ENTRIES
 MAX_READ_CHUNKS_PER_DISPATCH = 16
 MAX_CLIPBOARD_BYTES = 16384
 PRUNE_INTERVAL_INSERTIONS = 256
 DEFAULT_INITIAL_BACKOFF_MS = 500
 MAX_BACKOFF_MS = 15000
+
+_logger = logging.getLogger("outpost_drive_fm")
 
 SUBSCRIBED_EVENTS: list[str] = [
     "item_status_changed",
@@ -280,10 +283,33 @@ class _StrongRef:
 
 
 def _make_file_ref(file_info: Any) -> Callable[[], Any]:
+    """Creates a weak reference tracking the underlying C GObject when available.
+
+    In `nautilus-python` / `nemo-python` / `python-caja`, PyGObject creates a
+    transient Python wrapper per callback that is released as soon as
+    `update_file_info` returns. `GObject.Object.weak_ref()` tracks the underlying
+    C GObject lifetime (surviving wrapper collection and expiring once the file
+    manager destroys the `FileInfo`), falling back to Python `weakref.ref` for
+    plain-Python test fakes.
+    """
+    gobject_weak_ref = getattr(file_info, "weak_ref", None)
+    if callable(gobject_weak_ref):
+        try:
+            return gobject_weak_ref()
+        except Exception:
+            pass
     try:
         return weakref.ref(file_info)
     except TypeError:
         return _StrongRef(file_info)
+
+
+def _same_file_obj(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, GObject.Object) and isinstance(b, GObject.Object):
+        return bool(a == b)
+    return False
 
 
 _ACTIVE_CHILDREN: dict[int, subprocess.Popen[bytes]] = {}
@@ -302,7 +328,8 @@ def _spawn_detached(argv: list[str], *, stdin_bytes: bytes | None = None) -> boo
             start_new_session=True,
             close_fds=True,
         )
-    except OSError:
+    except OSError as exc:
+        _logger.warning("Failed to spawn %s: %s", argv[0], exc)
         return False
 
     if stdin_bytes is not None and proc.stdin is not None:
@@ -388,7 +415,8 @@ def _try_gdk_clipboard(text: str, *, preferred_gdk_version: str | None = None) -
         except Exception:
             pass
 
-    # GTK 3 (Nemo 3.0 / Caja 2.0)
+    # GTK 3 (Nemo 3.0 / Caja 2.0): omit blocking `clipboard.store()` because the
+    # host file manager process remains running and owns the clipboard selection.
     gtk = sys.modules.get("gi.repository.Gtk")
     if gtk is None and preferred_gdk_version == "3.0":
         try:
@@ -403,8 +431,6 @@ def _try_gdk_clipboard(text: str, *, preferred_gdk_version: str | None = None) -
                 clipboard = clip_cls.get(sel)
                 if clipboard is not None:
                     clipboard.set_text(text, -1)
-                    if hasattr(clipboard, "store"):
-                        clipboard.store()
                     return True
         except Exception:
             pass
@@ -437,12 +463,16 @@ def copy_text_to_clipboard(text: str, *, preferred_gdk_version: str | None = Non
         if xsel:
             return _spawn_detached([xsel, "--clipboard", "--input"], stdin_bytes=encoded)
 
+    _logger.warning("Unable to copy text to clipboard: no display or clipboard helper available")
     return False
 
 
 def launch_resolve_conflicts() -> bool:
     """Launches `outpost-drive open-ui --tab conflicts` with fixed argv in a detached session."""
-    return _spawn_detached(["outpost-drive", "open-ui", "--tab", "conflicts"])
+    ok = _spawn_detached(["outpost-drive", "open-ui", "--tab", "conflicts"])
+    if not ok:
+        _logger.warning("Unable to launch `outpost-drive open-ui --tab conflicts`")
+    return ok
 
 
 class GLibIpcClient:
@@ -503,6 +533,11 @@ class GLibIpcClient:
         self._closed = True
         self._cancel_reconnect_timer()
         self._teardown_connection(notify=False, schedule_reconnect=False)
+
+    def disconnect_and_reconnect(self) -> None:
+        """Tears down the current socket and schedules an exponential-backoff reconnect."""
+        if not self._closed:
+            self._teardown_connection(notify=True, schedule_reconnect=True)
 
     def send_request(
         self,
@@ -831,9 +866,10 @@ class OutpostDriveController:
         self._mountpoint: str | None = None
         self._mounted: bool = False
         self._last_state_token: int = 0
+        self._last_sync_summary: tuple[str, int, int] | None = None
 
         self._status_cache: OrderedDict[str, PathStatus] = OrderedDict()
-        self._tracked_files: dict[str, list[Callable[[], Any]]] = {}
+        self._tracked_files: OrderedDict[str, list[Callable[[], Any]]] = OrderedDict()
         self._pre_connect_files: OrderedDict[str, list[Callable[[], Any]]] = OrderedDict()
         self._insertions_since_prune: int = 0
 
@@ -874,19 +910,42 @@ class OutpostDriveController:
         self._pre_connect_files.clear()
 
     def _on_ipc_connected(self) -> None:
+        # Subscribe BEFORE calling `get_status` so mount/status transitions racing
+        # with startup are never missed; `register_roots` narrows the subscription
+        # once `get_status` reports the active mountpoint.
+        self._ipc.send_request(
+            "subscribe",
+            {"events": list(SUBSCRIBED_EVENTS), "roots": []},
+            on_response=self._on_subscribe_response,
+        )
+
+    def _on_subscribe_response(
+        self,
+        ok: bool,
+        _result: dict[str, Any] | None,
+        error: dict[str, Any] | None,
+    ) -> None:
+        if not ok:
+            _logger.warning("IPC subscribe failed (%s); reconnecting", error)
+            self._ipc.disconnect_and_reconnect()
+            return
         self._ipc.send_request("get_status", on_response=self._on_get_status_response)
 
     def _on_get_status_response(
         self,
         ok: bool,
         result: dict[str, Any] | None,
-        _error: dict[str, Any] | None,
+        error: dict[str, Any] | None,
     ) -> None:
         if not ok or not isinstance(result, dict):
+            _logger.warning("IPC get_status failed (%s); reconnecting", error)
+            self._ipc.disconnect_and_reconnect()
             return
 
         raw_mp = result.get("mountpoint")
         if not isinstance(raw_mp, str) or not os.path.isabs(raw_mp):
+            _logger.warning("IPC get_status returned invalid mountpoint %r; reconnecting", raw_mp)
+            self._ipc.disconnect_and_reconnect()
             return
 
         self._ipc.reset_backoff()
@@ -898,15 +957,19 @@ class OutpostDriveController:
         if isinstance(sync_info, dict):
             tok = sync_info.get("state_token")
             if isinstance(tok, int):
-                self._last_state_token = max(self._last_state_token, tok)
+                # Assign directly (never max) so daemon restarts resetting state_token
+                # to 1 do not suppress subsequent refreshes.
+                self._last_state_token = tok
+            self._last_sync_summary = (
+                str(sync_info.get("state") or ""),
+                int(sync_info.get("pending_changes_count") or 0),
+                int(sync_info.get("conflicts_count") or 0),
+            )
 
         self._ipc.send_request(
             "register_roots",
             {"client_id": f"outpost-drive-{self._fm_name}", "roots": [mp]},
-        )
-        self._ipc.send_request(
-            "subscribe",
-            {"events": list(SUBSCRIBED_EVENTS), "roots": [mp]},
+            on_response=self._on_register_roots_response,
         )
 
         # Promote any FileInfos visited before the initial handshake finished,
@@ -931,6 +994,15 @@ class OutpostDriveController:
         if self._mounted and self._tracked_files:
             self._enqueue_status_refresh(list(self._tracked_files.keys()))
 
+    def _on_register_roots_response(
+        self,
+        ok: bool,
+        _result: dict[str, Any] | None,
+        error: dict[str, Any] | None,
+    ) -> None:
+        if not ok:
+            _logger.warning("IPC register_roots failed: %s", error)
+
     def _on_ipc_disconnected(self) -> None:
         self._pending_status_paths.clear()
         self._inflight_status_paths.clear()
@@ -939,6 +1011,8 @@ class OutpostDriveController:
             self._batch_idle_id = None
 
         self._mounted = False
+        self._last_state_token = 0
+        self._last_sync_summary = None
         old_cache = self._status_cache
         self._status_cache = OrderedDict()
 
@@ -949,14 +1023,24 @@ class OutpostDriveController:
             if emblem_for_state(entry.sync_state, symbolic=self._use_symbolic_emblems) is not None:
                 self._invalidate_path(path)
 
+    def _collect_ancestors(self, path: str, stop_root: str) -> list[str]:
+        ancestors: list[str] = []
+        cur = path
+        while True:
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur or not is_under_root(parent, stop_root):
+                break
+            ancestors.append(parent)
+            if parent == stop_root:
+                break
+            cur = parent
+        return ancestors
+
     def _on_ipc_push_event(self, event_name: str, data: dict[str, Any]) -> None:
         if self._mountpoint is None:
             return
 
         if event_name == "item_status_changed":
-            tok = data.get("state_token")
-            if isinstance(tok, int):
-                self._last_state_token = max(self._last_state_token, tok)
             raw_paths = data.get("paths")
             self.prune_gone_files()
             if not self._mounted or not self._tracked_files:
@@ -964,17 +1048,22 @@ class OutpostDriveController:
             if not isinstance(raw_paths, list) or len(raw_paths) == 0:
                 self._enqueue_status_refresh(list(self._tracked_files.keys()))
                 return
-            norm_changed = [
+            changed_set = {
                 normalize_path(p) for p in raw_paths if isinstance(p, str) and os.path.isabs(p)
-            ]
+            }
+            if not changed_set:
+                return
+            changed_ancestors: set[str] = set()
+            for p in changed_set:
+                changed_ancestors.update(self._collect_ancestors(p, self._mountpoint))
+
             affected: list[str] = []
             for tracked_path in self._tracked_files:
-                for changed in norm_changed:
-                    if (
-                        tracked_path == changed
-                        or is_under_root(tracked_path, changed)
-                        or is_under_root(changed, tracked_path)
-                    ):
+                if tracked_path in changed_set or tracked_path in changed_ancestors:
+                    affected.append(tracked_path)
+                    continue
+                for anc in self._collect_ancestors(tracked_path, self._mountpoint):
+                    if anc in changed_set:
                         affected.append(tracked_path)
                         break
             if affected:
@@ -990,9 +1079,18 @@ class OutpostDriveController:
         if event_name == "status_changed":
             mounted = bool(data.get("mounted", self._mounted))
             tok = data.get("state_token")
-            token_advanced = isinstance(tok, int) and tok > self._last_state_token
+            token_changed = isinstance(tok, int) and tok != self._last_state_token
             if isinstance(tok, int):
-                self._last_state_token = max(self._last_state_token, tok)
+                self._last_state_token = tok
+
+            summary = (
+                str(data.get("state") or ""),
+                int(data.get("pending_changes_count") or 0),
+                int(data.get("conflicts_count") or 0),
+            )
+            summary_changed = self._last_sync_summary is not None and summary != self._last_sync_summary
+            self._last_sync_summary = summary
+
             if not mounted:
                 was_mounted = self._mounted
                 self._mounted = False
@@ -1012,7 +1110,7 @@ class OutpostDriveController:
 
             became_mounted = not self._mounted
             self._mounted = True
-            if became_mounted or token_advanced:
+            if became_mounted or token_changed or summary_changed:
                 self.prune_gone_files()
                 if self._tracked_files:
                     self._enqueue_status_refresh(list(self._tracked_files.keys()))
@@ -1021,7 +1119,7 @@ class OutpostDriveController:
         if event_name == "conflicts_changed":
             tok = data.get("state_token")
             if isinstance(tok, int):
-                self._last_state_token = max(self._last_state_token, tok)
+                self._last_state_token = tok
             self.prune_gone_files()
             if self._mounted and self._tracked_files:
                 self._enqueue_status_refresh(list(self._tracked_files.keys()))
@@ -1035,32 +1133,43 @@ class OutpostDriveController:
                 obj = ref()
                 if obj is None or _is_file_gone(obj):
                     continue
-                if obj is file_info:
+                if _same_file_obj(obj, file_info):
                     already_tracked = True
                 live_refs.append(ref)
         if not already_tracked:
             live_refs.append(_make_file_ref(file_info))
             self._insertions_since_prune += 1
         self._tracked_files[path] = live_refs
+        self._tracked_files.move_to_end(path)
 
-        if (
-            self._insertions_since_prune >= PRUNE_INTERVAL_INSERTIONS
-            or len(self._tracked_files) > MAX_CACHE_ENTRIES
-        ):
+        # Enforce O(1) LRU cap on tracked files so >MAX_CACHE_ENTRIES folders never
+        # trigger an O(N) full scan on every insertion.
+        while len(self._tracked_files) > MAX_CACHE_ENTRIES:
+            evicted_path, _ = self._tracked_files.popitem(last=False)
+            self._status_cache.pop(evicted_path, None)
+            self._pending_status_paths.pop(evicted_path, None)
+
+        if self._insertions_since_prune >= PRUNE_INTERVAL_INSERTIONS:
             self.prune_gone_files()
 
     def _track_pre_connect(self, path: str, file_info: Any) -> None:
         refs = self._pre_connect_files.get(path)
-        if refs is None:
-            while len(self._pre_connect_files) >= MAX_PRE_CONNECT_FILES:
-                self._pre_connect_files.popitem(last=False)
-            self._pre_connect_files[path] = [_make_file_ref(file_info)]
-            return
+        live_refs: list[Callable[[], Any]] = []
+        already_tracked = False
+        if refs is not None:
+            for ref in refs:
+                obj = ref()
+                if obj is None or _is_file_gone(obj):
+                    continue
+                if _same_file_obj(obj, file_info):
+                    already_tracked = True
+                live_refs.append(ref)
+        if not already_tracked:
+            live_refs.append(_make_file_ref(file_info))
+        self._pre_connect_files[path] = live_refs
         self._pre_connect_files.move_to_end(path)
-        for ref in refs:
-            if ref() is file_info:
-                return
-        refs.append(_make_file_ref(file_info))
+        while len(self._pre_connect_files) > MAX_PRE_CONNECT_FILES:
+            self._pre_connect_files.popitem(last=False)
 
     def prune_gone_files(self) -> None:
         """Drops garbage-collected and `is_gone()` FileInfo handles and their cache entries."""
@@ -1082,11 +1191,8 @@ class OutpostDriveController:
             self._status_cache.pop(path, None)
             self._pending_status_paths.pop(path, None)
 
-        # Enforce hard cache cap if a single folder somehow exceeds MAX_CACHE_ENTRIES.
         while len(self._status_cache) > MAX_CACHE_ENTRIES:
-            evicted_path, _ = self._status_cache.popitem(last=False)
-            if evicted_path not in self._tracked_files:
-                continue
+            self._status_cache.popitem(last=False)
 
     def _invalidate_path(self, path: str) -> None:
         refs = self._tracked_files.get(path)
@@ -1195,10 +1301,9 @@ class OutpostDriveController:
             self._inflight_status_paths.discard(p)
 
         if ok and isinstance(result, dict):
-            tok = result.get("state_token")
-            if isinstance(tok, int):
-                self._last_state_token = max(self._last_state_token, tok)
-
+            # Do NOT advance `_last_state_token` from a partial `get_status_batch`
+            # reply; otherwise a subsequent `status_changed` event carrying that same
+            # token would skip refreshing other tracked files.
             items = result.get("items")
             if isinstance(items, list):
                 for raw in items:
@@ -1300,9 +1405,12 @@ class OutpostDriveController:
                 def _cb(
                     ok: bool,
                     _result: dict[str, Any] | None,
-                    _error: dict[str, Any] | None,
+                    error: dict[str, Any] | None,
                 ) -> None:
-                    if ok and self._mounted:
+                    if not ok:
+                        _logger.warning("IPC action %s failed: %s", action_id, error)
+                        return
+                    if self._mounted:
                         self._enqueue_status_refresh(affected_paths)
 
                 return _cb
@@ -1320,15 +1428,18 @@ class OutpostDriveController:
         def _on_share_response(
             ok: bool,
             result: dict[str, Any] | None,
-            _error: dict[str, Any] | None,
+            error: dict[str, Any] | None,
         ) -> None:
             if not ok or not isinstance(result, dict):
+                _logger.warning("IPC copy_share_link failed for %s: %s", path, error)
                 return
             share_url = result.get("share_url")
             if isinstance(share_url, str) and share_url:
                 copy_text_to_clipboard(
                     share_url, preferred_gdk_version=self._preferred_gdk_version
                 )
+            else:
+                _logger.warning("IPC copy_share_link returned no share_url for %s", path)
 
         self._ipc.send_request(
             "perform_action",
@@ -1422,10 +1533,10 @@ class OutpostDriveController:
             )
             items.append(item)
 
-        # 3. Copy Share Link (single non-root item only)
+        # 3. Copy Share Link (single non-root item with a known server item_id, matching daemon.rs)
         if total_selected == 1 and len(non_root) == 1:
             single = non_root[0]
-            if not (single.item_id is None and single.sync_state == "pending_changes"):
+            if single.item_id is not None:
                 item = menu_item_cls(
                     name="OutpostDrive::copy_share_link",
                     label="Copy Share Link",

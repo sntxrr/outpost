@@ -13,9 +13,8 @@ echo "==> Linting drive/ci/08-nautilus.sh with shellcheck"
 shellcheck "$repo_root/drive/ci/08-nautilus.sh"
 
 echo "==> Verifying extension Python syntax and zero hardcoded Nautilus 4.0 pins"
-python3 - "$ext_dir" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 - "$ext_dir" <<'PY'
 import pathlib
-import py_compile
 import re
 import sys
 
@@ -32,8 +31,8 @@ for name in expected:
     path = ext_dir / name
     if not path.is_file():
         raise SystemExit(f"08-nautilus: missing expected file {path}")
-    py_compile.compile(str(path), doraise=True)
     text = path.read_text(encoding="utf-8")
+    compile(text, str(path), "exec")
     if forbidden.search(text):
         raise SystemExit(f"08-nautilus: forbidden hardcoded Nautilus 4.0 require_version in {path}")
 

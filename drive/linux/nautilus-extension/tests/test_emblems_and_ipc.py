@@ -178,8 +178,10 @@ def test_handshake_zero_ipc_outside_mount_batched_emblems_and_live_push_invalida
 
         reg_reqs = [r for r in srv.requests if r.get("method") == "register_roots"]
         assert reg_reqs[-1]["params"]["roots"] == [mount]
-        sub_reqs = [r for r in srv.requests if r.get("method") == "subscribe"]
-        assert sub_reqs[-1]["params"]["roots"] == [mount]
+        # Handshake MUST subscribe before get_status so startup mount transitions
+        # are never missed, then register_roots narrows the subscription root filter.
+        handshake_methods = [r.get("method") for r in srv.requests[:3]]
+        assert handshake_methods == ["subscribe", "get_status", "register_roots"]
 
         # 2. Non-Outpost paths & non-file:// URIs must generate ZERO IPC traffic.
         before_count = len(srv.requests)
@@ -380,5 +382,272 @@ def test_oversized_frame_disconnects_cleanly_and_recovers(
         f_doc = FakeFileInfo(p_doc, on_invalidate=lambda fi: ext.update_file_info(fi))
         ext.update_file_info(f_doc)
         pump_glib_until(lambda: f_doc.emblems == ["emblem-outpost-online-only-symbolic"])
+    finally:
+        ext.close()
+
+
+def test_real_gobject_fileinfo_survives_dropped_python_wrapper_and_prunes_on_destroy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_mock_daemon,
+) -> None:
+    """Regression test for Critic #1: PyGObject drops transient Python wrappers after
+    `update_file_info` returns while the C `FileInfo` GObject remains alive in the
+    file manager. `GObject.Object.weak_ref()` must track the underlying GObject."""
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GObject
+
+    mount = str(tmp_path / "Outpost Drive")
+    p_conflict = f"{mount}/conflict.md"
+    p_online = f"{mount}/notes.md"
+    states = {
+        p_conflict: status_entry(
+            p_conflict, "conflict", rel_path="conflict.md", item_id="drv_c"
+        ),
+        p_online: status_entry(
+            p_online, "online_only", rel_path="notes.md", item_id="drv_o"
+        ),
+    }
+    srv = make_mock_daemon(_standard_daemon_handler(mount, states))
+    monkeypatch.setenv("OUTPOST_DRIVE_SOCKET", str(srv.sock_path))
+
+    mod, fake_ns = load_shim_module(
+        monkeypatch, "outpost_drive_nautilus.py", "Nautilus", "4.1", reject_versions={"4.0"}
+    )
+    ext = find_extension_class(mod, fake_ns)()
+
+    emblems_by_path: dict[str, list[str]] = {p_conflict: [], p_online: []}
+    inv_counts: dict[str, int] = {p_conflict: 0, p_online: 0}
+
+    # Attach real FileInfo-like methods onto real Gio.File GObjects held only by a
+    # C-owned Gio.ListStore so Python wrappers are genuinely collected between calls.
+    store = Gio.ListStore.new(GObject.Object)
+
+    class _GObjectFileInfo(GObject.Object):
+        def __init__(self, path: str) -> None:
+            super().__init__()
+            self._path = path
+            self._gone = False
+
+        def get_uri_scheme(self) -> str:
+            return "file"
+
+        def get_location(self) -> Gio.File:
+            return Gio.File.new_for_path(self._path)
+
+        def is_directory(self) -> bool:
+            return False
+
+        def is_gone(self) -> bool:
+            return self._gone
+
+        def add_emblem(self, name: str) -> None:
+            emblems_by_path[self._path].append(name)
+
+        def invalidate_extension_info(self) -> None:
+            inv_counts[self._path] += 1
+            emblems_by_path[self._path].clear()
+            ext.update_file_info(self)
+
+    try:
+        pump_glib_until(
+            lambda: {r.get("method") for r in srv.requests}
+            >= {"subscribe", "get_status", "register_roots"}
+        )
+
+        # Keep GObjects alive ONLY in C-backed Gio.ListStore; drop all Python refs!
+        for path in (p_conflict, p_online):
+            obj = _GObjectFileInfo(path)
+            store.append(obj)
+            ext.update_file_info(obj)
+            # Repeated update_file_info must deduplicate to 1 tracked ref per file.
+            ext.update_file_info(obj)
+            del obj
+        gc.collect()
+
+        assert len(ext._controller._tracked_files[p_conflict]) == 1
+        assert len(ext._controller._tracked_files[p_online]) == 1
+
+        pump_glib_until(
+            lambda: emblems_by_path[p_conflict] == ["emblem-outpost-conflict-symbolic"]
+            and emblems_by_path[p_online] == ["emblem-outpost-online-only-symbolic"]
+        )
+
+        # Menu for conflicted GObject file exposes Resolve Conflict… immediately.
+        conflict_obj = store.get_item(0)
+        labels = [item.label for item in ext.get_file_items([conflict_obj])]
+        assert "Resolve Conflict…" in labels
+        del conflict_obj
+        gc.collect()
+
+        # Destroy the underlying GObjects by emptying the C store -> pruned cleanly!
+        store.remove_all()
+        gc.collect()
+        ext._controller.prune_gone_files()
+        assert p_conflict not in ext._controller._tracked_files
+        assert p_online not in ext._controller._tracked_files
+        assert p_conflict not in ext._controller._status_cache
+    finally:
+        store.remove_all()
+        ext.close()
+
+
+def test_status_changed_counts_daemon_restart_token_reset_and_partial_batch_token(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_mock_daemon,
+) -> None:
+    """Regression tests for Critic #2, #3, #6, and #7."""
+    mount = str(tmp_path / "Outpost Drive")
+    p_a = f"{mount}/a.md"
+    p_b = f"{mount}/b.md"
+    states = {
+        p_a: status_entry(p_a, "uploading", rel_path="a.md", item_id="drv_a"),
+        p_b: status_entry(p_b, "online_only", rel_path="b.md", item_id="drv_b"),
+    }
+    state_token = [500]
+    fail_first_get_status = [True]
+
+    base_handler = _standard_daemon_handler(mount, states, state_token=state_token)
+
+    def flaky_startup_handler(req: dict[str, Any]) -> dict[str, Any]:
+        # Critic #7: first get_status fails -> client must disconnect & retry cleanly.
+        if req.get("method") == "get_status" and fail_first_get_status[0]:
+            fail_first_get_status[0] = False
+            return {
+                "v": 1,
+                "id": req.get("id"),
+                "ok": False,
+                "error": {"code": "not_ready", "message": "starting up"},
+            }
+        return base_handler(req)
+
+    srv = make_mock_daemon(flaky_startup_handler)
+    monkeypatch.setenv("OUTPOST_DRIVE_SOCKET", str(srv.sock_path))
+    monkeypatch.setenv("OUTPOST_DRIVE_IPC_INITIAL_BACKOFF_MS", "20")
+
+    mod, fake_ns = load_shim_module(monkeypatch, "outpost_drive_nautilus.py", "Nautilus", "4.0")
+    ext = find_extension_class(mod, fake_ns)()
+    try:
+        # Critic #7: recovers automatically from failed initial get_status.
+        pump_glib_until(lambda: ext._controller.mountpoint == mount and ext._controller.mounted)
+        assert srv.connection_count >= 2
+
+        f_a = FakeFileInfo(p_a, on_invalidate=lambda fi: ext.update_file_info(fi))
+        f_b = FakeFileInfo(p_b, on_invalidate=lambda fi: ext.update_file_info(fi))
+        ext.update_file_info(f_a)
+        ext.update_file_info(f_b)
+        pump_glib_until(
+            lambda: f_a.emblems == ["emblem-outpost-uploading-symbolic"]
+            and f_b.emblems == ["emblem-outpost-online-only-symbolic"]
+        )
+
+        # Critic #2: `status_changed` with SAME state_token (500) but conflicts_count 0 -> 1
+        # MUST refresh badges (uploading -> conflict).
+        states[p_a] = status_entry(p_a, "conflict", rel_path="a.md", item_id="drv_a")
+        srv.push_event(
+            "status_changed",
+            {
+                "state": "idle",
+                "mounted": True,
+                "state_token": 500,
+                "pending_changes_count": 0,
+                "conflicts_count": 1,
+            },
+        )
+        pump_glib_until(lambda: f_a.emblems == ["emblem-outpost-conflict-symbolic"])
+
+        # Critic #6: A partial get_status_batch (for p_c) returning state_token=501 MUST NOT
+        # prevent a subsequent status_changed(state_token=501) from refreshing p_b!
+        p_c = f"{mount}/c.md"
+        states[p_c] = status_entry(p_c, "available_offline", rel_path="c.md", item_id="drv_c")
+        states[p_b] = status_entry(p_b, "available_offline", rel_path="b.md", item_id="drv_b")
+        state_token[0] = 501
+        f_c = FakeFileInfo(p_c, on_invalidate=lambda fi: ext.update_file_info(fi))
+        ext.update_file_info(f_c)
+        pump_glib_until(lambda: f_c.emblems == ["emblem-outpost-available-offline-symbolic"])
+
+        srv.push_event(
+            "status_changed",
+            {
+                "state": "idle",
+                "mounted": True,
+                "state_token": 501,
+                "pending_changes_count": 0,
+                "conflicts_count": 1,
+            },
+        )
+        pump_glib_until(lambda: f_b.emblems == ["emblem-outpost-available-offline-symbolic"])
+
+        # Critic #3: Daemon restarts with state_token reset to 1 -> then advances to 2.
+        srv.stop(unlink_socket=True)
+        pump_glib_until(lambda: f_b.emblems == [])
+
+        state_token[0] = 1
+        states[p_b] = status_entry(p_b, "online_only", rel_path="b.md", item_id="drv_b")
+        srv.start()
+        pump_glib_until(lambda: f_b.emblems == ["emblem-outpost-online-only-symbolic"])
+
+        state_token[0] = 2
+        states[p_b] = status_entry(p_b, "downloading", rel_path="b.md", item_id="drv_b")
+        srv.push_event(
+            "status_changed",
+            {
+                "state": "syncing",
+                "mounted": True,
+                "state_token": 2,
+                "pending_changes_count": 0,
+                "conflicts_count": 1,
+            },
+        )
+        pump_glib_until(lambda: f_b.emblems == ["emblem-outpost-downloading-symbolic"])
+    finally:
+        ext.close()
+
+
+def test_tracked_cache_eviction_stays_bounded_without_full_scan_per_insert(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_mock_daemon,
+) -> None:
+    """Regression test for Critic #4: inserting past MAX_CACHE_ENTRIES evicts in O(1)."""
+    import sys
+
+    from conftest import EXTENSION_DIR
+
+    if str(EXTENSION_DIR) not in sys.path:
+        sys.path.insert(0, str(EXTENSION_DIR))
+    import outpost_drive_fm as fm
+
+    mount = str(tmp_path / "Outpost Drive")
+    srv = make_mock_daemon(_standard_daemon_handler(mount, {}))
+    monkeypatch.setenv("OUTPOST_DRIVE_SOCKET", str(srv.sock_path))
+    monkeypatch.setattr(fm, "MAX_CACHE_ENTRIES", 64)
+    monkeypatch.setattr(fm, "PRUNE_INTERVAL_INSERTIONS", 32)
+
+    mod, fake_ns = load_shim_module(monkeypatch, "outpost_drive_nautilus.py", "Nautilus", "4.0")
+    ext = find_extension_class(mod, fake_ns)()
+    try:
+        pump_glib_until(lambda: ext._controller.mountpoint == mount)
+
+        prune_calls = 0
+        orig_prune = ext._controller.prune_gone_files
+
+        def counting_prune() -> None:
+            nonlocal prune_calls
+            prune_calls += 1
+            orig_prune()
+
+        monkeypatch.setattr(ext._controller, "prune_gone_files", counting_prune)
+
+        refs = [FakeFileInfo(f"{mount}/file_{i}.txt") for i in range(120)]
+        for fi in refs:
+            ext._controller._track_file(fi._path, fi)
+
+        assert len(ext._controller._tracked_files) <= 64
+        # Must NOT prune on every insertion past cap (at most 120 // 32 == 3 full prunes).
+        assert prune_calls <= 4
     finally:
         ext.close()

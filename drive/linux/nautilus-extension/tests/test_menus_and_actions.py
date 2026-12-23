@@ -148,6 +148,14 @@ def test_state_aware_single_and_multiselect_menu_visibility_and_execution(
             available_offline=False,
             has_conflict=True,
         ),
+        f"{mount}/local_conflict_no_id.txt": status_entry(
+            f"{mount}/local_conflict_no_id.txt",
+            "conflict",
+            rel_path="local_conflict_no_id.txt",
+            item_id=None,
+            available_offline=False,
+            has_conflict=True,
+        ),
         p_folder: status_entry(
             p_folder, "online_only", rel_path="Projects", item_id="drv_6", kind="folder"
         ),
@@ -173,10 +181,21 @@ def test_state_aware_single_and_multiselect_menu_visibility_and_execution(
         f_offline = FakeFileInfo(p_offline)
         f_pending = FakeFileInfo(p_pending)
         f_conflict = FakeFileInfo(p_conflict)
+        f_local_conflict = FakeFileInfo(f"{mount}/local_conflict_no_id.txt")
         f_folder = FakeFileInfo(p_folder, is_dir=True)
         f_ignored = FakeFileInfo(p_ignored)
 
-        for fi in (f_root, f_online, f_cached, f_offline, f_pending, f_conflict, f_folder, f_ignored):
+        for fi in (
+            f_root,
+            f_online,
+            f_cached,
+            f_offline,
+            f_pending,
+            f_conflict,
+            f_local_conflict,
+            f_folder,
+            f_ignored,
+        ):
             ext.update_file_info(fi)
 
         pump_glib_until(lambda: len(ext._controller._status_cache) >= len(states))
@@ -197,10 +216,15 @@ def test_state_aware_single_and_multiselect_menu_visibility_and_execution(
         ]
         # Pending changes blocks Free Up Space even if available_offline=True.
         assert _labels(ext.get_file_items([f_pending])) == ["Copy Share Link"]
-        # Conflict shows Resolve Conflict… and blocks Free Up Space.
+        # Conflict with server item_id shows Resolve Conflict… + Copy Share Link (blocks Free Up Space).
         assert _labels(ext.get_file_items([f_conflict])) == [
             "Make Available Offline",
             "Copy Share Link",
+            "Resolve Conflict…",
+        ]
+        # Conflict WITHOUT server item_id hides Copy Share Link (matches daemon.rs:1614).
+        assert _labels(ext.get_file_items([f_local_conflict])) == [
+            "Make Available Offline",
             "Resolve Conflict…",
         ]
         assert _labels(ext.get_file_items([f_folder])) == [
@@ -274,9 +298,12 @@ def test_copy_share_link_uses_clipboard_helper_stdin_without_shell_injection(
     wl_copy = bin_dir / "wl-copy"
     wl_copy.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        f"with open({str(capture_file)!r}, 'w', encoding='utf-8') as fh:\n"
-        "    json.dump({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}, fh)\n",
+        "import json, os, sys\n"
+        f"dst = {str(capture_file)!r}\n"
+        "tmp = dst + '.tmp'\n"
+        "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}, fh)\n"
+        "os.replace(tmp, dst)\n",
         encoding="utf-8",
     )
     wl_copy.chmod(stat.S_IRWXU)
@@ -333,8 +360,11 @@ def test_resolve_conflict_spawns_open_ui_conflicts_in_new_session_without_paths(
     fake_cli.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
-        f"with open({str(capture_file)!r}, 'w', encoding='utf-8') as fh:\n"
-        "    json.dump({'argv': sys.argv[1:], 'pid': os.getpid(), 'sid': os.getsid(0)}, fh)\n",
+        f"dst = {str(capture_file)!r}\n"
+        "tmp = dst + '.tmp'\n"
+        "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'argv': sys.argv[1:], 'pid': os.getpid(), 'sid': os.getsid(0)}, fh)\n"
+        "os.replace(tmp, dst)\n",
         encoding="utf-8",
     )
     fake_cli.chmod(stat.S_IRWXU)
@@ -426,8 +456,7 @@ def test_gdk3_clipboard_and_xclip_fallback_and_uri_only_fileinfo(
             gtk3_copied.append((text, length, False))
 
         def store(self) -> None:
-            text, length, _ = gtk3_copied[-1]
-            gtk3_copied[-1] = (text, length, True)
+            raise AssertionError("GTK3 clipboard.store() must not be called (can block UI thread)")
 
     class _FakeGtk3Display:
         pass
@@ -453,7 +482,7 @@ def test_gdk3_clipboard_and_xclip_fallback_and_uri_only_fileinfo(
     monkeypatch.setitem(sys.modules, "gi.repository.Gtk", fake_gtk3)
 
     assert fm.copy_text_to_clipboard("https://outpost.example/s/gtk3") is True
-    assert gtk3_copied == [("https://outpost.example/s/gtk3", -1, True)]
+    assert gtk3_copied == [("https://outpost.example/s/gtk3", -1, False)]
 
     # 2. X11 xclip fallback when Gdk has no default display
     class _NoDisplay:
@@ -473,9 +502,12 @@ def test_gdk3_clipboard_and_xclip_fallback_and_uri_only_fileinfo(
     fake_xclip = bin_dir / "xclip"
     fake_xclip.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        f"with open({str(xclip_out)!r}, 'w', encoding='utf-8') as fh:\n"
-        "    json.dump({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}, fh)\n",
+        "import json, os, sys\n"
+        f"dst = {str(xclip_out)!r}\n"
+        "tmp = dst + '.tmp'\n"
+        "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}, fh)\n"
+        "os.replace(tmp, dst)\n",
         encoding="utf-8",
     )
     fake_xclip.chmod(stat.S_IRWXU)
