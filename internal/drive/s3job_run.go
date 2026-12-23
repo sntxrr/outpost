@@ -409,13 +409,18 @@ func (s *Service) copyS3Plan(ctx context.Context, m *s3StorageBackend, plan *s3M
 		}
 	}
 	seen := make([]s3Object, 0, len(plan.Objects))
+	shaByTarget := make(map[string]string, len(plan.Objects))
 	for i := range plan.Objects {
 		obj := &plan.Objects[i]
-		meta, err := s.copyS3Object(ctx, m, *obj, token)
+		meta, contentSHA256, err := s.copyS3Object(ctx, m, *obj, token)
 		if err != nil {
 			return nil, err
 		}
 		obj.PublishedETag = meta.ETag
+		if contentSHA256 != "" {
+			obj.ContentSHA256 = contentSHA256
+			shaByTarget[obj.Target] = contentSHA256
+		}
 		rel := obj.Target
 		if action == S3Trash {
 			rel = plan.Source + strings.TrimPrefix(rel, plan.Target)
@@ -439,6 +444,13 @@ func (s *Service) copyS3Plan(ctx context.Context, m *s3StorageBackend, plan *s3M
 		for i := range entries {
 			entries[i].relPath = plan.Target + strings.TrimPrefix(entries[i].relPath, plan.Source)
 			entries[i].class = hidden
+		}
+	}
+	for i := range entries {
+		if !entries[i].isDir {
+			if sha, ok := shaByTarget[entries[i].relPath]; ok {
+				entries[i].contentSHA256 = sha
+			}
 		}
 	}
 	if len(entries) == 0 || entries[0].relPath != plan.Target {
@@ -560,69 +572,74 @@ func (m *s3StorageBackend) checkS3JobSource(ctx context.Context, plan *s3Mutatio
 	return err
 }
 
-func (s *Service) copyS3Object(ctx context.Context, m *s3StorageBackend, obj s3MutationObject, token string) (s3ObjectMeta, error) {
+func (s *Service) copyS3Object(ctx context.Context, m *s3StorageBackend, obj s3MutationObject, token string) (s3ObjectMeta, string, error) {
 	key := m.target.objectKey(obj.Target)
 	if existing, err := m.client.HeadObject(ctx, key); err == nil {
 		if existing.Mutation == token && existing.Size == obj.Size &&
 			(obj.PublishedETag == "" || obj.PublishedETag == existing.ETag) {
-			return existing, nil
+			return existing, obj.ContentSHA256, nil
 		}
-		return s3ObjectMeta{}, ErrNameTaken
+		return s3ObjectMeta{}, "", ErrNameTaken
 	} else if !errors.Is(err, ErrNotFound) {
-		return s3ObjectMeta{}, err
+		return s3ObjectMeta{}, "", err
 	} else if obj.PublishedETag != "" {
-		return s3ObjectMeta{}, ErrDestinationChanged
+		return s3ObjectMeta{}, "", ErrDestinationChanged
 	}
 	var file io.ReaderAt
 	var contentType string
+	var contentSHA256 string
 	if obj.Source != "" {
 		remote, err := m.client.GetObject(ctx, m.target.objectKey(obj.Source), s3GetOptions{IfMatch: obj.ETag})
 		if err != nil {
-			return s3ObjectMeta{}, err
+			return s3ObjectMeta{}, "", err
 		}
 		if remote.Body == nil {
-			return s3ObjectMeta{}, ErrSourceChanged
+			return s3ObjectMeta{}, "", ErrSourceChanged
 		}
 		defer remote.Body.Close()
 		if remote.ETag != obj.ETag || remote.Size != obj.Size {
-			return s3ObjectMeta{}, ErrSourceChanged
+			return s3ObjectMeta{}, "", ErrSourceChanged
 		}
 		contentType = remote.ContentType
-		if obj.Size != 0 {
+		if obj.Size == 0 {
+			contentSHA256 = emptyPayloadSHA256
+		} else {
 			stage, err := s.openUploadStaging()
 			if err != nil {
-				return s3ObjectMeta{}, err
+				return s3ObjectMeta{}, "", err
 			}
 			defer stage.Close()
 			temp := s.uploadStagePrefix() + uuid.NewString() + ".tmp"
-			if err := stageBytes(stage, temp, cancelableCopy{ctx: ctx, input: io.LimitReader(remote.Body, obj.Size+1)}); err != nil {
-				return s3ObjectMeta{}, err
+			sha, err := stageBytesWithSHA256(stage, temp, cancelableCopy{ctx: ctx, input: io.LimitReader(remote.Body, obj.Size+1)})
+			if err != nil {
+				return s3ObjectMeta{}, "", err
 			}
 			defer stage.Remove(temp)
 			local, err := stage.Open(temp)
 			if err != nil {
-				return s3ObjectMeta{}, err
+				return s3ObjectMeta{}, "", err
 			}
 			defer local.Close()
 			info, err := local.Stat()
 			if err != nil || info.Size() != obj.Size {
-				return s3ObjectMeta{}, errors.Join(ErrSourceChanged, err)
+				return s3ObjectMeta{}, "", errors.Join(ErrSourceChanged, err)
 			}
 			file = local
+			contentSHA256 = sha
 		}
 	}
 	err := m.putFile(ctx, key, file, obj.Size, "", token, contentType)
 	if errors.Is(err, errS3Condition) {
-		return s3ObjectMeta{}, ErrNameTaken
+		return s3ObjectMeta{}, "", ErrNameTaken
 	}
 	if err != nil {
-		return s3ObjectMeta{}, err
+		return s3ObjectMeta{}, "", err
 	}
 	meta, err := m.client.HeadObject(ctx, key)
 	if err == nil && (meta.Mutation != token || meta.ETag == "" || meta.Size != obj.Size) {
-		return s3ObjectMeta{}, ErrDestinationChanged
+		return s3ObjectMeta{}, "", ErrDestinationChanged
 	}
-	return meta, err
+	return meta, contentSHA256, err
 }
 
 func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3MutationPlan, entries []foundItem, payload s3MutationPayload) error {
@@ -647,7 +664,8 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 			}
 			changes = append(changes, change)
 		case plan.Source != plan.Target:
-			mutation := &storageMutation{workspaceID: workspaceID, queries: q}
+			attr := normalizeWriteAttribution(payload.Attribution)
+			mutation := &storageMutation{workspaceID: workspaceID, attribution: attr, queries: q}
 			if action == S3Copy {
 				mutation.applied = append(mutation.applied, appliedMutation{
 					entries:                     entries,
@@ -677,7 +695,9 @@ func (s *Service) indexS3Plan(ctx context.Context, job jobs.Job, plan s3Mutation
 					op.trashTransition = trashRestoring
 					for _, parent := range plan.Parents {
 						found := s3FolderObservation(parent)
-						_, extra, err := s.indexItemTx(ctx, q, workspaceID, 0, found, false)
+						parentAttr := attr
+						found.attribution = &parentAttr
+						_, extra, err := s.indexItemTx(WithWriteAttribution(ctx, attr), q, workspaceID, 0, found, false)
 						if err != nil {
 							return err
 						}

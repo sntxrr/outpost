@@ -42,7 +42,7 @@ func (q *Queries) DeleteDriveStar(ctx context.Context, arg DeleteDriveStarParams
 }
 
 const getBrowsableDriveItem = `-- name: GetBrowsableDriveItem :one
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND id = ? AND missing_since = 0
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND id = ? AND missing_since = 0
 AND (rel_path < '.trash/' OR rel_path >= '.trash0')
 AND (classification = 'visible' OR (CAST(?3 AS INTEGER) = 1 AND classification IN ('hidden', 'external_tool')))
 `
@@ -73,6 +73,9 @@ func (q *Queries) GetBrowsableDriveItem(ctx context.Context, arg GetBrowsableDri
 		&i.LocalVersion,
 		&i.ContentHash,
 		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
 	)
 	return i, err
 }
@@ -196,7 +199,7 @@ WITH candidates AS (
         END AS TEXT) AS sort_value
     FROM summarized AS s
 )
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, ranked.folder_rank, ranked.sort_value, ranked.sort_name,
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, ranked.folder_rank, ranked.sort_value, ranked.sort_name,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = drive_items.workspace_id AND item_id = drive_items.id) AS starred,
     CAST(ranked.child_count AS INTEGER) AS child_count,
     CAST(ranked.has_subfolders AS INTEGER) AS has_subfolders,
@@ -281,6 +284,9 @@ func (q *Queries) ListDriveViewItems(ctx context.Context, arg ListDriveViewItems
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.FolderRank,
 			&i.SortValue,
 			&i.SortName,
@@ -303,7 +309,7 @@ func (q *Queries) ListDriveViewItems(ctx context.Context, arg ListDriveViewItems
 }
 
 const listVisibleDriveViewChildren = `-- name: ListVisibleDriveViewChildren :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since,
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = drive_items.workspace_id AND item_id = drive_items.id) AS starred,
     CAST(CASE drive_items.kind WHEN 'folder' THEN (
         SELECT COUNT(*) FROM drive_items AS child
@@ -383,6 +389,9 @@ func (q *Queries) ListVisibleDriveViewChildren(ctx context.Context, arg ListVisi
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.Starred,
 			&i.ChildCount,
 			&i.HasSubfolders,

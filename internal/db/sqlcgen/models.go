@@ -437,22 +437,25 @@ type DriveFtsEntry struct {
 }
 
 type DriveItem struct {
-	ID             string         `json:"id"`
-	WorkspaceID    string         `json:"workspace_id"`
-	RelPath        string         `json:"rel_path"`
-	ParentID       string         `json:"parent_id"`
-	Name           string         `json:"name"`
-	Kind           string         `json:"kind"`
-	SizeBytes      int64          `json:"size_bytes"`
-	ModifiedNs     int64          `json:"modified_ns"`
-	Classification string         `json:"classification"`
-	ScanGeneration int64          `json:"scan_generation"`
-	SelfWrite      string         `json:"self_write"`
-	SortKey        sql.NullString `json:"sort_key"`
-	LocalIdentity  string         `json:"local_identity"`
-	LocalVersion   string         `json:"local_version"`
-	ContentHash    string         `json:"content_hash"`
-	MissingSince   int64          `json:"missing_since"`
+	ID                     string         `json:"id"`
+	WorkspaceID            string         `json:"workspace_id"`
+	RelPath                string         `json:"rel_path"`
+	ParentID               string         `json:"parent_id"`
+	Name                   string         `json:"name"`
+	Kind                   string         `json:"kind"`
+	SizeBytes              int64          `json:"size_bytes"`
+	ModifiedNs             int64          `json:"modified_ns"`
+	Classification         string         `json:"classification"`
+	ScanGeneration         int64          `json:"scan_generation"`
+	SelfWrite              string         `json:"self_write"`
+	SortKey                sql.NullString `json:"sort_key"`
+	LocalIdentity          string         `json:"local_identity"`
+	LocalVersion           string         `json:"local_version"`
+	ContentHash            string         `json:"content_hash"`
+	MissingSince           int64          `json:"missing_since"`
+	ContentSha256          sql.NullString `json:"content_sha256"`
+	LastModifiedDeviceName sql.NullString `json:"last_modified_device_name"`
+	LastModifiedSource     sql.NullString `json:"last_modified_source"`
 }
 
 type DriveItemTag struct {

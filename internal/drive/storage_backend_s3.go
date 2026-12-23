@@ -368,6 +368,7 @@ func (b *s3StorageBackend) WriteStaged(ctx context.Context, req storageStagedWri
 			return storageWriteResult{Partial: errors.Is(err, ErrPartialMutation)}, err
 		}
 		found := s3FileObservation(rel, s3Class(rel, false), meta)
+		found.contentSHA256 = req.ContentSHA256
 		found.noteMetadata = req.NoteProjection
 		found.driveContentTags = req.DriveContentTags
 		return storageWriteResult{

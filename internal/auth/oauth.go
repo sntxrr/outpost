@@ -1384,7 +1384,8 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}
 	return &authctx.Principal{
 		UserID: row.UserID, WorkspaceID: row.WorkspaceID, AuthKind: authctx.AuthKindOAuthBearer,
-		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
+		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, DeviceName: SanitizeOAuthDeviceName(row.DeviceName),
+		ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
 		IsAdmin: row.IsAdmin != 0 && hasOAuthScope(row.Scopes, ScopeAdmin),
 	}, nil
 }

@@ -441,6 +441,7 @@ func (m *storageMutation) recordRestoreParent(ctx context.Context, dir *os.Root,
 	}
 	found := foundItem{relPath: rel, info: info, class: visible, localID: localIdentityIn(dir, ".", info)}
 	found.preserveIdentity = !created && row.Kind == "folder" && matchesLocalInode(row.LocalIdentity, found.localID)
+	found.preserveAttribution = found.preserveIdentity && row.ID != ""
 	if found.preserveIdentity && row.MissingSince == 0 && len(m.applied) == 0 {
 		return nil
 	}

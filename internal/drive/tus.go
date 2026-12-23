@@ -489,8 +489,15 @@ func (s *Service) PatchTUSUpload(
 		return TUSPatchResult{Offset: newOffset, ExpiresAt: expiresAt}, nil
 	}
 
-	// All declared bytes arrived cleanly: commit atomically through the shared
-	// Drive mutation path and delete the upload session in the same SQLite tx.
+	// All declared bytes arrived cleanly: hash the completed local staged file
+	// before committing to Local Disk or S3, then commit atomically through the
+	// shared Drive mutation path and mark the upload session completed in the
+	// same SQLite tx.
+	contentSHA256, err := hashStagedFileSHA256(ctx, staging, row.StageName, row.TotalBytes)
+	if err != nil {
+		truncateStage(staging, row.StageName, row.OffsetBytes)
+		return TUSPatchResult{}, err
+	}
 	var etag string
 	items, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
 		if authorize != nil {
@@ -504,8 +511,9 @@ func (s *Service) PatchTUSUpload(
 		}
 		sibling := s.uploadStagePrefix() + uuid.NewString() + ".tmp"
 		etag, err = m.commitStagedAt(ctx, staging, row.StageName, sibling, parentPath, row.Name, FileCommitOptions{
-			KeepBoth: row.Collision == "keep_both",
-			IfMatch:  row.IfMatch,
+			KeepBoth:      row.Collision == "keep_both",
+			IfMatch:       row.IfMatch,
+			contentSHA256: contentSHA256,
 		})
 		if etag != "" {
 			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, committedItems []Item) error {

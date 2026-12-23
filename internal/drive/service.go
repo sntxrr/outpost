@@ -490,7 +490,7 @@ func (s *Service) seedTx(ctx context.Context, q *sqlcgen.Queries, root *os.Root,
 	info, created, err := ensureLocalNotes(root)
 	if err == nil {
 		found := foundItem{relPath: notesRoot, info: info, class: visible, localID: localIdentityIn(root, notesRoot, info)}
-		if _, _, err := s.indexItemTx(ctx, q, workspaceID, 0, found, created); err != nil {
+		if _, _, err := s.indexItemTx(WithServerAttribution(ctx), q, workspaceID, 0, found, created); err != nil {
 			return err
 		}
 	}

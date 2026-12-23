@@ -311,7 +311,8 @@ func (s *Service) publishLinkSource(ctx context.Context, m *storageMutation, row
 
 	write := &storageMutation{
 		svc: s, backend: m.backend, root: m.root, s3: m.s3, queries: m.queries, workspaceID: m.workspaceID,
-		enforceShareLinkWall: m.enforceShareLinkWall, noteProjections: s.noteProjectionOptions(),
+		attribution: ServerWriteAttribution(), enforceShareLinkWall: m.enforceShareLinkWall,
+		noteProjections: s.noteProjectionOptions(),
 	}
 	var etag string
 	if write.s3 != nil {
@@ -331,7 +332,7 @@ func (s *Service) publishLinkSource(ctx context.Context, m *storageMutation, row
 			return checkpoint(ctx, q, counts, effect)
 		}
 	}
-	items, indexErr := s.commitMutation(context.WithoutCancel(ctx), write)
+	items, indexErr := s.commitMutation(WithServerAttribution(context.WithoutCancel(ctx)), write)
 	if indexErr != nil {
 		return nil, errors.Join(indexErr, s.recoverMutation(ctx, write))
 	}
@@ -345,11 +346,16 @@ func (s *Service) commitS3LinkSource(ctx context.Context, write *storageMutation
 	}
 	defer staging.Close()
 	stage := s.uploadStagePrefix() + temporaryName()
-	if err := stageBytes(staging, stage, strings.NewReader(content)); err != nil {
+	contentSHA256, err := stageBytesWithSHA256(staging, stage, strings.NewReader(content))
+	if err != nil {
 		return "", err
 	}
 	defer staging.Remove(stage)
-	return write.commitStagedAt(ctx, staging, stage, stage, path.Dir(row.RelPath), row.Name, FileCommitOptions{IfMatch: etag, exactName: true})
+	return write.commitStagedAt(ctx, staging, stage, stage, path.Dir(row.RelPath), row.Name, FileCommitOptions{
+		IfMatch:       etag,
+		exactName:     true,
+		contentSHA256: contentSHA256,
+	})
 }
 
 func (s *Service) collectS3LinkUpdates(ctx context.Context, workspaceID string, remote *s3StorageBackend, payload *s3MutationPayload) error {

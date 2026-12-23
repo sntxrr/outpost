@@ -24,9 +24,12 @@ type Item struct {
 	SizeBytes     int64      `json:"size_bytes"`
 	ModifiedAt    *time.Time `json:"modified_at,omitempty" doc:"File modification time. On folders in Drive listings, the newest time among the items anywhere inside, counted with the listing's hidden-file setting; absent when nothing inside has a time."`
 	Path          string     `json:"path" doc:"Workspace-relative item path."`
-	MIMEType      string     `json:"mime_type,omitempty" doc:"Best-effort MIME media type derived from the filename extension for files. Omitted for folders."`
-	WriteETag     string     `json:"write_etag,omitempty" doc:"Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata."`
-	Starred       bool       `json:"starred"`
+	MIMEType               string     `json:"mime_type,omitempty" doc:"Best-effort MIME media type derived from the filename extension for files. Omitted for folders."`
+	WriteETag              string     `json:"write_etag,omitempty" doc:"Strong write validator for conditional If-Match replacements on files. Omitted for folders or when unavailable from storage metadata."`
+	ContentSHA256          string     `json:"content_sha256,omitempty" doc:"Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag)."`
+	LastModifiedDeviceName string     `json:"last_modified_device_name,omitempty" doc:"Sanitized device or client name that last modified this item, when available."`
+	LastModifiedSource     string     `json:"last_modified_source,omitempty" enum:"drive,mobile,desktop,web,mcp,server,external" doc:"Source category of the last modification to this item."`
+	Starred                bool       `json:"starred"`
 	Hidden        bool       `json:"hidden" doc:"Item is shown only when hidden files are included."`
 	Tags          []string   `json:"tags,omitempty" doc:"Merged deduplicated normalized tags (explicit and content-sourced) without a leading hash."`
 	ExplicitTags  []string   `json:"explicit_tags,omitempty" doc:"Explicit Drive tags stored in outpost.db without a leading hash."`
@@ -54,11 +57,22 @@ func itemView(row sqlcgen.DriveItem) Item {
 		ID: row.ID, ParentID: row.ParentID, Name: row.Name, Kind: row.Kind, SizeBytes: row.SizeBytes,
 		Path: row.RelPath, Hidden: row.Classification != visible,
 	}
+	if row.LastModifiedDeviceName.Valid && row.LastModifiedDeviceName.String != "" {
+		item.LastModifiedDeviceName = row.LastModifiedDeviceName.String
+	}
+	if row.LastModifiedSource.Valid && row.LastModifiedSource.String != "" {
+		item.LastModifiedSource = row.LastModifiedSource.String
+	}
 	if row.Kind == "file" {
 		modified := time.Unix(0, row.ModifiedNs).UTC()
 		item.ModifiedAt = &modified
 		item.MIMEType = itemMIMEType(row.Name)
 		item.WriteETag = indexedWriteETag(row)
+		if row.ContentSha256.Valid {
+			if sha := NormalizeContentSHA256(row.ContentSha256.String); sha.Valid {
+				item.ContentSHA256 = sha.String
+			}
+		}
 	}
 	return item
 }
@@ -255,8 +269,12 @@ func (s *Service) GetBrowsable(ctx context.Context, workspaceID, itemID string, 
 			switch {
 			case serr == nil:
 				item.WriteETag = entry.WriteETag
+				if row.LocalVersion != "" && entry.Version != row.LocalVersion {
+					item.ContentSHA256 = ""
+				}
 			case errors.Is(serr, ErrNotFound), errors.Is(serr, ErrUnsafePath):
 				item.WriteETag = ""
+				item.ContentSHA256 = ""
 			}
 		}
 		unlock()

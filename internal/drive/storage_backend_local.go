@@ -389,10 +389,11 @@ func (b *localStorageBackend) WriteStaged(ctx context.Context, req storageStaged
 		if info != nil {
 			rel := itemPath(req.ParentPath, target)
 			found := foundItem{
-				relPath: rel,
-				info:    info,
-				class:   classify(target, false, visible),
-				localID: localIdentityIn(parent, target, info),
+				relPath:       rel,
+				info:          info,
+				class:         classify(target, false, visible),
+				localID:       localIdentityIn(parent, target, info),
+				contentSHA256: req.ContentSHA256,
 			}
 			return storageWriteResult{
 				Found:     found,

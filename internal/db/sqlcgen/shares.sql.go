@@ -54,7 +54,7 @@ func (q *Queries) ClearUserShareLinkTokenCiphertext(ctx context.Context, userID 
 }
 
 const getDriveItemByIDForWorkspace = `-- name: GetDriveItemByIDForWorkspace :one
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND id = ?
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND id = ?
 `
 
 type GetDriveItemByIDForWorkspaceParams struct {
@@ -82,6 +82,9 @@ func (q *Queries) GetDriveItemByIDForWorkspace(ctx context.Context, arg GetDrive
 		&i.LocalVersion,
 		&i.ContentHash,
 		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
 	)
 	return i, err
 }

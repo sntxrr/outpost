@@ -143,7 +143,7 @@ func queryDriveView(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.List
 }
 
 const listVisibleDriveViewChildrenExcludeNotesSQL = `
-SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write,
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write, di.content_sha256, di.last_modified_device_name, di.last_modified_source,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
     CAST(CASE di.kind WHEN 'folder' THEN (
         SELECT COUNT(*) FROM drive_items AS child
@@ -232,7 +232,7 @@ WITH candidates AS (
         END AS TEXT) AS sort_value
     FROM summarized AS s
 )
-SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write,
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write, di.content_sha256, di.last_modified_device_name, di.last_modified_source,
     ranked.folder_rank, ranked.sort_value, ranked.sort_name,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
     CAST(ranked.child_count AS INTEGER) AS child_count,
@@ -280,6 +280,7 @@ func queryDriveViewExcludingNoteFolders(ctx context.Context, q *sqlcgen.Queries,
 			if err := sqlRows.Scan(
 				&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
 				&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey, &row.LocalVersion, &row.SelfWrite,
+				&row.ContentSha256, &row.LastModifiedDeviceName, &row.LastModifiedSource,
 				&starred, &childCount, &hasSubfolders, &childModifiedNs,
 			); err != nil {
 				return nil, err
@@ -316,6 +317,7 @@ func queryDriveViewExcludingNoteFolders(ctx context.Context, q *sqlcgen.Queries,
 		if err := sqlRows.Scan(
 			&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
 			&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey, &row.LocalVersion, &row.SelfWrite,
+			&row.ContentSha256, &row.LastModifiedDeviceName, &row.LastModifiedSource,
 			&folderRank, &sortValue, &sortName, &starred, &childCount, &hasSubfolders, &childModifiedNs,
 		); err != nil {
 			return nil, err

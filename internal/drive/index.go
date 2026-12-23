@@ -31,11 +31,14 @@ type foundItem struct {
 	modifiedNs       int64
 	etag             string
 	remoteVersion    string
-	class            string
-	contentHash      string
-	noteMetadata     *noteProjection
-	driveContentTags *[]string // Non-nil when standalone Markdown content tags were parsed for this write.
-	preserveIdentity bool      // A conditional write to an existing indexed file.
+	class               string
+	contentHash         string
+	contentSHA256       string
+	attribution         *WriteAttribution
+	noteMetadata        *noteProjection
+	driveContentTags    *[]string // Non-nil when standalone Markdown content tags were parsed for this write.
+	preserveIdentity    bool      // A conditional write to an existing indexed file.
+	preserveAttribution bool      // Preserve existing attribution on an unchanged observed parent folder.
 }
 
 type discovery struct {
@@ -183,6 +186,11 @@ func (s *Service) indexItemTx(ctx context.Context, q *sqlcgen.Queries, workspace
 	} else if changed {
 		row.SelfWrite = ""
 	}
+	var existingRow *sqlcgen.DriveItem
+	if !created {
+		existingCopy := row
+		existingRow = &existingCopy
+	}
 	if err := q.UpsertDriveItem(ctx, sqlcgen.UpsertDriveItemParams{
 		ID: row.ID, WorkspaceID: workspaceID, RelPath: row.RelPath, ParentID: parentID,
 		Name: row.Name, Kind: kind, SizeBytes: size, ModifiedNs: modified, Classification: row.Classification,
@@ -190,12 +198,26 @@ func (s *Service) indexItemTx(ctx context.Context, q *sqlcgen.Queries, workspace
 	}); err != nil {
 		return row, nil, err
 	}
-	if err := setDriveObservation(ctx, q, workspaceID, row.ID, found); err != nil {
+	attr := ExternalWriteAttribution()
+	preserveMeta := false
+	if selfWrite {
+		attr = WriteAttributionFromContext(ctx)
+		if found.preserveAttribution && existingRow != nil {
+			preserveMeta = true
+		}
+	} else if !created && !changed {
+		preserveMeta = true
+	}
+	obs, err := applyDriveObservation(ctx, q, workspaceID, row.ID, found, existingRow, attr, preserveMeta)
+	if err != nil {
 		return row, nil, err
 	}
 	row.LocalIdentity = found.localID
 	row.LocalVersion = found.version()
 	row.ContentHash = found.contentHash
+	row.ContentSha256 = obs.contentSHA256
+	row.LastModifiedDeviceName = obs.lastModifiedDeviceName
+	row.LastModifiedSource = obs.lastModifiedSource
 	if !changed {
 		return row, nil, nil
 	}

@@ -29,12 +29,13 @@ func TestDriveServiceHandlesPreMigrationSchemaWithoutDriveTagsTables(t *testing.
 	t.Parallel()
 	ctx := t.Context()
 	dataDir := t.TempDir()
+	clk := clock.NewFake(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	preMigrations := testutil.MigrationsBefore(t, "drive_tags")
+	testutil.LendStartupColumns(t, dataDir, preMigrations, clk)
 	store := dbtest.Open(t, db.OpenOptions{
 		DataDir:      dataDir,
-		MigrationsFS: testutil.MigrationsBefore(t, "drive_tags"),
+		MigrationsFS: preMigrations,
 	})
-
-	clk := clock.NewFake(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
 	cfg := &config.Config{DataDir: dataDir, StorageBackend: drive.StorageBackendLocal, DriveTrashRetentionDays: 30}
 	changes := wsync.NewService(store, clk)
 	svc, err := drive.Open(ctx, cfg, store, clk, changes, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -90,7 +91,7 @@ func TestDriveFTSTagsUpgradePreservesBodyAndBackfillsStandaloneMarkdown(t *testi
 	// 1. Open and migrate up to right before drive_fts_tags (so drive_tags exists,
 	//    but drive_fts still has the 7-column pre-upgrade schema).
 	preMigrations := testutil.MigrationsBefore(t, "drive_fts_tags")
-	dbtest.SeedMigratedDBForFS(t, dataDir, preMigrations)
+	testutil.LendStartupColumns(t, dataDir, preMigrations, clk)
 	preStore, err := db.Open(ctx, db.OpenOptions{
 		DataDir:      dataDir,
 		MigrationsFS: preMigrations,
@@ -204,6 +205,7 @@ func TestDriveFTSTagsUpgradePreservesBodyAndBackfillsStandaloneMarkdown(t *testi
 
 	// 2. Re-open with full HEAD migrations and verify copy-forward preserved rowids
 	//    and body_text immediately upon migration.
+	testutil.LendStartupColumns(t, dataDir, db.MigrationsFS(), clk)
 	store, err := db.Open(ctx, db.OpenOptions{DataDir: dataDir, Logger: logger, Clock: clk})
 	if err != nil {
 		t.Fatalf("db.Open upgraded: %v", err)

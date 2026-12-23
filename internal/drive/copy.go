@@ -2,6 +2,8 @@ package drive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -215,11 +217,14 @@ func (c *stagedCopy) copyEntry(ctx context.Context, source *os.Root, old string,
 		return syncDirectory(target)
 	}
 
-	info, err := copyRegular(ctx, source, old, original, dest, name)
+	info, contentSHA256, err := copyRegular(ctx, source, old, original, dest, name)
 	if err != nil {
 		return err
 	}
-	c.entries = append(c.entries, foundItem{relPath: rel, sourceRelPath: sourcePath, class: class, info: info, localID: localIdentityIn(dest, name, info)})
+	c.entries = append(c.entries, foundItem{
+		relPath: rel, sourceRelPath: sourcePath, class: class, info: info,
+		localID: localIdentityIn(dest, name, info), contentSHA256: contentSHA256,
+	})
 	return nil
 }
 
@@ -268,38 +273,40 @@ func (c *stagedCopy) copyChildren(ctx context.Context, source, dest *os.Root, so
 	}
 }
 
-func copyRegular(ctx context.Context, source *os.Root, old string, original fs.FileInfo, dest *os.Root, name string) (fs.FileInfo, error) {
+func copyRegular(ctx context.Context, source *os.Root, old string, original fs.FileInfo, dest *os.Root, name string) (fs.FileInfo, string, error) {
 	// No-follow protects even an in-Workspace symlink swap. Non-blocking
 	// open avoids hanging on a regular file concurrently replaced by a FIFO.
 	input, err := source.OpenFile(old, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer input.Close()
 	before, err := input.Stat()
 	if err != nil || !before.Mode().IsRegular() || !os.SameFile(original, before) {
-		return nil, ErrUnsafePath
+		return nil, "", ErrUnsafePath
 	}
 	output, err := dest.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640|before.Mode().Perm()&0o110)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	_, copyErr := io.Copy(output, cancelableCopy{ctx: ctx, input: input})
+	digest := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(output, digest), cancelableCopy{ctx: ctx, input: input})
 	var syncErr error
 	if copyErr == nil {
 		syncErr = output.Sync()
 	}
 	if err := errors.Join(copyErr, syncErr, output.Close()); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	after, err := input.Stat()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if selfWriteFingerprint(before) != selfWriteFingerprint(after) {
-		return nil, ErrSourceChanged
+		return nil, "", ErrSourceChanged
 	}
-	return dest.Lstat(name)
+	info, err := dest.Lstat(name)
+	return info, hex.EncodeToString(digest.Sum(nil)), err
 }
 
 var (

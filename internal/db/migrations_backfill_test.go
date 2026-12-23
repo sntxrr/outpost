@@ -1622,6 +1622,74 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// drive_content_sha256_and_attribution: adds nullable content_sha256,
+	// last_modified_device_name, and last_modified_source, backfilling only
+	// 64-char hex Local Disk file content_hash rows as lowercase hex while
+	// leaving S3 etag:, non-hex, empty, and folder rows NULL.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("drive_content_sha256_and_attribution")
+	const (
+		localHexLower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		localHexUpper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+		localHexFold  = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+		s3EtagMD5     = "etag:d41d8cd98f00b204e9800998ecf8427e"
+		s3Etag64      = "etag:0123456789abcdef0123456789abcdef0123456789abcdef0123456789a"
+		nonHex64      = "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+	)
+	mustExec(s, `INSERT INTO drive_items (id, workspace_id, rel_path, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, content_hash) VALUES
+		('itm_sha_lower', ?, 'Files/local-lower.txt', 'local-lower.txt', 'file', 10, 1, 'visible', 1, '', ?),
+		('itm_sha_upper', ?, 'Files/local-upper.txt', 'local-upper.txt', 'file', 10, 1, 'visible', 1, '', ?),
+		('itm_sha_s3_md5', ?, 'Files/s3-md5.txt', 's3-md5.txt', 'file', 10, 1, 'visible', 1, '', ?),
+		('itm_sha_s3_64', ?, 'Files/s3-64.txt', 's3-64.txt', 'file', 10, 1, 'visible', 1, '', ?),
+		('itm_sha_nonhex', ?, 'Files/nonhex.txt', 'nonhex.txt', 'file', 10, 1, 'visible', 1, '', ?),
+		('itm_sha_empty', ?, 'Files/empty.txt', 'empty.txt', 'file', 10, 1, 'visible', 1, '', ''),
+		('itm_sha_folder', ?, 'Files/FolderWithHash', 'FolderWithHash', 'folder', 0, 0, 'visible', 1, '', ?)`,
+		wsID, localHexLower,
+		wsID, localHexUpper,
+		wsID, s3EtagMD5,
+		wsID, s3Etag64,
+		wsID, nonHex64,
+		wsID,
+		wsID, localHexLower)
+	_ = s.Close()
+
+	s = migrateThrough("drive_content_sha256_and_attribution")
+	for _, tc := range []struct {
+		id        string
+		wantValid bool
+		wantVal   string
+	}{
+		{"itm_sha_lower", true, localHexLower},
+		{"itm_sha_upper", true, localHexFold},
+		{"itm_sha_s3_md5", false, ""},
+		{"itm_sha_s3_64", false, ""},
+		{"itm_sha_nonhex", false, ""},
+		{"itm_sha_empty", false, ""},
+		{"itm_sha_folder", false, ""},
+	} {
+		var sha, dev, src sql.NullString
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE id = ?`, tc.id,
+		).Scan(&sha, &dev, &src); err != nil {
+			t.Fatalf("query backfilled drive_items %s: %v", tc.id, err)
+		}
+		if sha.Valid != tc.wantValid || sha.String != tc.wantVal {
+			t.Fatalf("drive_items[%s].content_sha256 = (%q, valid=%t), want (%q, valid=%t)", tc.id, sha.String, sha.Valid, tc.wantVal, tc.wantValid)
+		}
+		if dev.Valid || src.Valid {
+			t.Fatalf("drive_items[%s] attribution = (dev=%+v, src=%+v), want both NULL after migration", tc.id, dev, src)
+		}
+	}
+	for _, validSource := range []string{"drive", "mobile", "desktop", "web", "mcp", "server", "external"} {
+		mustExec(s, `UPDATE drive_items SET last_modified_source = ?, last_modified_device_name = ? WHERE id = 'itm_sha_lower'`, validSource, "Laptop")
+	}
+	mustExec(s, `UPDATE drive_items SET last_modified_source = NULL, last_modified_device_name = NULL WHERE id = 'itm_sha_lower'`)
+	if _, err := s.Writer().ExecContext(ctx, `UPDATE drive_items SET last_modified_source = 'bogus' WHERE id = 'itm_sha_lower'`); err == nil {
+		t.Fatal("expected drive_items.last_modified_source CHECK constraint to reject 'bogus'")
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {
