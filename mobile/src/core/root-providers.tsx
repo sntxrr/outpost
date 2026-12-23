@@ -221,6 +221,7 @@ import {
   composeInvalidationRegistries,
   createInstanceHealthProbe,
   createInstanceReachabilityTracker,
+  createMailCacheInvalidationRegistry,
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
   invalidateDefaultQueriesForChange,
@@ -228,6 +229,7 @@ import {
   runDeltaCatchUp,
   type InstanceHealthProbe,
   type InstanceReachabilityTracker,
+  type MailCacheInvalidationHandle,
   type MobileSyncEngine,
   type SyncChangeItem,
   type SyncClock,
@@ -2682,6 +2684,7 @@ export function RootProviders({
     let waitingReminder: WaitingMailReminderController | null = null;
     let pushManager: PushManager | null = null;
     let localReminders: LocalRemindersControllerHandle | null = null;
+    let mailCacheInvalidation: MailCacheInvalidationHandle | null = null;
     const syncChangeListeners = new Set<(changes: readonly SyncChangeItem[]) => void>();
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
@@ -2847,10 +2850,39 @@ export function RootProviders({
           emitSyncChange(change);
         },
       };
+      mailCacheInvalidation = createMailCacheInvalidationRegistry({
+        cacheStore: storage.cache,
+        shouldRunQuietRefresh: () =>
+          !cancelled &&
+          foregroundLifecycleSource.getState() === 'foreground' &&
+          liveStorageRef.current === storage &&
+          Boolean(wiredApiClientRef.current),
+        onInactiveMailRefresh: async ({ threadIds, messageIds, signal }) => {
+          const apiClient = wiredApiClientRef.current;
+          if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+            return;
+          }
+          const { runMailBackgroundPrefetch } = await import('../sync/mail-background-prefetch');
+          await runMailBackgroundPrefetch({
+            apiClient,
+            cacheStore: storage.cache,
+            queryClient,
+            instanceUrl: signedInInstanceUrl,
+            getAccessToken: () => engineAuthSession.getAccessToken(),
+            fetchImpl,
+            protocolRevision,
+            budget: 'short',
+            signal,
+            targetThreadIds: threadIds,
+            targetMessageIds: messageIds,
+          });
+        },
+      });
       const syncInvalidationRegistry = composeInvalidationRegistries(
         prefsRegistry,
         notesDeltaRegistry,
         localRemindersSyncRegistry,
+        mailCacheInvalidation.registry,
       );
 
       syncEngine = createMobileSyncEngine({
@@ -3249,16 +3281,35 @@ export function RootProviders({
                 throw new Error('Background catch-up failed');
               }
             },
-            read_prefetch: async ({ signal }) => {
+            read_prefetch: async ({ signal, budget }) => {
               const apiClient = wiredApiClientRef.current;
               const stagingStore = notesStagingStore;
-              const [{ createBackgroundPrefetchFetchers }, scratchpad] = await Promise.all([
+              const [
+                { createBackgroundPrefetchFetchers, createMailBackgroundPrefetchRunner },
+                scratchpad,
+                { createDiskFullGuard },
+              ] = await Promise.all([
                 import('../sync/background-prefetch-fetchers'),
                 import('../notes/scratchpad-session'),
+                import('../storage/bulk-cache'),
               ]);
+              const diskFullGuard = createDiskFullGuard();
               const result = await runBackgroundReadPrefetch({
                 queryClient,
                 signal,
+                budget,
+                diskFullGuard,
+                prefetchMail: apiClient
+                  ? createMailBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                      instanceUrl: signedInInstanceUrl,
+                      getAccessToken: () => engineAuthSession.getAccessToken(),
+                      fetchImpl,
+                      protocolRevision,
+                    })
+                  : undefined,
                 fetcherFor: apiClient
                   ? createBackgroundPrefetchFetchers({ apiClient, cacheStore: storage.cache, queryClient })
                   : undefined,
@@ -3283,6 +3334,9 @@ export function RootProviders({
               await liveLocalRemindersRef.current
                 ?.refresh({ signal, reason: 'background_refresh' })
                 .catch(() => undefined);
+              if (result.stoppedOnDiskFull) {
+                return;
+              }
               if (result.failedKeys.length > 0) {
                 throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
               }
@@ -3329,6 +3383,8 @@ export function RootProviders({
     const disposeSessionResources = async () => {
       setActiveBackgroundMailSendProvider(null);
       setActiveBackgroundRefreshProvider(null);
+      mailCacheInvalidation?.dispose();
+      mailCacheInvalidation = null;
       detachLocalRemindersFactory?.();
       detachLocalRemindersFactory = null;
       detachPushForeground?.();

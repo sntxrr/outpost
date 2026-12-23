@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Animated, Dimensions, PanResponder, StyleSheet } from 'react-native';
@@ -28,6 +32,7 @@ import {
   openCacheDatabase,
   openDurableDatabase,
   searchMailOffline,
+  upsertCachedMailConversations,
 } from '@/storage';
 import {
   createNodeBinaryFileStore,
@@ -4422,5 +4427,319 @@ describe('Email pull-to-refresh upstream sync and SSE job.updated sequencing (#1
       timedOut: false,
     });
     expect(eventListeners.size).toBe(0);
+  });
+});
+
+describe('Mail offline bulk cache readers (#1322)', () => {
+  it('opens an unvisited Mail folder and unified view instantaneously offline from indexed cache.db tables', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-mail-offline-reader-'));
+    const driver = createNodeSqliteDriver();
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      const accounts: mailQueries.MailAccountResource[] = [
+        {
+          id: 'mac_1',
+          email: 'alex@example.com',
+          display_name: 'Alex',
+          provider: 'imap',
+          state: 'connected',
+          include_in_all_inboxes: true,
+          local_copy_window: '90d',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        } as unknown as mailQueries.MailAccountResource,
+      ];
+      const folders: mailQueries.MailFolderResource[] = [
+        {
+          id: 'mfl_inbox',
+          account_id: 'mac_1',
+          delimiter: '/',
+          display_name: 'Inbox',
+          imap_name: 'INBOX',
+          role: 'inbox',
+          selectable: true,
+          unread_count: 1,
+          total_count: 1,
+        },
+        {
+          id: 'mfl_archive',
+          account_id: 'mac_1',
+          delimiter: '/',
+          display_name: 'Archive',
+          imap_name: 'Archive',
+          role: 'archive',
+          selectable: true,
+          unread_count: 0,
+          total_count: 1,
+        },
+      ];
+
+      await upsertCachedMailConversations(cacheStore, [
+        {
+          threadId: 'thr_unvisited_inbox',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_inbox',
+          folderIds: ['mfl_inbox'],
+          subject: 'Offline Inbox Brief',
+          latestAt: '2026-12-20T11:00:00.000Z',
+          isRead: false,
+          isFlagged: true,
+          summary: {
+            id: 'thr_unvisited_inbox',
+            account_id: 'mac_1',
+            latest_message_id: 'msg_unvisited_1',
+            subject: 'Offline Inbox Brief',
+            snippet: 'Already prefetched in background',
+            latest_at: '2026-12-20T11:00:00.000Z',
+            sort_at: '2026-12-20T11:00:00.000Z',
+            is_read: false,
+            is_flagged: true,
+            is_pinned: false,
+            has_attachments: false,
+            message_count: 1,
+            unread_count: 1,
+            from: { name: 'Dana', address: 'dana@example.com' },
+            participants: [{ name: 'Dana', address: 'dana@example.com' }],
+          },
+        },
+        {
+          threadId: 'thr_unvisited_archive',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_archive',
+          folderIds: ['mfl_archive'],
+          subject: 'Archived Quarterly Report',
+          latestAt: '2026-11-15T09:00:00.000Z',
+          isRead: true,
+          isFlagged: false,
+          summary: {
+            id: 'thr_unvisited_archive',
+            account_id: 'mac_1',
+            latest_message_id: 'msg_unvisited_2',
+            subject: 'Archived Quarterly Report',
+            snippet: 'Backfilled over Wi-Fi',
+            latest_at: '2026-11-15T09:00:00.000Z',
+            sort_at: '2026-11-15T09:00:00.000Z',
+            is_read: true,
+            is_flagged: false,
+            is_pinned: false,
+            has_attachments: false,
+            message_count: 1,
+            unread_count: 0,
+            from: { name: 'Sam', address: 'sam@example.com' },
+            participants: [{ name: 'Sam', address: 'sam@example.com' }],
+          },
+        },
+      ]);
+
+      const networkSpy = jest.fn(async () => {
+        throw new Error('Must not call network while offline');
+      });
+      const offlineApi = { GET: networkSpy } as unknown as OutpostApiClient;
+
+      // Direct query helper reads unvisited Archive folder offline without hitting the network.
+      const archivePage = await mailQueries.fetchMailListPage(offlineApi, {
+        selection: { kind: 'folder', id: 'mfl_archive' },
+        grouping: true,
+        isOffline: true,
+        cacheStore,
+        accounts,
+        folders,
+      });
+      expect(archivePage.items.map((item) => item.subject)).toEqual([
+        'Archived Quarterly Report',
+      ]);
+      expect(networkSpy).not.toHaveBeenCalled();
+
+      // Direct query helper reads unified Starred view offline.
+      const starredPage = await mailQueries.fetchMailListPage(offlineApi, {
+        selection: { kind: 'unified', id: 'flagged' },
+        grouping: true,
+        isOffline: true,
+        cacheStore,
+        accounts,
+        folders,
+      });
+      expect(starredPage.items.map((item) => item.subject)).toEqual(['Offline Inbox Brief']);
+
+      // Seed compact launch metadata (accounts + folders) and mount EmailScreen offline
+      // with ZERO prior mail list query in QueryClient (unvisited tab) while TanStack is offline.
+      queryClient.setQueryData(mailQueries.MAIL_QUERY_KEYS.accounts, accounts);
+      queryClient.setQueryData(mailQueries.MAIL_QUERY_KEYS.folders, folders);
+      queryClient.setQueryData(mailQueries.MAIL_QUERY_KEYS.views, []);
+
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+
+      const view = await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider
+            initialMetrics={{
+              frame: { x: 0, y: 0, width: 390, height: 844 },
+              insets: { top: 44, right: 0, bottom: 34, left: 0 },
+            }}
+          >
+            <ThemeProvider initialMode="light">
+              <EmailScreen
+                apiClient={offlineApi}
+                cacheStore={cacheStore}
+                queryClient={queryClient}
+                isOffline
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        await waitFor(() => {
+          expect(screen.getByText('Offline Inbox Brief')).toBeTruthy();
+        });
+        expect(networkSpy).not.toHaveBeenCalled();
+      } finally {
+        await view.unmount();
+        await act(async () => {
+          onlineManager.setOnline(true);
+        });
+      }
+    } finally {
+      queryClient.clear();
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never sends phone-only cache: cursors to the server, pages offline by loadedItemCount on server cursors, waits for folders on unified views, and falls back to cache on 5xx / prunes on 404', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-mail-cursor-guard-'));
+    const driver = createNodeSqliteDriver();
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+
+    try {
+      await upsertCachedMailConversations(cacheStore, [
+        {
+          threadId: 'thr_1',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_inbox',
+          folderIds: ['mfl_inbox'],
+          subject: 'First',
+          latestAt: '2026-12-20T12:00:00.000Z',
+          summary: {
+            id: 'thr_1',
+            account_id: 'mac_1',
+            latest_message_id: 'msg_1',
+            subject: 'First',
+            snippet: '1',
+            latest_at: '2026-12-20T12:00:00.000Z',
+            sort_at: '2026-12-20T12:00:00.000Z',
+            is_read: false,
+            is_flagged: false,
+            is_pinned: false,
+            has_attachments: false,
+            message_count: 1,
+            unread_count: 1,
+          },
+          detail: {
+            id: 'thr_1',
+            account_id: 'mac_1',
+            subject: 'First',
+            drafts: [],
+            messages: [],
+          },
+        },
+        {
+          threadId: 'thr_2',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_inbox',
+          folderIds: ['mfl_inbox'],
+          subject: 'Second',
+          latestAt: '2026-12-20T11:00:00.000Z',
+          summary: {
+            id: 'thr_2',
+            account_id: 'mac_1',
+            latest_message_id: 'msg_2',
+            subject: 'Second',
+            snippet: '2',
+            latest_at: '2026-12-20T11:00:00.000Z',
+            sort_at: '2026-12-20T11:00:00.000Z',
+            is_read: false,
+            is_flagged: false,
+            is_pinned: false,
+            has_attachments: false,
+            message_count: 1,
+            unread_count: 1,
+          },
+        },
+      ]);
+
+      // 1. Online fetch strips phone-only `cache:50` cursor so server never receives it.
+      const observedQueries: Record<string, unknown>[] = [];
+      const mockOnlineApi = {
+        GET: jest.fn(async (_url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          observedQueries.push(opts?.params?.query ?? {});
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { items: [], has_more: false, next_cursor: null },
+          };
+        }),
+      } as unknown as OutpostApiClient;
+
+      await mailQueries.fetchMailListPage(mockOnlineApi, {
+        selection: { kind: 'folder', id: 'mfl_inbox' },
+        grouping: true,
+        cursor: 'cache:50',
+      });
+      expect(observedQueries[0]).not.toHaveProperty('cursor');
+
+      // 2. Offline fetch receiving a server cursor advances by `loadedItemCount` instead of repeating page 1.
+      const page2 = await mailQueries.readCachedMailListPage(cacheStore, {
+        selection: { kind: 'folder', id: 'mfl_inbox' },
+        grouping: true,
+        cursor: 'srv_opaque_cursor_abc',
+        loadedItemCount: 1,
+        limit: 1,
+      });
+      expect(page2.items.map((item) => item.id)).toEqual(['thr_2']);
+
+      // 3. Unified views return empty before folders load (preventing Trash/Spam/Sent leaks).
+      const beforeFolders = await mailQueries.readCachedMailListPage(cacheStore, {
+        selection: { kind: 'unified', id: 'all_inboxes' },
+        grouping: true,
+        folders: [],
+      });
+      expect(beforeFolders.items).toEqual([]);
+
+      // 4. 5xx server error falls back to cached conversation; 404 deletes stale cached row.
+      const api503 = {
+        GET: jest.fn(async () => ({ response: new Response(null, { status: 503 }) })),
+      } as unknown as OutpostApiClient;
+      const fallbackConv = await mailQueries.fetchMailConversation(api503, {
+        threadId: 'thr_1',
+        cacheStore,
+      });
+      expect(fallbackConv?.id).toBe('thr_1');
+
+      const api404 = {
+        GET: jest.fn(async () => ({ response: new Response(null, { status: 404 }) })),
+      } as unknown as OutpostApiClient;
+      const missingConv = await mailQueries.fetchMailConversation(api404, {
+        threadId: 'thr_1',
+        cacheStore,
+      });
+      expect(missingConv).toBeNull();
+      expect(await mailQueries.readCachedMailConversation(cacheStore, 'thr_1')).toBeNull();
+    } finally {
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -10,7 +10,15 @@ import {
 import { fetchTasksForView } from '../screens/tasks/tasks-queries';
 import type { CacheStore } from '../storage/cache-db';
 
-import { DEFAULT_INBOX_SELECTION_KEY, type BackgroundPrefetchFetcher } from './background-prefetch';
+import {
+  DEFAULT_INBOX_SELECTION_KEY,
+  type BackgroundPrefetchFetcher,
+  type PrefetchMailContext,
+} from './background-prefetch';
+import {
+  runMailBackgroundPrefetch,
+  type MailBackgroundPrefetchResult,
+} from './mail-background-prefetch';
 
 /**
  * Fetch code for each background prefetch target, matched by query key, calling
@@ -76,4 +84,43 @@ export function createBackgroundPrefetchFetchers(
 
     return null;
   };
+}
+
+export interface CreateMailBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () =>
+    | Promise<string | null | undefined>
+    | string
+    | null
+    | undefined;
+  readonly fetchImpl?: typeof fetch;
+  readonly protocolRevision?: number;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchMail` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/mail imports isolated from `background-prefetch.ts`.
+ */
+export function createMailBackgroundPrefetchRunner(
+  deps: CreateMailBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchMailContext) => Promise<MailBackgroundPrefetchResult> {
+  return (ctx) =>
+    runMailBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      instanceUrl: deps.instanceUrl,
+      getAccessToken: deps.getAccessToken,
+      fetchImpl: deps.fetchImpl,
+      protocolRevision: deps.protocolRevision,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+    });
 }

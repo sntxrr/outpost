@@ -30,6 +30,7 @@ import {
 } from '../core/http';
 import {
   buildStorageLayout,
+  createDiskFullGuard,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
   createDurableWave2StagingStore,
@@ -61,6 +62,7 @@ import {
   parseBackgroundRefreshTrigger,
   readDeviceBackgroundConditions,
   runBackgroundRefresh,
+  type BackgroundRefreshBudget,
   type BackgroundRefreshConditions,
   type BackgroundRefreshResult,
   type BackgroundRefreshStepHandlers,
@@ -1418,6 +1420,7 @@ async function runHeadlessBackgroundMailSend(
                 ).store,
               authSession: ctx.authSession,
               fetchImpl,
+              budget: ctx.budget,
               signal: ctx.signal,
             });
           },
@@ -1602,6 +1605,7 @@ async function prefetchSavedTextHeadless(options: {
   readonly openCache: () => Promise<CacheStore>;
   readonly authSession: BackgroundAuthSession;
   readonly fetchImpl: typeof fetch;
+  readonly budget: BackgroundRefreshBudget;
   readonly signal: AbortSignal;
 }): Promise<void> {
   const baseUrl = normalizeInstanceUrl(options.instanceUrl);
@@ -1625,7 +1629,7 @@ async function prefetchSavedTextHeadless(options: {
     { createOutpostClient },
     { QueryClient },
     persistence,
-    { createBackgroundPrefetchFetchers },
+    { createBackgroundPrefetchFetchers, createMailBackgroundPrefetchRunner },
     { runBackgroundReadPrefetch },
     { createCacheScratchpadOfflineCache },
     { createOfflineNotesHydrator },
@@ -1641,6 +1645,7 @@ async function prefetchSavedTextHeadless(options: {
 
   const cacheStore = await options.openCache();
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const diskFullGuard = createDiskFullGuard();
   try {
     const apiClient = createOutpostClient({
       baseUrl,
@@ -1660,13 +1665,27 @@ async function prefetchSavedTextHeadless(options: {
       getCapabilities: () => capabilities,
     });
 
+    const persistKey = async (queryKey: readonly unknown[]) => {
+      await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
+    };
+
     const result = await runBackgroundReadPrefetch({
       queryClient,
       signal: options.signal,
+      budget: options.budget,
+      diskFullGuard,
+      prefetchMail: createMailBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        instanceUrl: baseUrl,
+        getAccessToken: () => options.authSession.getAccessToken(),
+        fetchImpl: options.fetchImpl,
+        protocolRevision: DEFAULT_MOBILE_PROTOCOL_REVISION,
+        onPersistQueryKey: persistKey,
+      }),
       fetcherFor: createBackgroundPrefetchFetchers({ apiClient, cacheStore, queryClient }),
-      onRefreshed: async (queryKey) => {
-        await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
-      },
+      onRefreshed: persistKey,
       refreshScratchpad: async (signal) => {
         const res = await apiClient.GET('/api/v1/notes/scratchpad', { signal });
         if (!res.response.ok || !res.data) {
@@ -1678,6 +1697,9 @@ async function prefetchSavedTextHeadless(options: {
         await hydrator.hydrateAll({ signal: options.signal });
       },
     });
+    if (result.stoppedOnDiskFull) {
+      return;
+    }
     if (result.failedKeys.length > 0) {
       throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
     }

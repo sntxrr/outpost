@@ -1,4 +1,14 @@
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '../core/http';
+import {
+  containsRemoteImageProxyUrl,
+  getCachedMailSafeHtml,
+  runWithDiskFullGuard,
+  saveCachedMailSafeHtml,
+  type DiskFullGuard,
+} from '../storage/bulk-cache';
+import type { CacheStore } from '../storage/cache-db';
+
+export { containsRemoteImageProxyUrl };
 
 export const ALLOWED_LINK_SCHEMES = ['https', 'http', 'mailto', 'tel'] as const;
 export type AllowedLinkScheme = (typeof ALLOWED_LINK_SCHEMES)[number];
@@ -717,11 +727,18 @@ export interface MailHtmlCacheStorage {
   getValue<T = unknown>(key: string): Promise<T | null>;
   setValue<T = unknown>(key: string, value: T, updatedAt?: string): Promise<void>;
   deleteValue(key: string): Promise<void>;
+  readonly withDatabase?: CacheStore['withDatabase'];
+  readonly withTransaction?: CacheStore['withTransaction'];
+}
+
+export interface CreateMailHtmlOfflineCacheOptions {
+  readonly diskFullGuard?: DiskFullGuard;
 }
 
 export interface MailHtmlOfflineCacheSaveOptions {
   readonly loadRemoteRequested?: boolean;
   readonly updatedAt?: string;
+  readonly diskFullGuard?: DiskFullGuard;
 }
 
 export interface MailHtmlOfflineCache {
@@ -744,20 +761,42 @@ function isStrictlyBlockedOfflineDoc(doc: PreparedMailHtml | null | undefined): 
   if (doc.remoteImagesLoaded !== false) return false;
   if (!doc.securityPolicy || doc.securityPolicy.mode !== 'blocked') return false;
   if (typeof doc.html !== 'string' || typeof doc.messageId !== 'string') return false;
+  if (containsRemoteImageProxyUrl(doc.html)) return false;
   return true;
+}
+
+function isBulkCacheCapable(storage: MailHtmlCacheStorage): storage is CacheStore {
+  return (
+    typeof storage.withDatabase === 'function' &&
+    typeof storage.withTransaction === 'function'
+  );
 }
 
 /**
  * Offline cache helper for prepared mail HTML.
  * Strictly persists ONLY `load_remote=false` documents (with inlined `cid:`
- * `data:` URLs) so expiring 24-hour signed remote-image proxy URLs or direct
- * remote-image state are never persisted across mounts/sessions (ADR-0034).
+ * `data:` URLs and zero signed remote-image proxy URLs) so expiring 24-hour
+ * signed remote-image proxy URLs or direct remote-image state are never
+ * persisted across mounts/sessions (ADR-0034).
+ *
+ * When backed by a full `CacheStore`, reads and writes `mail_cached_messages.safe_html_json`
+ * first (falling back to `key_value` when no indexed message row exists yet) and
+ * degrades cleanly to `false` on disk-full errors without throwing.
  */
-export function createMailHtmlOfflineCache(storage: MailHtmlCacheStorage): MailHtmlOfflineCache {
+export function createMailHtmlOfflineCache(
+  storage: MailHtmlCacheStorage,
+  cacheOptions?: CreateMailHtmlOfflineCacheOptions,
+): MailHtmlOfflineCache {
   return {
     keyFor: mailHtmlCacheKey,
 
     async read(workspaceId: string, messageId: string): Promise<PreparedMailHtml | null> {
+      if (isBulkCacheCapable(storage)) {
+        const indexed = await getCachedMailSafeHtml(storage, messageId).catch(() => null);
+        if (isStrictlyBlockedOfflineDoc(indexed as PreparedMailHtml | null)) {
+          return indexed as unknown as PreparedMailHtml;
+        }
+      }
       const stored = await storage.getValue<PreparedMailHtml>(
         mailHtmlCacheKey(workspaceId, messageId),
       );
@@ -778,8 +817,30 @@ export function createMailHtmlOfflineCache(storage: MailHtmlCacheStorage): MailH
       if (!isStrictlyBlockedOfflineDoc(doc)) {
         return false;
       }
-      await storage.setValue(mailHtmlCacheKey(workspaceId, doc.messageId), doc, options?.updatedAt);
-      return true;
+      const guard = options?.diskFullGuard ?? cacheOptions?.diskFullGuard;
+      if (guard?.isDiskFull()) {
+        return false;
+      }
+      if (isBulkCacheCapable(storage)) {
+        const savedIndexed = await saveCachedMailSafeHtml(storage, doc.messageId, doc, {
+          now: options?.updatedAt,
+          diskFullGuard: guard,
+        });
+        if (savedIndexed) {
+          return true;
+        }
+        if (guard?.isDiskFull()) {
+          return false;
+        }
+      }
+      const writeKv = async () => {
+        await storage.setValue(mailHtmlCacheKey(workspaceId, doc.messageId), doc, options?.updatedAt);
+        return true;
+      };
+      const outcome = guard
+        ? await guard.run(writeKv)
+        : await runWithDiskFullGuard(writeKv);
+      return outcome.ok ? outcome.value : false;
     },
 
     async remove(workspaceId: string, messageId: string): Promise<void> {

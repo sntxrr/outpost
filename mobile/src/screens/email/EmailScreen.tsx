@@ -1,6 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import {
   keepPreviousData,
+  onlineManager,
   QueryClient,
   QueryClientContext,
   QueryClientProvider,
@@ -74,6 +75,7 @@ import {
   type MailCalendarQuickSeed,
 } from '@/screens/tasks/cross-app-helpers';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
+import { setMailTabFocused } from '@/sync';
 import {
   ConfirmSheet,
   TwoPaneLayout,
@@ -97,6 +99,7 @@ import {
 } from './EmailThreadView';
 import { useMailPreferences } from './mail-preferences';
 import {
+  CACHE_MAIL_CURSOR_PREFIX,
   EMPTY_SENDER_PHOTOS,
   accountHasArchiveFolder,
   applyMailViewManualOverride,
@@ -112,6 +115,8 @@ import {
   executeMailTriageAction,
   extractWaitingToSendItems,
   fetchMailListPage,
+  isCacheMailCursor,
+  readCachedMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
   triggerMailUpstreamSync,
@@ -324,6 +329,12 @@ function EmailScreenInner({
   }, []);
 
   const isRouteActive = useIsShellRouteActive('email');
+  useEffect(() => {
+    setMailTabFocused(isRouteActive);
+    return () => {
+      setMailTabFocused(false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -641,6 +652,11 @@ function EmailScreenInner({
     },
   });
 
+  const listQueryKey = useMemo(
+    () => MAIL_QUERY_KEYS.list(selectionKey, syncedPrefs.conversationGrouping, sort),
+    [selectionKey, sort, syncedPrefs.conversationGrouping],
+  );
+
   const listQuery = useInfiniteQuery<
     MailListPageResult,
     Error,
@@ -648,26 +664,141 @@ function EmailScreenInner({
     ReturnType<typeof MAIL_QUERY_KEYS.list>,
     string | undefined
   >({
-    queryKey: MAIL_QUERY_KEYS.list(selectionKey, syncedPrefs.conversationGrouping, sort),
-    enabled: Boolean(apiClient) && isStandardListSelection,
+    queryKey: listQueryKey,
+    // Offline reads come directly from indexed cache.db tables so unvisited folders
+    // open instantaneously even when TanStack Query marks the device offline (#1322).
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled: (Boolean(apiClient) || Boolean(cacheStore)) && isStandardListSelection,
     initialPageParam: undefined,
-    getNextPageParam: (lastPage) =>
-      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
+    getNextPageParam: (lastPage, allPages) => {
+      if (!lastPage.hasMore || !lastPage.nextCursor) {
+        return undefined;
+      }
+      const currentlyOffline = isOffline || !onlineManager.isOnline();
+      if (!currentlyOffline && isCacheMailCursor(lastPage.nextCursor)) {
+        // Never send a phone-only `cache:` offset marker to the live server.
+        return undefined;
+      }
+      if (currentlyOffline && !isCacheMailCursor(lastPage.nextCursor)) {
+        // Transitioned offline after loading live page(s): advance by loaded item count.
+        const loadedCount = allPages.reduce((sum, page) => sum + page.items.length, 0);
+        return `${CACHE_MAIL_CURSOR_PREFIX}${loadedCount}`;
+      }
+      return lastPage.nextCursor;
+    },
     queryFn: async ({ pageParam, signal }) => {
-      if (!apiClient) {
-        return { items: [], nextCursor: null, hasMore: false, totalCount: 0 };
+      const currentlyOffline = isOffline || !onlineManager.isOnline();
+      if (!apiClient || currentlyOffline) {
+        const existingData =
+          queryClient.getQueryData<InfiniteData<MailListPageResult, string | undefined>>(
+            listQueryKey,
+          );
+        const loadedItemCount = existingData
+          ? existingData.pages.reduce((sum, page) => sum + page.items.length, 0)
+          : 0;
+        const cached = await readCachedMailListPage(cacheStore, {
+          selection: activeSelection,
+          grouping: syncedPrefs.conversationGrouping,
+          sort,
+          cursor: pageParam,
+          loadedItemCount,
+          accounts,
+          folders,
+        });
+        if (cached.items.length > 0) {
+          return cached;
+        }
+        // Preserve previously hydrated snapshot data if an offline refetch finds an empty
+        // bulk table (e.g. immediately after upgrading or during offline triage invalidation).
+        if (!pageParam && existingData?.pages?.[0] && existingData.pages[0].items.length > 0) {
+          return existingData.pages[0];
+        }
+        if (!apiClient || !onlineManager.isOnline()) {
+          return cached;
+        }
       }
       return fetchMailListPage(apiClient, {
         selection: activeSelection,
         grouping: syncedPrefs.conversationGrouping,
         sort,
-        cursor: pageParam,
+        cursor: pageParam && !isCacheMailCursor(pageParam) ? pageParam : undefined,
         signal,
         cacheStore,
         queryClient,
+        accounts,
+        folders,
       });
     },
   });
+
+  // When folders finish hydrating offline for a unified view that initially rendered empty,
+  // re-run the local cache read so the unified filter resolves folder roles cleanly.
+  const offlineFoldersHydratedRef = useRef(false);
+  useEffect(() => {
+    const hasFolders = folders.length > 0;
+    const becameReady = hasFolders && !offlineFoldersHydratedRef.current;
+    offlineFoldersHydratedRef.current = hasFolders;
+    if (
+      becameReady &&
+      (isOffline || !onlineManager.isOnline()) &&
+      isStandardListSelection &&
+      activeSelection.kind !== 'folder' &&
+      (listQuery.data?.pages?.[0]?.items.length ?? 0) === 0
+    ) {
+      void listQuery.refetch();
+    }
+  }, [activeSelection.kind, folders.length, isOffline, isStandardListSelection, listQuery]);
+
+  // Instant online open for unvisited folders/views: if QueryClient has no pages yet
+  // while the live network fetch is in flight, seed page 1 from indexed cache.db tables.
+  useEffect(() => {
+    if (isOffline || !cacheStore || !isStandardListSelection) {
+      return;
+    }
+    if (queryClient.getQueryData(listQueryKey) !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void readCachedMailListPage(cacheStore, {
+      selection: activeSelection,
+      grouping: syncedPrefs.conversationGrouping,
+      sort,
+      accounts,
+      folders,
+    })
+      .then((cachedPage) => {
+        if (
+          cancelled ||
+          cachedPage.items.length === 0 ||
+          queryClient.getQueryData(listQueryKey) !== undefined
+        ) {
+          return;
+        }
+        queryClient.setQueryData<InfiniteData<MailListPageResult, string | undefined>>(
+          listQueryKey,
+          {
+            pages: [cachedPage],
+            pageParams: [undefined],
+          },
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accounts,
+    activeSelection,
+    cacheStore,
+    folders,
+    isOffline,
+    isStandardListSelection,
+    listQueryKey,
+    queryClient,
+    sort,
+    syncedPrefs.conversationGrouping,
+  ]);
 
   const scopeKey = `${selectionKey}:${syncedPrefs.conversationGrouping}`;
 

@@ -42,6 +42,7 @@ import { AttachmentBar } from './AttachmentBar';
 import { InviteCard } from './InviteCard';
 import {
   MAIL_QUERY_KEYS,
+  fetchMailMessageDetail,
   formatEmailTimestamp,
   invalidateMailSenderPhotos,
   normalizeSenderEmail,
@@ -245,20 +246,26 @@ export function MessageReaderCard({
     [cacheStore],
   );
 
-  // Fetch full message detail when expanded (unless preloaded via initialDetail)
+  // Fetch full message detail when expanded (reads indexed cache.db offline unless preloaded via initialDetail)
   const detailQuery = useQuery({
     queryKey: MAIL_QUERY_KEYS.message(messageId),
-    enabled: expanded && !initialDetail && Boolean(apiClient),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled: expanded && !initialDetail && (Boolean(apiClient) || Boolean(cacheStore)),
     staleTime: 30_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        return null;
-      }
-      const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
+      const result = await fetchMailMessageDetail(apiClient, {
+        messageId,
         signal,
-        params: { path: { id: messageId } },
+        cacheStore,
+        isOffline,
       });
-      return res.response.ok && res.data ? res.data : null;
+      if (!result && isOffline) {
+        return queryClient.getQueryData<MailMessageDetail | null>(
+          MAIL_QUERY_KEYS.message(messageId),
+        ) ?? null;
+      }
+      return result;
     },
   });
 

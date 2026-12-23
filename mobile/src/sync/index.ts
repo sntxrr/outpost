@@ -19,6 +19,7 @@ export {
 } from './engine';
 export {
   composeInvalidationRegistries,
+  createMailCacheInvalidationRegistry,
   createNotesHydratorInvalidationRegistry,
   createPreferencesInvalidationRegistry,
   createSearchIndexInvalidationRegistry,
@@ -27,8 +28,15 @@ export {
   invalidateDefaultQueriesForChange,
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
+  isMailTabFocused,
   isPreferencesSyncChange,
+  reconcileMailBulkCacheForSyncChanges,
+  setMailTabFocused,
+  type CreateMailCacheInvalidationRegistryOptions,
   type InvalidateQueriesForChangesOptions,
+  type MailCacheInvalidationHandle,
+  type QuietInactiveMailRefreshInput,
+  type ReconcileMailBulkCacheResult,
   type SyncPillarInvalidationRegistry,
   type SyncPillarInvalidator,
 } from './invalidation';
@@ -80,6 +88,9 @@ export {
   DEFAULT_INBOX_SELECTION_KEY,
   isBackgroundPrefetchTarget,
   runBackgroundReadPrefetch,
+  type BackgroundPrefetchBudget,
   type BackgroundReadPrefetchResult,
+  type PrefetchMailContext,
+  type PrefetchMailOutcome,
   type RunBackgroundReadPrefetchOptions,
 } from './background-prefetch';

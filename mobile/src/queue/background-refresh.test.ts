@@ -80,7 +80,7 @@ const GOOD_CONDITIONS: BackgroundRefreshConditions = {
 };
 
 describe('runBackgroundRefresh', () => {
-  it('runs catch-up, prefetch, safe flush and mail send in that order with a 3-second lock limit on every refresh', async () => {
+  it('runs catch-up, safe flush, mail send, and prefetch in that order with a 3-second lock limit on every refresh', async () => {
     const { session, refreshCalls } = createAuth();
     const { steps, ran } = recordingSteps();
 
@@ -90,7 +90,7 @@ describe('runBackgroundRefresh', () => {
       readConditions: async () => GOOD_CONDITIONS,
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
     expect(result).toMatchObject({ taskResult: 'success', skippedReason: null, lowPower: false });
     expect(result.steps.map((step) => step.status)).toEqual([
       'completed',
@@ -137,9 +137,9 @@ describe('runBackgroundRefresh', () => {
     expect(result.lowPower).toBe(true);
     expect(result.steps).toEqual([
       { name: 'delta_catch_up', status: 'skipped', reason: 'low_power' },
-      { name: 'read_prefetch', status: 'skipped', reason: 'low_power' },
       { name: 'pending_flush', status: 'completed' },
       { name: 'mail_send', status: 'completed' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'low_power' },
     ]);
   });
 
@@ -153,7 +153,7 @@ describe('runBackgroundRefresh', () => {
       readConditions: async () => ({ ...GOOD_CONDITIONS, batteryLevel: 0.05, charging: true }),
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
   });
 
   it('skips cleanly (success) when the foreground app holds the sign-in lock past 3 seconds', async () => {
@@ -213,7 +213,7 @@ describe('runBackgroundRefresh', () => {
 
     const result = await runBackgroundRefresh({ authSession: session, steps });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
     expect(result.taskResult).toBe('failed');
     expect(result.steps[0]).toEqual({
       name: 'delta_catch_up',
@@ -222,11 +222,11 @@ describe('runBackgroundRefresh', () => {
     });
   });
 
-  it('stops before the next step when the OS ends the task', async () => {
+  it('stops before the next step when the OS ends the task (without starving pending_flush or mail_send when read_prefetch aborts)', async () => {
     const { session } = createAuth();
     const osExpiry = new AbortController();
     const { steps, ran } = recordingSteps({
-      read_prefetch: async () => {
+      pending_flush: async () => {
         osExpiry.abort();
       },
     });
@@ -237,12 +237,12 @@ describe('runBackgroundRefresh', () => {
       signal: osExpiry.signal,
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush']);
     expect(result.skippedReason).toBe('aborted');
     expect(result.taskResult).toBe('failed');
     expect(result.steps.slice(2)).toEqual([
-      { name: 'pending_flush', status: 'skipped', reason: 'aborted' },
       { name: 'mail_send', status: 'skipped', reason: 'aborted' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'aborted' },
     ]);
   });
 
@@ -301,9 +301,9 @@ describe('runBackgroundRefresh', () => {
     });
     expect(result.steps).toEqual([
       { name: 'delta_catch_up', status: 'completed' },
-      { name: 'read_prefetch', status: 'skipped', reason: 'foreground_active' },
       { name: 'pending_flush', status: 'skipped', reason: 'foreground_active' },
       { name: 'mail_send', status: 'skipped', reason: 'foreground_active' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'foreground_active' },
     ]);
   });
 

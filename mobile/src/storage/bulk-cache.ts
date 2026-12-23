@@ -325,10 +325,23 @@ export interface CachedSafeMailHtmlDocument {
   readonly [key: string]: unknown;
 }
 
+export const REMOTE_IMAGE_PROXY_URL_RE =
+  /\/api\/v1\/mail\/(?:remote-image|image-proxy)(?:\?|["'\s)&>]|$)/i;
+
+/**
+ * Returns `true` when HTML contains any Outpost signed remote-image proxy URL
+ * (`/api/v1/mail/remote-image?...` or legacy `/api/v1/mail/image-proxy?...`),
+ * which must NEVER be persisted into `cache.db` (ADR-0034).
+ */
+export function containsRemoteImageProxyUrl(html: string): boolean {
+  return REMOTE_IMAGE_PROXY_URL_RE.test(html);
+}
+
 /**
  * Enforces ADR-0034: only strictly blocked (`load_remote=false`) sanitized HTML
- * documents may ever be persisted into `cache.db`, preventing signed 24-hour
- * remote-image proxy URLs from being stored on disk.
+ * documents without any signed remote-image proxy URLs may ever be persisted
+ * into `cache.db`, preventing signed 24-hour remote-image proxy URLs from being
+ * stored on disk.
  */
 export function isSafeBlockedMailHtmlDocument(
   doc: unknown,
@@ -343,6 +356,9 @@ export function isSafeBlockedMailHtmlDocument(
   if (typeof candidate.html !== 'string' || typeof candidate.messageId !== 'string') {
     return false;
   }
+  if (containsRemoteImageProxyUrl(candidate.html)) {
+    return false;
+  }
   const policy = candidate.securityPolicy;
   if (!policy || typeof policy !== 'object') {
     return false;
@@ -355,6 +371,12 @@ export interface MailCachedConversationInput {
   readonly accountId: string;
   readonly primaryFolderId?: string | null;
   readonly folderIds?: readonly string[];
+  /**
+   * When `true`, merges `folderIds` / `primaryFolderId` with any folders already
+   * recorded for this thread instead of replacing them (used during multi-folder
+   * background backfill so threads present in multiple folders retain every link).
+   */
+  readonly mergeFolderIds?: boolean;
   readonly subject?: string | null;
   readonly latestAt?: string | null;
   readonly latestAtMs?: number;
@@ -382,6 +404,9 @@ export interface MailCachedConversationRecord<TSummary = unknown, TDetail = unkn
 export interface ListCachedMailConversationsOptions {
   readonly accountId?: string;
   readonly folderId?: string;
+  readonly folderIds?: readonly string[];
+  readonly excludeFolderIds?: readonly string[];
+  readonly isFlagged?: boolean;
   readonly beforeMs?: number;
   readonly limit?: number;
   readonly offset?: number;
@@ -444,10 +469,20 @@ export async function upsertCachedMailConversations(
         continue;
       }
       const primaryFolderId = (item.primaryFolderId ?? '').trim();
-      const folderIds = dedupeStrings([
+      const inputFolderIds = dedupeStrings([
         ...(primaryFolderId ? [primaryFolderId] : []),
         ...(item.folderIds ?? []),
       ]);
+      let folderIds = inputFolderIds;
+      const hasFolderUpdate = item.folderIds !== undefined || primaryFolderId.length > 0;
+      if (item.mergeFolderIds && hasFolderUpdate) {
+        const existingFoldersRow = await tx.getFirst<{ readonly folder_ids_json: string }>(
+          'SELECT folder_ids_json FROM mail_cached_conversations WHERE thread_id = ?',
+          [threadId],
+        );
+        const existingFolderIds = parseJsonStringArray(existingFoldersRow?.folder_ids_json);
+        folderIds = dedupeStrings([...existingFolderIds, ...inputFolderIds]);
+      }
       const latestAt = (item.latestAt ?? '').trim();
       const latestAtMs =
         item.latestAtMs !== undefined && Number.isFinite(item.latestAtMs)
@@ -458,7 +493,6 @@ export async function upsertCachedMailConversations(
 
       const hasIsRead = item.isRead !== undefined;
       const hasIsFlagged = item.isFlagged !== undefined;
-      const hasFolderUpdate = item.folderIds !== undefined || primaryFolderId.length > 0;
 
       await tx.run(
         `INSERT INTO mail_cached_conversations (
@@ -592,8 +626,13 @@ export async function listCachedMailConversations<TSummary = unknown, TDetail = 
   cache: CacheStore,
   options?: ListCachedMailConversationsOptions,
 ): Promise<MailCachedConversationRecord<TSummary, TDetail>[]> {
-  const folderIdFilter = options?.folderId?.trim() || null;
+  const includeFolderIds = dedupeStrings([
+    ...(options?.folderId ? [options.folderId] : []),
+    ...(options?.folderIds ?? []),
+  ]);
+  const excludeFolderIds = dedupeStrings(options?.excludeFolderIds ?? []);
   const accountIdFilter = options?.accountId?.trim() || null;
+  const isFlaggedFilter = options?.isFlagged;
   const beforeMsFilter =
     options?.beforeMs !== undefined && Number.isFinite(options.beforeMs)
       ? Math.floor(options.beforeMs)
@@ -602,12 +641,16 @@ export async function listCachedMailConversations<TSummary = unknown, TDetail = 
   const offset = normalizeOffset(options?.offset);
 
   return cache.withDatabase(async (db) => {
-    if (folderIdFilter) {
+    if (includeFolderIds.length === 1) {
       const whereClauses: string[] = ['cf.folder_id = ?'];
-      const params: SqliteBindValue[] = [folderIdFilter];
+      const params: SqliteBindValue[] = [includeFolderIds[0]!];
       if (accountIdFilter) {
         whereClauses.push('cf.account_id = ?');
         params.push(accountIdFilter);
+      }
+      if (isFlaggedFilter !== undefined) {
+        whereClauses.push('c.is_flagged = ?');
+        params.push(isFlaggedFilter ? 1 : 0);
       }
       if (beforeMsFilter !== null) {
         whereClauses.push('cf.latest_at_ms < ?');
@@ -628,25 +671,68 @@ export async function listCachedMailConversations<TSummary = unknown, TDetail = 
       return rows.map((row) => mapMailConversationRow<TSummary, TDetail>(row));
     }
 
+    if (includeFolderIds.length > 1) {
+      const placeholders = includeFolderIds.map(() => '?').join(', ');
+      const whereClauses: string[] = [`cf.folder_id IN (${placeholders})`];
+      const params: SqliteBindValue[] = [...includeFolderIds];
+      if (accountIdFilter) {
+        whereClauses.push('cf.account_id = ?');
+        params.push(accountIdFilter);
+      }
+      if (isFlaggedFilter !== undefined) {
+        whereClauses.push('c.is_flagged = ?');
+        params.push(isFlaggedFilter ? 1 : 0);
+      }
+      if (beforeMsFilter !== null) {
+        whereClauses.push('c.latest_at_ms < ?');
+        params.push(beforeMsFilter);
+      }
+      params.push(limit, offset);
+      const rows = await db.getAll<RawMailCachedConversationRow>(
+        `SELECT DISTINCT c.thread_id, c.account_id, c.primary_folder_id, c.folder_ids_json, c.subject,
+                c.latest_at, c.latest_at_ms, c.is_read, c.is_flagged,
+                c.summary_json, c.detail_json, c.cached_at
+         FROM mail_cached_conversation_folders cf
+         JOIN mail_cached_conversations c ON c.thread_id = cf.thread_id
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY c.latest_at_ms DESC, c.thread_id ASC
+         LIMIT ? OFFSET ?`,
+        params,
+      );
+      return rows.map((row) => mapMailConversationRow<TSummary, TDetail>(row));
+    }
+
     const whereClauses: string[] = [];
     const params: SqliteBindValue[] = [];
     if (accountIdFilter) {
-      whereClauses.push('account_id = ?');
+      whereClauses.push('c.account_id = ?');
       params.push(accountIdFilter);
     }
+    if (isFlaggedFilter !== undefined) {
+      whereClauses.push('c.is_flagged = ?');
+      params.push(isFlaggedFilter ? 1 : 0);
+    }
+    if (excludeFolderIds.length > 0) {
+      const placeholders = excludeFolderIds.map(() => '?').join(', ');
+      whereClauses.push(
+        `(c.primary_folder_id NOT IN (${placeholders}) OR EXISTS (SELECT 1 FROM mail_cached_conversation_folders ok WHERE ok.thread_id = c.thread_id AND ok.folder_id NOT IN (${placeholders})))`,
+      );
+      params.push(...excludeFolderIds, ...excludeFolderIds);
+    }
     if (beforeMsFilter !== null) {
-      whereClauses.push('latest_at_ms < ?');
+      whereClauses.push('c.latest_at_ms < ?');
       params.push(beforeMsFilter);
     }
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
     params.push(limit, offset);
 
     const rows = await db.getAll<RawMailCachedConversationRow>(
-      `SELECT thread_id, account_id, primary_folder_id, folder_ids_json, subject,
-              latest_at, latest_at_ms, is_read, is_flagged, summary_json, detail_json, cached_at
-       FROM mail_cached_conversations
+      `SELECT c.thread_id, c.account_id, c.primary_folder_id, c.folder_ids_json, c.subject,
+              c.latest_at, c.latest_at_ms, c.is_read, c.is_flagged,
+              c.summary_json, c.detail_json, c.cached_at
+       FROM mail_cached_conversations c
        ${whereSql}
-       ORDER BY latest_at_ms DESC, thread_id ASC
+       ORDER BY c.latest_at_ms DESC, c.thread_id ASC
        LIMIT ? OFFSET ?`,
       params,
     );
@@ -690,6 +776,150 @@ export async function deleteCachedMailConversationsByAccount(
   });
 }
 
+/**
+ * Removes a deleted folder from cached conversation folder links. Conversations
+ * that belonged solely to `folderId` are deleted; multi-folder conversations
+ * retain their remaining folder links.
+ */
+export async function deleteCachedMailConversationsByFolder(
+  cache: CacheStore,
+  folderId: string,
+): Promise<number> {
+  const trimmed = folderId.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  return cache.withTransaction(async (tx) => {
+    const affected = await tx.getAll<{ readonly thread_id: string }>(
+      `SELECT thread_id FROM mail_cached_conversation_folders WHERE folder_id = ?
+       UNION
+       SELECT thread_id FROM mail_cached_conversations WHERE primary_folder_id = ?`,
+      [trimmed, trimmed],
+    );
+    await tx.run('DELETE FROM mail_cached_conversation_folders WHERE folder_id = ?', [trimmed]);
+    let deleted = 0;
+    for (const row of affected) {
+      const remaining = await tx.getAll<{ readonly folder_id: string }>(
+        'SELECT folder_id FROM mail_cached_conversation_folders WHERE thread_id = ? ORDER BY folder_id ASC',
+        [row.thread_id],
+      );
+      if (remaining.length === 0) {
+        const res = await tx.run('DELETE FROM mail_cached_conversations WHERE thread_id = ?', [
+          row.thread_id,
+        ]);
+        deleted += res.changes;
+      } else {
+        const remainingIds = remaining.map((r) => r.folder_id);
+        await tx.run(
+          `UPDATE mail_cached_conversations
+           SET primary_folder_id = CASE WHEN primary_folder_id = ? THEN ? ELSE primary_folder_id END,
+               folder_ids_json = ?
+           WHERE thread_id = ?`,
+          [trimmed, remainingIds[0] ?? '', JSON.stringify(remainingIds), row.thread_id],
+        );
+      }
+    }
+    return deleted;
+  });
+}
+
+/**
+ * Reconciles cached folder memberships for `folderId` across a scanned timestamp
+ * range (`latest_at_ms >= minLatestAtMs`, or all links when `minLatestAtMs` is null):
+ * any previously cached thread in `folderId` within that range that is NOT in
+ * `observedThreadIds` has moved out of `folderId` (archived, moved, or trashed)
+ * and has its link to `folderId` removed.
+ */
+export async function reconcileCachedMailFolderLinks(
+  cache: CacheStore,
+  folderId: string,
+  observedThreadIds: readonly string[],
+  options?: {
+    readonly minLatestAtMs?: number | null;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{ readonly removedLinks: number; readonly stoppedOnDiskFull: boolean }> {
+  const trimmed = folderId.trim();
+  if (!trimmed) {
+    return { removedLinks: 0, stoppedOnDiskFull: false };
+  }
+  if (options?.diskFullGuard?.isDiskFull()) {
+    return { removedLinks: 0, stoppedOnDiskFull: true };
+  }
+
+  const keepSet = new Set(dedupeStrings(observedThreadIds));
+  const minMs =
+    options?.minLatestAtMs !== undefined &&
+    options.minLatestAtMs !== null &&
+    Number.isFinite(options.minLatestAtMs)
+      ? Math.floor(options.minLatestAtMs)
+      : null;
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const existingRows =
+          minMs !== null
+            ? await tx.getAll<{ readonly thread_id: string }>(
+                `SELECT thread_id FROM mail_cached_conversation_folders
+                 WHERE folder_id = ? AND latest_at_ms >= ?`,
+                [trimmed, minMs],
+              )
+            : await tx.getAll<{ readonly thread_id: string }>(
+                'SELECT thread_id FROM mail_cached_conversation_folders WHERE folder_id = ?',
+                [trimmed],
+              );
+
+        const staleThreadIds = existingRows
+          .map((row) => row.thread_id)
+          .filter((id) => !keepSet.has(id));
+        if (staleThreadIds.length === 0) {
+          return 0;
+        }
+
+        for (const threadId of staleThreadIds) {
+          await tx.run(
+            'DELETE FROM mail_cached_conversation_folders WHERE thread_id = ? AND folder_id = ?',
+            [threadId, trimmed],
+          );
+          const remaining = await tx.getAll<{ readonly folder_id: string }>(
+            'SELECT folder_id FROM mail_cached_conversation_folders WHERE thread_id = ? ORDER BY folder_id ASC',
+            [threadId],
+          );
+          if (remaining.length === 0) {
+            await tx.run(
+              `UPDATE mail_cached_conversations
+               SET primary_folder_id = CASE WHEN primary_folder_id = ? THEN '' ELSE primary_folder_id END,
+                   folder_ids_json = '[]'
+               WHERE thread_id = ?`,
+              [trimmed, threadId],
+            );
+          } else {
+            const remainingIds = remaining.map((r) => r.folder_id);
+            await tx.run(
+              `UPDATE mail_cached_conversations
+               SET primary_folder_id = CASE WHEN primary_folder_id = ? THEN ? ELSE primary_folder_id END,
+                   folder_ids_json = ?
+               WHERE thread_id = ?`,
+              [trimmed, remainingIds[0] ?? '', JSON.stringify(remainingIds), threadId],
+            );
+          }
+        }
+        return staleThreadIds.length;
+      },
+      { priority: options?.priority ?? 'background' },
+    );
+
+  if (options?.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { removedLinks: guarded.value, stoppedOnDiskFull: false }
+      : { removedLinks: 0, stoppedOnDiskFull: true };
+  }
+  return { removedLinks: await runTx(), stoppedOnDiskFull: false };
+}
+
 export interface MailCachedMessageInput {
   readonly messageId: string;
   readonly threadId: string;
@@ -723,7 +953,10 @@ export interface MailCachedMessageRecord<TSummary = unknown, TDetail = unknown> 
 export interface ListCachedMailMessagesOptions {
   readonly accountId?: string;
   readonly folderId?: string;
+  readonly folderIds?: readonly string[];
+  readonly excludeFolderIds?: readonly string[];
   readonly threadId?: string;
+  readonly isFlagged?: boolean;
   readonly beforeMs?: number;
   readonly order?: 'asc' | 'desc';
   readonly limit?: number;
@@ -962,13 +1195,29 @@ export async function listCachedMailMessages<TSummary = unknown, TDetail = unkno
     whereClauses.push('account_id = ?');
     params.push(options.accountId.trim());
   }
-  if (options?.folderId?.trim()) {
+  const includeFolderIds = dedupeStrings([
+    ...(options?.folderId ? [options.folderId] : []),
+    ...(options?.folderIds ?? []),
+  ]);
+  if (includeFolderIds.length === 1) {
     whereClauses.push('folder_id = ?');
-    params.push(options.folderId.trim());
+    params.push(includeFolderIds[0]!);
+  } else if (includeFolderIds.length > 1) {
+    whereClauses.push(`folder_id IN (${includeFolderIds.map(() => '?').join(', ')})`);
+    params.push(...includeFolderIds);
+  }
+  const excludeFolderIds = dedupeStrings(options?.excludeFolderIds ?? []);
+  if (excludeFolderIds.length > 0) {
+    whereClauses.push(`folder_id NOT IN (${excludeFolderIds.map(() => '?').join(', ')})`);
+    params.push(...excludeFolderIds);
   }
   if (options?.threadId?.trim()) {
     whereClauses.push('thread_id = ?');
     params.push(options.threadId.trim());
+  }
+  if (options?.isFlagged !== undefined) {
+    whereClauses.push('is_flagged = ?');
+    params.push(options.isFlagged ? 1 : 0);
   }
   if (options?.beforeMs !== undefined && Number.isFinite(options.beforeMs)) {
     whereClauses.push('date_ms < ?');
