@@ -178,7 +178,11 @@ type CalendarEventInvitation struct {
 type CalendarEventTrash struct {
 	ID                  string         `json:"id"`
 	WorkspaceID         string         `json:"workspace_id"`
-	CalendarID          string         `json:"calendar_id"`
+	CalendarID          sql.NullString `json:"calendar_id"`
+	OriginalCalendarID  string         `json:"original_calendar_id"`
+	CalendarName        string         `json:"calendar_name"`
+	CalendarColor       string         `json:"calendar_color"`
+	CalendarTrashID     sql.NullString `json:"calendar_trash_id"`
 	Uid                 string         `json:"uid"`
 	DavName             sql.NullString `json:"dav_name"`
 	Ical                string         `json:"ical"`
@@ -236,6 +240,20 @@ type CalendarSubscription struct {
 	ValidatorUrlHash string `json:"validator_url_hash"`
 	Etag             string `json:"etag"`
 	LastModified     string `json:"last_modified"`
+}
+
+type CalendarTrash struct {
+	ID               string `json:"id"`
+	WorkspaceID      string `json:"workspace_id"`
+	Name             string `json:"name"`
+	Slug             string `json:"slug"`
+	Color            string `json:"color"`
+	Hidden           bool   `json:"hidden"`
+	DavExposed       bool   `json:"dav_exposed"`
+	DavColorAlpha    string `json:"dav_color_alpha"`
+	DavSymbolicColor string `json:"dav_symbolic_color"`
+	DavOrder         int64  `json:"dav_order"`
+	DeletedAt        string `json:"deleted_at"`
 }
 
 type CalendarTrashFt struct {

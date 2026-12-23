@@ -34,6 +34,7 @@ type SearchHit struct {
 	ID               string
 	CalendarID       string
 	Calendar         string
+	CalendarTrashID  string
 	Start            string
 	RecurrenceID     string
 	SummaryHighlight fts.HighlightedText
@@ -101,6 +102,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, in SearchParam
 	}
 	match := fts.Match(fts.WorkspaceToken(workspaceID), "{summary location attendees description}", positive, excluded)
 	now := s.clock.Now()
+	cutoff := s.trashCutoff()
 	err = s.store.ReadTxSQL(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		q := sqlcgen.New(tx)
 		if in.CalendarID != "" {
@@ -112,7 +114,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, in SearchParam
 			return nil
 		}
 
-		query, args := buildCalendarSearchQuery(workspaceID, match, in.CalendarID, len(positive) > 0, inTrash, window, in.Cursor != "", rank, cursor.ID, source, in.Limit)
+		query, args := buildCalendarSearchQuery(workspaceID, match, in.CalendarID, len(positive) > 0, inTrash, cutoff, window, in.Cursor != "", rank, cursor.ID, source, in.Limit)
 		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
@@ -128,7 +130,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, in SearchParam
 			var hit SearchHit
 			var source, summary, marked, location, attendees, description, deletedAt string
 			var score float64
-			if err := rows.Scan(&hit.ID, &hit.CalendarID, &hit.Calendar, &source, &hit.Start, &summary,
+			if err := rows.Scan(&hit.ID, &hit.CalendarID, &hit.Calendar, &hit.CalendarTrashID, &source, &hit.Start, &summary,
 				&score, &marked, &location, &attendees, &description, &deletedAt); err != nil {
 				return err
 			}
@@ -141,7 +143,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, in SearchParam
 					var rawIcal string
 					var recurring bool
 					if inTrash {
-						tr, err := q.GetCalendarEventTrash(ctx, sqlcgen.GetCalendarEventTrashParams{WorkspaceID: workspaceID, ID: hit.ID})
+						tr, err := q.GetCalendarEventTrash(ctx, sqlcgen.GetCalendarEventTrashParams{WorkspaceID: workspaceID, ID: hit.ID, Cutoff: cutoff})
 						if err != nil {
 							return err
 						}
@@ -213,31 +215,47 @@ func (s *Service) Search(ctx context.Context, workspaceID string, in SearchParam
 	return result, MapError(err)
 }
 
-func buildCalendarSearchQuery(workspaceID, match, calendarID string, hasTerms, inTrash bool, window *OccurrenceWindow, hasCursor bool, rank float64, cursorID, source string, limit int) (string, []any) {
-	ftsTable := "calendar_fts"
-	eventTable := "calendar_events"
-	deletedExpr := "''"
+func buildCalendarSearchQuery(workspaceID, match, calendarID string, hasTerms, inTrash bool, trashCutoff string, window *OccurrenceWindow, hasCursor bool, rank float64, cursorID, source string, limit int) (string, []any) {
+	var query string
+	var args []any
 	if inTrash {
-		ftsTable = "calendar_trash_fts"
-		eventTable = "calendar_event_trash"
-		deletedExpr = "e.deleted_at"
-	}
-	// Explicit snippet columns keep the indexed scope tokens out of excerpts.
-	query := fmt.Sprintf(`WITH matches AS (
-SELECT e.id, c.id AS calendar_id, c.name, %[1]s.recurrence_id AS source,
-    %[1]s.starts_at, %[1]s.summary,
-    CASE WHEN ?1 THEN bm25(%[1]s, 0, 0, 0, 0, 0, 12, 5, 4, 1) ELSE 0 END AS score,
-    highlight(%[1]s, 5, ?2, ?3) AS marked,
-    CASE WHEN ?1 THEN snippet(%[1]s, 6, ?2, ?3, '…', 20) ELSE '' END AS location,
-    CASE WHEN ?1 THEN snippet(%[1]s, 7, ?2, ?3, '…', 20) ELSE '' END AS attendees,
-    CASE WHEN ?1 THEN snippet(%[1]s, 8, ?2, ?3, '…', 20) ELSE '' END AS description,
-    %[3]s AS deleted_at
-FROM %[1]s
-JOIN %[2]s e ON e.id = %[1]s.event_id
+		// Explicit snippet columns keep the indexed scope tokens out of excerpts.
+		// LEFT JOIN calendars so trashed events whose original Calendar was deleted
+		// (or bundled into calendar_trash) still return their snapshotted Calendar name.
+		query = `WITH matches AS (
+SELECT e.id, COALESCE(e.calendar_id, '') AS calendar_id, COALESCE(c.name, e.calendar_name) AS name, COALESCE(e.calendar_trash_id, '') AS calendar_trash_id,
+    calendar_trash_fts.recurrence_id AS source,
+    calendar_trash_fts.starts_at, calendar_trash_fts.summary,
+    CASE WHEN ?1 THEN bm25(calendar_trash_fts, 0, 0, 0, 0, 0, 12, 5, 4, 1) ELSE 0 END AS score,
+    highlight(calendar_trash_fts, 5, ?2, ?3) AS marked,
+    CASE WHEN ?1 THEN snippet(calendar_trash_fts, 6, ?2, ?3, '…', 20) ELSE '' END AS location,
+    CASE WHEN ?1 THEN snippet(calendar_trash_fts, 7, ?2, ?3, '…', 20) ELSE '' END AS attendees,
+    CASE WHEN ?1 THEN snippet(calendar_trash_fts, 8, ?2, ?3, '…', 20) ELSE '' END AS description,
+    e.deleted_at AS deleted_at
+FROM calendar_trash_fts
+JOIN calendar_event_trash e ON e.id = calendar_trash_fts.event_id
+LEFT JOIN calendars c ON c.workspace_id = e.workspace_id AND c.id = e.calendar_id
+WHERE calendar_trash_fts MATCH ?4 AND e.workspace_id = ?5 AND e.deleted_at > ?6
+`
+		args = []any{hasTerms, fts.HighlightStart, fts.HighlightEnd, match, workspaceID, trashCutoff}
+	} else {
+		// Explicit snippet columns keep the indexed scope tokens out of excerpts.
+		query = `WITH matches AS (
+SELECT e.id, c.id AS calendar_id, c.name, '' AS calendar_trash_id, calendar_fts.recurrence_id AS source,
+    calendar_fts.starts_at, calendar_fts.summary,
+    CASE WHEN ?1 THEN bm25(calendar_fts, 0, 0, 0, 0, 0, 12, 5, 4, 1) ELSE 0 END AS score,
+    highlight(calendar_fts, 5, ?2, ?3) AS marked,
+    CASE WHEN ?1 THEN snippet(calendar_fts, 6, ?2, ?3, '…', 20) ELSE '' END AS location,
+    CASE WHEN ?1 THEN snippet(calendar_fts, 7, ?2, ?3, '…', 20) ELSE '' END AS attendees,
+    CASE WHEN ?1 THEN snippet(calendar_fts, 8, ?2, ?3, '…', 20) ELSE '' END AS description,
+    '' AS deleted_at
+FROM calendar_fts
+JOIN calendar_events e ON e.id = calendar_fts.event_id
 JOIN calendars c ON c.workspace_id = e.workspace_id AND c.id = e.calendar_id
-WHERE %[1]s MATCH ?4 AND e.workspace_id = ?5
-`, ftsTable, eventTable, deletedExpr)
-	args := []any{hasTerms, fts.HighlightStart, fts.HighlightEnd, match, workspaceID}
+WHERE calendar_fts MATCH ?4 AND e.workspace_id = ?5
+`
+		args = []any{hasTerms, fts.HighlightStart, fts.HighlightEnd, match, workspaceID}
+	}
 	if calendarID != "" {
 		query += " AND e.calendar_id = ?"
 		args = append(args, calendarID)

@@ -415,3 +415,141 @@ test('exits Calendar Trash on phone via Back to Calendar, view menu re-select, a
   await expect(page.getByTestId('calendar-trash')).toHaveCount(0);
   await expect(morningRun).toBeVisible();
 });
+
+test('moves a local Calendar to recoverable bundle Trash, keeps pre-trashed events independent, searches in:trash into the bundle, and restores atomically across Surface styles', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const projectCal = await post<{ id: string }>(context, origin, '/calendars', { name: 'Projects' });
+
+  const kickoff = await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: projectCal.id,
+    summary: 'Project Kickoff',
+    start: '2027-03-16T10:00:00',
+    end: '2027-03-16T11:00:00',
+  });
+  const milestone = await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: projectCal.id,
+    summary: 'Milestone Review',
+    start: '2027-03-17T14:00:00',
+    end: '2027-03-17T15:00:00',
+  });
+  const solo = await post<{ id: string; etag: string }>(context, origin, '/calendar/events', {
+    calendar_id: projectCal.id,
+    summary: 'Solo Pre-Trashed Event',
+    start: '2027-03-18T09:00:00',
+    end: '2027-03-18T10:00:00',
+  });
+
+  // Individually trash solo BEFORE moving the Projects Calendar to Trash.
+  const delSoloRes = await context.request.delete(`${origin}/api/v1/calendar/events/${solo.id}`, {
+    headers: { Origin: origin, 'If-Match': solo.etag },
+  });
+  expect(delSoloRes.ok()).toBe(true);
+
+  const clientErrors: string[] = [];
+  page.on('response', (response) => {
+    if (response.status() >= 400 && response.status() < 500) {
+      clientErrors.push(`${response.status()} ${response.url()}`);
+    }
+  });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  await expect(page.getByRole('button', { name: 'Project Kickoff', exact: true })).toBeVisible();
+
+  // Move local Calendar "Projects" to Trash, then click Undo in the toast to bring it right back.
+  await page.getByRole('button', { name: 'Options for Projects', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash…', exact: true }).click();
+  const confirmUndo = page.getByTestId('delete-calendar');
+  await expect(confirmUndo).toBeVisible();
+  await expect(confirmUndo).toContainText('move to Trash for 30 days');
+  await confirmUndo.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Project Kickoff', exact: true })).toHaveCount(0);
+  const undoToast = page.getByTestId('toast').filter({ hasText: 'Moved "Projects" to Trash' });
+  await expect(undoToast).toBeVisible();
+  await undoToast.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Project Kickoff', exact: true })).toBeVisible();
+
+  // Move local Calendar "Projects" to Trash again to inspect & restore from Calendar Trash.
+  await page.getByRole('button', { name: 'Options for Projects', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash…', exact: true }).click();
+  const confirm = page.getByTestId('delete-calendar');
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Project Kickoff', exact: true })).toHaveCount(0);
+
+  // in:trash search finds bundled Project Kickoff and clicking opens Calendar Trash with the bundle expanded.
+  await searchIn(page, 'calendar', 'in:trash Kickoff');
+  await expect(page.locator('#calendar-search-results')).toContainText('Project Kickoff');
+  await expect(page.locator('#calendar-search-results')).toContainText('In Trash');
+  await page.locator('#calendar-search-results').getByRole('button', { name: /Project Kickoff/ }).click();
+
+  await expect(page.getByTestId('calendar-trash')).toBeVisible();
+  const calTrashRow = page.getByTestId('calendar-trash-list').locator('[data-testid^="calendar-trash-calendar-row-"]');
+  await expect(calTrashRow).toHaveCount(1);
+  await expect(calTrashRow).toContainText('Projects');
+  await expect(calTrashRow).toContainText('2 events');
+
+  // Pre-trashed solo event stays independent with "Formerly in Projects"; bundled events are NOT duplicated as loose rows.
+  await expect(page.getByTestId(`calendar-trash-row-${solo.id}`)).toContainText('Solo Pre-Trashed Event');
+  await expect(page.getByTestId(`calendar-trash-row-${solo.id}`)).toContainText('Formerly in Projects');
+  await expect(page.getByTestId(`calendar-trash-row-${kickoff.id}`)).toHaveCount(0);
+  await expect(page.getByTestId(`calendar-trash-row-${milestone.id}`)).toHaveCount(0);
+
+  // Expanded bundle preview shows both bundled events.
+  const bundleEvents = calTrashRow.locator('[data-testid^="calendar-trash-calendar-events-"]');
+  await expect(bundleEvents).toBeVisible();
+  await expect(bundleEvents).toContainText('Project Kickoff');
+  await expect(bundleEvents).toContainText('Milestone Review');
+
+  // Verify the trashed bundle preview renders distinctly across all three Surface styles in Light & Dark modes.
+  for (const theme of ['light', 'dark'] as const) {
+    const stylesBySurface: Record<string, { radius: string; borderLeft: string; bg: string }> = {};
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      await page.evaluate(({ nextTheme, nextSurface }) => {
+        document.documentElement.dataset.theme = nextTheme;
+        document.documentElement.dataset.surface = nextSurface;
+      }, { nextTheme: theme, nextSurface: surface });
+      stylesBySurface[surface] = await bundleEvents.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { radius: cs.borderRadius, borderLeft: cs.borderLeftWidth, bg: cs.backgroundColor };
+      });
+    }
+    expect(stylesBySurface.inset!.borderLeft).toBe('1px');
+    expect(stylesBySurface.inset!.radius).not.toBe('0px');
+    expect(stylesBySurface.hybrid!.borderLeft).toBe('0px');
+    expect(stylesBySurface.hybrid!.radius).not.toBe('0px');
+    expect(stylesBySurface.hybrid!.radius).not.toBe(stylesBySurface.inset!.radius);
+    expect(stylesBySurface.flat!.borderLeft).toBe('0px');
+    expect(stylesBySurface.flat!.radius).toBe('0px');
+    expect(stylesBySurface.flat!.bg).not.toBe(stylesBySurface.hybrid!.bg);
+  }
+
+  // Restore the Calendar bundle atomically -> Projects, Kickoff, and Milestone return; solo stays independent in Trash AND relinks to Projects.
+  await calTrashRow.getByRole('button', { name: 'Restore Projects', exact: true }).click();
+  await expect(calTrashRow).toHaveCount(0);
+  await expect(page.getByTestId(`calendar-trash-row-${solo.id}`)).toBeVisible();
+  await expect(page.getByTestId(`calendar-trash-row-${solo.id}`)).not.toContainText('Formerly in');
+
+  // Restore solo event too, then switch back to Week view and confirm all 3 events are live!
+  await page.getByTestId(`calendar-trash-restore-${solo.id}`).click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+  await page.getByTestId('calendar-trash-back').click();
+  await expect(page.getByRole('button', { name: 'Project Kickoff', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Milestone Review', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Solo Pre-Trashed Event', exact: true })).toBeVisible();
+
+  // Move Projects to Trash again and permanently delete it from Trash.
+  await page.getByRole('button', { name: 'Options for Projects', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash…', exact: true }).click();
+  await page.getByTestId('delete-calendar').getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  await page.getByTestId('calendar-trash-nav').click();
+  const secondCalTrashRow = page.getByTestId('calendar-trash-list').locator('[data-testid^="calendar-trash-calendar-row-"]');
+  await expect(secondCalTrashRow).toHaveCount(1);
+  await secondCalTrashRow.getByRole('button', { name: 'Delete Projects permanently', exact: true }).click();
+  const delConfirm = page.getByTestId('calendar-trash-delete-confirm');
+  await expect(delConfirm).toBeVisible();
+  await delConfirm.getByRole('button', { name: 'Delete permanently', exact: true }).click();
+  await expect(page.getByTestId('calendar-trash-empty')).toBeVisible();
+
+  expect(clientErrors).toEqual([]);
+});

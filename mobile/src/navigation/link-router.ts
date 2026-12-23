@@ -2135,9 +2135,9 @@ export async function resolveCalendarEventOverlayTarget(
     };
   }
 
-  // Server resolveItemLinkEventTx queries only live `calendar_events` and never
-  // inspects `calendar_trash`, so trashed events come back as `status: 'deleted'`.
-  // Check Calendar Trash to distinguish In Trash events from permanently deleted ones.
+  // Older servers before `resolve-item-link` inspected `calendar_event_trash`
+  // return `status: 'deleted'` for trashed events; keep paging Calendar Trash
+  // as a backwards-compatible fallback.
   try {
     const trashedItem = await findEventInCalendarTrash(apiClient, target.id, signal);
     if (trashedItem) {

@@ -70,6 +70,24 @@ func (q *Queries) CreateSyncConnection(ctx context.Context, arg CreateSyncConnec
 	return err
 }
 
+const deleteCalendarEventTrashByCalendar = `-- name: DeleteCalendarEventTrashByCalendar :execrows
+DELETE FROM calendar_event_trash
+WHERE workspace_id = ? AND calendar_id = ?
+`
+
+type DeleteCalendarEventTrashByCalendarParams struct {
+	WorkspaceID string         `json:"workspace_id"`
+	CalendarID  sql.NullString `json:"calendar_id"`
+}
+
+func (q *Queries) DeleteCalendarEventTrashByCalendar(ctx context.Context, arg DeleteCalendarEventTrashByCalendarParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteCalendarEventTrashByCalendar, arg.WorkspaceID, arg.CalendarID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteSubscriptionCalendar = `-- name: DeleteSubscriptionCalendar :exec
 DELETE FROM calendars WHERE workspace_id = ? AND id = ?
 `
@@ -255,6 +273,40 @@ func (q *Queries) LinkSubscriptionCalendar(ctx context.Context, arg LinkSubscrip
 		&i.DavOrder,
 	)
 	return i, err
+}
+
+const listCalendarEventTrashIDsByCalendar = `-- name: ListCalendarEventTrashIDsByCalendar :many
+SELECT id FROM calendar_event_trash
+WHERE workspace_id = ? AND calendar_id = ?
+ORDER BY id ASC
+`
+
+type ListCalendarEventTrashIDsByCalendarParams struct {
+	WorkspaceID string         `json:"workspace_id"`
+	CalendarID  sql.NullString `json:"calendar_id"`
+}
+
+func (q *Queries) ListCalendarEventTrashIDsByCalendar(ctx context.Context, arg ListCalendarEventTrashIDsByCalendarParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCalendarEventTrashIDsByCalendar, arg.WorkspaceID, arg.CalendarID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listDueCalendarSubscriptions = `-- name: ListDueCalendarSubscriptions :many

@@ -546,17 +546,26 @@ func runPurgeTrashedCalendarEvents(
 	cutoff := db.FormatTime(clk.Now().UTC().Add(-CalendarTrashRetentionWindow))
 	var purged int64
 	err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		expired, err := q.ListExpiredCalendarEventTrash(ctx, cutoff)
+		expiredEvents, err := q.ListExpiredCalendarEventTrash(ctx, cutoff)
 		if err != nil {
 			return err
 		}
-		if len(expired) == 0 {
+		expiredCalendars, err := q.ListExpiredCalendarTrash(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		if len(expiredEvents) == 0 && len(expiredCalendars) == 0 {
 			return nil
+		}
+		if len(expiredCalendars) > 0 {
+			if _, err := q.DeleteExpiredCalendarTrash(ctx, cutoff); err != nil {
+				return err
+			}
 		}
 		if _, err := q.DeleteExpiredCalendarEventTrash(ctx, cutoff); err != nil {
 			return err
 		}
-		for _, item := range expired {
+		for _, item := range expiredEvents {
 			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
 				WorkspaceID:  item.WorkspaceID,
 				Pillar:       "calendar",
@@ -571,7 +580,22 @@ func runPurgeTrashedCalendarEvents(
 				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
 			}
 		}
-		purged = int64(len(expired))
+		for _, item := range expiredCalendars {
+			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
+				WorkspaceID:  item.WorkspaceID,
+				Pillar:       "calendar",
+				ResourceType: "calendar_collection_trash",
+				ResourceID:   item.ID,
+				Op:           wsync.OpDelete,
+			})
+			if err != nil {
+				return err
+			}
+			if syncSvc != nil {
+				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
+			}
+		}
+		purged = int64(len(expiredEvents) + len(expiredCalendars))
 		return nil
 	})
 	return purged, err

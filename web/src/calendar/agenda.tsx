@@ -294,6 +294,8 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   const snoozeTaskMutation = useSnoozeTask(userID);
   const [calendarForm, setCalendarForm] = useState<Calendar | 'new'>();
   const [calendarSeedName, setCalendarSeedName] = useState('');
+  const [deleteCalendarConfirm, setDeleteCalendarConfirm] = useState<Calendar | null>(null);
+  const [expandedTrashCalendar, setExpandedTrashCalendar] = useState<{ id: string; seq: number } | null>(null);
   // The button the calendar form opened from; its popover sits beside it.
   const calendarAnchor = useRef<HTMLElement | null>(null);
   const [localEvent, setEventForm] = useState<EventForm | undefined>(() => {
@@ -750,6 +752,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   }, [onNavigate, search.view, search.date, search.trash, search.q, search.event, search.occurrence, search.occurrenceDate]);
 
   const exitTrash = useCallback(() => {
+    setExpandedTrashCalendar(null);
     onNavigate({ view: search.view, date: search.date });
   }, [onNavigate, search.view, search.date]);
 
@@ -758,6 +761,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     shortcutCardOpen ||
     eventForm ||
     calendarForm ||
+    deleteCalendarConfirm ||
     openTaskRef ||
     snoozeDialogTask ||
     confirmReplaceDraftSeed ||
@@ -1140,11 +1144,147 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     getNextPageParam: (page) => page.next_cursor ?? undefined,
   });
 
+  const calendarTrashQuery = useInfiniteQuery({
+    queryKey: ['calendar', userID, 'calendar-trash'],
+    enabled: Boolean(search.trash),
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam, signal }) => requireData(await apiClient.GET('/api/v1/calendar/trash/calendars', {
+      params: { query: { cursor: pageParam, limit: 50 } },
+      signal,
+    })),
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+  });
+
   const trashItems = useMemo(
     () => trashQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
     [trashQuery.data],
   );
-  const trashRetentionDays = trashQuery.data?.pages[0]?.retention_days ?? 30;
+  const trashCalendars = useMemo(
+    () => calendarTrashQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
+    [calendarTrashQuery.data],
+  );
+  const trashRetentionDays = trashQuery.data?.pages[0]?.retention_days ?? calendarTrashQuery.data?.pages[0]?.retention_days ?? 30;
+
+  const trashPagedList = useMemo(() => ({
+    hasNextPage: Boolean(trashQuery.hasNextPage || calendarTrashQuery.hasNextPage),
+    isFetching: trashQuery.isFetching || calendarTrashQuery.isFetching,
+    isFetchingNextPage: trashQuery.isFetchingNextPage || calendarTrashQuery.isFetchingNextPage,
+    isFetchNextPageError: trashQuery.isFetchNextPageError || calendarTrashQuery.isFetchNextPageError,
+    fetchNextPage: async () => {
+      const jobs: Array<Promise<unknown>> = [];
+      if (trashQuery.hasNextPage && !trashQuery.isFetchingNextPage) {
+        jobs.push(trashQuery.fetchNextPage());
+      }
+      if (calendarTrashQuery.hasNextPage && !calendarTrashQuery.isFetchingNextPage) {
+        jobs.push(calendarTrashQuery.fetchNextPage());
+      }
+      await Promise.all(jobs);
+    },
+  }), [
+    trashQuery.hasNextPage,
+    trashQuery.isFetching,
+    trashQuery.isFetchingNextPage,
+    trashQuery.isFetchNextPageError,
+    trashQuery.fetchNextPage,
+    calendarTrashQuery.hasNextPage,
+    calendarTrashQuery.isFetching,
+    calendarTrashQuery.isFetchingNextPage,
+    calendarTrashQuery.isFetchNextPageError,
+    calendarTrashQuery.fetchNextPage,
+  ]);
+
+  const loadTrashCalendarDetail = useCallback(async (id: string) => requireData(
+    await apiClient.GET('/api/v1/calendar/trash/calendars/{id}', {
+      params: { path: { id } },
+    }),
+  ), []);
+
+  const deleteCalendarMutation = useMutation({
+    mutationFn: async (calendar: Calendar) => {
+      checkResponse(await apiClient.DELETE('/api/v1/calendars/{id}', {
+        params: { path: { id: calendar.id }, header: { 'If-Match': calendar.etag } },
+      }));
+    },
+    onSuccess: async (_data, calendar) => {
+      setDeleteCalendarConfirm(null);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['calendar', userID] }),
+        client.invalidateQueries({ queryKey: ['tasks', userID] }),
+      ]);
+      showToast({
+        ...formatSingleTrashToast(calendar.name, 'calendar'),
+        action: {
+          label: 'Undo',
+          run: () => {
+            void (async () => {
+              try {
+                requireData(await apiClient.POST('/api/v1/calendar/trash/calendars/{id}/restore', {
+                  params: { path: { id: calendar.id } },
+                }));
+                await Promise.all([
+                  client.invalidateQueries({ queryKey: ['calendar', userID] }),
+                  client.invalidateQueries({ queryKey: ['preferences', userID] }),
+                  client.invalidateQueries({ queryKey: ['tasks', userID] }),
+                ]);
+              } catch (failure) {
+                showToast({
+                  tone: 'error',
+                  message: `Could not restore ${calendar.name}`,
+                  detail: failure instanceof Error ? failure.message : undefined,
+                });
+              }
+            })();
+          },
+        },
+      });
+    },
+  });
+
+  const restoreCalendarTrashMutation = useMutation({
+    mutationFn: async ({ calendarID }: { calendarID: string; name?: string }) => requireData(
+      await apiClient.POST('/api/v1/calendar/trash/calendars/{id}/restore', {
+        params: { path: { id: calendarID } },
+      }),
+    ),
+    onSuccess: async (data) => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['calendar', userID] }),
+        client.invalidateQueries({ queryKey: ['preferences', userID] }),
+        client.invalidateQueries({ queryKey: ['tasks', userID] }),
+      ]);
+      showToast({ message: `Restored "${data.calendar.name}"` });
+    },
+    onError: (failure) => {
+      showToast({
+        message: 'Could not restore the calendar',
+        detail: failure instanceof Error ? failure.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const permanentDeleteCalendarTrashMutation = useMutation({
+    mutationFn: async (calendarID: string) => {
+      checkResponse(await apiClient.DELETE('/api/v1/calendar/trash/calendars/{id}', {
+        params: { path: { id: calendarID } },
+      }));
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['calendar', userID, 'calendar-trash'] }),
+        client.invalidateQueries({ queryKey: ['calendar', userID, 'trash'] }),
+        client.invalidateQueries({ queryKey: ['calendar', userID, 'search'] }),
+      ]);
+      showToast({ message: 'Calendar permanently deleted' });
+    },
+    onError: (failure) => {
+      showToast({
+        message: 'Could not delete the calendar permanently',
+        detail: failure instanceof Error ? failure.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
 
   const restoreTrashMutation = useMutation({
     mutationFn: async ({ eventID }: { eventID: string; silent?: boolean }) => requireData(await apiClient.POST('/api/v1/calendar/trash/{id}/restore', {
@@ -1192,6 +1332,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     onSuccess: async () => {
       await Promise.all([
         client.invalidateQueries({ queryKey: ['calendar', userID, 'trash'] }),
+        client.invalidateQueries({ queryKey: ['calendar', userID, 'calendar-trash'] }),
         client.invalidateQueries({ queryKey: ['calendar', userID, 'search'] }),
       ]);
       showToast({ message: 'Calendar Trash emptied' });
@@ -1443,6 +1584,9 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
       setSelected(undefined);
       selectedEvent.current = undefined;
       setDraft(undefined);
+      setExpandedTrashCalendar((prev) => (hit.calendar_trash_id
+        ? { id: hit.calendar_trash_id, seq: (prev?.seq ?? 0) + 1 }
+        : null));
       onNavigate({ view: search.view, date: search.date, trash: true });
       return;
     }
@@ -1513,6 +1657,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
   // Shared menu items for both each sidebar Calendar's ⋯ button and right-click ContextMenu.
   function renderCalendarMenuItems(calendar: Calendar) {
     const color = calendar.color.toLowerCase();
+    const isLocalWritable = !calendar.sync_connection_id && !calendar.read_only;
     return (
       <>
         <MenuItem className="menu-item" disabled={pending} onClick={() => opensForm(() => openCalendar(calendar,
@@ -1528,6 +1673,23 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
             </MenuRadioItem>
           ))}
         </MenuRadioGroup>
+        {isLocalWritable && (
+          <>
+            <MenuSeparator className="menu-separator" />
+            <MenuItem
+              className="menu-item"
+              data-tone="danger"
+              disabled={pending || deleteCalendarMutation.isPending}
+              onClick={() => opensForm(() => {
+                setCalendarsSheet(false);
+                deleteCalendarMutation.reset();
+                setDeleteCalendarConfirm(calendar);
+              })}
+            >
+              Move to Trash…
+            </MenuItem>
+          </>
+        )}
       </>
     );
   }
@@ -1844,22 +2006,34 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
           {search.trash ? (
             <CalendarTrashView
               items={trashItems}
+              calendars={trashCalendars}
+              hasMoreEvents={Boolean(trashQuery.hasNextPage)}
+              hasMoreCalendars={Boolean(calendarTrashQuery.hasNextPage)}
+              initialExpandedCalendar={expandedTrashCalendar}
               retentionDays={trashRetentionDays}
               timezone={clock.zone}
               format={format}
-              loading={trashQuery.isPending}
-              error={trashQuery.isError && !trashQuery.data
-                ? (trashQuery.error instanceof Error ? trashQuery.error : new Error('Could not load Trash.'))
+              loading={trashQuery.isPending || calendarTrashQuery.isPending}
+              error={(trashQuery.isError && !trashQuery.data) || (calendarTrashQuery.isError && !calendarTrashQuery.data)
+                ? ((trashQuery.error ?? calendarTrashQuery.error) instanceof Error
+                  ? (trashQuery.error ?? calendarTrashQuery.error) as Error
+                  : new Error('Could not load Trash.'))
                 : null}
-              list={trashQuery}
-              pageCount={trashQuery.data?.pages.length ?? 0}
-              pendingRestore={restoreTrashMutation.isPending}
-              pendingPermanentDelete={permanentDeleteTrashMutation.isPending}
+              list={trashPagedList}
+              pageCount={Math.max(trashQuery.data?.pages.length ?? 0, calendarTrashQuery.data?.pages.length ?? 0)}
+              pendingRestore={restoreTrashMutation.isPending || restoreCalendarTrashMutation.isPending}
+              pendingPermanentDelete={permanentDeleteTrashMutation.isPending || permanentDeleteCalendarTrashMutation.isPending}
               pendingEmptyTrash={emptyTrashMutation.isPending}
               onBack={exitTrash}
-              onRetry={() => { void trashQuery.refetch(); }}
+              onRetry={() => {
+                void trashQuery.refetch();
+                void calendarTrashQuery.refetch();
+              }}
               onRestore={(item) => { void restoreTrashMutation.mutate({ eventID: item.id }); }}
               onPermanentDelete={async (item) => { await permanentDeleteTrashMutation.mutateAsync(item.id); }}
+              onRestoreCalendar={(cal) => { void restoreCalendarTrashMutation.mutate({ calendarID: cal.id, name: cal.name }); }}
+              onPermanentDeleteCalendar={async (cal) => { await permanentDeleteCalendarTrashMutation.mutateAsync(cal.id); }}
+              onLoadCalendarDetail={loadTrashCalendarDetail}
               onEmptyTrash={async () => { await emptyTrashMutation.mutateAsync(); }}
             />
           ) : calendars.isSuccess && events.isSuccess && (
@@ -1912,6 +2086,19 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
           setDraft(undefined);
           setError('');
         }} onMore={draftOptions} />}
+      {deleteCalendarConfirm && (
+        <ConfirmDialog
+          title={`Move ${deleteCalendarConfirm.name} to Trash?`}
+          message="This calendar and its events will move to Trash for 30 days. You can restore them together from Trash."
+          confirmLabel="Move to Trash"
+          destructive
+          pending={deleteCalendarMutation.isPending}
+          error={deleteCalendarMutation.error?.message}
+          testID="delete-calendar"
+          onConfirm={() => { deleteCalendarMutation.mutate(deleteCalendarConfirm); }}
+          close={() => { if (!deleteCalendarMutation.isPending) setDeleteCalendarConfirm(null); }}
+        />
+      )}
       {confirmReplaceDraftSeed && (
         <ConfirmDialog
           title="Discard your unsaved event draft?"

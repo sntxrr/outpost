@@ -29,6 +29,9 @@ type ResolveItemLinkParams struct {
 	FallbackKey  string
 	RecurrenceID string
 	Date         string
+	// Now optionally supplies the reference clock for Trash retention cutoffs;
+	// zero defaults to time.Now().UTC().
+	Now time.Time
 }
 
 // ItemLinkResolution is the JSON response of POST /api/v1/notes/resolve-item-link,
@@ -91,6 +94,11 @@ func ResolveItemLink(
 	recurrenceID := strings.TrimSpace(params.RecurrenceID)
 	reqDate := validateCivilDate(strings.TrimSpace(params.Date))
 
+	now := params.Now.UTC()
+	if params.Now.IsZero() {
+		now = time.Now().UTC()
+	}
+
 	var out ItemLinkResolution
 	err = store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		var rErr error
@@ -98,7 +106,7 @@ func ResolveItemLink(
 		case LinkKindEmail:
 			out, rErr = resolveItemLinkEmailTx(ctx, q, workspaceID, targetID, fallbackKey)
 		case LinkKindEvent:
-			out, rErr = resolveItemLinkEventTx(ctx, q, workspaceID, targetID, fallbackKey, recurrenceID, reqDate)
+			out, rErr = resolveItemLinkEventTx(ctx, q, workspaceID, targetID, fallbackKey, recurrenceID, reqDate, now)
 		case LinkKindFile, LinkKindNote:
 			out, rErr = resolveItemLinkDriveTx(ctx, q, workspaceID, kind, targetID)
 		case LinkKindContact:
@@ -226,28 +234,71 @@ func itemLinkFromMailMessage(msg resolvedMailTarget, status, fallbackMsgID strin
 	}
 }
 
+const calendarTrashRetentionWindow = 30 * 24 * time.Hour
+
 func resolveItemLinkEventTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,
 	workspaceID, targetID, fallbackKey, recurrenceID, reqDate string,
+	now time.Time,
 ) (ItemLinkResolution, error) {
 	resolved, err := resolveEventTargetTx(ctx, q, workspaceID, targetID, fallbackKey)
 	if err != nil {
 		return ItemLinkResolution{}, err
 	}
-	if !resolved.Found {
-		return deletedItemLinkResolution(ResolveItemLinkParams{
-			Kind:         LinkKindEvent,
-			TargetID:     targetID,
-			FallbackKey:  fallbackKey,
-			RecurrenceID: recurrenceID,
-			Date:         reqDate,
-		}), nil
+	if resolved.Found {
+		return itemLinkFromCalendarEvent(resolved, ItemLinkStatusLive, fallbackKey, recurrenceID, reqDate), nil
 	}
-	return itemLinkFromCalendarEvent(resolved, fallbackKey, recurrenceID, reqDate), nil
+
+	cutoff := db.FormatTime(now.UTC().Add(-calendarTrashRetentionWindow))
+	if trashed, err := q.GetCalendarEventTrashByIDForLink(ctx, sqlcgen.GetCalendarEventTrashByIDForLinkParams{
+		WorkspaceID: workspaceID,
+		ID:          targetID,
+		Cutoff:      cutoff,
+	}); err == nil {
+		return itemLinkFromCalendarEvent(resolvedEventTarget{
+			Found:      true,
+			ID:         trashed.ID,
+			CalendarID: trashed.CalendarID.String,
+			UID:        trashed.Uid,
+			Summary:    trashed.Summary,
+			StartsAt:   trashed.StartsAt,
+			Recurring:  trashed.Recurring != 0,
+		}, ItemLinkStatusTrashed, fallbackKey, recurrenceID, reqDate), nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ItemLinkResolution{}, err
+	}
+
+	if fallbackKey != "" {
+		if trashed, err := q.FindCalendarEventTrashByUIDForLink(ctx, sqlcgen.FindCalendarEventTrashByUIDForLinkParams{
+			WorkspaceID: workspaceID,
+			Uid:         fallbackKey,
+			Cutoff:      cutoff,
+		}); err == nil {
+			return itemLinkFromCalendarEvent(resolvedEventTarget{
+				Found:      true,
+				ID:         trashed.ID,
+				CalendarID: trashed.CalendarID.String,
+				UID:        trashed.Uid,
+				Summary:    trashed.Summary,
+				StartsAt:   trashed.StartsAt,
+				Recurring:  trashed.Recurring != 0,
+			}, ItemLinkStatusTrashed, fallbackKey, recurrenceID, reqDate), nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return ItemLinkResolution{}, err
+		}
+	}
+
+	return deletedItemLinkResolution(ResolveItemLinkParams{
+		Kind:         LinkKindEvent,
+		TargetID:     targetID,
+		FallbackKey:  fallbackKey,
+		RecurrenceID: recurrenceID,
+		Date:         reqDate,
+	}), nil
 }
 
-func itemLinkFromCalendarEvent(evt resolvedEventTarget, fallbackUID, recurrenceID, reqDate string) ItemLinkResolution {
+func itemLinkFromCalendarEvent(evt resolvedEventTarget, status, fallbackUID, recurrenceID, reqDate string) ItemLinkResolution {
 	uid := firstNonEmpty(evt.UID, fallbackUID)
 	effectiveRecID := ""
 	if evt.Recurring && recurrenceID != "" {
@@ -271,7 +322,7 @@ func itemLinkFromCalendarEvent(evt resolvedEventTarget, fallbackUID, recurrenceI
 		effectiveDate = validateCivilDate(evt.StartsAt[:10])
 	}
 	return ItemLinkResolution{
-		Status:   ItemLinkStatusLive,
+		Status:   status,
 		Kind:     LinkKindEvent,
 		TargetID: evt.ID,
 		Title:    strings.TrimSpace(evt.Summary),

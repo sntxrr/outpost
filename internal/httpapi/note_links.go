@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -117,12 +118,17 @@ func registerNoteLinks(api huma.API, deps Dependencies) {
 				}
 			}
 		}
+		var now time.Time
+		if deps.Clock != nil {
+			now = deps.Clock.Now()
+		}
 		result, err := tasks.ResolveItemLink(ctx, deps.Store(), principal.WorkspaceID, tasks.ResolveItemLinkParams{
 			Kind:         input.Body.Kind,
 			TargetID:     input.Body.TargetID,
 			FallbackKey:  input.Body.FallbackKey,
 			RecurrenceID: input.Body.RecurrenceID,
 			Date:         input.Body.Date,
+			Now:          now,
 		})
 		if err != nil {
 			if errors.Is(err, tasks.ErrValidation) {

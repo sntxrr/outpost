@@ -308,6 +308,19 @@ func registerCalendars(api huma.API, deps Dependencies) {
 		}
 		return calendarJSON(row), nil
 	})
+	remove := calendarOperation("deleteCalendar", http.MethodDelete, calendarsPath+"/{id}", "Move a local Calendar and its events to Trash")
+	remove.DefaultStatus = http.StatusNoContent
+	huma.Register(api, remove, func(ctx context.Context, in *CalendarConditional) (*struct{}, error) {
+		svc, p, err := calendarService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		origin := agenda.OriginUser(p.UserID, agenda.InvitationOptions{})
+		if err := svc.DeleteCalendar(ctx, p, origin, in.ID, in.IfMatch); err != nil {
+			return nil, calendarError(ctx, deps, err)
+		}
+		return &struct{}{}, nil
+	})
 }
 
 // OptionalLinkedEmailID distinguishes an omitted linked_email_id field on PATCH

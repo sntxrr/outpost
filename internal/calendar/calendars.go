@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
@@ -175,6 +176,149 @@ func (s *Service) UpdateCalendar(ctx context.Context, p *authctx.Principal, cale
 		return s.RecordChangeTx(ctx, q, workspace, "calendar", row.ID, "", CollectionETag(row.ID, row.Version), wsync.OpUpsert)
 	})
 	return updated, err
+}
+
+func mcpCalendarForbidden(detail string) error {
+	return httpx.NewProblem(403, "mcp_forbidden", detail)
+}
+
+// DeleteCalendar moves a local Calendar and all of its live events into
+// recoverable 30-day Calendar Trash as a single bundle. Synced and read-only
+// Calendars are refused with 409 synced_calendar; MCP origin is refused with
+// 403 mcp_forbidden. Previously individually-trashed events from the Calendar
+// stay independent in Trash.
+func (s *Service) DeleteCalendar(ctx context.Context, p *authctx.Principal, origin Origin, calendarID, ifMatch string) error {
+	if err := origin.Validate(); err != nil {
+		return err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpCalendarForbidden("Calendar deletion is not allowed.")
+	}
+	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
+		return s.DeleteCalendarTx(ctx, q, origin, workspace, calendarID, ifMatch)
+	})
+	return MapError(err)
+}
+
+// DeleteCalendarTx moves a local Calendar into recoverable 30-day Calendar
+// Trash inside the caller's write transaction.
+func (s *Service) DeleteCalendarTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, calendarID, ifMatch string) error {
+	if err := origin.Validate(); err != nil {
+		return err
+	}
+	if origin.Kind() == OriginKindMCP {
+		return mcpCalendarForbidden("Calendar deletion is not allowed.")
+	}
+	if !id.IsValid(id.PrefixCalendar, calendarID) {
+		return httpx.NewProblem(404, "not_found", "Calendar not found.")
+	}
+	cal, err := q.GetCalendar(ctx, sqlcgen.GetCalendarParams{
+		WorkspaceID: workspaceID,
+		ID:          calendarID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return httpx.NewProblem(404, "not_found", "Calendar not found.")
+	}
+	if err != nil {
+		return err
+	}
+	if cal.SyncConnectionID.Valid || cal.ReadOnly {
+		return httpx.NewProblem(409, "synced_calendar", "This Calendar follows a provider account or subscription. Disconnect it in Settings instead.")
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		if err := CheckETag(ifMatch, CollectionETag(cal.ID, cal.Version)); err != nil {
+			return err
+		}
+	}
+	return s.trashLocalCalendarTx(ctx, q, workspaceID, cal)
+}
+
+func (s *Service) trashLocalCalendarTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, cal sqlcgen.Calendar) error {
+	deletedAt := db.FormatTime(s.clock.Now())
+
+	// 1. Insert the Calendar snapshot into calendar_trash.
+	if _, err := q.InsertCalendarTrash(ctx, sqlcgen.InsertCalendarTrashParams{
+		ID:               cal.ID,
+		WorkspaceID:      workspaceID,
+		Name:             cal.Name,
+		Slug:             cal.Slug,
+		Color:            cal.Color,
+		Hidden:           cal.Hidden,
+		DavExposed:       cal.DavExposed,
+		DavColorAlpha:    cal.DavColorAlpha,
+		DavSymbolicColor: cal.DavSymbolicColor,
+		DavOrder:         cal.DavOrder,
+		DeletedAt:        deletedAt,
+	}); err != nil {
+		return err
+	}
+
+	// 2. Refresh snapshotted calendar_name and calendar_color on previously
+	// individually-trashed events before deleting calendars sets calendar_id = NULL.
+	if err := q.SyncCalendarEventTrashCalendarMeta(ctx, sqlcgen.SyncCalendarEventTrashCalendarMetaParams{
+		CalendarName:  cal.Name,
+		CalendarColor: cal.Color,
+		WorkspaceID:   workspaceID,
+		CalendarID:    sql.NullString{String: cal.ID, Valid: true},
+	}); err != nil {
+		return err
+	}
+
+	// 3. Move every live event in this Calendar into calendar_event_trash linked
+	// to calendar_trash_id, detaching any following Tasks safely without
+	// sending cancellation emails to guests.
+	events, err := q.ListCalendarEventsForTrash(ctx, sqlcgen.ListCalendarEventsForTrashParams{
+		WorkspaceID: workspaceID,
+		CalendarID:  cal.ID,
+	})
+	if err != nil {
+		return err
+	}
+	calTrashID := sql.NullString{String: cal.ID, Valid: true}
+	for _, ev := range events {
+		if err := s.insertEventTrashRowTx(
+			ctx,
+			q,
+			ev,
+			sql.NullString{},
+			"",
+			cal.Name,
+			cal.Color,
+			calTrashID,
+			deletedAt,
+		); err != nil {
+			return err
+		}
+		if err := q.DeleteCalendarEvent(ctx, sqlcgen.DeleteCalendarEventParams{
+			WorkspaceID: workspaceID,
+			ID:          ev.ID,
+		}); err != nil {
+			return err
+		}
+		if err := s.RecordChangeTx(ctx, q, workspaceID, "event", ev.ID, cal.ID, "", wsync.OpDelete); err != nil {
+			return err
+		}
+	// Pass OriginProviderMirror so following Tasks preserve follow_event_uid
+		// and relink automatically if the Calendar bundle is restored from Trash.
+		if hook := s.getEventFollowHook(); hook != nil {
+			if err := hook.OnCalendarEventDeleteTx(ctx, q, OriginProviderMirror(), ev, EventFollowActionKeep); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 4. Delete the live calendars row (frees (workspace_id, slug) uniqueness
+	// and sets calendar_id = NULL on previously individually-trashed events).
+	if err := q.DeleteCalendar(ctx, sqlcgen.DeleteCalendarParams{
+		WorkspaceID: workspaceID,
+		ID:          cal.ID,
+	}); err != nil {
+		return err
+	}
+	if err := s.RecordChangeTx(ctx, q, workspaceID, "calendar", cal.ID, "", "", wsync.OpDelete); err != nil {
+		return err
+	}
+	return s.RecordChangeTx(ctx, q, workspaceID, "calendar_collection_trash", cal.ID, "", "", wsync.OpUpsert)
 }
 
 // DAVCalendarProperties holds the mutable display and ordering fields updated
