@@ -177,6 +177,25 @@ impl DeviceMetadata {
             app_version: app_version.into(),
         }
     }
+
+    /// Detects a friendly local device name (system hostname, falling back to `"Outpost Drive"`).
+    pub fn default_device_name() -> String {
+        if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        for var in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        "Outpost Drive".to_string()
+    }
 }
 
 /// Core configuration for connecting to an Outpost Instance.
@@ -203,7 +222,10 @@ impl DriveClientConfig {
             instance_url,
             ca_cert_path: None,
             protocol_revision: DRIVE_PROTOCOL_REVISION,
-            device: DeviceMetadata::current("Outpost Drive", env!("CARGO_PKG_VERSION")),
+            device: DeviceMetadata::current(
+                DeviceMetadata::default_device_name(),
+                env!("CARGO_PKG_VERSION"),
+            ),
         }
     }
 

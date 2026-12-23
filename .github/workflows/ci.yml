@@ -367,29 +367,43 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "$base" HEAD -- drive/)"
+          changed="$(git diff --name-only "$base" HEAD -- \
+            drive/ \
+            internal/auth/ \
+            internal/httpapi/drive_protocol.go \
+            internal/httpapi/drive_scope.go \
+            internal/httpapi/meta.go \
+            internal/httpapi/oauth.go \
+            internal/httpapi/oauth_consent.go \
+            internal/httpapi/oauth_discovery.go \
+            internal/version/ \
+            .github/workflows/ci.yml \
+            Makefile)"
           if [ -n "$changed" ]; then
             echo "run_drive=true" >> "$GITHUB_OUTPUT"
-            echo "Detected changes in drive/:"
+            echo "Detected Outpost Drive or Drive-facing auth/protocol changes:"
             printf '%s\n' "$changed"
           else
             echo "run_drive=false" >> "$GITHUB_OUTPUT"
-            echo "No changes in drive/; exiting early."
+            echo "No Outpost Drive or Drive-facing auth/protocol changes; exiting early."
           fi
       - uses: actions/setup-go@v6
         if: steps.changes.outputs.run_drive == 'true'
         with:
           go-version-file: go.mod
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         if: steps.changes.outputs.run_drive == 'true'
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.run_drive == 'true'
         with:
           workspaces: drive -> target
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@v2
         if: steps.changes.outputs.run_drive == 'true'
+        with:
+          tool: cargo-deny@0.22.3
       - name: Install Linux FUSE3, Qt6/KF6, Python GI, and Tauri dependencies
         if: steps.changes.outputs.run_drive == 'true'
         run: |
@@ -418,11 +432,17 @@ jobs:
             qt6-declarative-dev
             qt6-declarative-dev-tools
           )
+          missing_kf6=()
           for kf6_pkg in libkf6coreaddons-dev libkf6kio-dev libkf6widgetsaddons-dev; do
             if apt-cache show "$kf6_pkg" >/dev/null 2>&1; then
               pkgs+=("$kf6_pkg")
+            else
+              missing_kf6+=("$kf6_pkg")
             fi
           done
+          if [ "${#missing_kf6[@]}" -gt 0 ]; then
+            echo "::warning::KF6 packages unavailable on this runner (${missing_kf6[*]}). Dolphin KF6 checks require a KF6-capable runner or drive/ci/linux-test-env.sh."
+          fi
           sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
       - name: Run Outpost Drive CI checks
         if: steps.changes.outputs.run_drive == 'true'

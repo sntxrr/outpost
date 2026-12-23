@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rust workspace quality, unit test, license, and security advisory gate for
+# Rust workspace quality, test, license, and security advisory gate for
 # Outpost Drive (executed automatically by CI drive-checks and linux-test-env.sh).
 set -euo pipefail
 
@@ -9,11 +9,11 @@ cd -- "$repo_root/drive"
 echo "==> cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
-echo "==> cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
+echo "==> cargo clippy --locked --workspace --all-targets -- -D warnings"
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
-echo "==> cargo test --workspace --lib"
-cargo test --workspace --lib
+echo "==> cargo test --locked --workspace"
+cargo test --locked --workspace
 
-echo "==> cargo deny check (licenses, advisories, bans, sources)"
-cargo deny check
+echo "==> cargo deny --locked check (licenses, advisories, bans, sources)"
+cargo deny --locked check

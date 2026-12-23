@@ -42,7 +42,7 @@ uncommitted and untracked files) against its merge base with <base-ref>
   6. make ci-mobile-checks (if mobile/*, packages/*, or shared appearance palettes changed)
   7. npm --prefix mobile run test:integration (if mobile/*, packages/api-client/*, or
      server auth/sync/httpapi packages changed and mobile/node_modules is present)
-  8. make ci-drive-checks (if drive/* changed)
+  8. make ci-drive-checks (if drive/* or Drive-facing auth/protocol/CI files changed)
   9. Affected Playwright E2E specs (reusing the binary built by ci-contract-checks)
   10. scripts/check-new-tests --fast --no-build <base-ref>
 
@@ -326,14 +326,18 @@ add_shared_fallback_e2e() {
 while IFS= read -r file; do
     [[ -n $file ]] || continue
     case "$file" in
-        drive/*)
+        drive/* | internal/version/*)
             drive_selected=1
             ;;
         mobile/*)
             mobile_selected=1
             mobile_integration_selected=1
             ;;
-        internal/auth/* | internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
+        internal/auth/* | internal/httpapi/drive_protocol.go | internal/httpapi/drive_scope.go | internal/httpapi/oauth*.go | internal/httpapi/meta.go)
+            mobile_integration_selected=1
+            drive_selected=1
+            ;;
+        internal/authctx/* | internal/sync/* | internal/sse/* | internal/httpapi/* | internal/httpx/*)
             mobile_integration_selected=1
             ;;
         packages/*)

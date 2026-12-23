@@ -1,23 +1,26 @@
 //! Native OS keyring credential backend (Linux Secret Service / KWallet,
 //! macOS Keychain, Windows Credential Manager).
 
+use zeroize::Zeroizing;
+
 use crate::config::AccountKey;
 use crate::error::{DriveError, Result};
 use crate::keystore::{CredentialStore, StoredCredentials};
 
 const KEYRING_SERVICE: &str = "outpost-drive";
 const KEYRING_PROBE_ENTRY: &str = "__outpost_drive_availability_probe__";
+const KEYRING_PROBE_VALUE: &str = "outpost-drive-probe";
 
 /// Low-level OS keyring operations abstracted for testability.
 pub trait OsKeyringDriver: Send + Sync {
-    /// Checks whether the OS keyring backend is reachable and unlocked.
+    /// Checks whether the OS keyring backend is reachable, unlocked, and writable.
     fn check_available(&self) -> Result<()>;
 
     /// Stores a UTF-8 secret under `(service, account)`.
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()>;
 
     /// Retrieves a UTF-8 secret under `(service, account)`, returning `Ok(None)` when absent.
-    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>>;
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>>;
 
     /// Deletes a secret under `(service, account)` (idempotent when absent).
     fn delete_secret(&self, service: &str, account: &str) -> Result<()>;
@@ -48,12 +51,26 @@ impl NativeKeyringDriver {
 
 impl OsKeyringDriver for NativeKeyringDriver {
     fn check_available(&self) -> Result<()> {
+        // Perform a write -> read -> delete probe so locked or read-only
+        // keyrings fail closed immediately rather than failing later on save.
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROBE_ENTRY)
             .map_err(Self::map_keyring_error)?;
-        match entry.get_password() {
-            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
+        entry
+            .set_password(KEYRING_PROBE_VALUE)
+            .map_err(Self::map_keyring_error)?;
+        let read_res = entry.get_password().map_err(Self::map_keyring_error);
+        let delete_res = match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(Self::map_keyring_error(err)),
+        };
+        let value = read_res?;
+        delete_res?;
+        if value != KEYRING_PROBE_VALUE {
+            return Err(DriveError::KeystoreUnavailable {
+                detail: "OS keyring probe readback mismatch".to_string(),
+            });
         }
+        Ok(())
     }
 
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
@@ -61,10 +78,10 @@ impl OsKeyringDriver for NativeKeyringDriver {
         entry.set_password(secret).map_err(Self::map_keyring_error)
     }
 
-    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>> {
         let entry = keyring::Entry::new(service, account).map_err(Self::map_keyring_error)?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(err) => Err(Self::map_keyring_error(err)),
         }
@@ -97,17 +114,19 @@ impl<D: OsKeyringDriver> OsKeyringStore<D> {
 
 impl<D: OsKeyringDriver> CredentialStore for OsKeyringStore<D> {
     fn save(&self, key: &AccountKey, creds: &StoredCredentials) -> Result<()> {
-        let payload = serde_json::to_string(creds)
-            .map_err(|e| DriveError::KeystoreIo(format!("failed to encode credentials: {e}")))?;
+        let payload =
+            Zeroizing::new(serde_json::to_string(creds).map_err(|e| {
+                DriveError::KeystoreIo(format!("failed to encode credentials: {e}"))
+            })?);
         self.driver
-            .set_secret(KEYRING_SERVICE, &key.storage_id(), &payload)
+            .set_secret(KEYRING_SERVICE, &key.storage_id(), payload.as_str())
     }
 
     fn load(&self, key: &AccountKey) -> Result<Option<StoredCredentials>> {
         let Some(raw) = self.driver.get_secret(KEYRING_SERVICE, &key.storage_id())? else {
             return Ok(None);
         };
-        let creds = serde_json::from_str::<StoredCredentials>(&raw)
+        let creds = serde_json::from_str::<StoredCredentials>(raw.as_str())
             .map_err(|e| DriveError::KeystoreIo(format!("corrupt keyring payload: {e}")))?;
         Ok(Some(creds))
     }
@@ -146,7 +165,7 @@ impl OsKeyringDriver for UnavailableKeyringDriver {
         })
     }
 
-    fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<String>> {
+    fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<Zeroizing<String>>> {
         Err(DriveError::KeystoreUnavailable {
             detail: self.reason.clone(),
         })
@@ -171,14 +190,33 @@ mod tests {
     #[derive(Default)]
     struct MemoryKeyringDriver {
         entries: Mutex<HashMap<(String, String), String>>,
+        read_only: bool,
     }
 
     impl OsKeyringDriver for MemoryKeyringDriver {
         fn check_available(&self) -> Result<()> {
+            if self.read_only {
+                return Err(DriveError::KeystoreUnavailable {
+                    detail: "keyring is locked".to_string(),
+                });
+            }
+            self.set_secret(KEYRING_SERVICE, KEYRING_PROBE_ENTRY, KEYRING_PROBE_VALUE)?;
+            let val = self.get_secret(KEYRING_SERVICE, KEYRING_PROBE_ENTRY)?;
+            self.delete_secret(KEYRING_SERVICE, KEYRING_PROBE_ENTRY)?;
+            if val.as_deref().map(String::as_str) != Some(KEYRING_PROBE_VALUE) {
+                return Err(DriveError::KeystoreUnavailable {
+                    detail: "probe readback mismatch".to_string(),
+                });
+            }
             Ok(())
         }
 
         fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+            if self.read_only {
+                return Err(DriveError::KeystoreUnavailable {
+                    detail: "keyring is locked".to_string(),
+                });
+            }
             self.entries.lock().unwrap().insert(
                 (service.to_string(), account.to_string()),
                 secret.to_string(),
@@ -186,13 +224,14 @@ mod tests {
             Ok(())
         }
 
-        fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>> {
+        fn get_secret(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>> {
             Ok(self
                 .entries
                 .lock()
                 .unwrap()
                 .get(&(service.to_string(), account.to_string()))
-                .cloned())
+                .cloned()
+                .map(Zeroizing::new))
         }
 
         fn delete_secret(&self, service: &str, account: &str) -> Result<()> {
@@ -222,6 +261,7 @@ mod tests {
             refresh_token: Some(SecretString::new("ref-1")),
             scope: "drive:read drive:write offline_access".to_string(),
             expires_at_unix: 1000,
+            pending_refresh_attempt_id: None,
         };
         let creds2 = StoredCredentials {
             instance_url: url2,
@@ -231,6 +271,7 @@ mod tests {
             refresh_token: None,
             scope: "drive:read".to_string(),
             expires_at_unix: 2000,
+            pending_refresh_attempt_id: Some("attempt-123".to_string()),
         };
 
         store.save(&key1, &creds1).unwrap();
@@ -244,6 +285,19 @@ mod tests {
         assert!(store.load(&key2).unwrap().is_some());
         // Deleting an already-deleted entry is idempotent.
         store.delete(&key1).unwrap();
+    }
+
+    #[test]
+    fn locked_or_readonly_keyring_fails_closed_on_probe() {
+        let locked = MemoryKeyringDriver {
+            entries: Mutex::new(HashMap::new()),
+            read_only: true,
+        };
+        let store = OsKeyringStore::new(locked);
+        let err = store
+            .ensure_available()
+            .expect_err("locked keyring must fail closed during write/read/delete probe");
+        assert!(matches!(err, DriveError::KeystoreUnavailable { .. }));
     }
 
     #[test]

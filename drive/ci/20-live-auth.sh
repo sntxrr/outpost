@@ -27,7 +27,8 @@ fi
 
 echo "==> Running outpost-drive-core live_auth integration test over HTTPS"
 OUTPOST_BIN="$outpost_bin" cargo test \
+    --locked \
     --manifest-path "$repo_root/drive/Cargo.toml" \
     --package outpost-drive-core \
     --test live_auth \
-    -- --nocapture
+    -- --ignored --nocapture

@@ -55,9 +55,9 @@ fn build_tls_client_config_with_certs(
         Some(certs) => {
             let mut roots = RootCertStore::empty();
             let (added, ignored) = roots.add_parsable_certificates(certs.iter().cloned());
-            if added == 0 {
+            if added == 0 || ignored > 0 {
                 return Err(DriveError::TlsConfig(format!(
-                    "custom CA certificate bundle contained no valid X.509 certificates ({ignored} unparsable)"
+                    "custom CA certificate bundle rejected: {added} valid, {ignored} unparsable X.509 certificates"
                 )));
             }
             let pinned_verifier =
@@ -151,7 +151,18 @@ impl ServerCertVerifier for CompositeCertVerifier {
             Err(pinned_err) => self
                 .platform
                 .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-                .map_err(|_| pinned_err),
+                .map_err(|platform_err| {
+                    // When the certificate was not issued by the pinned custom CA, preserve
+                    // the OS verifier's more specific error (e.g. expired public cert or SAN mismatch).
+                    if matches!(
+                        pinned_err,
+                        RustlsError::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+                    ) {
+                        platform_err
+                    } else {
+                        pinned_err
+                    }
+                }),
         }
     }
 

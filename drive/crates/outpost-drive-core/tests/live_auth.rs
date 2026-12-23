@@ -1,6 +1,10 @@
 //! End-to-end integration test against a real compiled local `outpost` binary
 //! over direct HTTPS with a custom test CA (Ticket #1281 / ADR-0039).
 //!
+//! Marked `#[ignore]` so `cargo test --workspace` runs fast unit/integration tests
+//! without requiring a Go toolchain; `drive/ci/20-live-auth.sh` builds `./cmd/outpost`
+//! and runs this test via `-- --ignored --nocapture`.
+//!
 //! Verifies with zero `sleep` waits (synchronizing on structured `listening with TLS`
 //! stdout log events and `/readyz`):
 //! - Custom CA TLS rejection when `--ca-cert` is omitted (OS root store only)
@@ -11,10 +15,10 @@
 //!   callback -> `POST /api/v1/oauth/token` with `X-Outpost-Drive-Protocol` and
 //!   `drive_protocol_revision`)
 //! - Persistence into the `0600` XChaCha20-Poly1305 file keystore (`--allow-file-keystore`)
-//!   using an off-file `systemd-creds` wrapping key
+//!   using an off-file `systemd-creds` wrapping key via `$CREDENTIALS_DIRECTORY`
 //! - Authenticated `drive:read` and `drive:write` calls + deny-by-default non-Drive `403`
 //! - Real `426 app_too_old` handling without wiping local credentials or revoking tokens
-//! - Refresh token grant (with `attempt_id`) and `POST /api/v1/oauth/revoke`
+//! - Durable `refresh_and_persist` (with persisted `attempt_id`) and `POST /api/v1/oauth/revoke`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -22,10 +26,12 @@ use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use outpost_drive_core::auth::{
-    refresh_tokens, revoke_token, BrowserOpener, LoginMode, LoginOptions, PendingLogin,
+    refresh_and_persist, refresh_tokens, revoke_token, BrowserOpener, LoginMode, LoginOptions,
+    PendingLogin,
 };
 use outpost_drive_core::config::{AccountKey, DeviceMetadata, DriveClientConfig, InstanceUrl};
 use outpost_drive_core::http::DriveHttpClient;
@@ -39,6 +45,8 @@ use reqwest::Method;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use url::Url;
+
+const MAX_PORT_BIND_ATTEMPTS: usize = 3;
 
 struct NeverOpenBrowser;
 
@@ -70,6 +78,9 @@ fn find_repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Resolves the `outpost` server binary strictly from `OUTPOST_BIN` or compiles a
+/// fresh binary from `./cmd/outpost` into `temp_dir` (never silently picking up a
+/// potentially stale repo-root `./outpost` binary).
 fn resolve_outpost_binary(temp_dir: &Path) -> PathBuf {
     if let Ok(from_env) = std::env::var("OUTPOST_BIN") {
         let trimmed = from_env.trim();
@@ -85,11 +96,6 @@ fn resolve_outpost_binary(temp_dir: &Path) -> PathBuf {
     }
 
     let repo_root = find_repo_root();
-    let prebuilt = repo_root.join("outpost");
-    if prebuilt.is_file() {
-        return prebuilt;
-    }
-
     let built = temp_dir.join("outpost-live-auth-bin");
     let status = std::process::Command::new("go")
         .args(["build", "-o"])
@@ -131,82 +137,147 @@ fn write_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (ca_cert_path, server_cert_path, server_key_path)
 }
 
-async fn start_live_outpost_https() -> LiveOutpostProcess {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let binary = resolve_outpost_binary(temp_dir.path());
-    let data_dir = temp_dir.path().join("data");
-    fs::create_dir_all(&data_dir).unwrap();
-
-    let (ca_cert_path, server_cert_path, server_key_path) = write_test_pki(temp_dir.path());
+async fn try_start_outpost_once(
+    binary: &Path,
+    data_dir: &Path,
+    server_cert_path: &Path,
+    server_key_path: &Path,
+) -> std::result::Result<(Child, String), String> {
     let port = allocate_loopback_port();
     let listen_addr = format!("127.0.0.1:{port}");
     let public_url = format!("https://{listen_addr}");
 
-    let mut cmd = Command::new(&binary);
+    let mut cmd = Command::new(binary);
     cmd.arg("serve")
-        .current_dir(&data_dir)
+        .current_dir(data_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Strip ambient OUTPOST_* variables to keep the live test Instance isolated.
     for (k, _) in std::env::vars() {
         if k.starts_with("OUTPOST_") {
             cmd.env_remove(&k);
         }
     }
-    cmd.env("OUTPOST_DATA_DIR", &data_dir)
+    cmd.env("OUTPOST_DATA_DIR", data_dir)
         .env("OUTPOST_LISTEN_ADDR", &listen_addr)
         .env("OUTPOST_PUBLIC_URL", &public_url)
         .env("OUTPOST_LOG_FORMAT", "json")
-        .env("OUTPOST_TLS_CERT_FILE", &server_cert_path)
-        .env("OUTPOST_TLS_KEY_FILE", &server_key_path)
+        .env("OUTPOST_TLS_CERT_FILE", server_cert_path)
+        .env("OUTPOST_TLS_KEY_FILE", server_key_path)
         .env("OUTPOST_HTTPS_ENFORCEMENT", "enforce");
 
-    let mut child = cmd.spawn().expect("spawn outpost serve");
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn outpost serve: {e}"))?;
     let stdout = child.stdout.take().expect("capture outpost stdout");
-    let mut lines = BufReader::new(stdout).lines();
+    let stderr = child.stderr.take().expect("capture outpost stderr");
 
-    // Wait strictly on the observable structured "listening with TLS" log event
-    // (no sleep loops!).
-    let mut collected_logs = String::new();
-    let ready_addr = tokio::time::timeout(Duration::from_secs(30), async {
+    // Continuously drain stderr into a shared buffer so pipes never block.
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf_task = Arc::clone(&stderr_buf);
+    tokio::spawn(async move {
+        let mut err_lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = err_lines.next_line().await {
+            if let Ok(mut guard) = stderr_buf_task.lock() {
+                guard.push_str(&line);
+                guard.push('\n');
+            }
+        }
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut collected_stdout = String::new();
+
+    // Wait strictly on the observable structured "listening with TLS" JSON log line.
+    let ready_res = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             tokio::select! {
                 line_res = lines.next_line() => {
-                    match line_res.expect("read outpost stdout") {
-                        Some(line) => {
-                            collected_logs.push_str(&line);
-                            collected_logs.push('\n');
+                    match line_res {
+                        Ok(Some(line)) => {
+                            collected_stdout.push_str(&line);
+                            collected_stdout.push('\n');
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                                 if v.get("msg").and_then(|m| m.as_str()) == Some("listening with TLS") {
                                     if let Some(addr) = v.get("addr").and_then(|a| a.as_str()) {
-                                        return addr.to_string();
+                                        return Ok(addr.to_string());
                                     }
                                 }
                             }
                         }
-                        None => {
-                            let status = child.wait().await.expect("wait outpost");
-                            panic!("outpost exited before listening with TLS ({status}):\n{collected_logs}");
+                        Ok(None) => {
+                            let status = child.wait().await.ok();
+                            let err_text = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                            return Err(format!(
+                                "outpost exited before listening with TLS ({status:?}):\nstdout:\n{collected_stdout}\nstderr:\n{err_text}"
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!("read outpost stdout failed: {e}"));
                         }
                     }
                 }
                 status = child.wait() => {
-                    panic!("outpost exited prematurely ({status:?}):\n{collected_logs}");
+                    let err_text = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                    return Err(format!(
+                        "outpost exited prematurely ({status:?}):\nstdout:\n{collected_stdout}\nstderr:\n{err_text}"
+                    ));
                 }
             }
         }
     })
-    .await
-    .expect("timed out waiting for outpost listening with TLS");
+    .await;
 
-    // Keep draining stdout in the background so the pipe never fills up.
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    match ready_res {
+        Ok(Ok(ready_addr)) => {
+            // Keep draining stdout in the background so the pipe never fills up.
+            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+            Ok((child, ready_addr))
+        }
+        Ok(Err(msg)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(msg)
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let err_text = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            Err(format!(
+                "timed out waiting for outpost listening with TLS:\nstdout:\n{collected_stdout}\nstderr:\n{err_text}"
+            ))
+        }
+    }
+}
 
+async fn start_live_outpost_https() -> LiveOutpostProcess {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let binary = resolve_outpost_binary(temp_dir.path());
+    let (ca_cert_path, server_cert_path, server_key_path) = write_test_pki(temp_dir.path());
+
+    let mut last_err = String::new();
+    let mut started = None;
+    for attempt in 1..=MAX_PORT_BIND_ATTEMPTS {
+        let data_dir = temp_dir.path().join(format!("data-{attempt}"));
+        fs::create_dir_all(&data_dir).unwrap();
+        match try_start_outpost_once(&binary, &data_dir, &server_cert_path, &server_key_path).await
+        {
+            Ok(pair) => {
+                started = Some(pair);
+                break;
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+
+    let (child, ready_addr) = started.unwrap_or_else(|| {
+        panic!("failed to start live outpost HTTPS after {MAX_PORT_BIND_ATTEMPTS} attempts:\n{last_err}")
+    });
     let base_url = format!("https://{ready_addr}");
 
-    // Confirm /readyz responds 200 OK over TLS with the custom CA.
     let probe = reqwest::Client::builder()
         .use_preconfigured_tls(build_tls_client_config(Some(&ca_cert_path)).unwrap())
         .build()
@@ -246,6 +317,7 @@ fn extract_session_cookie(resp: &reqwest::Response) -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires compiled outpost binary; run via drive/ci/20-live-auth.sh"]
 async fn live_auth_end_to_end_over_https_with_custom_ca() {
     let mut server = start_live_outpost_https().await;
     let instance_url = InstanceUrl::parse(&server.base_url).unwrap();
@@ -310,7 +382,8 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
     let user_id = setup_body["user"]["id"]
         .as_str()
         .or_else(|| setup_body["id"].as_str())
-        .unwrap_or("usr_live_test")
+        .filter(|id| !id.trim().is_empty())
+        .expect("POST /api/v1/auth/setup response must include user id")
         .to_string();
 
     // 4. Start loopback PKCE (S256) login in --no-browser mode and drive the real
@@ -335,11 +408,9 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
         "--no-browser must print authorization URL"
     );
 
-    // Spawn the browser simulation concurrently while PendingLogin waits on the loopback socket.
     let base_url_for_browser = server.base_url.clone();
     let cookie_for_browser = session_cookie.clone();
     let browser_task = tokio::spawn(async move {
-        // Step A: GET /api/v1/oauth/authorize -> 302 /oauth/consent?approval=<id>
         let authz_resp = browser
             .get(&authorize_url)
             .header("Cookie", &cookie_for_browser)
@@ -360,7 +431,6 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
             .find_map(|(k, v)| (k == "approval").then(|| v.into_owned()))
             .expect("approval query parameter");
 
-        // Step B: POST /api/v1/oauth/consent/<approval_id> with {"decision": "allow"}
         let approve_resp = browser
             .post(format!(
                 "{base_url_for_browser}/api/v1/oauth/consent/{approval_id}"
@@ -378,8 +448,10 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
             .expect("redirect_to")
             .to_string();
 
-        // Step C: Browser follows redirect to our Rust loopback callback listener.
-        let cb_resp = reqwest::Client::new()
+        let cb_resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(&redirect_to)
             .send()
             .await
@@ -398,7 +470,7 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
     assert_eq!(tokens.scope, "drive:read drive:write offline_access");
 
     // 5. Persist tokens in the 0600 XChaCha20-Poly1305 file keystore backed by an
-    //    off-file systemd-creds key in a separate directory.
+    //    off-file systemd-creds key supplied via $CREDENTIALS_DIRECTORY.
     let ks_dir = tempfile::tempdir().unwrap();
     let creds_dir = tempfile::tempdir().unwrap();
     let cred_path = creds_dir.path().join("drive-key");
@@ -410,15 +482,13 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o400)).unwrap();
     }
+    std::env::set_var("CREDENTIALS_DIRECTORY", creds_dir.path());
 
     let keystore = open_keystore(KeystorePolicy::AllowFileKeystore {
         path: ks_dir.path().join("tokens.enc"),
-        key_source: FileKeySource::SystemdCredential {
-            credential_name: "drive-key".to_string(),
-            credentials_dir: Some(creds_dir.path().to_path_buf()),
-        },
+        key_source: FileKeySource::systemd_credential("drive-key"),
     })
-    .expect("open encrypted file keystore");
+    .expect("open encrypted file keystore via CREDENTIALS_DIRECTORY");
 
     let account_key = AccountKey::new(instance_url.clone(), &user_id).unwrap();
     let stored = tokens.into_stored_credentials(instance_url.clone(), &user_id);
@@ -486,7 +556,6 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
         ),
         "expected ProtocolTooOld(min_revision=1), got {err_426:?}"
     );
-    // Stored credentials remain untouched and the real token still works at rev 1.
     assert_eq!(keystore.load(&account_key).unwrap(), Some(loaded.clone()));
     drive_client
         .list_drive_items(access)
@@ -494,13 +563,14 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
         .expect("token remains valid after 426 app_too_old");
 
     // 8. Refresh with stale rev 0 -> 426 app_too_old WITHOUT revoking family,
-    //    followed immediately by rev 1 refresh (sending attempt_id + X-Outpost-Drive-Protocol + drive_protocol_revision).
+    //    followed by durable refresh_and_persist (persisting attempt_id before send
+    //    and clearing it once rotated tokens are stored).
     let refresh = loaded
         .refresh_token
         .as_ref()
         .expect("refresh token")
         .expose_secret();
-    let stale_refresh_err = refresh_tokens(&stale_client, refresh, None)
+    let stale_refresh_err = refresh_tokens(&stale_client, refresh, "live-auth-stale-attempt")
         .await
         .expect_err("stale protocol revision 0 refresh must return 426 app_too_old");
     assert!(
@@ -515,13 +585,18 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
     );
     assert_eq!(keystore.load(&account_key).unwrap(), Some(loaded.clone()));
 
-    let refreshed = refresh_tokens(&drive_client, refresh, None)
+    let refreshed = refresh_and_persist(&drive_client, keystore.as_ref(), &account_key)
         .await
-        .expect("refresh OAuth tokens after 426");
+        .expect("durable refresh_and_persist after 426");
     assert!(!refreshed.access_token.is_empty());
     assert_ne!(
         refreshed.access_token.expose_secret(),
         loaded.access_token.expose_secret()
+    );
+    assert_eq!(refreshed.pending_refresh_attempt_id, None);
+    assert_eq!(
+        keystore.load(&account_key).unwrap(),
+        Some(refreshed.clone())
     );
 
     // 9. Revoke token family via POST /api/v1/oauth/revoke and confirm access token is invalidated.
@@ -543,7 +618,6 @@ async fn live_auth_end_to_end_over_https_with_custom_ca() {
         "expected 401 after revoke, got {post_revoke:?}"
     );
 
-    // Clean shutdown of the spawned outpost child process.
     let _ = server.child.start_kill();
     let _ = server.child.wait().await;
 }

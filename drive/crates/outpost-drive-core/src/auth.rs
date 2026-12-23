@@ -1,6 +1,6 @@
 //! OAuth 2.0 Authorization Code + PKCE (`S256`) loopback authentication,
-//! `--no-browser` URL printing for headless SSH, token refresh (with `attempt_id`),
-//! and token revocation (ADR-0039).
+//! `--no-browser` URL printing for headless SSH, durable `attempt_id` token refresh
+//! (72-hour retry grace window), and token revocation (ADR-0039).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -15,15 +15,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::InstanceUrl;
+use crate::config::{AccountKey, InstanceUrl};
 use crate::error::{DriveError, Result};
 use crate::http::DriveHttpClient;
-use crate::keystore::{SecretString, StoredCredentials};
+use crate::keystore::{CredentialStore, SecretString, StoredCredentials};
 use crate::protocol::{
     CODE_APP_TOO_OLD, DEFAULT_DRIVE_SCOPES, OAUTH_CLIENT_ID, PARAM_DRIVE_PROTOCOL,
 };
@@ -33,6 +34,7 @@ const OAUTH_TOKEN_PATH: &str = "/api/v1/oauth/token";
 const OAUTH_REVOKE_PATH: &str = "/api/v1/oauth/revoke";
 const CALLBACK_PATH: &str = "/oauth/callback";
 const MAX_CALLBACK_HTTP_BYTES: usize = 8192;
+const PER_CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// RFC 7636 PKCE (`S256`) verifier + challenge pair.
 #[derive(Clone)]
@@ -84,10 +86,10 @@ pub enum LoopbackFamily {
 /// the authorization URL for headless SSH sessions (`--no-browser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoginMode {
-    /// Launch the user's browser and wait on the loopback callback listener.
+    /// Print the sign-in URL and launch the user's desktop browser.
     #[default]
     Browser,
-    /// Never launch a browser; print the sign-in URL for headless SSH sessions.
+    /// Never launch a browser; print the sign-in URL and SSH instructions.
     NoBrowser,
 }
 
@@ -114,7 +116,8 @@ pub trait BrowserOpener: Send + Sync {
     fn open_url(&self, url: &str) -> Result<()>;
 }
 
-/// Default OS browser launcher (`xdg-open` on Linux, `open` on macOS, `cmd /C start` on Windows).
+/// Default OS browser launcher (`xdg-open` on Linux, `open` on macOS,
+/// `rundll32 url.dll,FileProtocolHandler` on Windows — never via `cmd /C`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemBrowserOpener;
 
@@ -125,19 +128,28 @@ impl BrowserOpener for SystemBrowserOpener {
             c.arg(url);
             c
         } else if cfg!(target_os = "windows") {
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/C", "start", "", url]);
+            let mut c = std::process::Command::new("rundll32");
+            c.args(["url.dll,FileProtocolHandler", url]);
             c
         } else {
             let mut c = std::process::Command::new("xdg-open");
             c.arg(url);
             c
         };
-        cmd.stdin(std::process::Stdio::null())
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| DriveError::OAuthCallback(format!("failed to launch browser: {e}")))?;
+
+        // Reap the spawned launcher process on a background thread so we neither
+        // leak zombie processes nor block when a launcher stays attached to the browser.
+        let _ = std::thread::Builder::new()
+            .name("outpost-browser-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(())
     }
 }
@@ -188,6 +200,7 @@ impl OAuthTokenResponse {
             refresh_token: self.refresh_token,
             scope: self.scope,
             expires_at_unix: now_unix.saturating_add(self.expires_in.max(0)),
+            pending_refresh_attempt_id: None,
         }
     }
 }
@@ -195,6 +208,7 @@ impl OAuthTokenResponse {
 /// Active loopback OAuth 2.0 PKCE login awaiting the browser redirect callback.
 pub struct PendingLogin {
     listener: TcpListener,
+    local_port: u16,
     redirect_uri: String,
     authorization_url: String,
     state: String,
@@ -204,8 +218,8 @@ pub struct PendingLogin {
 
 impl PendingLogin {
     /// Starts the ephemeral loopback listener, constructs the PKCE `S256` authorization
-    /// URL (including `drive_protocol_revision`), and either opens the browser or prints
-    /// the URL to `output` when `options.mode == LoginMode::NoBrowser`.
+    /// URL (including `drive_protocol_revision`), prints the URL to `output`, and opens
+    /// the browser when `options.mode == LoginMode::Browser`.
     pub async fn start<W: Write>(
         client: DriveHttpClient,
         options: LoginOptions,
@@ -222,10 +236,11 @@ impl PendingLogin {
         let local_addr = listener.local_addr().map_err(|e| {
             DriveError::OAuthCallback(format!("failed to inspect loopback address: {e}"))
         })?;
+        let local_port = local_addr.port();
 
         let redirect_uri = match local_addr.ip() {
-            IpAddr::V4(ip) => format!("http://{ip}:{}{CALLBACK_PATH}", local_addr.port()),
-            IpAddr::V6(ip) => format!("http://[{ip}]:{}{CALLBACK_PATH}", local_addr.port()),
+            IpAddr::V4(ip) => format!("http://{ip}:{local_port}{CALLBACK_PATH}"),
+            IpAddr::V6(ip) => format!("http://[{ip}]:{local_port}{CALLBACK_PATH}"),
         };
 
         let pkce = PkcePair::generate();
@@ -247,19 +262,35 @@ impl PendingLogin {
             LoginMode::NoBrowser => {
                 writeln!(
                     output,
-                    "Open this URL in your browser to sign in to Outpost Drive:\n\n  {authorization_url}\n"
+                    "Open this URL in your browser to sign in to Outpost Drive:\n\n  {authorization_url}\n\n\
+                     If you are signing in over SSH, either forward the callback port (ssh -L {local_port}:127.0.0.1:{local_port} <host>) \
+                     or copy the final redirect URL from your browser and paste it when prompted."
                 )
-                .map_err(|e| DriveError::OAuthCallback(format!("failed to write sign-in URL: {e}")))?;
+                .map_err(|e| {
+                    DriveError::OAuthCallback(format!("failed to write sign-in URL: {e}"))
+                })?;
                 let _ = output.flush();
             }
             LoginMode::Browser => {
+                // Always print the URL before launching the browser so a silent
+                // launcher failure (e.g. xdg-open exiting non-zero) never leaves
+                // the user staring at an empty terminal.
+                writeln!(
+                    output,
+                    "Opening your browser to sign in to Outpost Drive. If it does not open automatically, visit:\n\n  {authorization_url}\n"
+                )
+                .map_err(|e| {
+                    DriveError::OAuthCallback(format!("failed to write sign-in URL: {e}"))
+                })?;
+                let _ = output.flush();
+
                 if let Err(err) = browser_opener.open_url(&authorization_url) {
                     writeln!(
                         output,
-                        "Could not open browser automatically ({err}). Open this URL manually:\n\n  {authorization_url}\n"
+                        "Could not open browser automatically ({err}); use the URL above to continue."
                     )
                     .map_err(|e| {
-                        DriveError::OAuthCallback(format!("failed to write fallback URL: {e}"))
+                        DriveError::OAuthCallback(format!("failed to write fallback note: {e}"))
                     })?;
                     let _ = output.flush();
                 }
@@ -268,6 +299,7 @@ impl PendingLogin {
 
         Ok(Self {
             listener,
+            local_port,
             redirect_uri,
             authorization_url,
             state,
@@ -287,30 +319,40 @@ impl PendingLogin {
         &self.redirect_uri
     }
 
+    /// Returns the ephemeral loopback TCP port bound for `/oauth/callback`.
+    pub fn loopback_port(&self) -> u16 {
+        self.local_port
+    }
+
     /// Returns the expected CSRF `state` token.
     pub fn state(&self) -> &str {
         &self.state
     }
 
-    /// Waits on the bound loopback socket for the browser redirect callback (up to `timeout`),
-    /// validates `state` and `iss`, and exchanges the authorization code for tokens.
-    pub async fn wait_and_exchange(self, timeout: Duration) -> Result<OAuthTokenResponse> {
-        let code = tokio::time::timeout(timeout, self.accept_callback_code())
-            .await
-            .map_err(|_| {
-                DriveError::OAuthCallback(
-                    "timed out waiting for OAuth callback on loopback listener".to_string(),
-                )
-            })??;
-
-        self.exchange_code(&code).await
+    /// Waits on the bound loopback socket for the browser redirect callback and exchanges
+    /// the authorization code for tokens, bounding the entire flow (wait + token exchange)
+    /// by `timeout`.
+    ///
+    /// Borrows `&self` so callers (e.g. a CLI) can race the loopback listener against
+    /// manual callback URL paste without consuming the login on a bad paste.
+    pub async fn wait_and_exchange(&self, timeout: Duration) -> Result<OAuthTokenResponse> {
+        tokio::time::timeout(timeout, async {
+            let code = self.accept_callback_code().await?;
+            self.exchange_code(&code).await
+        })
+        .await
+        .map_err(|_| {
+            DriveError::OAuthCallback(
+                "timed out waiting for OAuth callback and token exchange".to_string(),
+            )
+        })?
     }
 
     /// Completes login using a callback URL copied from a browser in headless `--no-browser`
     /// sessions without SSH port forwarding, validating `state` and `iss` identically to
     /// the loopback listener.
     pub async fn complete_from_callback_url(
-        self,
+        &self,
         callback_url: &str,
     ) -> Result<OAuthTokenResponse> {
         let parsed = Url::parse(callback_url.trim())
@@ -327,97 +369,39 @@ impl PendingLogin {
     }
 
     async fn accept_callback_code(&self) -> Result<String> {
+        let (tx, mut rx) = mpsc::channel::<Result<String>>(4);
+
         loop {
-            let (mut stream, _) =
-                self.listener.accept().await.map_err(|e| {
-                    DriveError::OAuthCallback(format!("loopback accept failed: {e}"))
-                })?;
-
-            let mut buf = vec![0u8; MAX_CALLBACK_HTTP_BYTES];
-            let mut total = 0usize;
-            loop {
-                let n = stream.read(&mut buf[total..]).await.map_err(|e| {
-                    DriveError::OAuthCallback(format!("failed reading callback HTTP request: {e}"))
-                })?;
-                if n == 0 {
-                    break;
+            tokio::select! {
+                Some(result) = rx.recv() => {
+                    return result;
                 }
-                total += n;
-                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n")
-                    || total >= MAX_CALLBACK_HTTP_BYTES
-                {
-                    break;
-                }
-            }
-
-            let req_text = String::from_utf8_lossy(&buf[..total]);
-            let Some(request_line) = req_text.lines().next() else {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Invalid OAuth callback request.",
-                )
-                .await;
-                continue;
-            };
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let target = parts.next().unwrap_or("");
-
-            if method != "GET" {
-                let _ =
-                    write_http_html(&mut stream, "405 Method Not Allowed", "Method not allowed.")
-                        .await;
-                continue;
-            }
-
-            let Ok(parsed_target) = Url::parse(&format!("http://localhost{target}")) else {
-                let _ = write_http_html(&mut stream, "400 Bad Request", "Malformed callback URL.")
-                    .await;
-                continue;
-            };
-
-            // Browsers commonly probe /favicon.ico; answer 404 and keep waiting.
-            if parsed_target.path() != CALLBACK_PATH {
-                let _ = write_http_html(&mut stream, "404 Not Found", "Not found.").await;
-                continue;
-            }
-
-            let params: HashMap<String, String> =
-                parsed_target.query_pairs().into_owned().collect();
-            match validate_callback_params(&params, &self.state, self.client.instance_url()) {
-                Ok(code) => {
-                    let _ = write_http_html(
-                        &mut stream,
-                        "200 OK",
-                        "Signed in to Outpost Drive. You may close this browser tab.",
-                    )
-                    .await;
-                    return Ok(code);
-                }
-                Err(err) => {
-                    let _ = write_http_html(
-                        &mut stream,
-                        "400 Bad Request",
-                        "Outpost Drive sign-in could not be completed. Return to your terminal for details.",
-                    )
-                    .await;
-                    return Err(err);
+                accept_res = self.listener.accept() => {
+                    let Ok((stream, _)) = accept_res else {
+                        continue;
+                    };
+                    let expected_state = self.state.clone();
+                    let expected_issuer = self.client.instance_url().clone();
+                    let tx_conn = tx.clone();
+                    // Handle each incoming socket in its own task with a bounded read
+                    // timeout so idle browser preconnects, broken sockets, or rogue
+                    // local requests with wrong state/issuer can never block or cancel login.
+                    tokio::spawn(async move {
+                        handle_callback_connection(stream, expected_state, expected_issuer, tx_conn).await;
+                    });
                 }
             }
         }
     }
 
     async fn exchange_code(&self, code: &str) -> Result<OAuthTokenResponse> {
+        let verifier = Zeroizing::new(self.pkce.verifier().to_string());
         let mut form = vec![
             ("grant_type".to_string(), "authorization_code".to_string()),
             ("client_id".to_string(), OAUTH_CLIENT_ID.to_string()),
             ("redirect_uri".to_string(), self.redirect_uri.clone()),
             ("code".to_string(), code.to_string()),
-            (
-                "code_verifier".to_string(),
-                self.pkce.verifier().to_string(),
-            ),
+            ("code_verifier".to_string(), verifier.as_str().to_string()),
             (
                 PARAM_DRIVE_PROTOCOL.to_string(),
                 self.client.protocol_revision().to_string(),
@@ -431,22 +415,125 @@ impl PendingLogin {
     }
 }
 
-/// Refreshes an Outpost Drive OAuth token pair using a stable `attempt_id` (UUID v4
-/// generated when `attempt_id` is `None`) to honor Outpost's 72-hour retry grace window.
+async fn handle_callback_connection(
+    mut stream: TcpStream,
+    expected_state: String,
+    expected_issuer: InstanceUrl,
+    tx: mpsc::Sender<Result<String>>,
+) {
+    let mut buf = vec![0u8; MAX_CALLBACK_HTTP_BYTES];
+    let mut total = 0usize;
+
+    let read_res = tokio::time::timeout(PER_CONNECTION_READ_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut buf[total..]).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") || total >= MAX_CALLBACK_HTTP_BYTES
+            {
+                break;
+            }
+        }
+        std::io::Result::Ok(())
+    })
+    .await;
+
+    if read_res.is_err() || matches!(read_res, Ok(Err(_))) || total == 0 {
+        return;
+    }
+
+    let req_text = String::from_utf8_lossy(&buf[..total]);
+    let Some(request_line) = req_text.lines().next() else {
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "Invalid OAuth callback request.",
+        )
+        .await;
+        return;
+    };
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if method != "GET" {
+        let _ = write_http_html(&mut stream, "405 Method Not Allowed", "Method not allowed.").await;
+        return;
+    }
+
+    let Ok(parsed_target) = Url::parse(&format!("http://localhost{target}")) else {
+        let _ = write_http_html(&mut stream, "400 Bad Request", "Malformed callback URL.").await;
+        return;
+    };
+
+    if parsed_target.path() != CALLBACK_PATH {
+        let _ = write_http_html(&mut stream, "404 Not Found", "Not found.").await;
+        return;
+    }
+
+    let params: HashMap<String, String> = parsed_target.query_pairs().into_owned().collect();
+    match validate_callback_params(&params, &expected_state, &expected_issuer) {
+        Ok(code) => {
+            let _ = write_http_html(
+                &mut stream,
+                "200 OK",
+                "Authorization received. Return to Outpost Drive to finish signing in. You may close this browser tab.",
+            )
+            .await;
+            let _ = tx.send(Ok(code)).await;
+        }
+        // A wrong state or issuer could come from a stale tab or another local process:
+        // answer 400 and keep the listener open for the legitimate callback.
+        Err(DriveError::OAuthStateMismatch | DriveError::OAuthIssuerMismatch { .. }) => {
+            let _ = write_http_html(
+                &mut stream,
+                "400 Bad Request",
+                "Invalid sign-in state. Please complete sign-in from the active browser tab.",
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = write_http_html(
+                &mut stream,
+                "400 Bad Request",
+                "Outpost Drive sign-in could not be completed. Return to your terminal for details.",
+            )
+            .await;
+            let _ = tx.send(Err(err)).await;
+        }
+    }
+}
+
+/// Refreshes an Outpost Drive OAuth token pair using a caller-supplied `attempt_id`.
+///
+/// Callers MUST persist `attempt_id` in durable storage *before* invoking this
+/// function and reuse the same `attempt_id` on retry so a lost response stays
+/// inside Outpost's 72-hour retry grace window without triggering refresh-token
+/// reuse revocation (see [`refresh_and_persist`]).
 pub async fn refresh_tokens(
     client: &DriveHttpClient,
     refresh_token: &str,
-    attempt_id: Option<&str>,
+    attempt_id: &str,
 ) -> Result<OAuthTokenResponse> {
-    let attempt = match attempt_id {
-        Some(id) if !id.trim().is_empty() => id.to_string(),
-        _ => Uuid::new_v4().to_string(),
-    };
+    let trimmed_attempt = attempt_id.trim();
+    if trimmed_attempt.is_empty() {
+        return Err(DriveError::InvalidConfig(
+            "attempt_id must not be empty on refresh grants (ADR-0039)".to_string(),
+        ));
+    }
+
+    let refresh_copy = Zeroizing::new(refresh_token.to_string());
     let mut form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("client_id".to_string(), OAUTH_CLIENT_ID.to_string()),
-        ("refresh_token".to_string(), refresh_token.to_string()),
-        ("attempt_id".to_string(), attempt),
+        (
+            "refresh_token".to_string(),
+            refresh_copy.as_str().to_string(),
+        ),
+        ("attempt_id".to_string(), trimmed_attempt.to_string()),
         (
             PARAM_DRIVE_PROTOCOL.to_string(),
             client.protocol_revision().to_string(),
@@ -457,11 +544,63 @@ pub async fn refresh_tokens(
     client.post_oauth_form_json(OAUTH_TOKEN_PATH, &form).await
 }
 
+/// Durably refreshes the stored credentials for `key`:
+/// 1. Reuses `pending_refresh_attempt_id` if a previous attempt was interrupted, or
+///    generates a fresh UUID v4 and persists it to `keystore` **before** sending
+///    the refresh request.
+/// 2. Calls [`refresh_tokens`] with that `attempt_id`.
+/// 3. Saves the rotated token pair with `pending_refresh_attempt_id: None`.
+///
+/// On `426 app_too_old` or transient network errors, the existing credentials and
+/// `pending_refresh_attempt_id` remain intact so a retry safely reuses the same ID.
+pub async fn refresh_and_persist(
+    client: &DriveHttpClient,
+    keystore: &dyn CredentialStore,
+    key: &AccountKey,
+) -> Result<StoredCredentials> {
+    let mut creds = keystore.load(key)?.ok_or_else(|| {
+        DriveError::KeystoreIo(format!("no stored credentials for {}", key.storage_id()))
+    })?;
+    let refresh_token = creds
+        .refresh_token
+        .as_ref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            DriveError::InvalidConfig("stored credentials have no refresh_token".to_string())
+        })?
+        .expose_secret()
+        .to_string();
+    let refresh_token = Zeroizing::new(refresh_token);
+
+    let attempt_id = match creds.pending_refresh_attempt_id.clone() {
+        Some(existing) if !existing.trim().is_empty() => existing,
+        _ => {
+            let new_id = Uuid::new_v4().to_string();
+            creds.pending_refresh_attempt_id = Some(new_id.clone());
+            keystore.save(key, &creds)?;
+            new_id
+        }
+    };
+
+    let response = refresh_tokens(client, refresh_token.as_str(), &attempt_id).await?;
+    let mut updated = response.into_stored_credentials(key.instance_url.clone(), &key.user_id);
+    if updated.family_id.is_none() {
+        updated.family_id = creds.family_id;
+    }
+    if updated.refresh_token.is_none() {
+        updated.refresh_token = creds.refresh_token;
+    }
+    updated.pending_refresh_attempt_id = None;
+    keystore.save(key, &updated)?;
+    Ok(updated)
+}
+
 /// Revokes an Outpost Drive OAuth token family via `POST /api/v1/oauth/revoke`.
 pub async fn revoke_token(client: &DriveHttpClient, token: &str) -> Result<()> {
+    let token_copy = Zeroizing::new(token.to_string());
     let form = vec![
         ("client_id".to_string(), OAUTH_CLIENT_ID.to_string()),
-        ("token".to_string(), token.to_string()),
+        ("token".to_string(), token_copy.as_str().to_string()),
     ];
     client.post_oauth_form_empty(OAUTH_REVOKE_PATH, &form).await
 }
@@ -528,6 +667,22 @@ fn append_device_metadata(
     }
 }
 
+fn issuers_match(actual_raw: &str, expected: &InstanceUrl) -> bool {
+    let Ok(actual) = Url::parse(actual_raw.trim()) else {
+        return false;
+    };
+    let Ok(exp) = Url::parse(expected.as_str()) else {
+        return false;
+    };
+    actual.scheme().eq_ignore_ascii_case(exp.scheme())
+        && actual.host_str().map(str::to_ascii_lowercase)
+            == exp.host_str().map(str::to_ascii_lowercase)
+        && actual.port_or_known_default() == exp.port_or_known_default()
+        && actual.path().trim_end_matches('/') == exp.path().trim_end_matches('/')
+        && actual.query().is_none()
+        && actual.fragment().is_none()
+}
+
 fn validate_callback_params(
     params: &HashMap<String, String>,
     expected_state: &str,
@@ -543,14 +698,12 @@ fn validate_callback_params(
         return Err(DriveError::OAuthStateMismatch);
     }
 
-    if let Some(iss) = params.get("iss") {
-        let normalized_iss = iss.trim().trim_end_matches('/');
-        if normalized_iss != expected_issuer.as_str() {
-            return Err(DriveError::OAuthIssuerMismatch {
-                expected: expected_issuer.as_str().to_string(),
-                actual: iss.clone(),
-            });
-        }
+    let iss = params.get("iss").map(String::as_str).unwrap_or("");
+    if !iss.is_empty() && !issuers_match(iss, expected_issuer) {
+        return Err(DriveError::OAuthIssuerMismatch {
+            expected: expected_issuer.as_str().to_string(),
+            actual: iss.to_string(),
+        });
     }
 
     if let Some(err_code) = params.get("error") {
@@ -574,6 +727,14 @@ fn validate_callback_params(
         });
     }
 
+    // RFC 9207: Outpost always includes `iss` on authorization code redirects.
+    if iss.is_empty() {
+        return Err(DriveError::OAuthIssuerMismatch {
+            expected: expected_issuer.as_str().to_string(),
+            actual: String::new(),
+        });
+    }
+
     let code = params
         .get("code")
         .filter(|c| !c.trim().is_empty())
@@ -586,7 +747,7 @@ fn validate_callback_params(
 }
 
 async fn write_http_html(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut TcpStream,
     status: &str,
     body_text: &str,
 ) -> std::io::Result<()> {
@@ -606,6 +767,7 @@ async fn write_http_html(
 mod tests {
     use super::*;
     use crate::config::DriveClientConfig;
+    use crate::keystore::{passphrase_secret, FileKeySource, FileKeystore};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -622,7 +784,6 @@ mod tests {
 
     #[test]
     fn pkce_s256_matches_rfc7636_appendix_b_vector() {
-        // RFC 7636 Appendix B test vector.
         let pkce = PkcePair::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
         assert_eq!(
             pkce.challenge(),
@@ -635,7 +796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_browser_mode_prints_url_without_launching_browser_and_includes_protocol_revision() {
+    async fn no_browser_mode_prints_url_and_ssh_guidance_without_launching_browser() {
         let url = InstanceUrl::parse("https://cloud.example.test").unwrap();
         let client = DriveHttpClient::new(DriveClientConfig::new(url)).unwrap();
         let opener = RecordingBrowserOpener::default();
@@ -659,6 +820,7 @@ mod tests {
         );
         let printed = String::from_utf8(output).unwrap();
         assert!(printed.contains(pending.authorization_url()));
+        assert!(printed.contains("ssh -L"));
 
         let parsed = Url::parse(pending.authorization_url()).unwrap();
         let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
@@ -682,53 +844,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_validates_state_issuer_and_app_too_old() {
+    async fn callback_validates_state_issuer_including_default_port_and_app_too_old() {
         let url = InstanceUrl::parse("https://cloud.example.test").unwrap();
         let client = DriveHttpClient::new(DriveClientConfig::new(url.clone())).unwrap();
         let opener = RecordingBrowserOpener::default();
 
-        // 1. State mismatch rejected cleanly.
-        let pending = PendingLogin::start(
-            client.clone(),
-            LoginOptions {
-                mode: LoginMode::NoBrowser,
-                ..LoginOptions::default()
-            },
-            &opener,
-            std::io::sink(),
-        )
-        .await
-        .unwrap();
-        let err = pending
-            .complete_from_callback_url(
-                "http://127.0.0.1:12345/oauth/callback?code=abc&state=wrong&iss=https://cloud.example.test",
-            )
-            .await
-            .expect_err("state mismatch must fail");
-        assert!(matches!(err, DriveError::OAuthStateMismatch));
-
-        // 2. Issuer mismatch rejected cleanly (RFC 9207).
-        let pending = PendingLogin::start(
-            client.clone(),
-            LoginOptions {
-                mode: LoginMode::NoBrowser,
-                ..LoginOptions::default()
-            },
-            &opener,
-            std::io::sink(),
-        )
-        .await
-        .unwrap();
-        let state = pending.state().to_string();
-        let err = pending
-            .complete_from_callback_url(&format!(
-                "http://127.0.0.1:12345/oauth/callback?code=abc&state={state}&iss=https://evil.example.test"
-            ))
-            .await
-            .expect_err("issuer mismatch must fail");
-        assert!(matches!(err, DriveError::OAuthIssuerMismatch { .. }));
-
-        // 3. app_too_old callback maps to DriveError::ProtocolTooOld.
         let pending = PendingLogin::start(
             client,
             LoginOptions {
@@ -740,7 +860,38 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // Borrowing &self allows multiple validation attempts without consuming PendingLogin.
         let state = pending.state().to_string();
+
+        let err = pending
+            .complete_from_callback_url(
+                "http://127.0.0.1:12345/oauth/callback?code=abc&state=wrong&iss=https://cloud.example.test",
+            )
+            .await
+            .expect_err("state mismatch must fail");
+        assert!(matches!(err, DriveError::OAuthStateMismatch));
+
+        let err = pending
+            .complete_from_callback_url(&format!(
+                "http://127.0.0.1:12345/oauth/callback?code=abc&state={state}&iss=https://evil.example.test"
+            ))
+            .await
+            .expect_err("issuer mismatch must fail");
+        assert!(matches!(err, DriveError::OAuthIssuerMismatch { .. }));
+
+        // Missing `iss` on an authorization code callback is rejected per RFC 9207.
+        let err = pending
+            .complete_from_callback_url(&format!(
+                "http://127.0.0.1:12345/oauth/callback?code=abc&state={state}"
+            ))
+            .await
+            .expect_err("missing iss must fail");
+        assert!(matches!(err, DriveError::OAuthIssuerMismatch { .. }));
+
+        // Equivalent origin with explicit default :443 port and uppercase host matches.
+        assert!(issuers_match("https://CLOUD.EXAMPLE.TEST:443/", &url));
+
         let err = pending
             .complete_from_callback_url(&format!(
                 "http://127.0.0.1:12345/oauth/callback?error=app_too_old&min_drive_protocol_revision=4&error_description=please+update&state={state}&iss={}",
@@ -758,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_mode_opens_url_and_falls_back_to_printing_on_opener_error() {
+    async fn browser_mode_always_prints_url_even_when_opener_succeeds_or_fails() {
         struct FailingBrowserOpener;
         impl BrowserOpener for FailingBrowserOpener {
             fn open_url(&self, _url: &str) -> Result<()> {
@@ -786,6 +937,9 @@ mod tests {
             opener.opened.lock().unwrap().as_slice(),
             &[pending.authorization_url().to_string()]
         );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains(pending.authorization_url()));
 
         let mut fallback_out = Vec::new();
         let pending2 = PendingLogin::start(
@@ -804,9 +958,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_listener_ignores_favicon_and_accepts_callback() {
+    async fn loopback_listener_survives_idle_preconnect_wrong_state_and_favicon() {
         let url = InstanceUrl::parse("https://cloud.example.test").unwrap();
-        let client = DriveHttpClient::new(DriveClientConfig::new(url)).unwrap();
+        let client = DriveHttpClient::new(DriveClientConfig::new(url.clone())).unwrap();
         let opener = RecordingBrowserOpener::default();
 
         let pending = PendingLogin::start(
@@ -822,12 +976,17 @@ mod tests {
         .await
         .unwrap();
 
+        let port = pending.loopback_port();
         let redirect_uri = pending.redirect_uri().to_string();
         let state = pending.state().to_string();
         let base_cb = redirect_uri.trim_end_matches("/oauth/callback").to_string();
 
         let probe_task = tokio::spawn(async move {
-            let http = reqwest::Client::new();
+            // 1. Open an idle speculative TCP connection that sends nothing and stays open.
+            let _idle_preconnect = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            // 2. /favicon.ico returns 404 without terminating login.
             let fav = http
                 .get(format!("{base_cb}/favicon.ico"))
                 .send()
@@ -835,8 +994,23 @@ mod tests {
                 .unwrap();
             assert_eq!(fav.status(), reqwest::StatusCode::NOT_FOUND);
 
+            // 3. A rogue callback with wrong state gets 400 without terminating login.
+            let bad_state = http
+                .get(format!(
+                    "{redirect_uri}?code=evil&state=wrong&iss={}",
+                    url.as_str()
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_state.status(), reqwest::StatusCode::BAD_REQUEST);
+
+            // 4. Legitimate callback still completes cleanly even while idle_preconnect is open!
             let cb = http
-                .get(format!("{redirect_uri}?error=access_denied&state={state}"))
+                .get(format!(
+                    "{redirect_uri}?error=access_denied&state={state}&iss={}",
+                    url.as_str()
+                ))
                 .send()
                 .await
                 .unwrap();
@@ -849,5 +1023,99 @@ mod tests {
             .expect_err("access_denied callback must fail with OAuthDenied");
         probe_task.await.unwrap();
         assert!(matches!(err, DriveError::OAuthDenied));
+    }
+
+    #[tokio::test]
+    async fn refresh_and_persist_saves_attempt_id_before_send_and_reuses_on_retry() {
+        // First server fails with 500 (simulating dropped/failed response); second succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_attempts);
+
+        let server_task = tokio::spawn(async move {
+            for call_idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let attempt = url::form_urlencoded::parse(body.as_bytes())
+                    .find_map(|(k, v)| (k == "attempt_id").then(|| v.into_owned()))
+                    .unwrap_or_default();
+                seen_clone.lock().unwrap().push(attempt);
+
+                let (status, resp_body) = if call_idx == 0 {
+                    (
+                        "503 Service Unavailable",
+                        r#"{"error":"temporarily_unavailable"}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"access_token":"new-acc","token_type":"Bearer","expires_in":900,"refresh_token":"new-ref","scope":"drive:read drive:write offline_access","family_id":"oaf_1"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+        let client = DriveHttpClient::new(DriveClientConfig::new(url.clone())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = FileKeystore::open(
+            dir.path().join("creds.enc"),
+            FileKeySource::Passphrase(passphrase_secret("retry-test-passphrase")),
+        )
+        .unwrap();
+        let key = AccountKey::new(url.clone(), "usr_1").unwrap();
+        let initial = StoredCredentials {
+            instance_url: url,
+            user_id: "usr_1".to_string(),
+            family_id: Some("oaf_1".to_string()),
+            access_token: SecretString::new("old-acc"),
+            refresh_token: Some(SecretString::new("old-ref")),
+            scope: "drive:read drive:write offline_access".to_string(),
+            expires_at_unix: 100,
+            pending_refresh_attempt_id: None,
+        };
+        keystore.save(&key, &initial).unwrap();
+
+        // First attempt fails -> pending_refresh_attempt_id MUST remain persisted.
+        refresh_and_persist(&client, &keystore, &key)
+            .await
+            .expect_err("first attempt returns 503");
+        let after_fail = keystore.load(&key).unwrap().unwrap();
+        let persisted_attempt = after_fail
+            .pending_refresh_attempt_id
+            .clone()
+            .expect("pending_refresh_attempt_id must be saved before network call");
+
+        // Second attempt reuses the exact same attempt_id and clears it on success.
+        let rotated = refresh_and_persist(&client, &keystore, &key)
+            .await
+            .expect("second attempt succeeds");
+        server_task.await.unwrap();
+
+        assert_eq!(rotated.access_token.expose_secret(), "new-acc");
+        assert_eq!(rotated.pending_refresh_attempt_id, None);
+        assert_eq!(
+            keystore
+                .load(&key)
+                .unwrap()
+                .unwrap()
+                .pending_refresh_attempt_id,
+            None
+        );
+
+        let recorded = seen_attempts.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], persisted_attempt);
+        assert_eq!(recorded[1], persisted_attempt);
     }
 }

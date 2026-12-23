@@ -40,6 +40,8 @@ pub enum ProtocolCompatibility {
         min_revision: u32,
         server_revision: u32,
     },
+    /// Instance is too old and does not advertise Outpost Drive protocol support (`drive_oauth`).
+    ServerTooOld,
 }
 
 impl ProtocolCompatibility {
@@ -51,7 +53,9 @@ impl ProtocolCompatibility {
         warn_revision: u32,
         server_revision: u32,
     ) -> Self {
-        if client_revision < min_revision {
+        if server_revision == 0 || min_revision == 0 {
+            Self::ServerTooOld
+        } else if client_revision < min_revision {
             Self::TooOld {
                 client_revision,
                 min_revision,

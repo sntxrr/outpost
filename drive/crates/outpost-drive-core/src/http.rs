@@ -1,6 +1,8 @@
 //! Protocol-aware Outpost Drive HTTP client (`X-Outpost-Drive-Protocol`,
 //! `426 app_too_old`, and `warn_drive_protocol_revision` handling).
 
+use std::time::Duration;
+
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -10,6 +12,9 @@ use crate::config::{DeviceMetadata, DriveClientConfig, InstanceUrl};
 use crate::error::{DriveError, Result};
 use crate::protocol::{ProtocolCompatibility, CODE_APP_TOO_OLD, HEADER_DRIVE_PROTOCOL};
 use crate::tls::build_tls_client_config;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// OAuth discovery endpoints advertised in `GET /api/v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,8 +30,11 @@ pub struct InstanceMeta {
     pub instance_name: String,
     pub server_version: String,
     pub api_version: String,
+    #[serde(default)]
     pub drive_protocol_revision: u32,
+    #[serde(default)]
     pub min_drive_protocol_revision: u32,
+    #[serde(default)]
     pub warn_drive_protocol_revision: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -41,7 +49,12 @@ impl InstanceMeta {
     }
 
     /// Evaluates compatibility for a given client Drive protocol revision.
+    /// Older servers that do not advertise `drive_oauth` or a positive
+    /// `drive_protocol_revision` return `ProtocolCompatibility::ServerTooOld`.
     pub fn evaluate_compatibility(&self, client_revision: u32) -> ProtocolCompatibility {
+        if !self.has_capability("drive_oauth") || self.drive_protocol_revision == 0 {
+            return ProtocolCompatibility::ServerTooOld;
+        }
         ProtocolCompatibility::evaluate(
             client_revision,
             self.min_drive_protocol_revision,
@@ -110,15 +123,24 @@ impl DriveHttpClient {
         );
         default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let http = Client::builder()
+        let mut builder = Client::builder()
             .use_preconfigured_tls(tls_config)
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             .user_agent(format!(
                 "OutpostDrive/{} ({})",
                 config.device.app_version, config.device.device_platform
-            ))
-            .build()?;
+            ));
+
+        // Never route same-machine loopback http:// traffic through ambient HTTP_PROXY
+        // environment variables, which could leak plaintext tokens to another host.
+        if config.instance_url.is_loopback_http() {
+            builder = builder.no_proxy();
+        }
+
+        let http = builder.build()?;
 
         Ok(Self {
             http,
@@ -156,9 +178,10 @@ impl DriveHttpClient {
             .request(method, self.instance_url.endpoint(path))
             .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string());
         if let Some(token) = access_token {
-            let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
                 DriveError::InvalidConfig(format!("invalid Bearer token header: {e}"))
             })?;
+            value.set_sensitive(true);
             req = req.header(AUTHORIZATION, value);
         }
         Ok(req)
@@ -254,12 +277,20 @@ impl DriveHttpClient {
 }
 
 async fn decode_json_response<T: DeserializeOwned>(resp: Response, is_oauth: bool) -> Result<T> {
+    let status = resp.status();
     let resp = ensure_success_status(resp, is_oauth).await?;
     let bytes = resp.bytes().await?;
+    let body_len = bytes.len();
+    // Never include the raw response body (or serde's quoted value snippets) in
+    // errors, so OAuth access/refresh tokens can never leak into logs or error reports.
     serde_json::from_slice(&bytes).map_err(|e| {
         DriveError::InvalidResponse(format!(
-            "failed to decode JSON response: {e} (body: {})",
-            String::from_utf8_lossy(&bytes)
+            "failed to decode JSON response (status {}, {} bytes, kind {:?}, line {}, col {})",
+            status.as_u16(),
+            body_len,
+            e.classify(),
+            e.line(),
+            e.column()
         ))
     })
 }
@@ -406,6 +437,7 @@ mod tests {
             refresh_token: Some(SecretString::new("ref_alive")),
             scope: "drive:read drive:write offline_access".to_string(),
             expires_at_unix: 1_900_000_000,
+            pending_refresh_attempt_id: None,
         };
         keystore.save(&key, &creds).unwrap();
 
@@ -429,5 +461,41 @@ mod tests {
 
         // Credentials remain completely intact after 426 app_too_old.
         assert_eq!(keystore.load(&key).unwrap(), Some(creds));
+    }
+
+    #[tokio::test]
+    async fn older_server_missing_drive_meta_fields_reports_server_too_old_and_hides_decode_bodies()
+    {
+        let old_meta = r#"{
+            "instance_name": "Legacy Outpost",
+            "server_version": "0.9.0",
+            "api_version": "1",
+            "capabilities": [],
+            "initialized": true,
+            "oauth": {
+                "authorization_endpoint": "http://127.0.0.1/api/v1/oauth/authorize",
+                "token_endpoint": "http://127.0.0.1/api/v1/oauth/token",
+                "revocation_endpoint": "http://127.0.0.1/api/v1/oauth/revoke"
+            }
+        }"#;
+        let (addr, _rx) = spawn_one_shot_http_server("200 OK", old_meta).await;
+        let url = InstanceUrl::parse(&format!("http://{addr}")).unwrap();
+        let client = DriveHttpClient::new(DriveClientConfig::new(url)).unwrap();
+        let (meta, compat) = client.check_compatibility().await.unwrap();
+        assert_eq!(meta.drive_protocol_revision, 0);
+        assert_eq!(compat, ProtocolCompatibility::ServerTooOld);
+
+        // A corrupt OAuth JSON response must NEVER leak raw tokens in the error string.
+        let secret_body =
+            r#"{"access_token":"super-secret-oauth-token","expires_in":"not-a-number"}"#;
+        let (addr2, _rx2) = spawn_one_shot_http_server("200 OK", secret_body).await;
+        let url2 = InstanceUrl::parse(&format!("http://{addr2}")).unwrap();
+        let client2 = DriveHttpClient::new(DriveClientConfig::new(url2)).unwrap();
+        let err = client2
+            .post_oauth_form_json::<crate::auth::OAuthTokenResponse>("/api/v1/oauth/token", &[])
+            .await
+            .expect_err("malformed token response must fail");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("super-secret-oauth-token"));
     }
 }

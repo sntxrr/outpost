@@ -79,6 +79,11 @@ pub struct StoredCredentials {
     pub refresh_token: Option<SecretString>,
     pub scope: String,
     pub expires_at_unix: i64,
+    /// Stable UUID persisted *before* sending a refresh grant so a dropped
+    /// response can safely retry within Outpost's 72-hour retry grace window
+    /// without triggering refresh-token reuse revocation (ADR-0039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_refresh_attempt_id: Option<String>,
 }
 
 impl StoredCredentials {
@@ -98,6 +103,10 @@ impl fmt::Debug for StoredCredentials {
             .field("refresh_token", &self.refresh_token)
             .field("scope", &self.scope)
             .field("expires_at_unix", &self.expires_at_unix)
+            .field(
+                "pending_refresh_attempt_id",
+                &self.pending_refresh_attempt_id,
+            )
             .finish()
     }
 }
@@ -188,6 +197,7 @@ mod tests {
             refresh_token: Some(SecretString::new("secret-refresh-token")),
             scope: "drive:read drive:write offline_access".to_string(),
             expires_at_unix: 1_800_000_000,
+            pending_refresh_attempt_id: None,
         };
         (key, creds)
     }
