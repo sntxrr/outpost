@@ -33,10 +33,10 @@ const CACHEDIR_TAG_BODY: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # For information about cache directory tags, see https://bford.info/cachedir/\n";
 
 /// Current schema version for the disposable `cache.sqlite` database.
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Current forward-only schema version for the durable `durable.sqlite` database.
-pub const DURABLE_SCHEMA_VERSION: u32 = 1;
+pub const DURABLE_SCHEMA_VERSION: u32 = 2;
 
 const APP_DIR_NAME: &str = "outpost-drive";
 const ACCOUNT_STATE_INSTANCE_URL: &str = "instance_url";
@@ -232,6 +232,13 @@ impl AccountStoragePaths {
         validate_safe_item_filename(item_id)?;
         Ok(self.offline_dir.join(item_id))
     }
+
+    /// Returns a safe path inside `blocks/` for storing one 256 KiB auto-cache block,
+    /// rejecting empty or path-traversal IDs.
+    pub fn block_file_path(&self, item_id: &str, block_index: u64) -> Result<PathBuf> {
+        validate_safe_item_filename(item_id)?;
+        Ok(self.blocks_dir.join(format!("{item_id}.{block_index}.blk")))
+    }
 }
 
 /// Validates that an item ID is safe as a single filename inside `offline/` or `blocks/`.
@@ -299,6 +306,42 @@ impl RemoteDriveItem {
 pub struct SyncState {
     pub cursor_seq: i64,
     pub snapshot_complete: bool,
+}
+
+/// Version metadata for an item with blocks cached in the disposable auto-cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedFileVersion {
+    pub item_id: String,
+    pub size_bytes: u64,
+    pub http_etag: Option<String>,
+    pub write_etag: Option<String>,
+    pub content_sha256: Option<String>,
+    pub modified_at: Option<String>,
+    pub last_verified_at: i64,
+    pub complete: bool,
+}
+
+/// LRU metadata row for a single 256 KiB auto-cache block in `cache.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedBlockRecord {
+    pub item_id: String,
+    pub block_index: u64,
+    pub size_bytes: u64,
+    pub last_accessed_at: i64,
+    pub access_seq: i64,
+}
+
+/// Durable metadata for a materialized `Available Offline` file in `$XDG_DATA_HOME/.../offline/`.
+/// Stored in `durable.sqlite` so freshness across `410` gaps and cache wipes works for both
+/// directly marked files and children inherited from recursively marked folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineFileRecord {
+    pub item_id: String,
+    pub size_bytes: u64,
+    pub write_etag: Option<String>,
+    pub content_sha256: Option<String>,
+    pub modified_at: Option<String>,
+    pub synced_at: i64,
 }
 
 /// Durable `Available Offline` mark (preserved across cache resets and `lock`).
@@ -617,6 +660,316 @@ impl AccountStorage {
         })
     }
 
+    /// Fetches one remote Drive item by normalized relative path from `cache.sqlite`.
+    pub fn get_remote_item_by_path(&self, rel_path: &str) -> Result<Option<RemoteDriveItem>> {
+        let normalized = rel_path.trim().trim_matches('/');
+        self.with_cache(|conn| {
+            conn.query_row(
+                "SELECT id, parent_id, name, kind, size_bytes, modified_at, rel_path,
+                        mime_type, write_etag, content_sha256,
+                        last_modified_device_name, last_modified_source, starred, hidden
+                 FROM remote_items WHERE rel_path = ?1",
+                params![normalized],
+                row_to_remote_item,
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Reads the cached file version metadata for `item_id` from `cache.sqlite`.
+    pub fn get_cached_file_version(&self, item_id: &str) -> Result<Option<CachedFileVersion>> {
+        self.with_cache(|conn| {
+            conn.query_row(
+                "SELECT item_id, size_bytes, http_etag, write_etag, content_sha256,
+                        modified_at, last_verified_at, complete
+                 FROM cached_file_versions WHERE item_id = ?1",
+                params![item_id],
+                |r| {
+                    Ok(CachedFileVersion {
+                        item_id: r.get(0)?,
+                        size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        http_etag: r.get(2)?,
+                        write_etag: r.get(3)?,
+                        content_sha256: r.get(4)?,
+                        modified_at: r.get(5)?,
+                        last_verified_at: r.get(6)?,
+                        complete: r.get::<_, i64>(7)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Upserts version metadata for an item with auto-cached blocks in `cache.sqlite`.
+    pub fn upsert_cached_file_version(&self, version: &CachedFileVersion) -> Result<()> {
+        let size_i64 = i64::try_from(version.size_bytes).unwrap_or(i64::MAX);
+        self.with_cache(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO cached_file_versions (
+                    item_id, size_bytes, http_etag, write_etag, content_sha256,
+                    modified_at, last_verified_at, complete
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    version.item_id,
+                    size_i64,
+                    version.http_etag,
+                    version.write_etag,
+                    version.content_sha256,
+                    version.modified_at,
+                    version.last_verified_at,
+                    i64::from(version.complete),
+                ],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Updates `complete` flag on `cached_file_versions` for `item_id`.
+    pub fn set_cached_file_complete(&self, item_id: &str, complete: bool) -> Result<()> {
+        self.with_cache(|conn| {
+            conn.execute(
+                "UPDATE cached_file_versions SET complete = ?2 WHERE item_id = ?1",
+                params![item_id, i64::from(complete)],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Records or updates a cached 256 KiB block in `cache.sqlite` with a monotonically
+    /// increasing `access_seq` for deterministic LRU eviction.
+    pub fn upsert_cached_block(
+        &self,
+        item_id: &str,
+        block_index: u64,
+        size_bytes: u64,
+        accessed_at: i64,
+    ) -> Result<()> {
+        let idx_i64 = i64::try_from(block_index).map_err(|_| {
+            DriveError::InvalidConfig(format!("block_index out of range: {block_index}"))
+        })?;
+        let size_i64 = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let seq = next_cache_access_seq(&tx)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO cached_blocks (
+                    item_id, block_index, size_bytes, last_accessed_at, access_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![item_id, idx_i64, size_i64, accessed_at, seq],
+            )
+            .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Refreshes LRU recency (`last_accessed_at`, `access_seq`) for an existing cached block.
+    /// Returns `true` if the block row existed.
+    pub fn touch_cached_block(
+        &self,
+        item_id: &str,
+        block_index: u64,
+        accessed_at: i64,
+    ) -> Result<bool> {
+        let idx_i64 = i64::try_from(block_index).map_err(|_| {
+            DriveError::InvalidConfig(format!("block_index out of range: {block_index}"))
+        })?;
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let seq = next_cache_access_seq(&tx)?;
+            let changed = tx
+                .execute(
+                    "UPDATE cached_blocks SET last_accessed_at = ?3, access_seq = ?4
+                     WHERE item_id = ?1 AND block_index = ?2",
+                    params![item_id, idx_i64, accessed_at, seq],
+                )
+                .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Lists all cached block indices for `item_id` in ascending order.
+    pub fn list_cached_block_indices(&self, item_id: &str) -> Result<Vec<u64>> {
+        self.with_cache(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT block_index FROM cached_blocks
+                     WHERE item_id = ?1 ORDER BY block_index ASC",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![item_id], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+                .map_err(map_db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            Ok(rows)
+        })
+    }
+
+    /// Returns the total byte count currently stored in auto-cache blocks ONLY
+    /// (never counting `Available Offline` files or staged `Pending Changes`).
+    pub fn total_cached_block_bytes(&self) -> Result<u64> {
+        self.with_cache(|conn| {
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(size_bytes), 0) FROM cached_blocks",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_db_err)?;
+            Ok(total.max(0) as u64)
+        })
+    }
+
+    /// Lists cached blocks ordered strictly least-recently-used first by monotonic
+    /// `access_seq ASC` (immune to backward wall-clock/NTP jumps).
+    pub fn list_lru_cached_blocks(&self, limit: usize) -> Result<Vec<CachedBlockRecord>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_cache(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT item_id, block_index, size_bytes, last_accessed_at, access_seq
+                     FROM cached_blocks
+                     ORDER BY access_seq ASC
+                     LIMIT ?1",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![limit_i64], |r| {
+                    Ok(CachedBlockRecord {
+                        item_id: r.get(0)?,
+                        block_index: r.get::<_, i64>(1)?.max(0) as u64,
+                        size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        last_accessed_at: r.get(3)?,
+                        access_seq: r.get(4)?,
+                    })
+                })
+                .map_err(map_db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            Ok(rows)
+        })
+    }
+
+    /// Deletes a single cached block row from `cache.sqlite` and returns its recorded byte size.
+    /// Also clears `cached_file_versions.complete` (and drops the version row when no blocks
+    /// remain for a non-zero-byte file).
+    pub fn delete_cached_block(&self, item_id: &str, block_index: u64) -> Result<Option<u64>> {
+        let idx_i64 = i64::try_from(block_index).map_err(|_| {
+            DriveError::InvalidConfig(format!("block_index out of range: {block_index}"))
+        })?;
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let size: Option<i64> = tx
+                .query_row(
+                    "SELECT size_bytes FROM cached_blocks WHERE item_id = ?1 AND block_index = ?2",
+                    params![item_id, idx_i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_db_err)?;
+            if size.is_some() {
+                tx.execute(
+                    "DELETE FROM cached_blocks WHERE item_id = ?1 AND block_index = ?2",
+                    params![item_id, idx_i64],
+                )
+                .map_err(map_db_err)?;
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM cached_blocks WHERE item_id = ?1",
+                        params![item_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_db_err)?;
+                if remaining == 0 {
+                    tx.execute(
+                        "DELETE FROM cached_file_versions WHERE item_id = ?1 AND size_bytes > 0",
+                        params![item_id],
+                    )
+                    .map_err(map_db_err)?;
+                } else {
+                    tx.execute(
+                        "UPDATE cached_file_versions SET complete = 0 WHERE item_id = ?1",
+                        params![item_id],
+                    )
+                    .map_err(map_db_err)?;
+                }
+            }
+            tx.commit().map_err(map_db_err)?;
+            Ok(size.map(|s| s.max(0) as u64))
+        })
+    }
+
+    /// Deletes all cached block metadata and `cached_file_versions` for `item_id`,
+    /// returning `(removed_block_indices, total_bytes_removed)`.
+    pub fn delete_cached_file_and_blocks(&self, item_id: &str) -> Result<(Vec<u64>, u64)> {
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let mut indices = Vec::new();
+            let mut total_bytes = 0u64;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT block_index, size_bytes FROM cached_blocks
+                         WHERE item_id = ?1 ORDER BY block_index ASC",
+                    )
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map(params![item_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    })
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (idx, sz) = row.map_err(map_db_err)?;
+                    indices.push(idx);
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+            }
+            tx.execute(
+                "DELETE FROM cached_blocks WHERE item_id = ?1",
+                params![item_id],
+            )
+            .map_err(map_db_err)?;
+            tx.execute(
+                "DELETE FROM cached_file_versions WHERE item_id = ?1",
+                params![item_id],
+            )
+            .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok((indices, total_bytes))
+        })
+    }
+
+    /// Clears all auto-cache block and version rows from `cache.sqlite` (leaving `remote_items`
+    /// and `sync_meta` intact), returning the total auto-cache bytes cleared.
+    pub fn clear_all_cached_blocks(&self) -> Result<u64> {
+        self.with_cache(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let total: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(size_bytes), 0) FROM cached_blocks",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_db_err)?;
+            tx.execute("DELETE FROM cached_blocks", [])
+                .map_err(map_db_err)?;
+            tx.execute("DELETE FROM cached_file_versions", [])
+                .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok(total.max(0) as u64)
+        })
+    }
+
     /// Lists all remote Drive items ordered by `id`.
     pub fn list_remote_items(&self) -> Result<Vec<RemoteDriveItem>> {
         self.with_cache(|conn| {
@@ -750,6 +1103,312 @@ impl AccountStorage {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_db_err)?;
             Ok(rows)
+        })
+    }
+
+    /// Updates the synced version columns on a direct `Available Offline` mark if present.
+    pub fn update_available_offline_mark_synced(
+        &self,
+        item_id: &str,
+        synced_write_etag: Option<&str>,
+        synced_content_sha256: Option<&str>,
+    ) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute(
+                "UPDATE available_offline_marks
+                 SET synced_write_etag = ?2, synced_content_sha256 = ?3
+                 WHERE item_id = ?1",
+                params![item_id, synced_write_etag, synced_content_sha256],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Persists durable metadata for a materialized `Available Offline` file in `durable.sqlite`.
+    pub fn upsert_offline_file(&self, record: &OfflineFileRecord) -> Result<()> {
+        let size_i64 = i64::try_from(record.size_bytes).unwrap_or(i64::MAX);
+        self.with_durable(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO offline_files (
+                    item_id, size_bytes, write_etag, content_sha256, modified_at, synced_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    record.item_id,
+                    size_i64,
+                    record.write_etag,
+                    record.content_sha256,
+                    record.modified_at,
+                    record.synced_at,
+                ],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Reads durable metadata for a materialized `Available Offline` file.
+    pub fn get_offline_file(&self, item_id: &str) -> Result<Option<OfflineFileRecord>> {
+        self.with_durable(|conn| {
+            conn.query_row(
+                "SELECT item_id, size_bytes, write_etag, content_sha256, modified_at, synced_at
+                 FROM offline_files WHERE item_id = ?1",
+                params![item_id],
+                |r| {
+                    Ok(OfflineFileRecord {
+                        item_id: r.get(0)?,
+                        size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        write_etag: r.get(2)?,
+                        content_sha256: r.get(3)?,
+                        modified_at: r.get(4)?,
+                        synced_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Lists all durable `offline_files` records.
+    pub fn list_offline_files(&self) -> Result<Vec<OfflineFileRecord>> {
+        self.with_durable(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT item_id, size_bytes, write_etag, content_sha256, modified_at, synced_at
+                     FROM offline_files ORDER BY item_id ASC",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(OfflineFileRecord {
+                        item_id: r.get(0)?,
+                        size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                        write_etag: r.get(2)?,
+                        content_sha256: r.get(3)?,
+                        modified_at: r.get(4)?,
+                        synced_at: r.get(5)?,
+                    })
+                })
+                .map_err(map_db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            Ok(rows)
+        })
+    }
+
+    /// Removes one `offline_files` record from `durable.sqlite`.
+    pub fn remove_offline_file(&self, item_id: &str) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute(
+                "DELETE FROM offline_files WHERE item_id = ?1",
+                params![item_id],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Clears all `offline_files` records (used during `lock` revocation while preserving
+    /// `available_offline_marks` so items re-sync after re-authentication).
+    pub fn clear_offline_files(&self) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute("DELETE FROM offline_files", [])
+                .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Records a per-item exclusion overriding an ancestor folder's recursive
+    /// `Available Offline` mark (set when the user runs `Free Up Space` on a child
+    /// inside an `Available Offline` folder).
+    pub fn add_available_offline_exclusion(&self, item_id: &str, excluded_at: i64) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO available_offline_exclusions (item_id, excluded_at)
+                 VALUES (?1, ?2)",
+                params![item_id, excluded_at],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Removes a per-item `Available Offline` exclusion.
+    pub fn remove_available_offline_exclusion(&self, item_id: &str) -> Result<()> {
+        self.with_durable(|conn| {
+            conn.execute(
+                "DELETE FROM available_offline_exclusions WHERE item_id = ?1",
+                params![item_id],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Lists all excluded item IDs.
+    pub fn list_available_offline_exclusions(&self) -> Result<Vec<String>> {
+        self.with_durable(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT item_id FROM available_offline_exclusions ORDER BY item_id ASC")
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(map_db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            Ok(rows)
+        })
+    }
+
+    /// Atomically removes `available_offline_marks`, `available_offline_exclusions`, and
+    /// `offline_files` entries for all `item_ids`, returning how many marks were removed.
+    pub fn remove_available_offline_subtree_records(&self, item_ids: &[String]) -> Result<usize> {
+        if item_ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let mut removed_marks = 0usize;
+            {
+                let mut del_mark = tx
+                    .prepare("DELETE FROM available_offline_marks WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_excl = tx
+                    .prepare("DELETE FROM available_offline_exclusions WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_file = tx
+                    .prepare("DELETE FROM offline_files WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                for id in item_ids {
+                    removed_marks += del_mark.execute(params![id]).map_err(map_db_err)?;
+                    del_excl.execute(params![id]).map_err(map_db_err)?;
+                    del_file.execute(params![id]).map_err(map_db_err)?;
+                }
+            }
+            tx.commit().map_err(map_db_err)?;
+            Ok(removed_marks)
+        })
+    }
+
+    /// Atomically verifies no unsent `Pending Changes` or unresolved `conflicts` touch
+    /// `subtree_ids` / `target_path`, removes `available_offline_marks`,
+    /// `available_offline_exclusions`, and `offline_files` for `subtree_ids`, and optionally
+    /// records an ancestor exclusion on `exclude_target_id` — all inside one `durable.sqlite`
+    /// transaction so concurrent Pending Changes or crashes can never leave partial state.
+    pub fn atomic_free_up_space_durable(
+        &self,
+        target_id: &str,
+        target_path: &str,
+        target_is_folder: bool,
+        subtree_ids: &[String],
+        exclude_target_if_marked_ancestor: Option<i64>,
+    ) -> Result<usize> {
+        let subtree_set: std::collections::BTreeSet<&str> =
+            subtree_ids.iter().map(String::as_str).collect();
+        let target_prefix = format!("{target_path}/");
+
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+
+            let mut pending_count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT item_id, parent_id FROM pending_changes")
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    })
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (item_id, parent_id) = row.map_err(map_db_err)?;
+                    if item_id
+                        .as_deref()
+                        .is_some_and(|id| subtree_set.contains(id))
+                        || parent_id
+                            .as_deref()
+                            .is_some_and(|pid| subtree_set.contains(pid))
+                    {
+                        pending_count += 1;
+                    }
+                }
+            }
+
+            let mut conflicts_count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT item_id, local_path FROM conflicts")
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (item_id, local_path) = row.map_err(map_db_err)?;
+                    let cp = local_path.trim().trim_matches('/');
+                    if subtree_set.contains(item_id.as_str())
+                        || cp == target_path
+                        || (target_is_folder && cp.starts_with(&target_prefix))
+                    {
+                        conflicts_count += 1;
+                    }
+                }
+            }
+
+            if pending_count > 0 || conflicts_count > 0 {
+                return Err(DriveError::FreeUpSpaceBlocked {
+                    item_id: target_id.to_string(),
+                    pending_changes: pending_count,
+                    conflicts: conflicts_count,
+                });
+            }
+
+            let mut removed_marks = 0usize;
+            {
+                let mut del_mark = tx
+                    .prepare("DELETE FROM available_offline_marks WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_excl = tx
+                    .prepare("DELETE FROM available_offline_exclusions WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_file = tx
+                    .prepare("DELETE FROM offline_files WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                for id in subtree_ids {
+                    removed_marks += del_mark.execute(params![id]).map_err(map_db_err)?;
+                    del_excl.execute(params![id]).map_err(map_db_err)?;
+                    del_file.execute(params![id]).map_err(map_db_err)?;
+                }
+            }
+
+            if let Some(excluded_at) = exclude_target_if_marked_ancestor {
+                tx.execute(
+                    "INSERT OR REPLACE INTO available_offline_exclusions (item_id, excluded_at)
+                     VALUES (?1, ?2)",
+                    params![target_id, excluded_at],
+                )
+                .map_err(map_db_err)?;
+            }
+
+            tx.commit().map_err(map_db_err)?;
+            Ok(removed_marks)
+        })
+    }
+
+    /// Returns `true` if any `pending_changes` row references `item_id` (as `item_id` or `parent_id`).
+    pub fn is_item_referenced_by_pending_change(&self, item_id: &str) -> Result<bool> {
+        self.with_durable(|conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_changes WHERE item_id = ?1 OR parent_id = ?1",
+                    params![item_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_db_err)?;
+            Ok(count > 0)
         })
     }
 
@@ -1015,6 +1674,20 @@ impl AccountStorage {
     }
 }
 
+fn next_cache_access_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    tx.execute(
+        "UPDATE sync_meta SET cache_access_seq = cache_access_seq + 1 WHERE id = 1",
+        [],
+    )
+    .map_err(map_db_err)?;
+    tx.query_row(
+        "SELECT cache_access_seq FROM sync_meta WHERE id = 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map_err(map_db_err)
+}
+
 fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T>> {
     mutex
         .lock()
@@ -1252,7 +1925,7 @@ fn try_open_cache_db(db_path: &Path) -> Result<CacheOpenOutcome> {
         return Ok(CacheOpenOutcome::RebuildRequired);
     }
     let table_count: i64 = match conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sync_meta', 'remote_items')",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sync_meta', 'remote_items', 'cached_file_versions', 'cached_blocks')",
         [],
         |r| r.get(0),
     ) {
@@ -1260,7 +1933,7 @@ fn try_open_cache_db(db_path: &Path) -> Result<CacheOpenOutcome> {
         Err(err) if is_sqlite_corruption(&err) => return Ok(CacheOpenOutcome::RebuildRequired),
         Err(err) => return Err(map_db_err(err)),
     };
-    if table_count != 2 {
+    if table_count != 4 {
         return Ok(CacheOpenOutcome::RebuildRequired);
     }
     Ok(CacheOpenOutcome::Ready(conn))
@@ -1277,6 +1950,7 @@ fn init_fresh_cache_db(db_path: &Path) -> Result<Connection> {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             cursor_seq INTEGER NOT NULL DEFAULT 0,
             snapshot_complete INTEGER NOT NULL DEFAULT 0,
+            cache_access_seq INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL
         );
         CREATE TABLE remote_items (
@@ -1296,11 +1970,30 @@ fn init_fresh_cache_db(db_path: &Path) -> Result<Connection> {
             hidden INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX idx_remote_items_parent_id ON remote_items(parent_id);
-        CREATE INDEX idx_remote_items_rel_path ON remote_items(rel_path);",
+        CREATE INDEX idx_remote_items_rel_path ON remote_items(rel_path);
+        CREATE TABLE cached_file_versions (
+            item_id TEXT PRIMARY KEY,
+            size_bytes INTEGER NOT NULL,
+            http_etag TEXT,
+            write_etag TEXT,
+            content_sha256 TEXT,
+            modified_at TEXT,
+            last_verified_at INTEGER NOT NULL DEFAULT 0,
+            complete INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE cached_blocks (
+            item_id TEXT NOT NULL,
+            block_index INTEGER NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            last_accessed_at INTEGER NOT NULL,
+            access_seq INTEGER NOT NULL,
+            PRIMARY KEY (item_id, block_index)
+        );
+        CREATE INDEX idx_cached_blocks_lru ON cached_blocks(last_accessed_at ASC, access_seq ASC);",
     )
     .map_err(map_db_err)?;
     tx.execute(
-        "INSERT INTO sync_meta (id, cursor_seq, snapshot_complete, updated_at) VALUES (1, 0, 0, ?1)",
+        "INSERT INTO sync_meta (id, cursor_seq, snapshot_complete, cache_access_seq, updated_at) VALUES (1, 0, 0, 0, ?1)",
         params![now],
     )
     .map_err(map_db_err)?;
@@ -1381,6 +2074,34 @@ fn open_and_migrate_durable_db(db_path: &Path, key: &AccountKey) -> Result<Conne
         )
         .map_err(map_db_err)?;
         tx.pragma_update(None, "user_version", 1u32)
+            .map_err(map_db_err)?;
+        tx.commit().map_err(map_db_err)?;
+    }
+
+    if current_version < 2 {
+        let now = now_unix_secs();
+        let tx = conn.transaction().map_err(map_db_err)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS offline_files (
+                item_id TEXT PRIMARY KEY,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                write_etag TEXT,
+                content_sha256 TEXT,
+                modified_at TEXT,
+                synced_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS available_offline_exclusions (
+                item_id TEXT PRIMARY KEY,
+                excluded_at INTEGER NOT NULL
+            );",
+        )
+        .map_err(map_db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_offline_files_and_exclusions', ?1)",
+            params![now],
+        )
+        .map_err(map_db_err)?;
+        tx.pragma_update(None, "user_version", 2u32)
             .map_err(map_db_err)?;
         tx.commit().map_err(map_db_err)?;
     }
@@ -1693,5 +2414,122 @@ mod tests {
         assert!(paths.offline_file_path("a\\b").is_err());
         let ok = paths.offline_file_path("drv_0194abc").unwrap();
         assert_eq!(ok, paths.offline_dir.join("drv_0194abc"));
+        let blk = paths.block_file_path("drv_0194abc", 3).unwrap();
+        assert_eq!(blk, paths.blocks_dir.join("drv_0194abc.3.blk"));
+        assert!(paths.block_file_path("../escape", 0).is_err());
+    }
+
+    #[test]
+    fn durable_v1_migrates_forward_to_v2_preserving_marks_and_pending_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let key = sample_key("https://cloud.example.test", "usr_migrate");
+        let paths = roots.account_paths(&key);
+        ensure_durable_dirs(&paths).unwrap();
+
+        // Hand-craft a v1 durable.sqlite matching #1286's exact initial schema.
+        {
+            let conn = Connection::open(&paths.durable_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );
+                CREATE TABLE available_offline_marks (
+                    item_id TEXT PRIMARY KEY,
+                    marked_at INTEGER NOT NULL,
+                    recursive INTEGER NOT NULL DEFAULT 1,
+                    synced_write_etag TEXT,
+                    synced_content_sha256 TEXT
+                );
+                CREATE TABLE pending_changes (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT,
+                    parent_id TEXT,
+                    op TEXT NOT NULL,
+                    payload_path TEXT,
+                    expected_write_etag TEXT,
+                    idempotency_key TEXT,
+                    created_at INTEGER NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    last_error TEXT
+                );
+                CREATE TABLE conflicts (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT NOT NULL UNIQUE,
+                    local_path TEXT NOT NULL,
+                    server_copy_path TEXT,
+                    local_modified_at INTEGER,
+                    server_modified_at INTEGER,
+                    server_write_etag TEXT,
+                    server_content_sha256 TEXT,
+                    server_device_name TEXT,
+                    server_source TEXT,
+                    reason TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE account_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations VALUES (1, '0001_initial_durable_schema', 100);
+                INSERT INTO account_state VALUES ('instance_url', 'https://cloud.example.test');
+                INSERT INTO account_state VALUES ('user_id', 'usr_migrate');
+                INSERT INTO available_offline_marks VALUES ('drv_1', 100, 1, 'etag-1', NULL);
+                INSERT INTO pending_changes VALUES ('pch_1', 'drv_1', NULL, 'upload', 'staged/p.bin', 'etag-1', 'idem-1', 101, 'queued', NULL);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = AccountStorage::open(&roots, &key).unwrap();
+        assert_eq!(
+            store.durable_schema_version().unwrap(),
+            DURABLE_SCHEMA_VERSION
+        );
+        assert_eq!(store.list_available_offline_marks().unwrap().len(), 1);
+        assert_eq!(store.list_pending_changes().unwrap().len(), 1);
+
+        // v2 tables work cleanly and survive cache resets.
+        store
+            .upsert_offline_file(&OfflineFileRecord {
+                item_id: "drv_1".to_string(),
+                size_bytes: 42,
+                write_etag: Some("etag-1".to_string()),
+                content_sha256: Some("abc".to_string()),
+                modified_at: Some("2026-12-22T00:00:00Z".to_string()),
+                synced_at: 200,
+            })
+            .unwrap();
+        store.add_available_offline_exclusion("drv_2", 201).unwrap();
+        store.reset_disposable_cache().unwrap();
+        assert_eq!(
+            store.get_offline_file("drv_1").unwrap().unwrap().size_bytes,
+            42
+        );
+        assert_eq!(
+            store.list_available_offline_exclusions().unwrap(),
+            vec!["drv_2".to_string()]
+        );
+    }
+
+    #[test]
+    fn cached_blocks_track_deterministic_lru_order_with_same_timestamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let key = sample_key("https://cloud.example.test", "usr_lru");
+        let store = AccountStorage::open(&roots, &key).unwrap();
+
+        store.upsert_cached_block("drv_a", 0, 1024, 1000).unwrap();
+        store.upsert_cached_block("drv_b", 0, 2048, 1000).unwrap();
+        store.upsert_cached_block("drv_c", 0, 4096, 1000).unwrap();
+        assert_eq!(store.total_cached_block_bytes().unwrap(), 7168);
+
+        // Touch drv_a at the SAME timestamp: access_seq must move it behind drv_b and drv_c!
+        assert!(store.touch_cached_block("drv_a", 0, 1000).unwrap());
+        let lru = store.list_lru_cached_blocks(10).unwrap();
+        let order: Vec<&str> = lru.iter().map(|b| b.item_id.as_str()).collect();
+        assert_eq!(order, vec!["drv_b", "drv_c", "drv_a"]);
     }
 }

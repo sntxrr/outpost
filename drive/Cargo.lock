@@ -1327,6 +1327,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",

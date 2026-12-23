@@ -35,3 +35,11 @@ OUTPOST_BIN="$outpost_bin" cargo test \
     --package outpost-drive-core \
     --test live_sync \
     -- --ignored --nocapture
+
+echo "==> Running outpost-drive-core live_content integration tests over HTTPS"
+OUTPOST_BIN="$outpost_bin" cargo test \
+    --locked \
+    --manifest-path "$repo_root/drive/Cargo.toml" \
+    --package outpost-drive-core \
+    --test live_content \
+    -- --ignored --nocapture
