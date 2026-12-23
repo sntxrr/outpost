@@ -57,12 +57,53 @@
   .share-copy-status { @apply text-xs; color: var(--text-secondary); }
   .share-copy-status:empty { display: none; }
   .share-row-actions button { @apply inline-flex items-center gap-1.5 text-xs; }
+
+  /* Full-viewport single-file Share Link wrapper. */
+  .public-share-fullscreen {
+    inline-size: 100%;
+    block-size: 100dvh;
+    min-block-size: 100dvh;
+    overflow: hidden;
+  }
+
+  .public-share-error-actions {
+    @apply flex flex-wrap items-center gap-2;
+  }
+  .public-share-error-actions a.primary-button {
+    color: var(--accent-fg);
+    text-decoration: none;
+  }
+
+  .public-share-loading-overlay {
+    @apply fixed inset-0 z-30 grid place-items-center text-sm;
+    background: var(--overlay-scrim);
+    color: var(--text-primary);
+  }
+
   .public-share-card { @apply grid w-full min-w-0 gap-3; }
-  .public-share-meta { @apply flex flex-wrap items-center gap-1.5 text-sm; color: var(--text-secondary); }
   .public-share-breadcrumbs ol { @apply flex flex-wrap items-center gap-x-2 gap-y-1; }
   .public-share-breadcrumbs li { @apply flex min-w-0 items-baseline gap-2; overflow-wrap: anywhere; }
   .public-share-breadcrumbs li + li::before { content: "/" / ""; color: var(--text-secondary); }
   .public-share-breadcrumbs a[aria-current="page"] { @apply font-semibold; }
+
+  /* Compact breadcrumbs inside the shared File Previewer top bar. */
+  .file-previewer .public-share-breadcrumbs {
+    @apply flex min-w-0 items-center text-xs;
+    color: var(--text-secondary);
+  }
+  .file-previewer .public-share-breadcrumbs a {
+    color: var(--text-secondary);
+    text-decoration: none;
+  }
+  .file-previewer .public-share-breadcrumbs a:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+  .file-previewer .public-share-breadcrumbs li:last-child::after {
+    content: "/" / "";
+    color: var(--text-secondary);
+  }
+
   .public-share-folder-tools { @apply flex flex-wrap items-end gap-3; }
   .public-share-folder-tools search { @apply flex-1; min-inline-size: min(100%, 14rem); }
   .public-share-entries li {
@@ -73,14 +114,18 @@
   .public-share-entries bdi { overflow-wrap: anywhere; }
   .public-share-entries svg { @apply shrink-0; }
   .public-share-entries .secondary-button { @apply inline-flex items-center justify-center; min-inline-size: 2.25rem; }
-  .public-share-preview {
-    @apply grid min-w-0 gap-3 rounded-lg border p-3;
-    border-color: var(--border-hairline);
-  }
+
+  /* Sanitized Markdown rendering inside the full-screen File Previewer. */
   .share-preview-image { @apply mx-auto max-h-[65dvh] max-w-full object-contain; }
-  .public-share-preview .drive-video-preview { @apply h-auto w-full; }
-  .public-share-preview .drive-pdf-page { @apply max-h-[65dvh]; }
   .share-markdown { @apply min-w-0 space-y-3; overflow-wrap: anywhere; }
+  .file-previewer .share-markdown {
+    max-inline-size: 52rem;
+    margin-inline: auto;
+  }
+  .file-previewer .share-markdown a {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
   .share-markdown :is(h2, h3, h4, h5, h6) { @apply font-semibold; }
   .share-markdown h2 { @apply text-lg; }
   .share-markdown ul { @apply list-disc ps-5; }
@@ -88,24 +133,31 @@
   .share-markdown blockquote { @apply border-s-2 ps-3; border-color: var(--border-hairline); }
   .share-markdown pre { @apply overflow-auto rounded p-2; background: var(--bg-elevated); }
   .share-note-reference { @apply rounded px-1; background: var(--bg-elevated); color: var(--text-secondary); }
-  .public-share-details { @apply w-full; }
-  .standalone .share-download-button {
-    @apply inline-flex w-full items-center justify-center gap-2;
-    color: var(--accent-fg);
-    text-decoration: none;
+
+  /* Surface style differentiation for folder Share Link panels on tablet/desktop:
+     - inset:  floating rounded card on --bg-chrome with --shadow-sheet
+     - hybrid: rounded inset panel on --bg-chrome with hairline border and no shadow
+     - flat:   architectural panel on --bg-canvas with tight corner, strong border, and no shadow */
+  :root[data-surface="hybrid"] .standalone-panel:has(.public-share-card) {
+    border: 1px solid var(--border-hairline);
+    box-shadow: none;
+  }
+  :root[data-surface="flat"] .standalone:has(.public-share-card) {
+    background: var(--bg-canvas);
+  }
+  :root[data-surface="flat"] .standalone-panel:has(.public-share-card) {
+    border-radius: 0.25rem;
+    border: 1px solid var(--border-strong);
+    box-shadow: none;
+  }
+  :root[data-surface="flat"] .public-share-entries li {
+    border-color: var(--border-strong);
   }
 
-  /* Phone look (#1002): public share pages (/s/<token>) drop inner card framing
+  /* Phone look (#1002): public folder share pages (/s/<token>) drop inner card framing
      and keep full-width rows and touch targets with zero horizontal overflow. */
   :root[data-surface="phone"] .public-share-card {
     grid-template-columns: minmax(0, 1fr);
-  }
-  :root[data-surface="phone"] .public-share-preview {
-    grid-template-columns: minmax(0, 1fr);
-    border-inline: 0;
-    border-radius: 0;
-    padding-inline: 0;
-    padding-block: 0.75rem;
   }
   :root[data-surface="phone"] .public-share-folder-tools search {
     min-inline-size: min(100%, 12rem);
@@ -119,9 +171,5 @@
   :root[data-surface="phone"] .public-share-entries .secondary-button {
     min-inline-size: var(--phone-row-min-height);
     min-block-size: var(--phone-row-min-height);
-  }
-  :root[data-surface="phone"] .public-share-details dd {
-    min-inline-size: 0;
-    overflow-wrap: anywhere;
   }
 }

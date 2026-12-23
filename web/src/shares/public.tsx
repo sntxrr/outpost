@@ -1,5 +1,5 @@
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
-import { Download, File } from 'lucide-react';
+import { Suspense, useEffect, useMemo } from 'react';
 import type { components } from '../api/schema';
 import { apiClient } from '../api/client';
 import { instanceQuery } from '../api/queries';
@@ -7,12 +7,16 @@ import { APIError, checkResponse, requireData } from '../api/result';
 import { ActionError, PasswordField, SubmitButton, submit, useAction, value } from '../account/controls';
 import { HTTPSRefusalScreen } from '../account/https-refusal';
 import { Standalone } from '../account/standalone';
-import { formatSize } from '../drive/format-size';
-import { SharedFilePreview } from './file-preview';
+import { LazyBoundary } from '../components/ui/lazy-boundary';
+import type { PreviewItem } from '../preview/file-previewer';
+import { PreviewModifiedTime } from '../preview/preview-helpers';
 import { PublicFolderShare } from './folder';
+import {
+  createSingleFileShareSource,
+  LazyFilePreviewer,
+  LazySharedMarkdown,
+} from './preview-source';
 import './shares.css';
-
-const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 export function PublicShareUnavailable() {
   return (
@@ -98,56 +102,76 @@ function PublicShareItem({ token, share, refresh }: {
   share: components['schemas']['PublicShare'];
   refresh: () => Promise<unknown>;
 }) {
-  const preview = useQuery<components['schemas']['PreviewDetails']>({
-    queryKey: ['public-share-preview', token],
-    refetchInterval: ({ state }) => state.error ? false : state.data?.video_metadata_pending ? 1000 : false,
-    retry: false,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/public/shares/{token}/metadata', {
-      signal,
-      params: { path: { token } },
-    })),
-  });
-  const base = '/api/v1/public/shares/' + encodeURIComponent(token);
+  useEffect(() => {
+    document.title = share.name + ' | Outpost';
+  }, [share.name]);
+
+  const item = useMemo<PreviewItem>(() => ({
+    id: token,
+    name: share.name,
+    size_bytes: share.size_bytes,
+    modified_at: share.modified_at,
+  }), [token, share.name, share.size_bytes, share.modified_at]);
+
+  const items = useMemo(() => [item], [item]);
+
+  const source = useMemo(
+    () => createSingleFileShareSource(token, share.download_url, refresh),
+    [token, share.download_url, refresh],
+  );
+
   return (
-    <Standalone title={share.name} wide>
-      <div className="public-share-card" data-testid="public-share-view">
-        <p className="public-share-meta">
-          <File size={18} aria-hidden="true" />
-          <span>{formatSize(share.size_bytes)}</span>
-          <span aria-hidden="true">·</span>
-          <span>Shared via {share.instance_name}</span>
-        </p>
-        <section className="public-share-preview" aria-label="File preview">
-          {preview.isPending && <p role="status">Loading preview…</p>}
-          {preview.isError && (
-            <div role="alert">
-              <p>{preview.error instanceof APIError ? preview.error.message : 'Could not load the preview.'}</p>
-              <button className="secondary-button" type="button" onClick={() => {
-                if (preview.error instanceof APIError && [401, 404].includes(preview.error.status)) void refresh();
-                else void preview.refetch();
-              }}>Try again</button>
+    <LazyBoundary
+      label="File preview"
+      resetKey={token}
+      fallback={<Standalone title="Loading preview…" loading />}
+      errorFallback={(
+        <Standalone title={share.name}>
+          <div className="public-share-card" role="alert">
+            <p>Could not load the file preview. Reload the page or download the file directly.</p>
+            <div className="public-share-error-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => window.location.reload()}
+              >
+                Reload
+              </button>
+              <a
+                className="primary-button"
+                href={share.download_url}
+                download={share.name}
+                referrerPolicy="no-referrer"
+              >
+                Download
+              </a>
             </div>
+          </div>
+        </Standalone>
+      )}
+    >
+      <main className="public-share-fullscreen">
+        <LazyFilePreviewer
+          mode="embedded"
+          testID="public-share-view"
+          items={items}
+          active={item}
+          source={source}
+          renderMarkdown={({ text }) => (
+            <Suspense fallback={<p className="drive-lightbox-status" role="status">Loading Markdown preview…</p>}>
+              <LazySharedMarkdown source={text} />
+            </Suspense>
           )}
-          {preview.isSuccess && (
-            <SharedFilePreview key={token + preview.data.etag} contentURL={base + '/content'}
-              thumbnailURL={base + '/thumbnail'} displayURL={base + '/preview'} metadata={preview.data} reload={() => void preview.refetch()} />
+          renderFooterTrailing={() => (
+            <>
+              <span>Shared via {share.instance_name}</span>
+              {share.expires_at && (
+                <span>Expires <PreviewModifiedTime value={share.expires_at} /></span>
+              )}
+            </>
           )}
-        </section>
-        <dl className="profile-details public-share-details">
-          <div><dt>File type</dt><dd>{share.content_type}</dd></div>
-          <div><dt>Modified</dt><dd><time dateTime={share.modified_at}>{dateFormat.format(new Date(share.modified_at))}</time></dd></div>
-          {share.expires_at && (
-            <div><dt>Expires</dt><dd><time dateTime={share.expires_at}>{dateFormat.format(new Date(share.expires_at))}</time></dd></div>
-          )}
-        </dl>
-        <a className="primary-button share-download-button" href={share.download_url}
-          download={share.name} referrerPolicy="no-referrer">
-          <Download size={16} aria-hidden="true" />Download file
-        </a>
-      </div>
-    </Standalone>
+        />
+      </main>
+    </LazyBoundary>
   );
 }

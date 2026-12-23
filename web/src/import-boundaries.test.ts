@@ -301,6 +301,21 @@ describe('static runtime import boundaries', () => {
     ).toEqual([]);
   });
 
+  it('keeps Public Share Links isolated from Workspace, Drive, Tasks, App modules, and eager previewer/PDF chunks', () => {
+    const forbiddenShareDeps = /^(?:admin|calendar|contacts|drive|mail|notes|settings|tasks|workbench)\//;
+    for (const entry of ['shares/public.tsx', 'shares/folder.tsx']) {
+      const { local, external } = collectGraph(entry);
+      expect(
+        local.filter((f) => forbiddenShareDeps.test(f) || f === 'shell/workspace.tsx' || f === 'preview/file-previewer.tsx'),
+        `${entry} must stay free of Workspace, Drive, Tasks, App modules, and eager FilePreviewer imports`,
+      ).toEqual([]);
+      expect(
+        external.filter((pkg) => pkg === 'pdfjs-dist' || pkg.startsWith('pdfjs-dist/') || pkg === 'react-markdown'),
+        `${entry} must keep pdfjs-dist and react-markdown strictly lazy-loaded`,
+      ).toEqual([]);
+    }
+  });
+
   it('keeps the five Pillar search adapters free of Pillar search UI, schedule, tasks, and Pillar CSS imports', () => {
     const forbidden = [
       /^calendar\/schedule\.tsx$/,

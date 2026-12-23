@@ -120,6 +120,8 @@ export interface FilePreviewerProps {
   renderNoticeBanner?: (ctx: PreviewSlotContext) => ReactNode;
   /** Optional footer inside the Details side panel (e.g. LinkedTasksList for Drive). */
   renderDetailsFooter?: (ctx: PreviewSlotContext) => ReactNode;
+  /** Optional trailing metadata in the compact status footer (e.g. Share Link attribution/expiry). */
+  renderFooterTrailing?: (ctx: PreviewSlotContext) => ReactNode;
   /** Optional custom Markdown renderer (used by Public Share Links for sanitized SharedMarkdown). */
   renderMarkdown?: (ctx: { text: string; item: PreviewItem; meta: PreviewMetadata }) => ReactNode;
 }
@@ -197,6 +199,7 @@ export function FilePreviewer({
   renderHeaderActions,
   renderNoticeBanner,
   renderDetailsFooter,
+  renderFooterTrailing,
   renderMarkdown,
 }: FilePreviewerProps) {
   const isModal = mode === 'modal';
@@ -299,7 +302,7 @@ export function FilePreviewer({
     gcTime: source.queryOptions?.gcTime,
     refetchOnWindowFocus: source.queryOptions?.refetchOnWindowFocus,
     refetchOnReconnect: source.queryOptions?.refetchOnReconnect,
-    refetchInterval: ({ state }) => (state.data?.video_metadata_pending ? 1000 : false),
+    refetchInterval: ({ state }) => (state.error ? false : state.data?.video_metadata_pending ? 1000 : false),
     queryFn: ({ signal }) => source.metadata(active, signal),
   });
 
@@ -506,6 +509,9 @@ export function FilePreviewer({
         event.preventDefault();
         step(nextItem);
       }
+    } else if (!isModal && event.key === 'Escape' && pdfFindOpenRef.current) {
+      event.preventDefault();
+      setPdfFindOpen(false);
     } else if (enableDetails && event.key.toLowerCase() === 'i' && !event.shiftKey) {
       event.preventDefault();
       setMetadataOpen((open) => !open);
@@ -801,7 +807,7 @@ export function FilePreviewer({
                   {/* Rendering SVG as an image disables scripts and external subresources. */}
                   <img
                     key={active.id + meta.etag}
-                    src={display.url ?? contentHref}
+                    src={display.url ?? mediaHref}
                     alt={active.name}
                     width={meta.width}
                     height={meta.height}
@@ -1126,6 +1132,7 @@ export function FilePreviewer({
         {meta?.modified_at && (
           <span>Modified <PreviewModifiedTime value={meta.modified_at} /></span>
         )}
+        {renderFooterTrailing?.(slotCtx)}
       </footer>
     </>
   );
@@ -1211,6 +1218,9 @@ function PreviewFallback({
     queryKey: [...source.queryKey('preview-version-check'), versionCheckURL, meta.etag],
     enabled: !!versionCheckURL,
     retry: false,
+    gcTime: source.queryOptions?.gcTime,
+    refetchOnWindowFocus: source.queryOptions?.refetchOnWindowFocus,
+    refetchOnReconnect: source.queryOptions?.refetchOnReconnect,
     queryFn: async ({ signal }) => {
       const response = await fetch(versionCheckURL!, {
         method: 'HEAD',
