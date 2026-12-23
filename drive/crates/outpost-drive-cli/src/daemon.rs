@@ -24,13 +24,16 @@ use outpost_drive_core::keystore::{
     open_keystore, passphrase_secret, CredentialStore, FileKeySource, KeystorePolicy,
 };
 use outpost_drive_core::offline::{ConflictResolution, OfflineWriteEngine, ReplayConfig};
-use outpost_drive_core::protocol::RevocationAction;
+use outpost_drive_core::protocol::{RevocationAction, DRIVE_PROTOCOL_REVISION};
 use outpost_drive_core::revocation::{
     RevocationCoordinator, RevocationOutcome, RevocationVerification,
 };
 use outpost_drive_core::shares::{CreateShareLinkRequest, ShareLinkLifecycle, ShareLinksClient};
 use outpost_drive_core::storage::{AccountStorage, ConflictRecord, StorageRoots};
 use outpost_drive_core::sync::{SseEventOutcome, SyncConfig, SyncEngine};
+use outpost_drive_core::updates::{
+    CompatibilityStatus, UpdateAndCompatibilityStatus, UpdateStatus, UpdateStatusKind,
+};
 use outpost_drive_core::DriveError;
 #[cfg(target_os = "linux")]
 use outpost_drive_fuse::{
@@ -47,7 +50,10 @@ use outpost_drive_ipc::{
     ResolveConflictResult, RevokeShareResult, StatusBatchResult, SyncControlCommand,
     SyncControlResult, TrayModeName, UiTab,
 };
-use tokio::sync::Notify;
+use outpost_drive_tray::{
+    spawn_tray_host, FolderOpener, TrayCommand, TrayHostConfig, TraySnapshot, XdgFolderOpener,
+};
+use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{DriveAppConfig, DEFAULT_KEYSTORE_FILENAME, DEFAULT_SYSTEMD_CREDENTIAL_NAME};
@@ -136,6 +142,7 @@ struct DaemonSyncCounters {
     signed_in: bool,
     instance_url: Option<String>,
     user_id: Option<String>,
+    updates: Option<UpdateAndCompatibilityStatus>,
 }
 
 impl Default for DaemonSyncCounters {
@@ -151,6 +158,7 @@ impl Default for DaemonSyncCounters {
             signed_in: false,
             instance_url: None,
             user_id: None,
+            updates: None,
         }
     }
 }
@@ -188,6 +196,8 @@ struct DaemonState {
     /// delivered immediately once the Offline Manager registers its IPC lease.
     pending_open_ui_tab: Mutex<Option<UiTab>>,
     publisher: RwLock<Option<IpcEventPublisher>>,
+    tray_snapshot_lock: Mutex<()>,
+    tray_state_tx: watch::Sender<TraySnapshot>,
     sync_wake: Arc<Notify>,
 }
 
@@ -265,6 +275,93 @@ impl DaemonState {
             pending_changes_count,
             conflicts_count,
         });
+        self.sync_tray_snapshot();
+    }
+
+    fn sync_tray_snapshot(&self) {
+        // Serialize reading state/counts and publishing to the watch channel so
+        // concurrent publishers can never overwrite a newer snapshot with an older one.
+        let _guard = self
+            .tray_snapshot_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (pending_changes_count, conflicts_count) = self.storage_counts();
+        let mounted = self.mounted.load(Ordering::SeqCst);
+        let snap = self
+            .counters
+            .read()
+            .map(|c| {
+                let status = DaemonStatus {
+                    daemon_pid: std::process::id(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    mountpoint: self.mountpoint.display().to_string(),
+                    mounted,
+                    account: outpost_drive_ipc::protocol::AccountStatusSummary {
+                        signed_in: c.signed_in,
+                        instance_url: c.instance_url.clone(),
+                        user_id: c.user_id.clone(),
+                        locked: c.locked,
+                        lock_reason: c.lock_reason.clone(),
+                    },
+                    sync: outpost_drive_ipc::protocol::SyncStatusSummary {
+                        state: c.state.clone(),
+                        online: c.online,
+                        paused: c.paused,
+                        cursor_seq: 0,
+                        pending_changes_count,
+                        active_transfers: c.active_transfers,
+                        conflicts_count,
+                        state_token: self.state_token.load(Ordering::SeqCst),
+                        last_error: c.last_error.clone(),
+                    },
+                    tray_mode: self.tray_mode.snapshot(),
+                    cache: None,
+                    updates: c.updates.clone(),
+                };
+                TraySnapshot::from(&status)
+            })
+            .unwrap_or_else(|_| TraySnapshot {
+                mounted,
+                mountpoint: self.mountpoint.clone(),
+                ..TraySnapshot::default()
+            });
+        self.tray_state_tx.send_if_modified(|cur| {
+            if *cur != snap {
+                *cur = snap;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn set_sync_paused(&self, pause: bool) -> SyncControlResult {
+        let (effective_paused, should_wake, message) = match self.counters.write() {
+            Ok(mut c) => {
+                if c.locked {
+                    (c.paused, false, "Account is locked")
+                } else if !c.signed_in {
+                    (c.paused, false, "Not signed in")
+                } else if pause {
+                    c.paused = true;
+                    c.state = "paused".to_string();
+                    (true, false, "Sync paused")
+                } else {
+                    c.paused = false;
+                    c.state = "syncing".to_string();
+                    (false, true, "Sync resumed")
+                }
+            }
+            Err(_) => (pause, false, "Internal lock error"),
+        };
+        if should_wake {
+            self.sync_wake.notify_one();
+        }
+        self.publish_status_changed();
+        SyncControlResult {
+            paused: effective_paused,
+            message: message.to_string(),
+        }
     }
 
     fn storage_counts(&self) -> (usize, usize) {
@@ -469,6 +566,7 @@ impl DaemonState {
                     c.signed_in,
                     c.instance_url.clone(),
                     c.user_id.clone(),
+                    c.updates.clone(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -481,6 +579,7 @@ impl DaemonState {
                     false,
                     None,
                     false,
+                    None,
                     None,
                     None,
                 )
@@ -526,7 +625,7 @@ impl DaemonState {
             },
             tray_mode: self.tray_mode.snapshot(),
             cache: cache_summary,
-            updates: None,
+            updates: counters.10,
         }
     }
 
@@ -822,6 +921,7 @@ impl OsSyncAdapter for DaemonOsSyncAdapter {
             c.signed_in = false;
         }
         self.daemon.bump_state_token();
+        self.daemon.sync_tray_snapshot();
         Ok(())
     }
 
@@ -835,6 +935,7 @@ impl OsSyncAdapter for DaemonOsSyncAdapter {
             c.signed_in = false;
         }
         self.daemon.bump_state_token();
+        self.daemon.sync_tray_snapshot();
         Ok(())
     }
 
@@ -842,6 +943,30 @@ impl OsSyncAdapter for DaemonOsSyncAdapter {
         if let Ok(mut c) = self.daemon.counters.write() {
             c.last_error = Some(format!(
                 "Outpost Drive is too old for this Instance (requires protocol revision >= {min_revision})"
+            ));
+            let compat = CompatibilityStatus::from_protocol_too_old(
+                DRIVE_PROTOCOL_REVISION,
+                min_revision,
+                c.last_error.as_deref(),
+            );
+            let update_status = UpdateStatus {
+                state: UpdateStatusKind::NotCheckedYet,
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version: None,
+                release_tag: None,
+                release_url: None,
+                published_at: None,
+                last_checked_at_unix: None,
+                next_check_after_unix: None,
+                check_enabled_locally: true,
+                allowed_by_instance: None,
+                notice_headline: None,
+                notice_detail: None,
+                last_error: None,
+            };
+            c.updates = Some(UpdateAndCompatibilityStatus::from_parts(
+                compat,
+                update_status,
             ));
         }
         self.daemon.publish_status_changed();
@@ -1136,29 +1261,8 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcRequest::SyncControl(params) => {
                     let res = match params.command {
-                        SyncControlCommand::Pause => {
-                            if let Ok(mut c) = self.daemon.counters.write() {
-                                c.paused = true;
-                                c.state = "paused".to_string();
-                            }
-                            self.daemon.publish_status_changed();
-                            SyncControlResult {
-                                paused: true,
-                                message: "Sync paused".to_string(),
-                            }
-                        }
-                        SyncControlCommand::Resume => {
-                            if let Ok(mut c) = self.daemon.counters.write() {
-                                c.paused = false;
-                                c.state = "syncing".to_string();
-                            }
-                            self.daemon.sync_wake.notify_one();
-                            self.daemon.publish_status_changed();
-                            SyncControlResult {
-                                paused: false,
-                                message: "Sync resumed".to_string(),
-                            }
-                        }
+                        SyncControlCommand::Pause => self.daemon.set_sync_paused(true),
+                        SyncControlCommand::Resume => self.daemon.set_sync_paused(false),
                         SyncControlCommand::SyncNow { path } => {
                             if let (Some(raw_path), Ok(acct)) = (path, self.require_account()) {
                                 if let Some(rel) = self.daemon.resolve_rel_path(&raw_path) {
@@ -1628,6 +1732,11 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         leases.clone(),
     );
 
+    let (tray_state_tx, tray_state_rx) = watch::channel(TraySnapshot {
+        mountpoint: mountpoint.clone(),
+        ..TraySnapshot::default()
+    });
+
     let daemon = Arc::new(DaemonState {
         mountpoint: mountpoint.clone(),
         socket_path: opts.socket_path.clone(),
@@ -1643,6 +1752,8 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         registered_roots: Mutex::new(BTreeMap::new()),
         pending_open_ui_tab: Mutex::new(None),
         publisher: RwLock::new(None),
+        tray_snapshot_lock: Mutex::new(()),
+        tray_state_tx,
         sync_wake: Arc::new(Notify::new()),
     });
 
@@ -1825,7 +1936,9 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         *g = Some(publisher);
     }
 
-    // 5. Start live tray_mode watcher (inotify on shell.json + initial async probe + lease timers).
+    // 5. Start live tray_mode watcher (inotify on shell.json + initial async probe + lease timers)
+    //    and wire the daemon-owned ksni SNI tray host directly to its live transitions.
+    daemon.sync_tray_snapshot();
     let tray_daemon = Arc::clone(&daemon);
     let tray_watcher = tray_mode.spawn_watcher(
         shutdown.clone(),
@@ -1833,6 +1946,17 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
             tray_daemon.publish_event(IpcEvent::TrayModeChanged { tray_mode: snap });
         }),
     );
+
+    let tray_host = spawn_tray_host(
+        TrayHostConfig::default(),
+        tray_mode.subscribe(),
+        tray_mode.subscribe_initial_probe(),
+        tray_state_rx,
+        shutdown.clone(),
+    );
+    let tray_cmd_task =
+        spawn_tray_command_dispatcher(Arc::clone(&daemon), tray_host.command_rx, shutdown.clone());
+    let mut tray_host_task = tray_host.join_handle;
 
     // 6. Optional session D-Bus well-known name (never fatal when bus is absent).
     let _dbus_handle = if opts.enable_dbus {
@@ -1893,6 +2017,19 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         .is_err()
     {
         tray_watcher.abort();
+    }
+    if tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, &mut tray_host_task)
+        .await
+        .is_err()
+    {
+        tray_host_task.abort();
+    }
+    let mut tray_cmd_task = tray_cmd_task;
+    if tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, &mut tray_cmd_task)
+        .await
+        .is_err()
+    {
+        tray_cmd_task.abort();
     }
 
     if let Ok(mut g) = daemon.publisher.write() {
@@ -2049,6 +2186,12 @@ async fn run_sync_supervisor(
                         "idle".to_string()
                     };
                     c.last_error = None;
+                    if c.updates.as_ref().is_some_and(|u| {
+                        u.compatibility.state
+                            == outpost_drive_core::updates::CompatibilityState::ClientTooOld
+                    }) {
+                        c.updates = None;
+                    }
                 }
                 daemon.publish_status_changed();
                 stream
@@ -2126,7 +2269,11 @@ async fn run_sync_supervisor(
         // Run replay_all concurrently in a cancelable background task so live SSE
         // `auth.revoked` events interrupt and unmount IMMEDIATELY even mid-replay (M4)!
         let mut replay_task: Option<tokio::task::JoinHandle<()>> = if !is_paused {
-            Some(spawn_replay_task(Arc::clone(&acct), access_token.clone()))
+            Some(spawn_replay_task(
+                Arc::clone(&daemon),
+                Arc::clone(&acct),
+                access_token.clone(),
+            ))
         } else {
             None
         };
@@ -2141,7 +2288,11 @@ async fn run_sync_supervisor(
                 _ = daemon.sync_wake.notified() => {
                     let paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
                     if !paused && replay_task.as_ref().is_none_or(|h| h.is_finished()) {
-                        replay_task = Some(spawn_replay_task(Arc::clone(&acct), access_token.clone()));
+                        replay_task = Some(spawn_replay_task(
+                            Arc::clone(&daemon),
+                            Arc::clone(&acct),
+                            access_token.clone(),
+                        ));
                     }
                     continue;
                 }
@@ -2276,11 +2427,21 @@ async fn run_sync_supervisor(
 }
 
 fn spawn_replay_task(
+    daemon: Arc<DaemonState>,
     acct: Arc<ActiveAccountRuntime>,
     access_token: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let _ = acct.offline_engine.replay_all(&access_token).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut c) = daemon.counters.write() {
+                if !c.paused && c.online && !c.locked && c.signed_in && c.state == "syncing" {
+                    c.state = "idle".to_string();
+                }
+            }
+            daemon.publish_status_changed();
+        })
+        .await;
     })
 }
 
@@ -2493,6 +2654,86 @@ fn spawn_shutdown_signal_listener(shutdown: CancellationToken) -> tokio::task::J
             shutdown.cancel();
         })
     }
+}
+
+fn spawn_tray_command_dispatcher(
+    daemon: Arc<DaemonState>,
+    mut command_rx: tokio::sync::mpsc::UnboundedReceiver<TrayCommand>,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let opener = Arc::new(XdgFolderOpener::default());
+    tokio::spawn(async move {
+        loop {
+            let cmd = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                next = command_rx.recv() => match next {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            match cmd {
+                TrayCommand::OpenUi { tab } => {
+                    // Spawn short-lived `outpost-drive open-ui` helper as a child process
+                    // and reap it on a detached OS thread so blocking `flock`/`omarchy-shell`
+                    // calls never tie up Tokio workers, never stall shutdown, and never leave
+                    // zombie UI processes in the resident daemon.
+                    let exe =
+                        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("outpost-drive"));
+                    let socket = daemon.socket_path.clone();
+                    let omarchy_bin = daemon.omarchy_shell_bin.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("outpost-open-ui-reap".to_string())
+                        .spawn(move || {
+                            match std::process::Command::new(&exe)
+                                .arg("--socket")
+                                .arg(&socket)
+                                .arg("open-ui")
+                                .arg("--tab")
+                                .arg(tab.as_str())
+                                .arg("--omarchy-shell-bin")
+                                .arg(&omarchy_bin)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                            {
+                                Ok(mut child) => {
+                                    let _ = child.wait();
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "outpost-drive: tray open-ui ({}) failed: {err}",
+                                        tab.as_str()
+                                    );
+                                }
+                            }
+                        });
+                }
+                TrayCommand::TogglePause { pause } => {
+                    let daemon_ref = Arc::clone(&daemon);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = daemon_ref.set_sync_paused(pause);
+                    })
+                    .await;
+                }
+                TrayCommand::OpenMountFolder { mountpoint } => {
+                    let opener_ref = Arc::clone(&opener);
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = opener_ref.open_folder(&mountpoint) {
+                            eprintln!(
+                                "outpost-drive: failed to open mount folder {}: {err}",
+                                mountpoint.display()
+                            );
+                        }
+                    });
+                }
+                TrayCommand::Quit => {
+                    shutdown.cancel();
+                    break;
+                }
+            }
+        }
+    })
 }
 
 /// Validates an Instance URL override (exposed for tests and CLI validation).
