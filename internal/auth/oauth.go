@@ -683,11 +683,15 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			}); err != nil {
 				return err
 			}
-			if clientID == ClientIDDrive {
+			if clientID == ClientIDDrive && deviceName != "" {
 				// Re-signing in on a locked Outpost Drive device clears its
-				// "Locked — pending re-sign-in" entry from Signed-in devices.
-				if err := q.UnlistLockedDriveRevocationsForDevice(ctx, sqlcgen.UnlistLockedDriveRevocationsForDeviceParams{
+				// "Locked — pending re-sign-in" entry only when uniquely
+				// identified (strictly 1 unexpired locked entry matching
+				// (user_id, device_name, device_platform)) so identically named
+				// or unnamed computers never lose Remote wipe on a stolen device.
+				if err := q.UnlistSingleLockedDriveRevocationForDevice(ctx, sqlcgen.UnlistSingleLockedDriveRevocationForDeviceParams{
 					UserID:         code.UserID,
+					Cutoff:         db.FormatTime(now.Add(-driveRevocationRetention)),
 					DeviceName:     deviceName,
 					DevicePlatform: devicePlatform,
 				}); err != nil {
@@ -896,15 +900,16 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	return out, err
 }
 
-func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, nowStr, clientIP string) ([]RevokedOAuthFamily, error) {
+func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, reusedHash, nowStr, clientIP string) ([]RevokedOAuthFamily, error) {
 	return teardownOAuthFamilyByIDTx(ctx, q, row.FamilyID, oauthTeardownParams{
-		WorkspaceID: row.WorkspaceID,
-		ActorType:   "user",
-		ActorID:     row.UserID,
-		Reason:      OAuthTeardownReasonRefreshReused,
-		ClientIP:    clientIP,
-		NowStr:      nowStr,
-		TxHook:      s.pushRelayTxHook(),
+		WorkspaceID:           row.WorkspaceID,
+		ActorType:             "user",
+		ActorID:               row.UserID,
+		Reason:                OAuthTeardownReasonRefreshReused,
+		ClientIP:              clientIP,
+		NowStr:                nowStr,
+		ExtraDriveRefreshHash: reusedHash,
+		TxHook:                s.pushRelayTxHook(),
 	})
 }
 
@@ -1057,7 +1062,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 			if reused {
 				reusedDetected = true
-				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP)
 				return err
 			}
 		}
@@ -1158,7 +1163,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 				}
 				if needsTeardown {
 					reusedDetected = true
-					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP)
+					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP)
 					return err
 				}
 				if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{

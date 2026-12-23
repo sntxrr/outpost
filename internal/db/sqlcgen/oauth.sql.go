@@ -909,7 +909,10 @@ const listDriveRefreshTokenHashesByFamily = `-- name: ListDriveRefreshTokenHashe
 SELECT t.family_id, t.token_hash
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
-WHERE t.family_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+WHERE t.family_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
 ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
 `
 
@@ -941,11 +944,59 @@ func (q *Queries) ListDriveRefreshTokenHashesByFamily(ctx context.Context, famil
 	return items, nil
 }
 
+const listDriveRefreshTokenHashesBySession = `-- name: ListDriveRefreshTokenHashesBySession :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE f.user_id = ?
+  AND f.session_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
+`
+
+type ListDriveRefreshTokenHashesBySessionParams struct {
+	UserID    string         `json:"user_id"`
+	SessionID sql.NullString `json:"session_id"`
+}
+
+type ListDriveRefreshTokenHashesBySessionRow struct {
+	FamilyID  string `json:"family_id"`
+	TokenHash string `json:"token_hash"`
+}
+
+func (q *Queries) ListDriveRefreshTokenHashesBySession(ctx context.Context, arg ListDriveRefreshTokenHashesBySessionParams) ([]ListDriveRefreshTokenHashesBySessionRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDriveRefreshTokenHashesBySession, arg.UserID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDriveRefreshTokenHashesBySessionRow{}
+	for rows.Next() {
+		var i ListDriveRefreshTokenHashesBySessionRow
+		if err := rows.Scan(&i.FamilyID, &i.TokenHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDriveRefreshTokenHashesByUser = `-- name: ListDriveRefreshTokenHashesByUser :many
 SELECT t.family_id, t.token_hash
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
-WHERE f.user_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+WHERE f.user_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
 ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
 `
 
@@ -979,26 +1030,20 @@ func (q *Queries) ListDriveRefreshTokenHashesByUser(ctx context.Context, userID 
 
 const lookupOAuthDriveRevocationAction = `-- name: LookupOAuthDriveRevocationAction :one
 SELECT r.action
-FROM oauth_drive_revocations r
-WHERE r.created_at > CAST(?1 AS TEXT)
-  AND (
-      r.token_lookup_hash = CAST(?2 AS TEXT)
-      OR EXISTS (
-          SELECT 1 FROM oauth_drive_revocation_tokens t
-          WHERE t.family_id = r.family_id
-            AND t.token_lookup_hash = CAST(?2 AS TEXT)
-      )
-  )
+FROM oauth_drive_revocation_tokens t
+JOIN oauth_drive_revocations r ON r.family_id = t.family_id
+WHERE t.token_lookup_hash = CAST(?1 AS TEXT)
+  AND r.created_at > CAST(?2 AS TEXT)
 LIMIT 1
 `
 
 type LookupOAuthDriveRevocationActionParams struct {
-	Cutoff          string `json:"cutoff"`
 	TokenLookupHash string `json:"token_lookup_hash"`
+	Cutoff          string `json:"cutoff"`
 }
 
 func (q *Queries) LookupOAuthDriveRevocationAction(ctx context.Context, arg LookupOAuthDriveRevocationActionParams) (string, error) {
-	row := q.db.QueryRowContext(ctx, lookupOAuthDriveRevocationAction, arg.Cutoff, arg.TokenLookupHash)
+	row := q.db.QueryRowContext(ctx, lookupOAuthDriveRevocationAction, arg.TokenLookupHash, arg.Cutoff)
 	var action string
 	err := row.Scan(&action)
 	return action, err
@@ -1078,6 +1123,22 @@ func (q *Queries) TakeOAuthApproval(ctx context.Context, arg TakeOAuthApprovalPa
 	return i, err
 }
 
+const touchDriveRevocationTokensByFamily = `-- name: TouchDriveRevocationTokensByFamily :exec
+UPDATE oauth_drive_revocation_tokens
+SET created_at = CAST(?1 AS TEXT)
+WHERE family_id = CAST(?2 AS TEXT)
+`
+
+type TouchDriveRevocationTokensByFamilyParams struct {
+	Now      string `json:"now"`
+	FamilyID string `json:"family_id"`
+}
+
+func (q *Queries) TouchDriveRevocationTokensByFamily(ctx context.Context, arg TouchDriveRevocationTokensByFamilyParams) error {
+	_, err := q.db.ExecContext(ctx, touchDriveRevocationTokensByFamily, arg.Now, arg.FamilyID)
+	return err
+}
+
 const touchOAuthFamily = `-- name: TouchOAuthFamily :exec
 UPDATE oauth_families
 SET idle_expires_at = ?1,
@@ -1112,24 +1173,46 @@ func (q *Queries) TouchOAuthFamily(ctx context.Context, arg TouchOAuthFamilyPara
 	return err
 }
 
-const unlistLockedDriveRevocationsForDevice = `-- name: UnlistLockedDriveRevocationsForDevice :exec
+const unlistSingleLockedDriveRevocationForDevice = `-- name: UnlistSingleLockedDriveRevocationForDevice :exec
 UPDATE oauth_drive_revocations
 SET listed = 0
-WHERE user_id = CAST(?1 AS TEXT)
-  AND action = 'lock'
-  AND listed = 1
-  AND device_name = CAST(?2 AS TEXT)
-  AND device_platform = CAST(?3 AS TEXT)
+WHERE family_id = (
+    SELECT family_id
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?2 AS TEXT)
+      AND device_name = CAST(?3 AS TEXT)
+      AND device_platform = CAST(?4 AS TEXT)
+    LIMIT 1
+)
+AND (
+    SELECT COUNT(*)
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?2 AS TEXT)
+      AND device_name = CAST(?3 AS TEXT)
+      AND device_platform = CAST(?4 AS TEXT)
+) = 1
 `
 
-type UnlistLockedDriveRevocationsForDeviceParams struct {
+type UnlistSingleLockedDriveRevocationForDeviceParams struct {
 	UserID         string `json:"user_id"`
+	Cutoff         string `json:"cutoff"`
 	DeviceName     string `json:"device_name"`
 	DevicePlatform string `json:"device_platform"`
 }
 
-func (q *Queries) UnlistLockedDriveRevocationsForDevice(ctx context.Context, arg UnlistLockedDriveRevocationsForDeviceParams) error {
-	_, err := q.db.ExecContext(ctx, unlistLockedDriveRevocationsForDevice, arg.UserID, arg.DeviceName, arg.DevicePlatform)
+func (q *Queries) UnlistSingleLockedDriveRevocationForDevice(ctx context.Context, arg UnlistSingleLockedDriveRevocationForDeviceParams) error {
+	_, err := q.db.ExecContext(ctx, unlistSingleLockedDriveRevocationForDevice,
+		arg.UserID,
+		arg.Cutoff,
+		arg.DeviceName,
+		arg.DevicePlatform,
+	)
 	return err
 }
 
@@ -1149,18 +1232,65 @@ func (q *Queries) UpdateOAuthRetryEnvelope(ctx context.Context, arg UpdateOAuthR
 	return err
 }
 
+const upgradeAllUserLockedDriveRevocationsToWipe = `-- name: UpgradeAllUserLockedDriveRevocationsToWipe :many
+UPDATE oauth_drive_revocations
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(?1 AS TEXT)
+WHERE user_id = CAST(?2 AS TEXT)
+  AND action = 'lock'
+  AND created_at > CAST(?3 AS TEXT)
+RETURNING family_id
+`
+
+type UpgradeAllUserLockedDriveRevocationsToWipeParams struct {
+	Now    string `json:"now"`
+	UserID string `json:"user_id"`
+	Cutoff string `json:"cutoff"`
+}
+
+func (q *Queries) UpgradeAllUserLockedDriveRevocationsToWipe(ctx context.Context, arg UpgradeAllUserLockedDriveRevocationsToWipeParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, upgradeAllUserLockedDriveRevocationsToWipe, arg.Now, arg.UserID, arg.Cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var family_id string
+		if err := rows.Scan(&family_id); err != nil {
+			return nil, err
+		}
+		items = append(items, family_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upgradeLockedDriveRevocationToWipe = `-- name: UpgradeLockedDriveRevocationToWipe :one
 UPDATE oauth_drive_revocations
-SET action = 'wipe', listed = 0
-WHERE family_id = CAST(?1 AS TEXT)
-  AND user_id = CAST(?2 AS TEXT)
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(?1 AS TEXT)
+WHERE family_id = CAST(?2 AS TEXT)
+  AND user_id = CAST(?3 AS TEXT)
   AND action = 'lock'
   AND listed = 1
-  AND created_at > CAST(?3 AS TEXT)
+  AND created_at > CAST(?4 AS TEXT)
 RETURNING family_id, device_platform
 `
 
 type UpgradeLockedDriveRevocationToWipeParams struct {
+	Now      string `json:"now"`
 	FamilyID string `json:"family_id"`
 	UserID   string `json:"user_id"`
 	Cutoff   string `json:"cutoff"`
@@ -1172,7 +1302,12 @@ type UpgradeLockedDriveRevocationToWipeRow struct {
 }
 
 func (q *Queries) UpgradeLockedDriveRevocationToWipe(ctx context.Context, arg UpgradeLockedDriveRevocationToWipeParams) (UpgradeLockedDriveRevocationToWipeRow, error) {
-	row := q.db.QueryRowContext(ctx, upgradeLockedDriveRevocationToWipe, arg.FamilyID, arg.UserID, arg.Cutoff)
+	row := q.db.QueryRowContext(ctx, upgradeLockedDriveRevocationToWipe,
+		arg.Now,
+		arg.FamilyID,
+		arg.UserID,
+		arg.Cutoff,
+	)
 	var i UpgradeLockedDriveRevocationToWipeRow
 	err := row.Scan(&i.FamilyID, &i.DevicePlatform)
 	return i, err

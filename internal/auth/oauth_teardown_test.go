@@ -787,4 +787,69 @@ func TestDriveRevocationsSameTxLookupDeleteAccountBreakGlassAndPrune(t *testing.
 	if tokCount != 0 {
 		t.Fatalf("oauth_drive_revocation_tokens still has %d rows after 90-day prune", tokCount)
 	}
+
+	// M2 & L1: Long-lived Drive family with many rotations copies only O(1) active/in-flight
+	// tokens (not unbounded history), and LookupOAuthDriveRevocationAction uses PK index SEARCH (no SCAN).
+	relogin, err := f.svc.Login(t.Context(), auth.LoginInput{
+		Identifier: "admin", Password: "new break glass password 2",
+		ClientIP: "198.51.100.1", UserAgent: "TestBrowser/3.0",
+	})
+	if err != nil || relogin.Session == nil {
+		t.Fatalf("relogin after 90d: %v", err)
+	}
+	pNow := &authctx.Principal{UserID: f.admin.ID, WorkspaceID: f.admin.WorkspaceID, IsAdmin: true, AuthKind: authctx.AuthKindSession, TokenID: relogin.Session.ID}
+	drvMany, _ := f.mintOAuthFamily(pNow, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "Many Rotations PC", DevicePlatform: "linux",
+	})
+	curRefresh := drvMany.RefreshToken
+	for i := range 5 {
+		rotNext, rerr := f.svc.RefreshOAuth(t.Context(), auth.ClientIDDrive, curRefresh, "", "", "rot-"+strconv.Itoa(i), auth.OAuthDeviceMetadata{}, "198.51.100.10")
+		if rerr != nil {
+			t.Fatalf("rotation %d: %v", i, rerr)
+		}
+		// Authenticate successor access token to clear parent's retry envelope (simulating normal steady state).
+		if _, aerr := f.svc.Authenticate(t.Context(), newBearerRequest(rotNext.AccessToken)); aerr != nil {
+			t.Fatalf("Authenticate rotation %d: %v", i, aerr)
+		}
+		curRefresh = rotNext.RefreshToken
+	}
+	if err := f.svc.RevokeDevice(t.Context(), pNow, drvMany.FamilyID, "203.0.113.5"); err != nil {
+		t.Fatalf("RevokeDevice(drvMany): %v", err)
+	}
+	var manyTokCount int
+	if err := f.store.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM oauth_drive_revocation_tokens WHERE family_id = ?`, drvMany.FamilyID).Scan(&manyTokCount); err != nil {
+		t.Fatalf("count oauth_drive_revocation_tokens(drvMany): %v", err)
+	}
+	if manyTokCount != 1 {
+		t.Fatalf("oauth_drive_revocation_tokens rows after 5 consumed rotations = %d, want 1 (O(1) bounded)", manyTokCount)
+	}
+	assertRevocationAction(t, auth.ClientIDDrive, curRefresh, auth.DriveRevocationActionWipe)
+
+	// Verify L1: lookup query uses index SEARCH with zero full-table SCANs.
+	planRows, err := f.store.Reader().QueryContext(t.Context(), `
+		EXPLAIN QUERY PLAN
+		SELECT r.action
+		FROM oauth_drive_revocation_tokens t
+		JOIN oauth_drive_revocations r ON r.family_id = t.family_id
+		WHERE t.token_lookup_hash = ? AND r.created_at > ?
+		LIMIT 1`, "deadbeef", "2026-01-01T00:00:00.000000Z")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer planRows.Close()
+	var planLines []string
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+		if strings.Contains(strings.ToUpper(detail), "SCAN ") {
+			t.Fatalf("LookupOAuthDriveRevocationAction performed table SCAN: %s", detail)
+		}
+	}
+	if len(planLines) == 0 {
+		t.Fatalf("expected non-empty EXPLAIN QUERY PLAN output")
+	}
 }

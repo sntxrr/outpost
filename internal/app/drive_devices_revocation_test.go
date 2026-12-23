@@ -143,11 +143,24 @@ func TestDriveDevicesUnifiedListingRetryGraceAndSingleDeviceWipe(t *testing.T) {
 		}
 	}
 
-	// Both the rotated token (retry1.Refresh) and parent token (drv.Refresh) return 400 invalid_grant + revocation_action="wipe".
-	for _, tok := range []string{retry1.Refresh, drv.Refresh} {
-		st, rej := oauthPostWithHeaders(t, ti, "token", driveRefreshForm(tok, "after-wipe"), driveHdrs)
+	// Active refresh token (retry1.Refresh) returns 400 invalid_grant + revocation_action="wipe".
+	st, rej := oauthPostWithHeaders(t, ti, "token", driveRefreshForm(retry1.Refresh, "after-wipe"), driveHdrs)
+	if st != http.StatusBadRequest || rej.Error != "invalid_grant" || rej.RevocationAction != string(auth.DriveRevocationActionWipe) {
+		t.Fatalf("revoked Drive refresh = (%d, %+v), want (400, invalid_grant, wipe)", st, rej)
+	}
+	// If a Drive client rotated R1 -> R2 and lost network before using R2 (retry envelope
+	// still active), revoking the device delivers revocation_action="wipe" for BOTH R2 and R1.
+	drvInFlight, _ := issueDriveOAuthTokensWithMeta(t, ti, adminCookie, driveIPv4Redirect, "drive:read offline_access", "In-Flight Laptop", "linux", "0.1.0")
+	stIF, rotIF := oauthPostWithHeaders(t, ti, "token", driveRefreshForm(drvInFlight.Refresh, "if-att-1"), driveHdrs)
+	if stIF != http.StatusOK || rotIF.Refresh == "" {
+		t.Fatalf("in-flight Drive refresh = (%d, %+v)", stIF, rotIF)
+	}
+	delIFResp, delIFBody := doJSONReq(t, ti, http.MethodDelete, devicePath+"/"+drvInFlight.FamilyID, nil, adminCookie, sameOriginHeaders(ti))
+	assertAccountStatus(t, delIFResp, delIFBody, http.StatusNoContent, "")
+	for _, tok := range []string{rotIF.Refresh, drvInFlight.Refresh} {
+		st, rej := oauthPostWithHeaders(t, ti, "token", driveRefreshForm(tok, "after-if-wipe"), driveHdrs)
 		if st != http.StatusBadRequest || rej.Error != "invalid_grant" || rej.RevocationAction != string(auth.DriveRevocationActionWipe) {
-			t.Fatalf("revoked Drive refresh = (%d, %+v), want (400, invalid_grant, wipe)", st, rej)
+			t.Fatalf("revoked in-flight Drive refresh = (%d, %+v), want (400, invalid_grant, wipe)", st, rej)
 		}
 	}
 	// Presenting that same dead Drive refresh token under client_id=outpost-mobile MUST NOT leak revocation_action.

@@ -770,4 +770,167 @@ func TestLockedDriveDevicesClearOnReSignInAndRemoteWipe(t *testing.T) {
 	}
 }
 
+func TestLockedDriveAmbiguousReSignInLateWipeAndSuspendDeleteUpgrade(t *testing.T) {
+	t.Parallel()
+
+	f := newTeardownFixture(t)
+	driveRedirect := "http://127.0.0.1:49152/oauth/callback"
+
+	assertAction := func(t *testing.T, refreshTok string, want auth.DriveRevocationAction) {
+		t.Helper()
+		_, err := f.svc.RefreshOAuth(t.Context(), auth.ClientIDDrive, refreshTok, "", "", "att-chk", auth.OAuthDeviceMetadata{}, "198.51.100.30")
+		var revErr *auth.OAuthGrantRevokedError
+		if !errors.As(err, &revErr) || revErr.Action != want {
+			t.Fatalf("RefreshOAuth = %v, want revocation_action=%q", err, want)
+		}
+	}
+
+	// H1: Two locked Drive computers sharing the same name ("MacBook Pro") and an unnamed
+	// locked computer MUST remain listed when a matching name/unnamed device re-signs in,
+	// so Remote wipe is never silently stripped from a stolen device.
+	mac1, _ := f.mintOAuthFamily(f.adminPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "MacBook Pro", DevicePlatform: "macos", AppVersion: "0.1.0",
+	})
+	mac2, _ := f.mintOAuthFamily(f.adminPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "MacBook Pro", DevicePlatform: "macos", AppVersion: "0.1.0",
+	})
+	unnamed, _ := f.mintOAuthFamily(f.adminPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "", DevicePlatform: "linux", AppVersion: "0.1.0",
+	})
+	if err := f.svc.SignOutOtherDevices(t.Context(), f.adminPrincip, "203.0.113.1"); err != nil {
+		t.Fatalf("SignOutOtherDevices: %v", err)
+	}
+
+	// Re-sign in with "MacBook Pro" and with empty name — all 3 locked rows MUST stay listed.
+	_, _ = f.mintOAuthFamily(f.adminPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "MacBook Pro", DevicePlatform: "macos", AppVersion: "0.1.1",
+	})
+	_, _ = f.mintOAuthFamily(f.adminPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "", DevicePlatform: "linux", AppVersion: "0.1.1",
+	})
+	page, err := f.svc.ListDevices(t.Context(), f.adminPrincip, "", 50)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	listedLocked := make(map[string]bool)
+	for _, d := range page.Items {
+		if d.Status == auth.DeviceStatusLocked {
+			listedLocked[d.ID] = true
+		}
+	}
+	for _, id := range []string{mac1.FamilyID, mac2.FamilyID, unnamed.FamilyID} {
+		if !listedLocked[id] {
+			t.Fatalf("ambiguous/unnamed locked device %s was unexpectedly unlisted on re-sign-in", id)
+		}
+	}
+
+	// L2: Late Remote wipe on day 89 refreshes the 90-day window so the wipe survives past day 90.
+	f.clk.Advance(89 * 24 * time.Hour)
+	// Refresh Admin session step-up/sliding expiry by re-logging in before day 89 wipe.
+	relogin, err := f.svc.Login(t.Context(), auth.LoginInput{
+		Identifier: "admin", Password: "correct horse battery staple",
+		ClientIP: "198.51.100.1", UserAgent: "TestBrowser/2.0",
+	})
+	if err != nil || relogin.Session == nil {
+		t.Fatalf("relogin at day 89: %v", err)
+	}
+	now89 := f.clk.Now().UTC()
+	p89 := &authctx.Principal{
+		UserID: f.admin.ID, WorkspaceID: f.admin.WorkspaceID, IsAdmin: true,
+		AuthKind: authctx.AuthKindSession, TokenID: relogin.Session.ID, StepUpAt: &now89,
+	}
+	if err := f.svc.WipeLockedDriveDevice(t.Context(), p89, mac2.FamilyID, "203.0.113.2"); err != nil {
+		t.Fatalf("WipeLockedDriveDevice at day 89: %v", err)
+	}
+	// Advance 5 more days (day 94 from lock, day 5 from wipe): prune drops mac1/unnamed, keeps mac2 wipe!
+	f.clk.Advance(5 * 24 * time.Hour)
+	if _, err := f.svc.PruneExpiredAuthState(t.Context()); err != nil {
+		t.Fatalf("PruneExpiredAuthState at day 94: %v", err)
+	}
+	assertAction(t, mac2.RefreshToken, auth.DriveRevocationActionWipe)
+	// N2: device_name was blanked when upgraded to wipe.
+	var wipedName string
+	if err := f.store.Reader().QueryRowContext(t.Context(), `SELECT device_name FROM oauth_drive_revocations WHERE family_id = ?`, mac2.FamilyID).Scan(&wipedName); err != nil {
+		t.Fatalf("select device_name for mac2: %v", err)
+	}
+	if wipedName != "" {
+		t.Fatalf("wiped Drive revocation kept device_name=%q, want empty", wipedName)
+	}
+
+	// H2: Suspending or deleting a User upgrades already-locked Drive devices from lock -> wipe!
+	relogin2, err := f.svc.Login(t.Context(), auth.LoginInput{
+		Identifier: "admin", Password: "correct horse battery staple",
+		ClientIP: "198.51.100.1", UserAgent: "TestBrowser/3.0",
+	})
+	if err != nil || relogin2.Session == nil {
+		t.Fatalf("relogin2: %v", err)
+	}
+	now94 := f.clk.Now().UTC()
+	p94 := &authctx.Principal{
+		UserID: f.admin.ID, WorkspaceID: f.admin.WorkspaceID, IsAdmin: true,
+		AuthKind: authctx.AuthKindSession, TokenID: relogin2.Session.ID, StepUpAt: &now94,
+	}
+	carol, err := f.svc.CreateUser(t.Context(), p94, auth.NewAccount{
+		Email: "carol@example.test", Username: "carol", Password: "carol password 1234",
+	}, "198.51.100.1")
+	if err != nil {
+		t.Fatalf("CreateUser(carol): %v", err)
+	}
+	carolLogin, err := f.svc.Login(t.Context(), auth.LoginInput{
+		Identifier: "carol", Password: "carol password 1234",
+		ClientIP: "198.51.100.50", UserAgent: "CarolBrowser/1.0",
+	})
+	if err != nil || carolLogin.Session == nil {
+		t.Fatalf("carol login: %v", err)
+	}
+	carolPrincip := &authctx.Principal{UserID: carol.ID, WorkspaceID: carol.WorkspaceID, AuthKind: authctx.AuthKindSession, TokenID: carolLogin.Session.ID}
+	carolLockedForSuspend, _ := f.mintOAuthFamily(carolPrincip, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "Carol Locked Suspend Laptop", DevicePlatform: "linux",
+	})
+	if err := f.svc.SignOutOtherDevices(t.Context(), carolPrincip, "198.51.100.50"); err != nil {
+		t.Fatalf("Carol SignOutOtherDevices: %v", err)
+	}
+	assertAction(t, carolLockedForSuspend.RefreshToken, auth.DriveRevocationActionLock)
+
+	// Admin suspends Carol -> previously locked laptop upgrades to wipe!
+	suspStatus := "suspended"
+	if _, err := f.svc.UpdateUser(t.Context(), p94, carol.ID, auth.AdminUserPatch{Status: &suspStatus}, "198.51.100.1"); err != nil {
+		t.Fatalf("UpdateUser(suspend carol): %v", err)
+	}
+	assertAction(t, carolLockedForSuspend.RefreshToken, auth.DriveRevocationActionWipe)
+
+	// Unsuspend Carol, lock another Drive laptop, then DeleteUser -> previously locked laptop upgrades to wipe with blank device_name!
+	actStatus := "active"
+	if _, err := f.svc.UpdateUser(t.Context(), p94, carol.ID, auth.AdminUserPatch{Status: &actStatus}, "198.51.100.1"); err != nil {
+		t.Fatalf("UpdateUser(unsuspend carol): %v", err)
+	}
+	carolLogin2, err := f.svc.Login(t.Context(), auth.LoginInput{
+		Identifier: "carol", Password: "carol password 1234",
+		ClientIP: "198.51.100.50", UserAgent: "CarolBrowser/2.0",
+	})
+	if err != nil || carolLogin2.Session == nil {
+		t.Fatalf("carol login 2: %v", err)
+	}
+	carolPrincip2 := &authctx.Principal{UserID: carol.ID, WorkspaceID: carol.WorkspaceID, AuthKind: authctx.AuthKindSession, TokenID: carolLogin2.Session.ID}
+	carolLockedForDelete, _ := f.mintOAuthFamily(carolPrincip2, auth.ClientIDDrive, driveRedirect, "drive:read offline_access", auth.OAuthDeviceMetadata{
+		DeviceName: "Carol Secret Laptop Name", DevicePlatform: "linux",
+	})
+	if err := f.svc.SignOutOtherDevices(t.Context(), carolPrincip2, "198.51.100.50"); err != nil {
+		t.Fatalf("Carol SignOutOtherDevices 2: %v", err)
+	}
+	assertAction(t, carolLockedForDelete.RefreshToken, auth.DriveRevocationActionLock)
+
+	if err := f.svc.DeleteUser(t.Context(), p94, carol.ID, "198.51.100.1"); err != nil {
+		t.Fatalf("DeleteUser(carol): %v", err)
+	}
+	assertAction(t, carolLockedForDelete.RefreshToken, auth.DriveRevocationActionWipe)
+	var delName string
+	if err := f.store.Reader().QueryRowContext(t.Context(), `SELECT device_name FROM oauth_drive_revocations WHERE family_id = ?`, carolLockedForDelete.FamilyID).Scan(&delName); err != nil {
+		t.Fatalf("select device_name after delete: %v", err)
+	}
+	if delName != "" {
+		t.Fatalf("deleted user's Drive revocation kept device_name=%q, want empty", delName)
+	}
+}
+
 

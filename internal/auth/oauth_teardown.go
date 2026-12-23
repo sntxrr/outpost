@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -186,13 +188,14 @@ type oauthFamilyTeardownRow struct {
 }
 
 type oauthTeardownParams struct {
-	WorkspaceID string
-	ActorType   string
-	ActorID     string
-	Reason      OAuthTeardownReason
-	ClientIP    string
-	NowStr      string
-	TxHook      func(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
+	WorkspaceID           string
+	ActorType             string
+	ActorID               string
+	Reason                OAuthTeardownReason
+	ClientIP              string
+	NowStr                string
+	ExtraDriveRefreshHash string
+	TxHook                func(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
 }
 
 func oauthTeardownAuditAction(reason OAuthTeardownReason) string {
@@ -259,18 +262,69 @@ func collectDriveRefreshHashesByUser(ctx context.Context, q *sqlcgen.Queries, us
 	return out, nil
 }
 
+func collectDriveRefreshHashesBySession(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string) (map[string][]string, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	rows, err := q.ListDriveRefreshTokenHashesBySession(ctx, sqlcgen.ListDriveRefreshTokenHashesBySessionParams{
+		UserID:    userID,
+		SessionID: nullStr(sessionID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, r := range rows {
+		out[r.FamilyID] = append(out[r.FamilyID], r.TokenHash)
+	}
+	return out, nil
+}
+
+func upgradeUserLockedDriveRevocationsToWipeTx(ctx context.Context, q *sqlcgen.Queries, userID string, now time.Time, nowStr string) error {
+	cutoff := db.FormatTime(now.UTC().Add(-driveRevocationRetention))
+	familyIDs, err := q.UpgradeAllUserLockedDriveRevocationsToWipe(ctx, sqlcgen.UpgradeAllUserLockedDriveRevocationsToWipeParams{
+		Now:    nowStr,
+		UserID: userID,
+		Cutoff: cutoff,
+	})
+	if err != nil {
+		return err
+	}
+	for _, fid := range familyIDs {
+		if err := q.TouchDriveRevocationTokensByFamily(ctx, sqlcgen.TouchDriveRevocationTokensByFamilyParams{
+			Now:      nowStr,
+			FamilyID: fid,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func recordDriveRevocationTx(ctx context.Context, q *sqlcgen.Queries, r oauthFamilyTeardownRow, refreshHashes []string, params oauthTeardownParams) error {
-	if r.ClientID != ClientIDDrive || len(refreshHashes) == 0 {
+	if r.ClientID != ClientIDDrive {
 		return nil
 	}
 	policy, ok := DriveRevocationPolicyForReason(params.Reason)
 	if !ok {
 		return fmt.Errorf("auth: unmapped OAuthTeardownReason %q for Drive revocation", params.Reason)
 	}
+	if params.ExtraDriveRefreshHash != "" && !slices.Contains(refreshHashes, params.ExtraDriveRefreshHash) {
+		refreshHashes = append(slices.Clone(refreshHashes), params.ExtraDriveRefreshHash)
+	}
+	if len(refreshHashes) == 0 {
+		return nil
+	}
 	primaryLookup := hashDriveRevocationLookup(refreshHashes[0])
 	listed := int64(0)
+	var deviceName, appVersion string
 	if policy.Listed {
 		listed = 1
+		deviceName = SanitizeOAuthDeviceName(r.DeviceName)
+		appVersion = SanitizeOAuthAppVersion(r.AppVersion)
 	}
 	lastSeen := r.CreatedAt
 	if r.LastSeenAt.Valid && r.LastSeenAt.String != "" {
@@ -285,9 +339,9 @@ func recordDriveRevocationTx(ctx context.Context, q *sqlcgen.Queries, r oauthFam
 		TokenLookupHash: primaryLookup,
 		Action:          string(policy.Action),
 		Listed:          listed,
-		DeviceName:      SanitizeOAuthDeviceName(r.DeviceName),
+		DeviceName:      deviceName,
 		DevicePlatform:  SanitizeOAuthDevicePlatform(r.DevicePlatform),
-		AppVersion:      SanitizeOAuthAppVersion(r.AppVersion),
+		AppVersion:      appVersion,
 		LastSeenAt:      lastSeen,
 		CreatedAt:       params.NowStr,
 	}); err != nil {
@@ -444,7 +498,7 @@ func teardownUserLongLivedOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Quer
 }
 
 func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
-	driveHashes, err := collectDriveRefreshHashesByUser(ctx, q, userID)
+	driveHashes, err := collectDriveRefreshHashesBySession(ctx, q, userID, sessionID)
 	if err != nil {
 		return nil, err
 	}

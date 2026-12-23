@@ -132,14 +132,31 @@ RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_ver
 SELECT t.family_id, t.token_hash
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
-WHERE t.family_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+WHERE t.family_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
 ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC;
 
 -- name: ListDriveRefreshTokenHashesByUser :many
 SELECT t.family_id, t.token_hash
 FROM oauth_tokens t
 JOIN oauth_families f ON f.id = t.family_id
-WHERE f.user_id = ? AND t.kind = 'refresh' AND f.client_id = 'outpost-drive'
+WHERE f.user_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC;
+
+-- name: ListDriveRefreshTokenHashesBySession :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE f.user_id = ?
+  AND f.session_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
 ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC;
 
 -- name: InsertOAuthDriveRevocation :exec
@@ -157,21 +174,19 @@ VALUES (?, ?, ?);
 
 -- name: LookupOAuthDriveRevocationAction :one
 SELECT r.action
-FROM oauth_drive_revocations r
-WHERE r.created_at > CAST(sqlc.arg(cutoff) AS TEXT)
-  AND (
-      r.token_lookup_hash = CAST(sqlc.arg(token_lookup_hash) AS TEXT)
-      OR EXISTS (
-          SELECT 1 FROM oauth_drive_revocation_tokens t
-          WHERE t.family_id = r.family_id
-            AND t.token_lookup_hash = CAST(sqlc.arg(token_lookup_hash) AS TEXT)
-      )
-  )
+FROM oauth_drive_revocation_tokens t
+JOIN oauth_drive_revocations r ON r.family_id = t.family_id
+WHERE t.token_lookup_hash = CAST(sqlc.arg(token_lookup_hash) AS TEXT)
+  AND r.created_at > CAST(sqlc.arg(cutoff) AS TEXT)
 LIMIT 1;
 
 -- name: UpgradeLockedDriveRevocationToWipe :one
 UPDATE oauth_drive_revocations
-SET action = 'wipe', listed = 0
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(sqlc.arg(now) AS TEXT)
 WHERE family_id = CAST(sqlc.arg(family_id) AS TEXT)
   AND user_id = CAST(sqlc.arg(user_id) AS TEXT)
   AND action = 'lock'
@@ -179,14 +194,47 @@ WHERE family_id = CAST(sqlc.arg(family_id) AS TEXT)
   AND created_at > CAST(sqlc.arg(cutoff) AS TEXT)
 RETURNING family_id, device_platform;
 
--- name: UnlistLockedDriveRevocationsForDevice :exec
+-- name: TouchDriveRevocationTokensByFamily :exec
+UPDATE oauth_drive_revocation_tokens
+SET created_at = CAST(sqlc.arg(now) AS TEXT)
+WHERE family_id = CAST(sqlc.arg(family_id) AS TEXT);
+
+-- name: UpgradeAllUserLockedDriveRevocationsToWipe :many
 UPDATE oauth_drive_revocations
-SET listed = 0
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(sqlc.arg(now) AS TEXT)
 WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
   AND action = 'lock'
-  AND listed = 1
-  AND device_name = CAST(sqlc.arg(device_name) AS TEXT)
-  AND device_platform = CAST(sqlc.arg(device_platform) AS TEXT);
+  AND created_at > CAST(sqlc.arg(cutoff) AS TEXT)
+RETURNING family_id;
+
+-- name: UnlistSingleLockedDriveRevocationForDevice :exec
+UPDATE oauth_drive_revocations
+SET listed = 0
+WHERE family_id = (
+    SELECT family_id
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(sqlc.arg(cutoff) AS TEXT)
+      AND device_name = CAST(sqlc.arg(device_name) AS TEXT)
+      AND device_platform = CAST(sqlc.arg(device_platform) AS TEXT)
+    LIMIT 1
+)
+AND (
+    SELECT COUNT(*)
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(sqlc.arg(cutoff) AS TEXT)
+      AND device_name = CAST(sqlc.arg(device_name) AS TEXT)
+      AND device_platform = CAST(sqlc.arg(device_platform) AS TEXT)
+) = 1;
 
 -- name: DeleteExpiredOAuthDriveRevocations :execrows
 DELETE FROM oauth_drive_revocations WHERE created_at <= ?;

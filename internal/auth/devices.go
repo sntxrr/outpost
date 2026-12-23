@@ -66,10 +66,11 @@ type rawDeviceRow struct {
 	AbsoluteExpiresAt sql.NullString
 }
 
-// ListDevices returns keyset-paginated active browser sessions (ses_*) and
-// outpost-mobile OAuth families (oaf_*) belonging to p.UserID, ordered by
-// (created_at DESC, id DESC), with IsCurrent set accurately for both browser
-// cookie and mobile Bearer callers.
+// ListDevices returns keyset-paginated active browser sessions (ses_*),
+// long-lived mobile and Outpost Drive OAuth families (oaf_*), and recently
+// locked Outpost Drive devices (up to 90 days) belonging to p.UserID, ordered
+// by (created_at DESC, id DESC), with IsCurrent set accurately for both browser
+// cookie and OAuth Bearer callers.
 func (s *Service) ListDevices(ctx context.Context, p *authctx.Principal, rawCursor string, limit int) (pagination.Page[Device], error) {
 	if p == nil || p.UserID == "" {
 		return pagination.Page[Device]{}, authctx.ErrUnauthenticated
@@ -246,14 +247,14 @@ func (s *Service) SignOutOtherDevices(ctx context.Context, p *authctx.Principal,
 					return err
 				}
 			}
-			if keepSessionID != "" {
-				if err := deleteOtherPushSubscriptionsTx(ctx, q, p.UserID, keepSessionID); err != nil {
-					return err
-				}
-			} else {
-				if err := deletePushSubscriptionsForUserTx(ctx, q, p.UserID); err != nil {
-					return err
-				}
+		}
+		if keepSessionID != "" {
+			if err := deleteOtherPushSubscriptionsTx(ctx, q, p.UserID, keepSessionID); err != nil {
+				return err
+			}
+		} else {
+			if err := deletePushSubscriptionsForUserTx(ctx, q, p.UserID); err != nil {
+				return err
 			}
 		}
 
@@ -303,6 +304,7 @@ func (s *Service) WipeLockedDriveDevice(ctx context.Context, p *authctx.Principa
 			return err
 		}
 		row, err := q.UpgradeLockedDriveRevocationToWipe(ctx, sqlcgen.UpgradeLockedDriveRevocationToWipeParams{
+			Now:      nowStr,
 			FamilyID: deviceID,
 			UserID:   p.UserID,
 			Cutoff:   cutoff,
@@ -311,6 +313,12 @@ func (s *Service) WipeLockedDriveDevice(ctx context.Context, p *authctx.Principa
 			return ErrNotFound
 		}
 		if err != nil {
+			return err
+		}
+		if err := q.TouchDriveRevocationTokensByFamily(ctx, sqlcgen.TouchDriveRevocationTokensByFamilyParams{
+			Now:      nowStr,
+			FamilyID: row.FamilyID,
+		}); err != nil {
 			return err
 		}
 		meta := map[string]any{
