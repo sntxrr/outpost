@@ -179,8 +179,9 @@ ORDER BY archived_at DESC, id DESC;
 -- name: ListWorkspaceTrashedTasks :many
 SELECT *
 FROM tasks
-WHERE workspace_id = ?
+WHERE workspace_id = sqlc.arg(workspace_id)
   AND deleted_at IS NOT NULL
+  AND deleted_at > sqlc.arg(cutoff)
 ORDER BY deleted_at DESC, id DESC;
 
 -- name: CountTasksToday :one

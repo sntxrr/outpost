@@ -123,6 +123,7 @@ export function TasksSurface({
   archivePagination,
   trashTasks,
   trashPageCount,
+  trashRetentionDays,
   trashLoading,
   trashError,
   trashPagination,
@@ -203,6 +204,7 @@ export function TasksSurface({
   archivePagination: PagedList;
   trashTasks: readonly Task[];
   trashPageCount: number;
+  trashRetentionDays?: number;
   trashLoading: boolean;
   trashError: Error | null;
   trashPagination: PagedList;
@@ -395,6 +397,7 @@ export function TasksSurface({
       <TrashView
         tasks={trashTasks}
         pageCount={trashPageCount}
+        retentionDays={trashRetentionDays}
         today={today}
         timezone={timezone}
         loading={trashLoading}

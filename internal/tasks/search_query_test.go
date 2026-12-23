@@ -199,8 +199,9 @@ func TestParseTaskSearch_Operators(t *testing.T) {
 	})
 
 	t.Run("in:archive and in:trash control default scope", func(t *testing.T) {
+		const cutoff = "2026-11-06T12:00:00.000000Z"
 		def := parseTaskSearch("plumber", today, loc, true)
-		conds := def.conditions("ws01")
+		conds := def.conditions("ws01", cutoff)
 		if len(conds) != 1 || !strings.Contains(conds[0].sql, "t.archived_at IS NULL AND t.deleted_at IS NULL") {
 			t.Fatalf("default scope = %+v", conds)
 		}
@@ -209,21 +210,21 @@ func TestParseTaskSearch_Operators(t *testing.T) {
 		if arch.empty() {
 			t.Fatal("in:archive should not be empty")
 		}
-		archConds := arch.conditions("ws01")
+		archConds := arch.conditions("ws01", cutoff)
 		if len(archConds) != 1 || !strings.Contains(archConds[0].sql, "t.archived_at IS NOT NULL AND t.deleted_at IS NULL") {
 			t.Fatalf("in:archive scope = %+v", archConds)
 		}
 
 		trash := parseTaskSearch("in:trash", today, loc, true)
-		trashConds := trash.conditions("ws01")
-		if len(trashConds) != 1 || !strings.Contains(trashConds[0].sql, "t.deleted_at IS NOT NULL") {
+		trashConds := trash.conditions("ws01", cutoff)
+		if len(trashConds) != 1 || !strings.Contains(trashConds[0].sql, "t.deleted_at IS NOT NULL AND t.deleted_at > ?") || len(trashConds[0].args) != 1 || trashConds[0].args[0] != cutoff {
 			t.Fatalf("in:trash scope = %+v", trashConds)
 		}
 
 		both := parseTaskSearch("in:archive in:trash", today, loc, true)
-		bothConds := both.conditions("ws01")
-		if len(bothConds) != 1 || !strings.Contains(bothConds[0].sql, " OR ") {
-			t.Fatalf("in:archive in:trash should OR scopes, got %+v", bothConds)
+		bothConds := both.conditions("ws01", cutoff)
+		if len(bothConds) != 1 || !strings.Contains(bothConds[0].sql, " OR ") || !strings.Contains(bothConds[0].sql, "t.deleted_at > ?") {
+			t.Fatalf("in:archive in:trash should OR scopes with trash cutoff, got %+v", bothConds)
 		}
 	})
 
@@ -291,7 +292,7 @@ func TestParseTaskSearch_Operators(t *testing.T) {
 		// anyTags (OR) combines with includeTags (AND) and excludeTags (NOT) in SQL conditions.
 		combo := parseTaskSearch("#urgent -#archive", today, loc, true)
 		combo.anyTags = []string{"personal", "work"}
-		conds := combo.conditions("ws01")
+		conds := combo.conditions("ws01", "2026-11-06T12:00:00.000000Z")
 		var joined strings.Builder
 		for _, c := range conds {
 			joined.WriteString(c.sql)

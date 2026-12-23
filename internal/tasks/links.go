@@ -526,7 +526,7 @@ func replaceTaskLinksTx(
 // Pillar tables in workspaceID, implementing Message-ID survival for emails,
 // UID survival + deterministic tie-breaking for events, and In Trash / Deleted
 // states for all six Pillar kinds.
-func resolveTaskLinkRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, row sqlcgen.TaskLink) (TaskLinkResource, error) {
+func resolveTaskLinkRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, row sqlcgen.TaskLink, trashCutoff string) (TaskLinkResource, error) {
 	switch row.TargetKind {
 	case LinkKindEmail:
 		return resolveEmailLinkTx(ctx, q, workspaceID, row)
@@ -537,7 +537,7 @@ func resolveTaskLinkRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID s
 	case LinkKindContact:
 		return resolveContactLinkTx(ctx, q, workspaceID, row)
 	case LinkKindTask:
-		return resolveTaskTargetLinkTx(ctx, q, workspaceID, row)
+		return resolveTaskTargetLinkTx(ctx, q, workspaceID, row, trashCutoff)
 	default:
 		return TaskLinkResource{
 			Kind:     row.TargetKind,
@@ -803,6 +803,7 @@ func resolveTaskTargetTx(
 	q *sqlcgen.Queries,
 	workspaceID, targetID string,
 	lookupParentRef bool,
+	trashCutoff string,
 ) (resolvedTaskTarget, error) {
 	target, err := resolveTaskTx(ctx, q, workspaceID, targetID)
 	if errors.Is(err, ErrNotFound) {
@@ -811,13 +812,16 @@ func resolveTaskTargetTx(
 	if err != nil {
 		return resolvedTaskTarget{}, err
 	}
+	if isTrashExpired(target.DeletedAt, trashCutoff) {
+		return resolvedTaskTarget{}, nil
+	}
 
 	var parentRef string
 	if lookupParentRef && target.ParentID.Valid && target.ParentID.String != "" {
 		if parent, pErr := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
 			WorkspaceID: workspaceID,
 			ID:          target.ParentID.String,
-		}); pErr == nil {
+		}); pErr == nil && !isTrashExpired(parent.DeletedAt, trashCutoff) {
 			parentRef = FormatRef(parent.TaskNumber)
 		}
 	}
@@ -961,8 +965,8 @@ func resolveContactLinkTx(ctx context.Context, q *sqlcgen.Queries, workspaceID s
 	}, nil
 }
 
-func resolveTaskTargetLinkTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, row sqlcgen.TaskLink) (TaskLinkResource, error) {
-	resolved, err := resolveTaskTargetTx(ctx, q, workspaceID, row.TargetID, false)
+func resolveTaskTargetLinkTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, row sqlcgen.TaskLink, trashCutoff string) (TaskLinkResource, error) {
+	resolved, err := resolveTaskTargetTx(ctx, q, workspaceID, row.TargetID, false, trashCutoff)
 	if err != nil {
 		return TaskLinkResource{}, err
 	}
@@ -1026,9 +1030,10 @@ func (s *Service) attachTaskLinksTx(ctx context.Context, q *sqlcgen.Queries, wor
 		return nil
 	}
 
+	cutoff := s.trashCutoff()
 	resolvedByTask := make(map[string][]TaskLinkResource)
 	for _, lr := range linkRows {
-		res, err := resolveTaskLinkRowTx(ctx, q, workspaceID, lr)
+		res, err := resolveTaskLinkRowTx(ctx, q, workspaceID, lr, cutoff)
 		if err != nil {
 			return err
 		}
@@ -1260,6 +1265,7 @@ func (s *Service) ResolveTaskLinkTx(
 	var stored sqlcgen.TaskLink
 	var resolved TaskLinkResource
 	var found bool
+	cutoff := s.trashCutoff()
 
 	direct, gErr := q.GetTaskLink(ctx, sqlcgen.GetTaskLinkParams{
 		WorkspaceID: workspaceID,
@@ -1269,7 +1275,7 @@ func (s *Service) ResolveTaskLinkTx(
 	})
 	if gErr == nil {
 		stored = direct
-		resolved, err = resolveTaskLinkRowTx(ctx, q, workspaceID, stored)
+		resolved, err = resolveTaskLinkRowTx(ctx, q, workspaceID, stored, cutoff)
 		if err != nil {
 			return ResolveTaskLinkResult{}, err
 		}
@@ -1290,7 +1296,7 @@ func (s *Service) ResolveTaskLinkTx(
 			if cand.TargetKind != kind {
 				continue
 			}
-			res, rErr := resolveTaskLinkRowTx(ctx, q, workspaceID, cand)
+			res, rErr := resolveTaskLinkRowTx(ctx, q, workspaceID, cand, cutoff)
 			if rErr != nil {
 				return ResolveTaskLinkResult{}, rErr
 			}

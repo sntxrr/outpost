@@ -3,7 +3,7 @@ import type { components } from '../../api/schema';
 
 type SchemaTask = components['schemas']['TaskResource'];
 type SchemaTaskWaitingOn = components['schemas']['TaskWaitingOnResource'];
-type SchemaTasksPage = components['schemas']['PageTaskResource'];
+type SchemaTasksPage = components['schemas']['TaskPageResult'];
 type SchemaCompleteTask = components['schemas']['CompleteTaskResource'];
 
 // TaskWaitingOnResource.kind keeps the v1.0.0 OpenAPI enum for oasdiff

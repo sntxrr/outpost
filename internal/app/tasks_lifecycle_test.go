@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"testing"
@@ -602,4 +603,246 @@ func TestTasksMaintenanceJobsEndToEndHTTPAndSSE(t *testing.T) {
 	}
 	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/"+aliceOldTrash.ID, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+}
+
+func TestTasksTrashFiltersExpiredRowsImmediatelyAndExposesRetentionDays(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	f := newIsolationFixture(t, testutil.WithStartTime(t0))
+
+	// Active task so non-trash views have items to verify retention_days is omitted.
+	activeTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title":    "Active reference task",
+		"due_date": "2026-12-20",
+	})
+	archivedTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title": "Archived reference task",
+	})
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath+"/"+archivedTask.ID+"/archive", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Non-trash views must omit retention_days completely from the JSON payload.
+	for _, query := range []string{"", "?view=board", "?view=today", "?view=upcoming", "?view=archive"} {
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+query, nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("unmarshal %s: %v", query, err)
+		}
+		if _, exists := raw["retention_days"]; exists {
+			t.Fatalf("GET /api/v1/tasks%s unexpectedly returned retention_days: %s", query, string(body))
+		}
+	}
+
+	// Empty view=trash still exposes retention_days=30.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view=trash", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	emptyTrashPage := decodeIsolation[tasks.TaskPageResult](t, body)
+	if emptyTrashPage.RetentionDays != tasks.TrashRetentionDays {
+		t.Fatalf("empty view=trash retention_days = %d, want %d", emptyTrashPage.RetentionDays, tasks.TrashRetentionDays)
+	}
+
+	// Seed trashed tasks spanning >30d, exact 30d (<= cutoff, expired), and 30d-1s (> cutoff, visible),
+	// plus parent/subtask combinations across the boundary, and a live task linked to an expired vs fresh trashed task.
+	expiredTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "ExpiredTrashToken old"})
+	exact30dTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "Exact30dTrashToken boundary"})
+	freshTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "FreshTrashToken visible"})
+
+	expiredParent := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "ExpiredParentToken"})
+	expiredSub := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "ExpiredSubToken", "parent_id": expiredParent.ID})
+	freshSubOfExpiredParent := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "FreshSubOfExpiredParentToken", "parent_id": expiredParent.ID})
+
+	freshParent := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "FreshParentToken"})
+	expiredSubOfFreshParent := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "ExpiredSubOfFreshParentToken", "parent_id": freshParent.ID})
+
+	// Link activeTask to expiredTask and freshTask before trashing them.
+	patchHeaders := sameOriginHeaders(f.ti)
+	patchHeaders["If-Match"] = activeTask.ETag
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, tasksAPIPath+"/"+activeTask.ID, map[string]any{
+		"links": []map[string]any{
+			{"kind": "task", "target_id": expiredTask.ID},
+			{"kind": "task", "target_id": freshTask.ID},
+		},
+	}, f.aliceCookie, patchHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	// Trash all test targets via API so FTS and metadata match real usage.
+	for _, id := range []string{
+		expiredTask.ID,
+		exact30dTask.ID,
+		freshTask.ID,
+		expiredParent.ID,
+		expiredSubOfFreshParent.ID,
+		freshParent.ID,
+	} {
+		resp, body = doJSONReq(t, f.ti, http.MethodDelete, tasksAPIPath+"/"+id, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	}
+
+	// Backdate deleted_at relative to t0 WITHOUT running the daily purge job.
+	over30d := db.FormatTime(t0.Add(-(30*24*time.Hour + time.Second)))
+	exact30d := db.FormatTime(t0.Add(-30 * 24 * time.Hour))
+	under30d := db.FormatTime(t0.Add(-(30*24*time.Hour - time.Second)))
+	for _, upd := range []struct {
+		id string
+		ts string
+	}{
+		{expiredTask.ID, over30d},
+		{exact30dTask.ID, exact30d},
+		{freshTask.ID, under30d},
+		{expiredParent.ID, over30d},
+		{expiredSub.ID, over30d},
+		{freshSubOfExpiredParent.ID, under30d},
+		{freshParent.ID, under30d},
+		{expiredSubOfFreshParent.ID, over30d},
+	} {
+		if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+			`UPDATE tasks SET deleted_at = ? WHERE id = ?`, upd.ts, upd.id); err != nil {
+			t.Fatalf("backdate deleted_at for %s: %v", upd.id, err)
+		}
+	}
+
+	// 1. GET /api/v1/tasks?view=trash filters expired (>30d and exact 30d) rows immediately and returns retention_days=30.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view=trash", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	trashPage := decodeIsolation[tasks.TaskPageResult](t, body)
+	if trashPage.RetentionDays != tasks.TrashRetentionDays {
+		t.Fatalf("view=trash retention_days = %d, want %d", trashPage.RetentionDays, tasks.TrashRetentionDays)
+	}
+	gotIDs := make([]string, 0, len(trashPage.Items))
+	byID := make(map[string]tasks.TaskResource, len(trashPage.Items))
+	for _, item := range trashPage.Items {
+		gotIDs = append(gotIDs, item.ID)
+		byID[item.ID] = item
+	}
+	slices.Sort(gotIDs)
+	wantIDs := []string{freshTask.ID, freshSubOfExpiredParent.ID, freshParent.ID}
+	slices.Sort(wantIDs)
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("view=trash items = %v, want %v", gotIDs, wantIDs)
+	}
+	if len(byID[freshParent.ID].Subtasks) != 0 {
+		t.Fatalf("freshParent embedded expired subtask: %+v", byID[freshParent.ID].Subtasks)
+	}
+	if byID[freshSubOfExpiredParent.ID].ParentTitle != nil {
+		t.Fatalf("freshSubOfExpiredParent leaked expired parent title: %q", *byID[freshSubOfExpiredParent.ID].ParentTitle)
+	}
+
+	// view=trash&parent_id=<expiredParent> returns 404; view=trash&parent_id=<freshParent> hides expiredSubOfFreshParent.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view=trash&parent_id="+expiredParent.ID, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view=trash&parent_id="+freshParent.ID, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	parentSubTrashPage := decodeIsolation[tasks.TaskPageResult](t, body)
+	if len(parentSubTrashPage.Items) != 0 || parentSubTrashPage.RetentionDays != tasks.TrashRetentionDays {
+		t.Fatalf("view=trash&parent_id=freshParent = %+v, want 0 items & retention_days=30", parentSubTrashPage)
+	}
+
+	// 2. GET /api/v1/tasks/{id} returns 404 for >30d and exact-30d trashed rows (by ID and T- ref),
+	//    returns 200 for fresh rows, and strips expired subtasks/parent title.
+	for _, key := range []string{expiredTask.ID, expiredTask.Ref, exact30dTask.ID, exact30dTask.Ref} {
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/"+key, nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+	gotFresh := getTaskHTTP(t, f, f.aliceCookie, freshTask.ID)
+	if gotFresh.ID != freshTask.ID || gotFresh.DeletedAt == nil {
+		t.Fatalf("getTask(freshTask) = %+v, want trashed freshTask", gotFresh)
+	}
+	gotFreshParent := getTaskHTTP(t, f, f.aliceCookie, freshParent.ID)
+	if len(gotFreshParent.Subtasks) != 0 {
+		t.Fatalf("getTask(freshParent) leaked expired subtask: %+v", gotFreshParent.Subtasks)
+	}
+	gotFreshSub := getTaskHTTP(t, f, f.aliceCookie, freshSubOfExpiredParent.ID)
+	if gotFreshSub.ParentTitle != nil {
+		t.Fatalf("getTask(freshSubOfExpiredParent) leaked expired parent title: %q", *gotFreshSub.ParentTitle)
+	}
+
+	// 3. POST /api/v1/tasks/{id}/restore returns 404 for >30d and exact-30d trashed rows (by ID and T- ref).
+	for _, key := range []string{expiredTask.ID, expiredTask.Ref, exact30dTask.ID, exact30dTask.Ref} {
+		resp, body = doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath+"/"+key+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+
+	// 4. in:trash search (text, pinned T- ref, and operator-only) immediately hides expired rows and counts only non-expired hits.
+	for _, q := range []string{
+		"in:trash+ExpiredTrashToken",
+		"in:trash+Exact30dTrashToken",
+		"in:trash+" + expiredTask.Ref,
+		"in:trash+" + exact30dTask.Ref,
+	} {
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/search?q="+q, nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		searchRes := decodeIsolation[tasks.TaskSearchResults](t, body)
+		if searchRes.TotalCount != 0 || len(searchRes.Items) != 0 {
+			t.Fatalf("search %q returned expired hits: total=%d items=%+v", q, searchRes.TotalCount, searchRes.Items)
+		}
+	}
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/search?q=in:trash", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	allTrashSearch := decodeIsolation[tasks.TaskSearchResults](t, body)
+	if allTrashSearch.TotalCount != 3 || len(allTrashSearch.Items) != 3 {
+		t.Fatalf("search in:trash = total=%d items=%+v, want 3 visible trashed tasks", allTrashSearch.TotalCount, allTrashSearch.Items)
+	}
+
+	// Paginated in:trash search uses current clock cutoff on page 2+ rather than freezing the page-1 cursor timestamp.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/search?q=in:trash&limit=1", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	trashSearchP1 := decodeIsolation[tasks.TaskSearchResults](t, body)
+	if trashSearchP1.TotalCount != 3 || len(trashSearchP1.Items) != 1 || !trashSearchP1.HasMore || trashSearchP1.NextCursor == nil {
+		t.Fatalf("paginated in:trash page 1 = %+v, want 1 of 3 with next_cursor", trashSearchP1)
+	}
+	// Advance clock by 2s so the 30d-1s tasks cross the <= cutoff; page 2 using the page-1 cursor must immediately return 0 hits.
+	f.ti.Clock.Advance(2 * time.Second)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/search?q=in:trash&limit=1&cursor="+*trashSearchP1.NextCursor, nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	trashSearchP2 := decodeIsolation[tasks.TaskSearchResults](t, body)
+	if trashSearchP2.TotalCount != 0 || len(trashSearchP2.Items) != 0 {
+		t.Fatalf("paginated in:trash page 2 after expiry = total=%d items=%+v, want 0", trashSearchP2.TotalCount, trashSearchP2.Items)
+	}
+	// Restore the 3 fresh tasks' deleted_at relative to the advanced clock (t0+2s) for the remaining checks below.
+	stillFresh := db.FormatTime(t0.Add(2*time.Second).Add(-(30*24*time.Hour - time.Second)))
+	for _, id := range []string{freshTask.ID, freshSubOfExpiredParent.ID, freshParent.ID} {
+		if _, err := f.ti.DB.Writer().ExecContext(t.Context(),
+			`UPDATE tasks SET deleted_at = ? WHERE id = ?`, stillFresh, id); err != nil {
+			t.Fatalf("refresh deleted_at for %s: %v", id, err)
+		}
+	}
+
+	// 5. Task links resolve expired trashed targets as deleted and fresh trashed targets as in_trash.
+	gotActive := getTaskHTTP(t, f, f.aliceCookie, activeTask.ID)
+	linkStatusByID := make(map[string]string, len(gotActive.Links))
+	for _, l := range gotActive.Links {
+		linkStatusByID[l.TargetID] = l.Status
+	}
+	if linkStatusByID[expiredTask.ID] != tasks.LinkStatusDeleted {
+		t.Fatalf("link to expired trashed task status = %q, want %q", linkStatusByID[expiredTask.ID], tasks.LinkStatusDeleted)
+	}
+	if linkStatusByID[freshTask.ID] != tasks.LinkStatusInTrash {
+		t.Fatalf("link to fresh trashed task status = %q, want %q", linkStatusByID[freshTask.ID], tasks.LinkStatusInTrash)
+	}
+
+	// 6. Fresh trashed task restores cleanly (30d-1s is still inside retention window).
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath+"/"+freshTask.Ref+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	restoredFresh := decodeIsolation[tasks.TaskResource](t, body)
+	if restoredFresh.DeletedAt != nil {
+		t.Fatalf("restore freshTask kept deleted_at: %+v", restoredFresh)
+	}
+
+	// 7. POST /api/v1/tasks/trash/empty reports only the 2 remaining non-expired trashed rows
+	//    (freshParent + freshSubOfExpiredParent) in deleted_count, while still purging expired rows from storage.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath+"/trash/empty", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	emptyRes := decodeIsolation[tasks.EmptyTrashResult](t, body)
+	if emptyRes.DeletedCount != 2 {
+		t.Fatalf("empty trash deleted_count = %d, want 2 (excluding expired rows)", emptyRes.DeletedCount)
+	}
+	var remainingTrashRows int
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM tasks WHERE workspace_id = ? AND deleted_at IS NOT NULL`, f.alice.WorkspaceID).Scan(&remainingTrashRows); err != nil {
+		t.Fatalf("count remaining trashed rows: %v", err)
+	}
+	if remainingTrashRows != 0 {
+		t.Fatalf("remaining trashed rows after empty = %d, want 0", remainingTrashRows)
+	}
 }

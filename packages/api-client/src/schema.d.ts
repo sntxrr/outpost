@@ -12387,14 +12387,6 @@ export interface components {
             /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
             next_cursor: string | null;
         };
-        PageTaskResource: {
-            /** @description True when additional items exist beyond this page. */
-            has_more: boolean;
-            /** @description Items in this page. */
-            items: components["schemas"]["TaskResource"][] | null;
-            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
-            next_cursor: string | null;
-        };
         PatchMobilePushDeviceInputBody: {
             /** @description Human-readable device label shown in User Settings. */
             device_label?: string;
@@ -14756,6 +14748,19 @@ export interface components {
             thread_id?: string;
             /** @description Current live title (or last-known title snapshot when in Trash or deleted). */
             title: string;
+        };
+        TaskPageResult: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["TaskResource"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Days trashed Tasks are kept before automatic permanent deletion (returned on view=trash).
+             */
+            retention_days?: number;
         };
         TaskRecurrence: {
             /**
@@ -54086,7 +54091,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PageTaskResource"];
+                    "application/json": components["schemas"]["TaskPageResult"];
                 };
             };
             /** @description Bad Request */

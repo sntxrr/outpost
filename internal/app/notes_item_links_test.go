@@ -379,6 +379,37 @@ func TestNotesResolveItemLinkCalendarTrash(t *testing.T) {
 	}
 }
 
+func TestNotesResolveItemLinkExpiredTaskTrash(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	task := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "Expiring linked task"})
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, tasksAPIPath+"/"+task.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	// Freshly trashed task resolves as status=trashed.
+	gotFresh := resolveItemLinkHTTP(t, f, f.aliceCookie, map[string]string{
+		"kind":      "task",
+		"target_id": task.ID,
+	})
+	if gotFresh.Status != tasks.ItemLinkStatusTrashed || gotFresh.Ref != task.Ref {
+		t.Fatalf("fresh trashed task = %+v, want status=trashed", gotFresh)
+	}
+
+	// At exact 30-day retention boundary (<= cutoff) -> resolves as status=deleted immediately.
+	f.ti.Clock.Advance(tasks.TrashRetentionWindow)
+	freshCookie, _ := f.loginAlice(t)
+	for _, target := range []string{task.ID, task.Ref} {
+		gotExpired := resolveItemLinkHTTP(t, f, freshCookie, map[string]string{
+			"kind":      "task",
+			"target_id": target,
+		})
+		if gotExpired.Status != tasks.ItemLinkStatusDeleted || gotExpired.Title != "" {
+			t.Fatalf("expired trashed task (%s) = %+v, want status=deleted", target, gotExpired)
+		}
+	}
+}
+
 func TestNotesResolveItemLinkDisabledPillar(t *testing.T) {
 	t.Parallel()
 	f := newSingleUserFixture(t)

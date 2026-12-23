@@ -6,12 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
+
+// TrashRetentionDays is the number of days a trashed Task or Subtask is kept
+// before automatic permanent deletion.
+const TrashRetentionDays = 30
+
+// TrashRetentionWindow is the duration corresponding to TrashRetentionDays.
+const TrashRetentionWindow = TrashRetentionDays * 24 * time.Hour
+
+func trashCutoffAt(now time.Time) string {
+	return db.FormatTime(now.UTC().Add(-TrashRetentionWindow))
+}
+
+func (s *Service) trashCutoff() string {
+	return trashCutoffAt(s.clock.Now())
+}
+
+func isTrashExpired(deletedAt sql.NullString, cutoff string) bool {
+	return deletedAt.Valid && deletedAt.String <= cutoff
+}
 
 // ArchiveDoneResult is the response payload of POST /api/v1/tasks/columns/{id}/archive-done.
 type ArchiveDoneResult struct {
@@ -383,6 +403,10 @@ func (s *Service) RestoreTaskTx(ctx context.Context, q *sqlcgen.Queries, workspa
 	if err != nil {
 		return TaskResource{}, err
 	}
+	cutoff := s.trashCutoff()
+	if isTrashExpired(row.DeletedAt, cutoff) {
+		return TaskResource{}, ErrNotFound
+	}
 	if err := checkETag(ifMatch, TaskETag(row.ID, row.Version), false); err != nil {
 		return TaskResource{}, err
 	}
@@ -483,7 +507,11 @@ func (s *Service) RestoreTaskTx(ctx context.Context, q *sqlcgen.Queries, workspa
 		UpdatedAt:        nowStr,
 		WorkspaceID:      workspaceID,
 		ID:               row.ID,
+		Cutoff:           sql.NullString{String: cutoff, Valid: true},
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskResource{}, ErrNotFound
+	}
 	if err != nil {
 		return TaskResource{}, fmt.Errorf("tasks: restore task: %w", err)
 	}
@@ -647,6 +675,13 @@ func (s *Service) EmptyTrashTx(ctx context.Context, q *sqlcgen.Queries, workspac
 	if len(trashed) == 0 {
 		return EmptyTrashResult{DeletedCount: 0}, nil
 	}
+	cutoff := s.trashCutoff()
+	var visibleCount int64
+	for _, item := range trashed {
+		if !isTrashExpired(item.DeletedAt, cutoff) {
+			visibleCount++
+		}
+	}
 	if _, err := q.DeleteAllTrashedTasksInWorkspace(ctx, workspaceID); err != nil {
 		return EmptyTrashResult{}, fmt.Errorf("tasks: empty trash: %w", err)
 	}
@@ -664,5 +699,5 @@ func (s *Service) EmptyTrashTx(ctx context.Context, q *sqlcgen.Queries, workspac
 	if _, err := s.clearWaitingOnBlockedByTasksTx(ctx, q, workspaceID, nowStr, purgedIDs...); err != nil {
 		return EmptyTrashResult{}, err
 	}
-	return EmptyTrashResult{DeletedCount: int64(len(trashed))}, nil
+	return EmptyTrashResult{DeletedCount: visibleCount}, nil
 }

@@ -50,7 +50,8 @@ type taskSearchQuery struct {
 	where      []taskSearchPredicate
 	columns    []taskSearchPredicate
 	priorities []taskSearchPredicate
-	inScopes   []taskSearchPredicate
+	inArchive  bool
+	inTrash    bool
 
 	// anyTags (OR semantics from repeatable ?tag= params), includeTags (AND
 	// semantics from typed #tag / tag:), and excludeTags (NOT semantics from
@@ -68,7 +69,8 @@ func (q taskSearchQuery) empty() bool {
 		len(q.where) == 0 &&
 		len(q.columns) == 0 &&
 		len(q.priorities) == 0 &&
-		len(q.inScopes) == 0 &&
+		!q.inArchive &&
+		!q.inTrash &&
 		len(q.anyTags) == 0 &&
 		len(q.includeTags) == 0 &&
 		len(q.excludeTags) == 0
@@ -78,9 +80,19 @@ func (q taskSearchQuery) hasText() bool {
 	return len(q.positive)+len(q.excluded) > 0
 }
 
-func (q taskSearchQuery) conditions(wsToken string) []taskSearchPredicate {
+func (q taskSearchQuery) conditions(wsToken, trashCutoff string) []taskSearchPredicate {
 	out := append([]taskSearchPredicate(nil), q.where...)
-	for _, group := range [][]taskSearchPredicate{q.columns, q.priorities, q.inScopes} {
+	var inScopes []taskSearchPredicate
+	if q.inArchive {
+		inScopes = append(inScopes, taskSearchPredicate{sql: "(t.archived_at IS NOT NULL AND t.deleted_at IS NULL)"})
+	}
+	if q.inTrash {
+		inScopes = append(inScopes, taskSearchPredicate{
+			sql:  "(t.deleted_at IS NOT NULL AND t.deleted_at > ?)",
+			args: []any{trashCutoff},
+		})
+	}
+	for _, group := range [][]taskSearchPredicate{q.columns, q.priorities, inScopes} {
 		if len(group) == 0 {
 			continue
 		}
@@ -95,7 +107,7 @@ func (q taskSearchQuery) conditions(wsToken string) []taskSearchPredicate {
 			args: args,
 		})
 	}
-	if len(q.inScopes) == 0 {
+	if len(inScopes) == 0 {
 		out = append(out, taskSearchPredicate{sql: "(t.archived_at IS NULL AND t.deleted_at IS NULL)"})
 	}
 	if len(q.anyTags) > 0 {
@@ -368,19 +380,17 @@ func (q *taskSearchQuery) applyOperator(key, value string, _ bool, negated bool,
 	case "in":
 		switch lower {
 		case "archive":
-			p := taskSearchPredicate{sql: "(t.archived_at IS NOT NULL AND t.deleted_at IS NULL)"}
 			if negated {
-				q.addWhere(p, true)
+				q.addWhere(taskSearchPredicate{sql: "(t.archived_at IS NOT NULL AND t.deleted_at IS NULL)"}, true)
 			} else {
-				q.inScopes = append(q.inScopes, p)
+				q.inArchive = true
 			}
 			return true
 		case "trash":
-			p := taskSearchPredicate{sql: "(t.deleted_at IS NOT NULL)"}
 			if negated {
-				q.addWhere(p, true)
+				q.addWhere(taskSearchPredicate{sql: "(t.deleted_at IS NOT NULL)"}, true)
 			} else {
-				q.inScopes = append(q.inScopes, p)
+				q.inTrash = true
 			}
 			return true
 		default:

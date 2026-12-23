@@ -53,11 +53,15 @@ func (s *Service) GetTask(ctx context.Context, workspaceID, idOrRef string) (Tas
 // calendar_timezone or the optional browser timezone fallback.
 func (s *Service) GetTaskInTimezone(ctx context.Context, workspaceID, idOrRef, queryTZ string) (TaskResource, error) {
 	today, _ := s.resolveToday(ctx, workspaceID, queryTZ)
+	cutoff := s.trashCutoff()
 	var out TaskResource
 	err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		row, err := resolveTaskTx(ctx, q, workspaceID, idOrRef)
 		if err != nil {
 			return err
+		}
+		if isTrashExpired(row.DeletedAt, cutoff) {
+			return ErrNotFound
 		}
 		out, err = taskResourceFromRow(row)
 		if err != nil {
@@ -83,7 +87,7 @@ func (s *Service) GetTaskInTimezone(ctx context.Context, workspaceID, idOrRef, q
 			if parent, err := q.GetTaskByID(ctx, sqlcgen.GetTaskByIDParams{
 				WorkspaceID: workspaceID,
 				ID:          row.ParentID.String,
-			}); err == nil {
+			}); err == nil && !isTrashExpired(parent.DeletedAt, cutoff) {
 				pt := parent.Title
 				out.ParentTitle = &pt
 				if IsReturnedRecurring(parent, today) {
@@ -108,7 +112,7 @@ func (s *Service) GetTaskInTimezone(ctx context.Context, workspaceID, idOrRef, q
 				for _, sr := range subRows {
 					switch {
 					case row.DeletedAt.Valid:
-						if !sr.DeletedAt.Valid {
+						if !sr.DeletedAt.Valid || isTrashExpired(sr.DeletedAt, cutoff) {
 							continue
 						}
 					case row.ArchivedAt.Valid:
@@ -174,18 +178,19 @@ type listFilterContext struct {
 }
 
 // ListTasks returns a cursor-paginated page of tasks filtered by view, column_id, or parent_id.
-func (s *Service) ListTasks(ctx context.Context, workspaceID string, params ListTasksParams) (pagination.Page[TaskResource], error) {
+func (s *Service) ListTasks(ctx context.Context, workspaceID string, params ListTasksParams) (TaskPageResult, error) {
 	query, err := parseListTasksParams(params)
 	if err != nil {
-		return pagination.Page[TaskResource]{}, err
+		return TaskPageResult{}, err
 	}
 
 	today, loc := s.resolveToday(ctx, workspaceID, params.Timezone)
+	cutoff := s.trashCutoff()
 
-	var page pagination.Page[TaskResource]
+	var result TaskPageResult
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		// Validate explicit column_id / parent_id ownership first so cross-Workspace IDs 404.
-		filterColID, filterParentID, err := resolveListFiltersTx(ctx, q, workspaceID, params)
+		filterColID, filterParentID, err := resolveListFiltersTx(ctx, q, workspaceID, params, cutoff)
 		if err != nil {
 			return err
 		}
@@ -209,7 +214,7 @@ func (s *Service) ListTasks(ctx context.Context, workspaceID string, params List
 			}
 		}
 
-		rows, err := fetchListTaskRowsTx(ctx, q, workspaceID, query, filterParentID)
+		rows, err := fetchListTaskRowsTx(ctx, q, workspaceID, query, filterParentID, cutoff)
 		if err != nil {
 			return err
 		}
@@ -283,7 +288,7 @@ func (s *Service) ListTasks(ctx context.Context, workspaceID string, params List
 		if err := attachSubtasksAndParentTitles(rows, resources, embedSubtasks, query.view, today, returnedParents); err != nil {
 			return err
 		}
-		resolveMissingParentTitlesTx(ctx, q, workspaceID, resources)
+		resolveMissingParentTitlesTx(ctx, q, workspaceID, resources, cutoff)
 
 		linkTargets := make([]*TaskResource, len(resources))
 		for i := range resources {
@@ -292,10 +297,17 @@ func (s *Service) ListTasks(ctx context.Context, workspaceID string, params List
 		if err := s.enrichTaskResourcesTx(ctx, q, workspaceID, linkTargets...); err != nil {
 			return err
 		}
-		page, err = pagination.BuildPage(resources, query.limit, buildListTaskCursor(query.view))
-		return err
+		page, err := pagination.BuildPage(resources, query.limit, buildListTaskCursor(query.view))
+		if err != nil {
+			return err
+		}
+		result = TaskPageResult{Page: page}
+		if query.view == "trash" {
+			result.RetentionDays = TrashRetentionDays
+		}
+		return nil
 	})
-	return page, err
+	return result, err
 }
 
 func parseListTasksParams(params ListTasksParams) (parsedListTasksQuery, error) {
@@ -354,7 +366,7 @@ func parseListTasksParams(params ListTasksParams) (parsedListTasksQuery, error) 
 	}, nil
 }
 
-func resolveListFiltersTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, params ListTasksParams) (filterColID, filterParentID string, err error) {
+func resolveListFiltersTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, params ListTasksParams, cutoff string) (filterColID, filterParentID string, err error) {
 	if raw := strings.TrimSpace(params.ColumnID); raw != "" {
 		col, err := q.GetTaskColumn(ctx, sqlcgen.GetTaskColumnParams{WorkspaceID: workspaceID, ID: raw})
 		if errors.Is(err, sql.ErrNoRows) {
@@ -370,12 +382,15 @@ func resolveListFiltersTx(ctx context.Context, q *sqlcgen.Queries, workspaceID s
 		if err != nil {
 			return "", "", err
 		}
+		if isTrashExpired(parent.DeletedAt, cutoff) {
+			return "", "", ErrNotFound
+		}
 		filterParentID = parent.ID
 	}
 	return filterColID, filterParentID, nil
 }
 
-func fetchListTaskRowsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, query parsedListTasksQuery, filterParentID string) ([]sqlcgen.Task, error) {
+func fetchListTaskRowsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, query parsedListTasksQuery, filterParentID, cutoff string) ([]sqlcgen.Task, error) {
 	switch {
 	case filterParentID != "" && (query.view == "archive" || query.view == "trash"):
 		allChildren, err := q.ListAllTasksByParent(ctx, sqlcgen.ListAllTasksByParentParams{
@@ -389,7 +404,7 @@ func fetchListTaskRowsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID st
 		for _, child := range allChildren {
 			if query.view == "archive" && child.ArchivedAt.Valid && !child.DeletedAt.Valid {
 				rows = append(rows, child)
-			} else if query.view == "trash" && child.DeletedAt.Valid {
+			} else if query.view == "trash" && child.DeletedAt.Valid && !isTrashExpired(child.DeletedAt, cutoff) {
 				rows = append(rows, child)
 			}
 		}
@@ -402,7 +417,10 @@ func fetchListTaskRowsTx(ctx context.Context, q *sqlcgen.Queries, workspaceID st
 	case query.view == "archive":
 		return q.ListWorkspaceArchivedTasks(ctx, workspaceID)
 	case query.view == "trash":
-		return q.ListWorkspaceTrashedTasks(ctx, workspaceID)
+		return q.ListWorkspaceTrashedTasks(ctx, sqlcgen.ListWorkspaceTrashedTasksParams{
+			WorkspaceID: workspaceID,
+			Cutoff:      sql.NullString{String: cutoff, Valid: true},
+		})
 	case query.view == "" && query.hasDueRange:
 		return q.ListWorkspaceTasksByDueRange(ctx, sqlcgen.ListWorkspaceTasksByDueRangeParams{
 			WorkspaceID: workspaceID,
@@ -506,7 +524,7 @@ func filterListTaskRows(rows []sqlcgen.Task, fc listFilterContext) []sqlcgen.Tas
 // resolveMissingParentTitlesTx resolves ParentTitle for Subtasks whose parent fell
 // outside the query window (e.g. a dated Subtask returned by due_from/due_to whose
 // parent has no due date).
-func resolveMissingParentTitlesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, resources []TaskResource) {
+func resolveMissingParentTitlesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string, resources []TaskResource, cutoff string) {
 	missingParents := make(map[string]string)
 	for i := range resources {
 		if resources[i].ParentID == nil || resources[i].ParentTitle != nil {
@@ -524,7 +542,7 @@ func resolveMissingParentTitlesTx(ctx context.Context, q *sqlcgen.Queries, works
 			WorkspaceID: workspaceID,
 			ID:          pid,
 		})
-		if err == nil {
+		if err == nil && !isTrashExpired(parentRow.DeletedAt, cutoff) {
 			missingParents[pid] = parentRow.Title
 			t := parentRow.Title
 			resources[i].ParentTitle = &t

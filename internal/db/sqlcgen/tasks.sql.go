@@ -821,13 +821,19 @@ func (q *Queries) ListWorkspaceArchivedTasks(ctx context.Context, workspaceID st
 const listWorkspaceTrashedTasks = `-- name: ListWorkspaceTrashedTasks :many
 SELECT id, workspace_id, task_number, parent_id, column_id, previous_column_id, position, title, description, priority, due_date, due_time, scheduled_due_date, scheduled_due_time, start_date, recurrence_freq, recurrence_interval, recurrence_weekdays, show_days_before_due, return_date, reminder_kind, reminder_offset_minutes, reminder_time, follow_kind, follow_event_id, follow_event_uid, follow_contact_id, follow_show_days_before, follow_event_deleted, completed_at, archived_at, deleted_at, version, created_at, updated_at, recurrence_anchor_date, follow_timezone
 FROM tasks
-WHERE workspace_id = ?
+WHERE workspace_id = ?1
   AND deleted_at IS NOT NULL
+  AND deleted_at > ?2
 ORDER BY deleted_at DESC, id DESC
 `
 
-func (q *Queries) ListWorkspaceTrashedTasks(ctx context.Context, workspaceID string) ([]Task, error) {
-	rows, err := q.db.QueryContext(ctx, listWorkspaceTrashedTasks, workspaceID)
+type ListWorkspaceTrashedTasksParams struct {
+	WorkspaceID string         `json:"workspace_id"`
+	Cutoff      sql.NullString `json:"cutoff"`
+}
+
+func (q *Queries) ListWorkspaceTrashedTasks(ctx context.Context, arg ListWorkspaceTrashedTasksParams) ([]Task, error) {
+	rows, err := q.db.QueryContext(ctx, listWorkspaceTrashedTasks, arg.WorkspaceID, arg.Cutoff)
 	if err != nil {
 		return nil, err
 	}

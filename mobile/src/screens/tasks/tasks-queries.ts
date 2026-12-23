@@ -331,6 +331,9 @@ export async function fetchPagedTasksPage(
     items,
     has_more: Boolean(page.has_more),
     next_cursor: page.next_cursor ?? null,
+    ...(typeof page.retention_days === 'number' && page.retention_days > 0
+      ? { retention_days: page.retention_days }
+      : {}),
   };
 }
 

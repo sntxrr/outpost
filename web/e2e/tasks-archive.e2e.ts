@@ -324,6 +324,20 @@ test('Trash view shows standalone Subtask parent info, Restore with Undo, Delete
   await page.goto('/tasks');
   await page.getByTestId('tasks-side-trash').click();
   await expect(page.getByTestId('tasks-trash')).toBeVisible();
+  await expect(page.getByTestId('tasks-trash-retention-note')).toHaveText(
+    'Items in Trash are permanently deleted after 30 days.',
+  );
+
+  // Verify API exposes retention_days on view=trash and omits it on non-trash views.
+  const trashApiRes = await context.request.get(`${origin}/api/v1/tasks?view=trash`);
+  expect(trashApiRes.status()).toBe(200);
+  const trashApiJson = (await trashApiRes.json()) as { retention_days?: number };
+  expect(trashApiJson.retention_days).toBe(30);
+
+  const boardApiRes = await context.request.get(`${origin}/api/v1/tasks?view=board`);
+  expect(boardApiRes.status()).toBe(200);
+  const boardApiJson = (await boardApiRes.json()) as Record<string, unknown>;
+  expect('retention_days' in boardApiJson).toBe(false);
 
   // Standalone trashed Subtask displays its parent's name.
   await expect(page.getByTestId(`tasks-trash-row-${sub.ref}`)).toContainText('Collect receipts');
@@ -542,4 +556,58 @@ test('Bulk bar Archive/Delete, context & dialog menus, and e/#/Delete shortcuts 
     .getByRole('button', { name: 'Undo' })
     .click();
   await expect(card3).toBeVisible();
+});
+
+test('Trash view displays API retention_days and falls back to 30 days on older Instances', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const task = (await post(context, origin, '/tasks', { title: 'Retention check task' })) as {
+    id: string;
+    ref: string;
+  };
+  const delRes = await context.request.delete(`${origin}/api/v1/tasks/${task.id}`, {
+    headers: { Origin: origin },
+  });
+  expect(delRes.status()).toBe(204);
+
+  const realRes = await context.request.get(`${origin}/api/v1/tasks?view=trash`);
+  expect(realRes.status()).toBe(200);
+  const realJson = (await realRes.json()) as Record<string, unknown>;
+  expect(realJson.retention_days).toBe(30);
+
+  let mode: 'custom' | 'legacy' = 'custom';
+  await page.route(
+    (url) => url.pathname === '/api/v1/tasks' && url.searchParams.get('view') === 'trash',
+    async (route) => {
+      const payload = { ...realJson };
+      if (mode === 'custom') {
+        payload.retention_days = 45;
+      } else {
+        delete payload.retention_days;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(payload),
+      });
+    },
+  );
+
+  await page.goto('/tasks?view=trash');
+  await expect(page.getByTestId(`tasks-trash-row-${task.ref}`)).toBeVisible();
+  await expect(page.getByTestId('tasks-trash-retention-note')).toHaveText(
+    'Items in Trash are permanently deleted after 45 days.',
+  );
+
+  mode = 'legacy';
+  await page.reload();
+  await expect(page.getByTestId(`tasks-trash-row-${task.ref}`)).toBeVisible();
+  await expect(page.getByTestId('tasks-trash-retention-note')).toHaveText(
+    'Items in Trash are permanently deleted after 30 days.',
+  );
 });

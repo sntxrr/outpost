@@ -25,7 +25,7 @@ import { normalizeTag } from '@/tags';
 
 type SchemaTaskResource = components['schemas']['TaskResource'];
 type SchemaTaskWaitingOnResource = components['schemas']['TaskWaitingOnResource'];
-type SchemaTasksPageResource = components['schemas']['PageTaskResource'];
+type SchemaTasksPageResource = components['schemas']['TaskPageResult'];
 type SchemaCompleteTaskResource = components['schemas']['CompleteTaskResource'];
 
 // TaskWaitingOnResource.kind keeps the v1.0.0 OpenAPI enum for oasdiff

@@ -52,7 +52,7 @@ type taskCreateOutput struct {
 
 type taskPageOutput struct {
 	CacheControl string `header:"Cache-Control"`
-	Body         pagination.Page[TaskResource]
+	Body         TaskPageResult
 }
 
 type columnOutput struct {

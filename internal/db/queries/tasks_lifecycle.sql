@@ -61,6 +61,7 @@ SET parent_id = ?,
 WHERE workspace_id = ?
   AND id = ?
   AND deleted_at IS NOT NULL
+  AND deleted_at > sqlc.arg(cutoff)
 RETURNING *;
 
 -- name: RestoreSubtasksByParentDeletedAt :many
@@ -94,7 +95,7 @@ WHERE workspace_id = ?
   AND deleted_at IS NOT NULL;
 
 -- name: ListTrashedTaskIDsForEmpty :many
-SELECT id, parent_id, version
+SELECT id, parent_id, version, deleted_at
 FROM tasks
 WHERE workspace_id = ?
   AND deleted_at IS NOT NULL
@@ -160,7 +161,7 @@ RETURNING id, parent_id, version;
 SELECT id, workspace_id, parent_id, version
 FROM tasks
 WHERE deleted_at IS NOT NULL
-  AND deleted_at < ?
+  AND deleted_at <= ?
 ORDER BY workspace_id ASC, id ASC;
 
 -- name: DetachNonExpiredChildrenOfExpiredParents :many
@@ -176,12 +177,12 @@ SET parent_id = NULL,
     updated_at = sqlc.arg(updated_at),
     version = version + 1
 WHERE tasks.parent_id IN (
-    SELECT p.id FROM tasks p WHERE p.deleted_at IS NOT NULL AND p.deleted_at < sqlc.arg(cutoff)
+    SELECT p.id FROM tasks p WHERE p.deleted_at IS NOT NULL AND p.deleted_at <= sqlc.arg(cutoff)
 )
-  AND (tasks.deleted_at IS NULL OR tasks.deleted_at >= sqlc.arg(cutoff))
+  AND (tasks.deleted_at IS NULL OR tasks.deleted_at > sqlc.arg(cutoff))
 RETURNING id, workspace_id, parent_id, version;
 
 -- name: DeleteExpiredTrashedTasks :execrows
 DELETE FROM tasks
 WHERE deleted_at IS NOT NULL
-  AND deleted_at < ?;
+  AND deleted_at <= ?;
