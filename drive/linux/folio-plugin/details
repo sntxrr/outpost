@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Folio ("folio": 1) Columns-view `details` command for Outpost Drive.
+
+Queries the resident daemon over `$XDG_RUNTIME_DIR/outpost-drive/ipc.sock`
+(`get_status_batch`) within Folio's 2-second details budget and prints
+`[["Outpost Drive", "<sync state>"]]` (or `[]` when outside the mount, ignored,
+or the daemon is unavailable).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+sys.dont_write_bytecode = True
+
+from ipc_client import (  # noqa: E402
+    CANONICAL_SYNC_LABELS,
+    IpcClientError,
+    IpcRemoteError,
+    ipc_request,
+)
+
+DETAILS_IPC_TIMEOUT_SECS = 1.2
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or not argv[1]:
+        print("[]")
+        return 0
+
+    target_path = argv[1]
+    try:
+        result = ipc_request(
+            "get_status_batch",
+            {"paths": [target_path]},
+            timeout=DETAILS_IPC_TIMEOUT_SECS,
+        )
+    except (IpcClientError, IpcRemoteError):
+        print("[]")
+        return 0
+
+    items = result.get("items")
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        print("[]")
+        return 0
+
+    entry = items[0]
+    sync_state = str(entry.get("sync_state") or "")
+    label = CANONICAL_SYNC_LABELS.get(sync_state)
+    if not label:
+        print("[]")
+        return 0
+
+    print(json.dumps([["Outpost Drive", label]], separators=(",", ":"), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

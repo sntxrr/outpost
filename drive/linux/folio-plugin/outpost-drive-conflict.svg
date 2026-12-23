@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" color="#000" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 7L9.5 3.5L15 7"/>
+  <path d="M6 7V11H13V7"/>
+  <path d="M4 11H15"/>
+  <path d="M7.2 11L5 19.5"/>
+  <path d="M11.8 11L12.6 13.8"/>
+  <path d="M6.1 15.5H10.5"/>
+  <g id="warning-triangle-badge">
+    <path d="M16.5 11.8L21.3 20.2H11.7Z"/>
+    <path d="M16.5 15V17.1"/>
+    <circle cx="16.5" cy="18.9" r="0.65" fill="currentColor" stroke="none"/>
+  </g>
+</svg>

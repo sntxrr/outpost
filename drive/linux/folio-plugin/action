@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Folio ("folio": 1) right-click context menu `action` command for Outpost Drive.
+
+Dispatches:
+  - make-available-offline <paths...>
+  - free-up-space <paths...>
+  - copy-share-link <path>
+  - resolve-conflicts [paths...]
+
+Zero shell interpolation of file paths: paths pass strictly via argv -> JSON
+over the daemon's 0600 NDJSON Unix-domain socket, and `resolve-conflicts`
+invokes `outpost-drive open-ui --tab conflicts` with a fixed argv array in an
+isolated session (`start_new_session=True`) so spawned UI windows survive
+Folio's post-command process-group cleanup.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+from ipc_client import (  # noqa: E402
+    IpcClientError,
+    IpcRemoteError,
+    ipc_request,
+)
+
+MAX_BATCH_PATHS = 2048
+LOCAL_ACTION_TIMEOUT_SECS = 15.0
+SHARE_ACTION_TIMEOUT_SECS = 30.0
+OPEN_UI_TIMEOUT_SECS = 10.0
+
+
+def _emit(payload: dict[str, Any], exit_code: int = 0) -> int:
+    print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    return exit_code
+
+
+def _display_name(path: str) -> str:
+    stripped = path.rstrip("/")
+    return os.path.basename(stripped) if stripped else path
+
+
+def _fetch_statuses(paths: list[str]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for i in range(0, len(paths), MAX_BATCH_PATHS):
+        chunk = paths[i : i + MAX_BATCH_PATHS]
+        res = ipc_request("get_status_batch", {"paths": chunk}, timeout=LOCAL_ACTION_TIMEOUT_SECS)
+        items = res.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    entries.append(item)
+    return entries
+
+
+def _perform_batched(action_id: str, paths: list[str], timeout: float) -> int:
+    affected_total = 0
+    for i in range(0, len(paths), MAX_BATCH_PATHS):
+        chunk = paths[i : i + MAX_BATCH_PATHS]
+        res = ipc_request(
+            "perform_action",
+            {"action": action_id, "paths": chunk},
+            timeout=timeout,
+        )
+        affected_total += int(res.get("affected") or 0)
+    return affected_total
+
+
+def _handle_make_available_offline(paths: list[str]) -> int:
+    if not paths:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    statuses = _fetch_statuses(paths)
+    in_mount = [
+        e for e in statuses if str(e.get("sync_state") or "") not in ("outside_mount", "ignored")
+    ]
+    if not in_mount:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    eligible = [
+        str(e["path"])
+        for e in in_mount
+        if not bool(e.get("available_offline", False)) and isinstance(e.get("path"), str)
+    ]
+    if not eligible:
+        return _emit({"notice": "Already Available Offline."}, 0)
+
+    affected = _perform_batched("make_available_offline", eligible, LOCAL_ACTION_TIMEOUT_SECS)
+    if affected == 1 and len(paths) == 1:
+        return _emit({"notice": ["%1 marked Available Offline.", _display_name(paths[0])]}, 0)
+    return _emit({"notice": ["%1 items marked Available Offline.", affected]}, 0)
+
+
+def _handle_free_up_space(paths: list[str]) -> int:
+    if not paths:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    statuses = _fetch_statuses(paths)
+    in_mount = [
+        e for e in statuses if str(e.get("sync_state") or "") not in ("outside_mount", "ignored")
+    ]
+    if not in_mount:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    pending: list[str] = []
+    evictable: list[str] = []
+    for e in in_mount:
+        p = e.get("path")
+        if not isinstance(p, str):
+            continue
+        sync_state = str(e.get("sync_state") or "")
+        has_pending = bool(e.get("has_pending_changes", False)) or sync_state == "pending_changes"
+        if has_pending:
+            pending.append(p)
+        elif bool(e.get("available_offline", False)) or sync_state in (
+            "cached",
+            "downloading",
+            "available_offline",
+        ):
+            evictable.append(p)
+
+    if not evictable:
+        if pending:
+            return _emit(
+                {"error": "Wait for Pending Changes to finish syncing before freeing up space."},
+                1,
+            )
+        return _emit({"notice": "Already Online only."}, 0)
+
+    affected = _perform_batched("free_up_space", evictable, LOCAL_ACTION_TIMEOUT_SECS)
+    if pending:
+        return _emit(
+            {
+                "notice": [
+                    "Freed space for %1 items (%2 skipped with Pending Changes).",
+                    affected,
+                    len(pending),
+                ]
+            },
+            0,
+        )
+    if affected == 1 and len(paths) == 1:
+        return _emit({"notice": ["Freed up space for %1.", _display_name(paths[0])]}, 0)
+    return _emit({"notice": ["Freed up space for %1 items.", affected]}, 0)
+
+
+def _handle_copy_share_link(paths: list[str]) -> int:
+    if len(paths) != 1 or not paths[0]:
+        return _emit({"error": "Select one item to copy a Share Link."}, 1)
+
+    target = paths[0]
+    name = _display_name(target)
+    try:
+        res = ipc_request(
+            "perform_action",
+            {"action": "copy_share_link", "paths": [target]},
+            timeout=SHARE_ACTION_TIMEOUT_SECS,
+        )
+    except IpcRemoteError as exc:
+        return _emit({"error": ["Couldn't get a Share Link for %1: %2", name, exc.message]}, 1)
+
+    share_url = res.get("share_url")
+    if not isinstance(share_url, str) or not share_url:
+        return _emit({"error": ["Couldn't get a Share Link for %1.", name]}, 1)
+
+    return _emit(
+        {
+            "copy": share_url,
+            "notice": ["Share Link for %1 copied.", name],
+        },
+        0,
+    )
+
+
+def _handle_resolve_conflicts() -> int:
+    try:
+        proc = subprocess.run(
+            ["outpost-drive", "open-ui", "--tab", "conflicts"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=OPEN_UI_TIMEOUT_SECS,
+            start_new_session=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return _emit(
+            {"error": ["Couldn't open Outpost Drive conflicts: %1", "outpost-drive not found"]},
+            1,
+        )
+    except subprocess.TimeoutExpired:
+        return _emit(
+            {"error": ["Couldn't open Outpost Drive conflicts: %1", "timed out"]},
+            1,
+        )
+
+    if proc.returncode != 0:
+        lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+        reason = lines[-1] if lines else f"exit code {proc.returncode}"
+        return _emit({"error": ["Couldn't open Outpost Drive conflicts: %1", reason]}, 1)
+
+    return _emit({"notice": "Opened Outpost Drive conflicts."}, 0)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    action = argv[1]
+    paths = argv[2:]
+
+    if action == "resolve-conflicts":
+        return _handle_resolve_conflicts()
+
+    try:
+        if action == "make-available-offline":
+            return _handle_make_available_offline(paths)
+        if action == "free-up-space":
+            return _handle_free_up_space(paths)
+        if action == "copy-share-link":
+            return _handle_copy_share_link(paths)
+    except IpcClientError:
+        return _emit({"error": "Outpost Drive daemon is not running."}, 1)
+    except IpcRemoteError as exc:
+        if action == "make-available-offline":
+            return _emit(
+                {"error": ["Couldn't mark items Available Offline: %1", exc.message]}, 1
+            )
+        if action == "free-up-space":
+            return _emit({"error": ["Couldn't free up space: %1", exc.message]}, 1)
+        return _emit({"error": exc.message}, 1)
+
+    return _emit({"error": f"Unknown action: {action}"}, 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
