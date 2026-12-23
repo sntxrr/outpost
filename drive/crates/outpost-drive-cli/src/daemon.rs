@@ -16,8 +16,13 @@ use outpost_drive_core::adapter::{
     ContentStore, LocalContentStore, OsSyncAdapter, TreeChangeBatch,
 };
 use outpost_drive_core::auth::refresh_and_persist;
-use outpost_drive_core::config::{AccountKey, DeviceMetadata, DriveClientConfig, InstanceUrl};
-use outpost_drive_core::content::{CacheConfig, ContentCache, ItemHydrationState};
+use outpost_drive_core::config::{
+    AccountKey, DeviceMetadata, DriveClientConfig, InstanceUrl, UpdatesConfig,
+};
+use outpost_drive_core::content::{
+    compute_cache_cap, AutoCacheCap, CacheConfig, ContentCache, FilesystemStats,
+    ItemHydrationState, OsFilesystemStats, FREE_DISK_FLOOR_BYTES,
+};
 use outpost_drive_core::http::DriveHttpClient;
 use outpost_drive_core::ignore::is_ignored_path;
 use outpost_drive_core::keystore::{
@@ -32,23 +37,26 @@ use outpost_drive_core::shares::{CreateShareLinkRequest, ShareLinkLifecycle, Sha
 use outpost_drive_core::storage::{AccountStorage, ConflictRecord, StorageRoots};
 use outpost_drive_core::sync::{SseEventOutcome, SyncConfig, SyncEngine};
 use outpost_drive_core::updates::{
-    CompatibilityStatus, UpdateAndCompatibilityStatus, UpdateStatus, UpdateStatusKind,
+    CompatibilityStatus, FileUpdateStateStore, SystemUpdateClock, UpdateAndCompatibilityStatus,
+    UpdateCheckContext, UpdateChecker, UpdateCheckerConfig, UpdateStatus, UpdateStatusKind,
 };
 use outpost_drive_core::DriveError;
 #[cfg(target_os = "linux")]
 use outpost_drive_fuse::{
-    find_mountinfo_entry, mount_drive, read_proc_mountinfo, FuseFsOptions, FuseMountConfig,
-    FuseMountHandle, FuseOsSyncAdapter, OutpostFuseFs, SleepGuard, StaticAccessProvider,
+    ensure_baloo_excluded, find_mountinfo_entry, mount_drive, read_proc_mountinfo, FuseFsOptions,
+    FuseMountConfig, FuseMountHandle, FuseOsSyncAdapter, HttpThumbnailFetcher, OutpostFuseFs,
+    ProcfsCmdlineReader, SleepGuard, StaticAccessProvider, ThumbnailGuardConfig,
+    ThumbnailReadGuard, TokioGuardClock, TrackerIgnoreVirtualEntryProvider,
 };
 use outpost_drive_ipc::{
     ActionsResult, CacheStatusResult, ConflictResolutionChoice, ConflictSummary, ContextAction,
     ContextActionId, CreateShareResult, DaemonStatus, FreeUpSpaceResult, IpcError, IpcEvent,
     IpcEventPublisher, IpcHandler, IpcRequest, IpcServer, IpcServerConfig, IpcServerHandle,
-    LeasePluginResult, ListConflictsResult, ListSharesResult, MountControlCommand,
-    MountControlResult, OpenUiResult, OpenUiTarget, PathStatusEntry, PathSyncState,
-    PerformActionResult, PluginLeaseRegistry, RegisterRootsResult, RequestContext,
-    ResolveConflictResult, RevokeShareResult, StatusBatchResult, SyncControlCommand,
-    SyncControlResult, TrayModeName, UiTab,
+    LeasePluginResult, ListConflictsResult, ListOfflineResult, ListSharesResult, LogoutResult,
+    MountControlCommand, MountControlResult, OfflineItemEntry, OpenUiResult, OpenUiTarget,
+    PathStatusEntry, PathSyncState, PerformActionResult, PluginLeaseRegistry, RegisterRootsResult,
+    RequestContext, ResolveConflictResult, RevokeShareResult, SetAvailableOfflineResult,
+    StatusBatchResult, SyncControlCommand, SyncControlResult, TrayModeName, UiTab,
 };
 use outpost_drive_tray::{
     spawn_tray_host, FolderOpener, TrayCommand, TrayHostConfig, TraySnapshot, XdgFolderOpener,
@@ -56,10 +64,17 @@ use outpost_drive_tray::{
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{DriveAppConfig, DEFAULT_KEYSTORE_FILENAME, DEFAULT_SYSTEMD_CREDENTIAL_NAME};
+use crate::config::{
+    auto_cache_cap_to_ipc, ipc_cap_to_auto_cache, DriveAppConfig, DEFAULT_KEYSTORE_FILENAME,
+    DEFAULT_SYSTEMD_CREDENTIAL_NAME,
+};
 use crate::dbus::{try_register_session_dbus, DbusDaemonBridge, DBUS_WELL_KNOWN_NAME};
 use crate::error::{CliError, Result};
 use crate::lock::{InstanceLock, DAEMON_LOCK_FILENAME};
+use crate::logout::{
+    count_unsaved_work, export_unsaved_copies, revoke_and_wipe_account, validate_export_dir,
+    wipe_account_dirs_and_config,
+};
 use crate::open_ui::{run_open_ui, OpenUiOptions, OFFLINE_MANAGER_UI_PLUGIN_ID};
 use crate::sd_notify;
 use crate::tray_mode::{
@@ -123,12 +138,35 @@ struct ActiveAccountRuntime {
     client: DriveHttpClient,
     keystore: Arc<Box<dyn CredentialStore>>,
     storage: Arc<AccountStorage>,
+    storage_roots: StorageRoots,
     content_store: Arc<dyn ContentStore>,
+    /// Single shared `ContentCache` owned jointly by FUSE, `ThumbnailReadGuard`, and
+    /// sync tasks (never replaced mid-mount so `.tmp` files and locks stay unified).
     content_cache: Arc<ContentCache>,
+    configured_cap: RwLock<AutoCacheCap>,
     offline_engine: Arc<OfflineWriteEngine>,
     shares_client: ShareLinksClient,
+    updates_config: UpdatesConfig,
+    ca_cert_path: Option<PathBuf>,
+    logout_cancel: CancellationToken,
+    /// Serializes `replay_all` / `sync_now` / `reconcile_available_offline` passes so
+    /// manual `sync now` and background replay can never upload the same op twice.
+    sync_op_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(target_os = "linux")]
     access_provider: Arc<StaticAccessProvider>,
+}
+
+impl ActiveAccountRuntime {
+    fn content_cache(&self) -> Arc<ContentCache> {
+        Arc::clone(&self.content_cache)
+    }
+
+    fn configured_cap(&self) -> AutoCacheCap {
+        *self
+            .configured_cap
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 struct DaemonSyncCounters {
@@ -180,6 +218,11 @@ struct MountLifecycle {
 }
 
 struct DaemonState {
+    config_path: PathBuf,
+    storage_roots: StorageRoots,
+    passphrase_env: Option<String>,
+    shutdown: CancellationToken,
+    sync_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     mountpoint: PathBuf,
     socket_path: PathBuf,
     omarchy_shell_bin: PathBuf,
@@ -361,6 +404,9 @@ impl DaemonState {
         SyncControlResult {
             paused: effective_paused,
             message: message.to_string(),
+            downloaded_count: None,
+            already_fresh_count: None,
+            bytes_downloaded: None,
         }
     }
 
@@ -512,14 +558,51 @@ impl DaemonState {
             let _ = old_handle.unmount();
         }
 
+        // Best-effort KDE Baloo exclusion for the mount folder (Ticket #1294).
+        if let Err(err) = ensure_baloo_excluded(&self.mountpoint) {
+            eprintln!(
+                "outpost-drive: Baloo exclusion skipped for {}: {err}",
+                self.mountpoint.display()
+            );
+        }
+
         let sleep_guard = Arc::new(SleepGuard::new());
         let access_dyn: Arc<dyn outpost_drive_fuse::AccessProvider> = acct.access_provider.clone();
-        let fs = OutpostFuseFs::new(
+        let content_cache = acct.content_cache();
+
+        // Wire Ticket #1294 full-cmdline thumbnailer guard + XDG thumbnail pre-population
+        // and virtual root `.trackerignore` for GNOME LocalSearch.
+        let xdg_cache_home = acct
+            .storage
+            .paths()
+            .cache_app_dir
+            .parent()
+            .unwrap_or(&acct.storage.paths().cache_app_dir)
+            .to_path_buf();
+        let thumb_cfg = ThumbnailGuardConfig::new(&self.mountpoint, xdg_cache_home);
+        let thumb_fetcher = Arc::new(HttpThumbnailFetcher::new(
+            acct.client.clone(),
+            Arc::clone(&access_dyn),
+        ));
+        let read_guard: Arc<dyn outpost_drive_fuse::ReadGuard> = Arc::new(ThumbnailReadGuard::new(
+            thumb_cfg,
+            Arc::clone(&content_cache),
+            thumb_fetcher,
+            Arc::new(ProcfsCmdlineReader),
+            Arc::new(TokioGuardClock::new()),
+            runtime_handle.clone(),
+        ));
+        let virtual_entries: Arc<dyn outpost_drive_fuse::VirtualEntryProvider> =
+            Arc::new(TrackerIgnoreVirtualEntryProvider);
+
+        let fs = OutpostFuseFs::with_hooks(
             Arc::clone(&acct.storage),
-            Arc::clone(&acct.content_cache),
+            content_cache,
             Arc::clone(&acct.offline_engine),
             access_dyn,
             sleep_guard,
+            read_guard,
+            virtual_entries,
             FuseFsOptions::default(),
         )
         .map_err(|source| CliError::Io {
@@ -754,12 +837,9 @@ impl DaemonState {
                 .is_some_and(|id| lookup.pending_item_ids.contains(id));
 
         let (available_offline, hydration) = if let Some(ref id) = item_id {
-            let avail = acct
-                .content_cache
-                .is_effectively_available_offline(id)
-                .unwrap_or(false);
-            let hyd = acct
-                .content_cache
+            let cache = acct.content_cache();
+            let avail = cache.is_effectively_available_offline(id).unwrap_or(false);
+            let hyd = cache
                 .item_state(id)
                 .unwrap_or(ItemHydrationState::OnlineOnly);
             (avail, hyd)
@@ -1113,16 +1193,17 @@ impl IpcHandler for DaemonIpcHandler {
                 }
                 IpcRequest::ListConflicts => {
                     let acct = self.require_account()?;
+                    let mountpoint = self.daemon.mountpoint.clone();
                     let conflicts = tokio::task::spawn_blocking(move || {
                         acct.storage.list_conflicts().map(|list| {
                             list.into_iter()
-                                .map(conflict_to_summary)
+                                .map(|c| conflict_to_summary(&acct.storage, &mountpoint, c))
                                 .collect::<Vec<_>>()
                         })
                     })
                     .await
                     .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                    .map_err(map_drive_error_to_ipc)?;
                     Ok(serde_json::to_value(ListConflictsResult { conflicts })?)
                 }
                 IpcRequest::ResolveConflict(params) => {
@@ -1137,7 +1218,7 @@ impl IpcHandler for DaemonIpcHandler {
                         let conflict_ids: Vec<String> = acct
                             .storage
                             .list_conflicts()
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
+                            .map_err(map_drive_error_to_ipc)?
                             .into_iter()
                             .map(|c| c.id)
                             .collect();
@@ -1145,7 +1226,7 @@ impl IpcHandler for DaemonIpcHandler {
                             .offline_engine
                             .resolve_conflicts_bulk(&access_token, &conflict_ids, strategy)
                             .await
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                            .map_err(map_drive_error_to_ipc)?;
                         (
                             report.resolved.len(),
                             report
@@ -1163,7 +1244,7 @@ impl IpcHandler for DaemonIpcHandler {
                         acct.offline_engine
                             .resolve_conflict(&access_token, &id, strategy)
                             .await
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                            .map_err(map_drive_error_to_ipc)?;
                         (1, Vec::new())
                     };
                     let token = self.daemon.bump_state_token();
@@ -1192,14 +1273,14 @@ impl IpcHandler for DaemonIpcHandler {
                                     },
                                 )
                                 .await
-                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
+                                .map_err(map_drive_error_to_ipc)?
                                 .items
                         }
                         _ => acct
                             .shares_client
                             .list_current_share_links(&access_token, None)
                             .await
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?,
+                            .map_err(map_drive_error_to_ipc)?,
                     };
                     Ok(serde_json::to_value(ListSharesResult { shares })?)
                 }
@@ -1216,9 +1297,10 @@ impl IpcHandler for DaemonIpcHandler {
                         })?;
                         acct.storage
                             .get_remote_item_by_path(&rel)
-                            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                            .ok_or_else(|| {
-                                IpcError::InvalidRequest(format!("Drive item not found: {rel}"))
+                            .map_err(map_drive_error_to_ipc)?
+                            .ok_or_else(|| IpcError::Remote {
+                                code: "not_found".to_string(),
+                                message: format!("Drive item not found: {rel}"),
                             })?
                             .id
                     } else {
@@ -1240,7 +1322,7 @@ impl IpcHandler for DaemonIpcHandler {
                         .shares_client
                         .create_share_link(&access_token, &req)
                         .await
-                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                        .map_err(map_drive_error_to_ipc)?;
                     let copyable_url = acct.shares_client.copyable_url_for(&share);
                     Ok(serde_json::to_value(CreateShareResult {
                         share,
@@ -1253,7 +1335,7 @@ impl IpcHandler for DaemonIpcHandler {
                     acct.shares_client
                         .revoke_share_link(&access_token, &params.share_id)
                         .await
-                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                        .map_err(map_drive_error_to_ipc)?;
                     Ok(serde_json::to_value(RevokeShareResult {
                         share_id: params.share_id,
                         revoked: true,
@@ -1264,26 +1346,109 @@ impl IpcHandler for DaemonIpcHandler {
                         SyncControlCommand::Pause => self.daemon.set_sync_paused(true),
                         SyncControlCommand::Resume => self.daemon.set_sync_paused(false),
                         SyncControlCommand::SyncNow { path } => {
-                            if let (Some(raw_path), Ok(acct)) = (path, self.require_account()) {
-                                if let Some(rel) = self.daemon.resolve_rel_path(&raw_path) {
-                                    if let Ok(token) = self.current_access_token(&acct) {
-                                        let _ = acct
-                                            .content_cache
-                                            .sync_now(&token, Some(rel.as_str()))
-                                            .await;
+                            let acct = self.require_account()?;
+                            let token = self.current_access_token(&acct)?;
+                            let rel_priority = match path {
+                                Some(raw_path) => {
+                                    let rel = self.daemon.resolve_rel_path(&raw_path).ok_or_else(
+                                        || {
+                                            IpcError::InvalidRequest(
+                                                "path is outside Outpost Drive mount".to_string(),
+                                            )
+                                        },
+                                    )?;
+                                    if rel.is_empty() {
+                                        None
+                                    } else {
+                                        Some(rel)
                                     }
                                 }
-                            }
-                            self.daemon.sync_wake.notify_one();
+                                None => None,
+                            };
+
                             let paused = self
                                 .daemon
                                 .counters
                                 .read()
                                 .map(|c| c.paused)
                                 .unwrap_or(false);
+
+                            // Serialize with background replay passes so two passes never
+                            // upload the same Pending Change simultaneously.
+                            let _op_guard = acct.sync_op_lock.lock().await;
+                            let _transfer_guard = ActiveTransferGuard::enter(&self.daemon);
+
+                            let cache = acct.content_cache();
+                            // When a specific path is requested, put its Available Offline
+                            // downloads at the very front of the queue BEFORE pending uploads.
+                            let report = if let Some(ref rel) = rel_priority {
+                                let dl = cache
+                                    .sync_now(&token, Some(rel.as_str()))
+                                    .await
+                                    .map_err(map_drive_error_to_ipc)?;
+                                if !paused {
+                                    let replay = acct
+                                        .offline_engine
+                                        .replay_all(&token)
+                                        .await
+                                        .map_err(map_drive_error_to_ipc)?;
+                                    record_replay_last_error(
+                                        &self.daemon,
+                                        Some(&replay),
+                                        Some(&dl),
+                                    );
+                                }
+                                dl
+                            } else {
+                                let replay_opt = if !paused {
+                                    Some(
+                                        acct.offline_engine
+                                            .replay_all(&token)
+                                            .await
+                                            .map_err(map_drive_error_to_ipc)?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let dl = cache
+                                    .sync_now(&token, None)
+                                    .await
+                                    .map_err(map_drive_error_to_ipc)?;
+                                record_replay_last_error(
+                                    &self.daemon,
+                                    replay_opt.as_ref(),
+                                    Some(&dl),
+                                );
+                                dl
+                            };
+
+                            let state_token = self.daemon.bump_state_token();
+                            self.daemon.publish_event(IpcEvent::ItemStatusChanged {
+                                state_token,
+                                paths: Vec::new(),
+                            });
+                            self.daemon.sync_wake.notify_one();
+                            self.daemon.publish_status_changed();
+
                             SyncControlResult {
                                 paused,
-                                message: "Sync triggered".to_string(),
+                                message: if let Some(ref rel) = rel_priority {
+                                    format!(
+                                        "Synced {} ({} downloaded, {} already up to date)",
+                                        rel,
+                                        report.downloaded_ids.len(),
+                                        report.already_fresh_ids.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Sync complete ({} downloaded, {} already up to date)",
+                                        report.downloaded_ids.len(),
+                                        report.already_fresh_ids.len()
+                                    )
+                                },
+                                downloaded_count: Some(report.downloaded_ids.len()),
+                                already_fresh_count: Some(report.already_fresh_ids.len()),
+                                bytes_downloaded: Some(report.bytes_downloaded),
                             }
                         }
                     };
@@ -1293,32 +1458,133 @@ impl IpcHandler for DaemonIpcHandler {
                     let acct = self.require_account()?;
                     let status = tokio::task::spawn_blocking(move || compute_cache_status(&acct))
                         .await
-                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
-                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                        .map_err(|e| internal_ipc_error(e.to_string()))?
+                        .map_err(map_drive_error_to_ipc)?;
                     Ok(serde_json::to_value(status)?)
+                }
+                IpcRequest::SetCacheLimit(params) => {
+                    let acct = self.require_account()?;
+                    let new_cap = ipc_cap_to_auto_cache(params.cap)
+                        .map_err(|e| IpcError::InvalidRequest(e.to_string()))?;
+                    let config_path = self.daemon.config_path.clone();
+                    let status = tokio::task::spawn_blocking(move || {
+                        let mut cfg = DriveAppConfig::load_or_default(&config_path)
+                            .map_err(|e| internal_ipc_error(e.to_string()))?;
+                        cfg.cache.cap = new_cap;
+                        cfg.save(&config_path)
+                            .map_err(|e| internal_ipc_error(e.to_string()))?;
+
+                        {
+                            let mut guard = acct
+                                .configured_cap
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner());
+                            *guard = new_cap;
+                        }
+
+                        // Evict excess disposable auto-cache blocks down to the new cap
+                        // without constructing a second ContentCache (never touching
+                        // in-flight Available Offline `.tmp` files or splitting locks).
+                        evict_auto_cache_to_cap(&acct.storage, new_cap)
+                            .map_err(map_drive_error_to_ipc)?;
+
+                        compute_cache_status(&acct).map_err(map_drive_error_to_ipc)
+                    })
+                    .await
+                    .map_err(|e| internal_ipc_error(e.to_string()))??;
+                    self.daemon.bump_state_token();
+                    self.daemon.publish_status_changed();
+                    Ok(serde_json::to_value(status)?)
+                }
+                IpcRequest::ListOffline => {
+                    let acct = self.require_account()?;
+                    let daemon = Arc::clone(&self.daemon);
+                    let res = tokio::task::spawn_blocking(move || {
+                        build_offline_list(&daemon, &acct).map_err(map_drive_error_to_ipc)
+                    })
+                    .await
+                    .map_err(|e| internal_ipc_error(e.to_string()))??;
+                    Ok(serde_json::to_value(res)?)
+                }
+                IpcRequest::SetAvailableOffline(params) => {
+                    let acct = self.require_account()?;
+                    let daemon = Arc::clone(&self.daemon);
+                    let paths = params.paths;
+                    let items = tokio::task::spawn_blocking(move || {
+                        let cache = acct.content_cache();
+                        // Validate ALL paths and verify every item exists BEFORE mutating
+                        // durable marks so multi-path calls never half-apply silently.
+                        let mut validated_items = Vec::with_capacity(paths.len());
+                        for raw in &paths {
+                            let rel = daemon.resolve_rel_path(raw).ok_or_else(|| {
+                                IpcError::InvalidRequest(format!(
+                                    "path is outside Outpost Drive mount: {raw}"
+                                ))
+                            })?;
+                            if rel.is_empty() {
+                                return Err(IpcError::InvalidRequest(
+                                    "specify a file or folder path inside Outpost Drive"
+                                        .to_string(),
+                                ));
+                            }
+                            let item = acct
+                                .storage
+                                .get_remote_item_by_path(&rel)
+                                .map_err(map_drive_error_to_ipc)?
+                                .ok_or_else(|| IpcError::Remote {
+                                    code: "not_found".to_string(),
+                                    message: format!("Drive item not found: {rel}"),
+                                })?;
+                            validated_items.push(item);
+                        }
+
+                        let mut out = Vec::with_capacity(validated_items.len());
+                        for item in validated_items {
+                            let mark = cache
+                                .mark_available_offline(&item.id)
+                                .map_err(map_drive_error_to_ipc)?;
+                            out.push(build_offline_entry(&daemon, &cache, &item, &mark));
+                        }
+                        Ok::<_, IpcError>(out)
+                    })
+                    .await
+                    .map_err(|e| internal_ipc_error(e.to_string()))??;
+
+                    let state_token = self.daemon.bump_state_token();
+                    let event_paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                    self.daemon.publish_event(IpcEvent::ItemStatusChanged {
+                        state_token,
+                        paths: event_paths,
+                    });
+                    self.daemon.sync_wake.notify_one();
+                    self.daemon.publish_status_changed();
+                    Ok(serde_json::to_value(SetAvailableOfflineResult { items })?)
                 }
                 IpcRequest::FreeUpSpace(params) => {
                     let acct = self.require_account()?;
                     let daemon = Arc::clone(&self.daemon);
                     let report = tokio::task::spawn_blocking(move || {
+                        let cache = acct.content_cache();
                         if let Some(raw_path) = params.path {
                             let rel = daemon.resolve_rel_path(&raw_path).ok_or_else(|| {
                                 IpcError::InvalidRequest(
                                     "path is outside Outpost Drive mount".to_string(),
                                 )
                             })?;
-                            acct.content_cache
+                            cache
                                 .free_up_space_path(&rel)
-                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))
+                                .map_err(map_drive_error_to_ipc)
                         } else {
-                            acct.content_cache
-                                .free_up_space_global()
-                                .map_err(|e| IpcError::InvalidRequest(e.to_string()))
+                            cache.free_up_space_global().map_err(map_drive_error_to_ipc)
                         }
                     })
                     .await
-                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))??;
-                    self.daemon.bump_state_token();
+                    .map_err(|e| internal_ipc_error(e.to_string()))??;
+                    let state_token = self.daemon.bump_state_token();
+                    self.daemon.publish_event(IpcEvent::ItemStatusChanged {
+                        state_token,
+                        paths: Vec::new(),
+                    });
                     self.daemon.publish_status_changed();
                     Ok(serde_json::to_value(FreeUpSpaceResult {
                         freed_bytes: report
@@ -1327,6 +1593,14 @@ impl IpcHandler for DaemonIpcHandler {
                         unmarked_offline: report.unmarked_items,
                         evicted_blocks: 0,
                     })?)
+                }
+                IpcRequest::Logout(params) => {
+                    let res = self.handle_logout(params).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                IpcRequest::ReloadAccount => {
+                    let status = self.handle_reload_account().await?;
+                    Ok(serde_json::to_value(status)?)
                 }
                 IpcRequest::MountControl(params) => {
                     if let Some(ref requested_mp) = params.mountpoint {
@@ -1417,8 +1691,9 @@ impl DaemonIpcHandler {
             .read()
             .ok()
             .and_then(|g| g.clone())
-            .ok_or_else(|| {
-                IpcError::InvalidRequest("not signed in to an Outpost Instance".to_string())
+            .ok_or_else(|| IpcError::Remote {
+                code: "not_signed_in".to_string(),
+                message: "not signed in to an Outpost Instance".to_string(),
             })
     }
 
@@ -1428,9 +1703,379 @@ impl DaemonIpcHandler {
     ) -> std::result::Result<String, IpcError> {
         acct.keystore
             .load(&acct.account_key)
-            .map_err(|e| IpcError::InvalidRequest(e.to_string()))?
+            .map_err(map_drive_error_to_ipc)?
             .map(|c| c.access_token.expose_secret().to_string())
-            .ok_or_else(|| IpcError::InvalidRequest("no stored credentials".to_string()))
+            .ok_or_else(|| IpcError::Remote {
+                code: "auth_required".to_string(),
+                message: "no stored credentials".to_string(),
+            })
+    }
+
+    async fn handle_logout(
+        &self,
+        params: outpost_drive_ipc::LogoutParams,
+    ) -> std::result::Result<LogoutResult, IpcError> {
+        let active_acct = self.daemon.account.read().ok().and_then(|g| g.clone());
+
+        if let Some(acct) = active_acct {
+            let export_dir_validated: Option<PathBuf> = match params.export_unsaved_dir.as_deref() {
+                Some(raw) => Some(
+                    validate_export_dir(
+                        Path::new(raw),
+                        Some(&self.daemon.mountpoint),
+                        &acct.storage_roots,
+                        acct.storage.paths(),
+                    )
+                    .map_err(|e| IpcError::InvalidRequest(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            // Fast pre-check BEFORE unmounting so a clearly blocked logout doesn't
+            // disrupt an active mount.
+            let initial_counts =
+                count_unsaved_work(&acct.storage).map_err(|e| internal_ipc_error(e.to_string()))?;
+            if initial_counts.has_unsaved() && export_dir_validated.is_none() && !params.discard {
+                return Err(IpcError::Remote {
+                    code: "unsaved_changes".to_string(),
+                    message: format!(
+                        "cannot sign out: {} Pending Changes and {} unresolved conflicts exist; wait to sync, pass --export-unsaved <dir>, or pass --discard",
+                        initial_counts.pending_changes, initial_counts.conflicts
+                    ),
+                });
+            }
+
+            // Quiesce background sync and unmount FUSE3 FIRST so no new desktop writes
+            // can slip in after counting or exporting (Finding #3).
+            acct.logout_cancel.cancel();
+            let _op_guard = acct.sync_op_lock.lock().await;
+
+            #[cfg(target_os = "linux")]
+            {
+                let daemon_for_unmount = Arc::clone(&self.daemon);
+                tokio::task::spawn_blocking(move || {
+                    daemon_for_unmount.finalize_unmount_blocking(false)
+                })
+                .await
+                .map_err(|e| internal_ipc_error(e.to_string()))?
+                .map_err(|e| internal_ipc_error(e.to_string()))?;
+            }
+
+            // Re-count AFTER FUSE3 unmount so any write that landed between the fast
+            // pre-check and unmount is guaranteed to be caught!
+            let final_counts =
+                count_unsaved_work(&acct.storage).map_err(|e| internal_ipc_error(e.to_string()))?;
+            if final_counts.has_unsaved() && export_dir_validated.is_none() && !params.discard {
+                // Remount cleanly so the user doesn't lose access to their drive.
+                #[cfg(target_os = "linux")]
+                {
+                    let d = Arc::clone(&self.daemon);
+                    let a = Arc::clone(&acct);
+                    let rt = self.runtime_handle.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || d.mount_account_blocking(&a, rt)).await;
+                }
+                return Err(IpcError::Remote {
+                    code: "unsaved_changes".to_string(),
+                    message: format!(
+                        "cannot sign out: {} Pending Changes and {} unresolved conflicts appeared before unmount; wait to sync, pass --export-unsaved <dir>, or pass --discard",
+                        final_counts.pending_changes, final_counts.conflicts
+                    ),
+                });
+            }
+
+            let mut exported_dir: Option<String> = None;
+            let mut exported_files = 0usize;
+            if let Some(dir_path) = export_dir_validated {
+                let acct_export = Arc::clone(&acct);
+                let mp_export = self.daemon.mountpoint.clone();
+                let dir_clone = dir_path.clone();
+                exported_files = tokio::task::spawn_blocking(move || {
+                    export_unsaved_copies(&acct_export.storage, Some(&mp_export), &dir_clone)
+                })
+                .await
+                .map_err(|e| internal_ipc_error(e.to_string()))?
+                .map_err(|e| IpcError::Remote {
+                    code: "export_failed".to_string(),
+                    message: format!("failed to export unsaved copies: {e}"),
+                })?;
+                exported_dir = Some(dir_path.display().to_string());
+            }
+
+            // Only after unmount and export succeed: revoke token, wipe local storage,
+            // and detach daemon account (so any earlier failure remains cleanly retryable!).
+            #[cfg(target_os = "linux")]
+            acct.access_provider.set_offline();
+
+            let token_revoked = revoke_and_wipe_account(
+                &acct.client,
+                acct.keystore.as_ref().as_ref(),
+                &acct.storage_roots,
+                &acct.account_key,
+                &self.daemon.config_path,
+            )
+            .await
+            .map_err(|e| internal_ipc_error(e.to_string()))?;
+
+            self.daemon.deny_mount_and_unmount_now(false);
+            if let Ok(mut guard) = self.daemon.account.write() {
+                *guard = None;
+            }
+            if let Ok(mut c) = self.daemon.counters.write() {
+                *c = DaemonSyncCounters::default();
+            }
+            self.daemon.bump_state_token();
+            self.daemon.publish_status_changed();
+
+            let (discarded_pending, discarded_conflicts) = if exported_dir.is_some() {
+                (0, 0)
+            } else {
+                (final_counts.pending_changes, final_counts.conflicts)
+            };
+
+            return Ok(LogoutResult {
+                signed_out: true,
+                unmounted: !self.daemon.mounted.load(Ordering::SeqCst),
+                token_revoked,
+                exported_dir,
+                exported_files,
+                discarded_pending_changes: discarded_pending,
+                discarded_conflicts,
+            });
+        }
+
+        // Handle logout for a locked account (daemon.account is None when locked, Finding #10).
+        let cfg = DriveAppConfig::load_or_default(&self.daemon.config_path)
+            .map_err(|e| internal_ipc_error(e.to_string()))?;
+        let Some(account_key) = resolve_active_account_key(&cfg, &self.daemon.storage_roots)
+            .map_err(|e| internal_ipc_error(e.to_string()))?
+        else {
+            return Err(IpcError::Remote {
+                code: "not_signed_in".to_string(),
+                message: "not signed in to an Outpost Instance".to_string(),
+            });
+        };
+
+        let storage = AccountStorage::open(&self.daemon.storage_roots, &account_key)
+            .map_err(map_drive_error_to_ipc)?;
+        let export_dir_validated: Option<PathBuf> = match params.export_unsaved_dir.as_deref() {
+            Some(raw) => Some(
+                validate_export_dir(
+                    Path::new(raw),
+                    Some(&self.daemon.mountpoint),
+                    &self.daemon.storage_roots,
+                    storage.paths(),
+                )
+                .map_err(|e| IpcError::InvalidRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let counts = count_unsaved_work(&storage).map_err(|e| internal_ipc_error(e.to_string()))?;
+        if counts.has_unsaved() && export_dir_validated.is_none() && !params.discard {
+            return Err(IpcError::Remote {
+                code: "unsaved_changes".to_string(),
+                message: format!(
+                    "cannot sign out: {} Pending Changes and {} unresolved conflicts exist on this locked account; pass --export-unsaved <dir> or --discard",
+                    counts.pending_changes, counts.conflicts
+                ),
+            });
+        }
+
+        let mut exported_dir: Option<String> = None;
+        let mut exported_files = 0usize;
+        if let Some(dir_path) = export_dir_validated {
+            exported_files =
+                export_unsaved_copies(&storage, None, &dir_path).map_err(|e| IpcError::Remote {
+                    code: "export_failed".to_string(),
+                    message: format!("failed to export unsaved copies: {e}"),
+                })?;
+            exported_dir = Some(dir_path.display().to_string());
+        }
+        drop(storage);
+
+        // Best-effort delete any residual keystore entry (locked accounts already dropped credentials).
+        if let Ok(ks) = open_configured_keystore(
+            &cfg,
+            &self.daemon.storage_roots,
+            self.daemon.passphrase_env.as_deref(),
+        ) {
+            let _ = ks.delete(&account_key);
+        }
+
+        wipe_account_dirs_and_config(
+            &self.daemon.storage_roots,
+            &account_key,
+            &self.daemon.config_path,
+        )
+        .map_err(|e| internal_ipc_error(e.to_string()))?;
+
+        if let Ok(mut c) = self.daemon.counters.write() {
+            *c = DaemonSyncCounters::default();
+        }
+        self.daemon.bump_state_token();
+        self.daemon.publish_status_changed();
+
+        let (discarded_pending, discarded_conflicts) = if exported_dir.is_some() {
+            (0, 0)
+        } else {
+            (counts.pending_changes, counts.conflicts)
+        };
+
+        Ok(LogoutResult {
+            signed_out: true,
+            unmounted: !self.daemon.mounted.load(Ordering::SeqCst),
+            token_revoked: false,
+            exported_dir,
+            exported_files,
+            discarded_pending_changes: discarded_pending,
+            discarded_conflicts,
+        })
+    }
+
+    async fn handle_reload_account(&self) -> std::result::Result<DaemonStatus, IpcError> {
+        if self
+            .daemon
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some()
+        {
+            return Ok(self.daemon.build_daemon_status());
+        }
+
+        let cfg = DriveAppConfig::load_or_default(&self.daemon.config_path)
+            .map_err(|e| internal_ipc_error(e.to_string()))?;
+        let Some(account_key) = resolve_active_account_key(&cfg, &self.daemon.storage_roots)
+            .map_err(|e| internal_ipc_error(e.to_string()))?
+        else {
+            return Ok(self.daemon.build_daemon_status());
+        };
+
+        let keystore = Arc::new(
+            open_configured_keystore(
+                &cfg,
+                &self.daemon.storage_roots,
+                self.daemon.passphrase_env.as_deref(),
+            )
+            .map_err(|e| IpcError::Remote {
+                code: "keystore_error".to_string(),
+                message: e.to_string(),
+            })?,
+        );
+        let storage = Arc::new(
+            AccountStorage::open(&self.daemon.storage_roots, &account_key)
+                .map_err(map_drive_error_to_ipc)?,
+        );
+        if storage
+            .lock_status()
+            .map_err(map_drive_error_to_ipc)?
+            .locked
+        {
+            return Err(IpcError::Remote {
+                code: "account_locked".to_string(),
+                message: "account is still locked; sign in to unlock".to_string(),
+            });
+        }
+
+        let mut client_cfg = DriveClientConfig::new(account_key.instance_url.clone()).with_device(
+            DeviceMetadata::current(
+                DeviceMetadata::default_device_name(),
+                env!("CARGO_PKG_VERSION"),
+            ),
+        );
+        if let Some(ref ca) = cfg.ca_cert_path {
+            client_cfg = client_cfg.with_ca_cert(ca);
+        }
+        let client = DriveHttpClient::new(client_cfg).map_err(map_drive_error_to_ipc)?;
+        let content_store: Arc<dyn ContentStore> =
+            Arc::new(LocalContentStore::new(storage.paths().clone()));
+        let cache_cfg = CacheConfig {
+            cap: cfg.cache.cap,
+            ..CacheConfig::default()
+        };
+        let content_cache = Arc::new(
+            ContentCache::new(client.clone(), Arc::clone(&storage), cache_cfg)
+                .map_err(map_drive_error_to_ipc)?,
+        );
+        let offline_engine = Arc::new(OfflineWriteEngine::new(
+            client.clone(),
+            Arc::clone(&storage),
+            Arc::clone(&content_store),
+            ReplayConfig::default(),
+        ));
+        let shares_client = ShareLinksClient::new(client.clone());
+
+        let initial_creds = keystore.load(&account_key).ok().flatten();
+        #[cfg(target_os = "linux")]
+        let access_provider = match initial_creds {
+            Some(ref creds) => Arc::new(StaticAccessProvider::online(
+                creds.access_token.expose_secret().to_string(),
+            )),
+            None => Arc::new(StaticAccessProvider::offline()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = &initial_creds;
+
+        let runtime = Arc::new(ActiveAccountRuntime {
+            account_key: account_key.clone(),
+            client,
+            keystore,
+            storage,
+            storage_roots: self.daemon.storage_roots.clone(),
+            content_store,
+            content_cache,
+            configured_cap: RwLock::new(cfg.cache.cap),
+            offline_engine,
+            shares_client,
+            updates_config: cfg.updates.clone(),
+            ca_cert_path: cfg.ca_cert_path.clone(),
+            logout_cancel: self.daemon.shutdown.child_token(),
+            sync_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(target_os = "linux")]
+            access_provider,
+        });
+
+        self.daemon.clear_mount_denied_after_abort();
+        if let Ok(mut guard) = self.daemon.account.write() {
+            *guard = Some(Arc::clone(&runtime));
+        }
+        if let Ok(mut c) = self.daemon.counters.write() {
+            c.state = "idle".to_string();
+            c.signed_in = true;
+            c.locked = false;
+            c.lock_reason = None;
+            c.instance_url = Some(account_key.instance_url.to_string());
+            c.user_id = Some(account_key.user_id.clone());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let d = Arc::clone(&self.daemon);
+            let r = Arc::clone(&runtime);
+            let rt = self.runtime_handle.clone();
+            tokio::task::spawn_blocking(move || d.mount_account_blocking(&r, rt))
+                .await
+                .map_err(|e| internal_ipc_error(e.to_string()))?
+                .map_err(|e| internal_ipc_error(e.to_string()))?;
+        }
+
+        let sync_daemon = Arc::clone(&self.daemon);
+        let sync_shutdown = runtime.logout_cancel.clone();
+        let rt = self.runtime_handle.clone();
+        let task = tokio::spawn(async move {
+            run_sync_supervisor(sync_daemon, runtime, sync_shutdown, rt).await;
+        });
+        if let Ok(mut slot) = self.daemon.sync_task.lock() {
+            if let Some(old) = slot.replace(task) {
+                old.abort();
+            }
+        }
+
+        self.daemon.bump_state_token();
+        self.daemon.publish_status_changed();
+        Ok(self.daemon.build_daemon_status())
     }
 
     async fn handle_perform_action(
@@ -1474,14 +2119,11 @@ impl DaemonIpcHandler {
                 let daemon = Arc::clone(&self.daemon);
                 let paths_owned = paths.to_vec();
                 let affected = tokio::task::spawn_blocking(move || {
+                    let cache = acct.content_cache();
                     let mut count = 0usize;
                     for raw in &paths_owned {
                         if let Some(rel) = daemon.resolve_rel_path(raw) {
-                            if !rel.is_empty()
-                                && acct
-                                    .content_cache
-                                    .mark_available_offline_by_path(&rel)
-                                    .is_ok()
+                            if !rel.is_empty() && cache.mark_available_offline_by_path(&rel).is_ok()
                             {
                                 count += 1;
                             }
@@ -1506,12 +2148,11 @@ impl DaemonIpcHandler {
                 let daemon = Arc::clone(&self.daemon);
                 let paths_owned = paths.to_vec();
                 let affected = tokio::task::spawn_blocking(move || {
+                    let cache = acct.content_cache();
                     let mut count = 0usize;
                     for raw in &paths_owned {
                         if let Some(rel) = daemon.resolve_rel_path(raw) {
-                            if !rel.is_empty()
-                                && acct.content_cache.free_up_space_path(&rel).is_ok()
-                            {
+                            if !rel.is_empty() && cache.free_up_space_path(&rel).is_ok() {
                                 count += 1;
                             }
                         }
@@ -1632,10 +2273,226 @@ fn build_context_actions(statuses: &[PathStatusEntry]) -> Vec<ContextAction> {
     actions
 }
 
+fn internal_ipc_error(message: String) -> IpcError {
+    IpcError::Remote {
+        code: "internal_error".to_string(),
+        message,
+    }
+}
+
+fn map_drive_error_to_ipc(err: DriveError) -> IpcError {
+    match err {
+        DriveError::InvalidConfig(_) | DriveError::InvalidInstanceUrl(_) => {
+            IpcError::InvalidRequest(err.to_string())
+        }
+        DriveError::ItemNotFound { .. }
+        | DriveError::ConflictNotFound { .. }
+        | DriveError::ShareLinkNotFound { .. } => IpcError::Remote {
+            code: "not_found".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::FreeUpSpaceBlocked { .. } => IpcError::Remote {
+            code: "blocked_by_pending_changes".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::AccountLocked { .. } => IpcError::Remote {
+            code: "account_locked".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::OAuthInvalidGrant { .. } | DriveError::OAuthDenied => IpcError::Remote {
+            code: "auth_required".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::ProtocolTooOld { .. } => IpcError::Remote {
+            code: "protocol_too_old".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::HttpTransport(_) => IpcError::Remote {
+            code: "network_error".to_string(),
+            message: err.to_string(),
+        },
+        DriveError::KeystoreUnavailable { .. }
+        | DriveError::KeystoreInvalidConfig(_)
+        | DriveError::KeystoreIo(_)
+        | DriveError::KeystoreDecryptionFailed(_) => IpcError::Remote {
+            code: "keystore_error".to_string(),
+            message: err.to_string(),
+        },
+        other => internal_ipc_error(other.to_string()),
+    }
+}
+
+fn evict_auto_cache_to_cap(
+    storage: &AccountStorage,
+    cap: AutoCacheCap,
+) -> outpost_drive_core::Result<()> {
+    let free = OsFilesystemStats
+        .available_bytes(&storage.paths().blocks_dir)
+        .unwrap_or(0);
+    let current = storage.total_cached_block_bytes()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let snap = compute_cache_cap(free, current, cap, FREE_DISK_FLOOR_BYTES, now);
+    if current <= snap.effective_cap_bytes {
+        return Ok(());
+    }
+
+    let mut remaining = current;
+    while remaining > snap.effective_cap_bytes {
+        let batch = storage.list_lru_cached_blocks(64)?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut evicted_any = false;
+        for blk in batch {
+            if remaining <= snap.effective_cap_bytes {
+                break;
+            }
+            if let Ok(path) = storage
+                .paths()
+                .block_file_path(&blk.item_id, blk.block_index)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Some(bytes) = storage.delete_cached_block(&blk.item_id, blk.block_index)? {
+                remaining = remaining.saturating_sub(bytes);
+                evicted_any = true;
+            }
+        }
+        if !evicted_any {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn record_replay_last_error(
+    daemon: &DaemonState,
+    replay: Option<&outpost_drive_core::offline::ReplayReport>,
+    offline: Option<&outpost_drive_core::content::OfflineSyncReport>,
+) {
+    let first_err = replay
+        .and_then(|r| {
+            r.stopped_transient_error
+                .clone()
+                .or_else(|| r.failed.first().map(|(id, msg)| format!("{id}: {msg}")))
+        })
+        .or_else(|| {
+            offline.and_then(|o| {
+                o.failed_items
+                    .first()
+                    .map(|f| format!("{}: {}", f.path, f.error))
+            })
+        });
+
+    if let Ok(mut c) = daemon.counters.write() {
+        c.last_error = first_err;
+    }
+}
+
+/// RAII guard incrementing `DaemonSyncCounters::active_transfers` while an upload/download
+/// pass is in flight and guaranteeing decrement even on task abort.
+struct ActiveTransferGuard {
+    daemon: Arc<DaemonState>,
+}
+
+impl ActiveTransferGuard {
+    fn enter(daemon: &Arc<DaemonState>) -> Self {
+        if let Ok(mut c) = daemon.counters.write() {
+            c.active_transfers = c.active_transfers.saturating_add(1);
+            if !c.paused && c.online && !c.locked && c.signed_in {
+                c.state = "syncing".to_string();
+            }
+        }
+        daemon.publish_status_changed();
+        Self {
+            daemon: Arc::clone(daemon),
+        }
+    }
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.daemon.counters.write() {
+            c.active_transfers = c.active_transfers.saturating_sub(1);
+            if c.active_transfers == 0
+                && !c.paused
+                && c.online
+                && !c.locked
+                && c.signed_in
+                && c.state == "syncing"
+            {
+                c.state = "idle".to_string();
+            }
+        }
+        self.daemon.publish_status_changed();
+    }
+}
+
+fn build_offline_entry(
+    daemon: &DaemonState,
+    cache: &ContentCache,
+    item: &outpost_drive_core::storage::RemoteDriveItem,
+    mark: &outpost_drive_core::storage::AvailableOfflineMark,
+) -> OfflineItemEntry {
+    let hyd = cache
+        .item_state(&item.id)
+        .unwrap_or(ItemHydrationState::AvailableOfflinePending);
+    let sync_state = match hyd {
+        ItemHydrationState::AvailableOffline => PathSyncState::AvailableOffline,
+        ItemHydrationState::AvailableOfflinePending => PathSyncState::Downloading,
+        ItemHydrationState::Cached => PathSyncState::Cached,
+        ItemHydrationState::OnlineOnly => PathSyncState::OnlineOnly,
+    };
+    let rel_path = item.path.trim_start_matches('/').to_string();
+    let full_path = daemon.mountpoint.join(&rel_path).display().to_string();
+    OfflineItemEntry {
+        item_id: item.id.clone(),
+        path: full_path,
+        rel_path,
+        kind: item.kind.clone(),
+        recursive: mark.recursive,
+        sync_state,
+        display_label: sync_state.display_label().to_string(),
+        size_bytes: item.size_bytes.max(0) as u64,
+        marked_at: mark.marked_at,
+    }
+}
+
+fn build_offline_list(
+    daemon: &DaemonState,
+    acct: &ActiveAccountRuntime,
+) -> outpost_drive_core::Result<ListOfflineResult> {
+    let cache = acct.content_cache();
+    let marks = acct.storage.list_available_offline_marks()?;
+    let mut items = Vec::with_capacity(marks.len());
+    for mark in marks {
+        if let Some(item) = acct.storage.get_remote_item(&mark.item_id)? {
+            items.push(build_offline_entry(daemon, &cache, &item, &mark));
+        }
+    }
+    items.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(ListOfflineResult {
+        mountpoint: daemon.mountpoint.display().to_string(),
+        items,
+    })
+}
+
 fn compute_cache_status(
     acct: &ActiveAccountRuntime,
 ) -> outpost_drive_core::Result<CacheStatusResult> {
-    let snap = acct.content_cache.cap_snapshot()?;
+    let cap = acct.configured_cap();
+    let free = OsFilesystemStats
+        .available_bytes(&acct.storage.paths().blocks_dir)
+        .unwrap_or(0);
+    let current = acct.storage.total_cached_block_bytes()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let snap = compute_cache_cap(free, current, cap, FREE_DISK_FLOOR_BYTES, now);
     let offline_files = acct.storage.list_offline_files()?;
     let available_offline_bytes: u64 = offline_files
         .iter()
@@ -1649,19 +2506,48 @@ fn compute_cache_status(
         filesystem_free_bytes: snap.filesystem_free_bytes,
         auto_cache_paused: snap.auto_cache_paused,
         offline_items_count,
+        configured_cap: Some(auto_cache_cap_to_ipc(cap)),
     })
 }
 
-fn conflict_to_summary(c: ConflictRecord) -> ConflictSummary {
+fn conflict_to_summary(
+    storage: &AccountStorage,
+    mountpoint: &Path,
+    c: ConflictRecord,
+) -> ConflictSummary {
+    let server_copy_abs_path = c
+        .server_copy_path
+        .as_deref()
+        .and_then(|rel| storage.paths().resolve_durable_relative_path(rel).ok())
+        .map(|p| p.display().to_string());
+    let local_mount_path = mountpoint.join(c.local_path.trim_start_matches('/'));
+    let local_abs_path = if local_mount_path.exists() {
+        Some(local_mount_path.display().to_string())
+    } else {
+        c.local_copy_path
+            .as_deref()
+            .and_then(|rel| storage.paths().resolve_durable_relative_path(rel).ok())
+            .map(|p| p.display().to_string())
+            .or_else(|| Some(local_mount_path.display().to_string()))
+    };
     ConflictSummary {
         id: c.id,
         item_id: c.item_id,
         local_path: c.local_path,
         server_copy_path: c.server_copy_path,
+        local_abs_path,
+        server_copy_abs_path,
+        local_copy_path: c.local_copy_path,
         local_modified_at: c.local_modified_at.map(|v| v.to_string()),
         server_modified_at: c.server_modified_at.map(|v| v.to_string()),
+        server_write_etag: c.server_write_etag,
+        server_content_sha256: c.server_content_sha256,
+        local_sha256: c.local_sha256,
         server_device_name: c.server_device_name,
         server_source: c.server_source,
+        pending_change_id: c.pending_change_id,
+        active_share_count: (c.active_share_count > 0).then_some(c.active_share_count),
+        affected_item_count: (c.affected_item_count > 0).then_some(c.affected_item_count),
         reason: c.reason,
         created_at: c.created_at,
     }
@@ -1738,6 +2624,11 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     });
 
     let daemon = Arc::new(DaemonState {
+        config_path: opts.config_path.clone(),
+        storage_roots: storage_roots.clone(),
+        passphrase_env: opts.passphrase_env.clone(),
+        shutdown: shutdown.clone(),
+        sync_task: Mutex::new(None),
         mountpoint: mountpoint.clone(),
         socket_path: opts.socket_path.clone(),
         omarchy_shell_bin: opts.omarchy_shell_bin.clone(),
@@ -1834,10 +2725,14 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
                 || storage.sync_state()?.snapshot_complete;
 
             if should_activate_runtime {
+                let cache_cfg = CacheConfig {
+                    cap: cfg.cache.cap,
+                    ..CacheConfig::default()
+                };
                 let content_cache = Arc::new(ContentCache::new(
                     client.clone(),
                     Arc::clone(&storage),
-                    CacheConfig::default(),
+                    cache_cfg,
                 )?);
                 let offline_engine = Arc::new(OfflineWriteEngine::new(
                     client.clone(),
@@ -1862,10 +2757,16 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
                     client,
                     keystore,
                     storage,
+                    storage_roots: storage_roots.clone(),
                     content_store,
                     content_cache,
+                    configured_cap: RwLock::new(cfg.cache.cap),
                     offline_engine,
                     shares_client,
+                    updates_config: cfg.updates.clone(),
+                    ca_cert_path: cfg.ca_cert_path.clone(),
+                    logout_cancel: shutdown.child_token(),
+                    sync_op_lock: Arc::new(tokio::sync::Mutex::new(())),
                     #[cfg(target_os = "linux")]
                     access_provider,
                 });
@@ -1979,13 +2880,16 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
     // 8. Spawn background offline-first sync + SSE + concurrent replay supervisor loop.
     let rt_handle = tokio::runtime::Handle::current();
-    let sync_task = active_runtime.map(|acct| {
+    if let Some(acct) = active_runtime {
         let sync_daemon = Arc::clone(&daemon);
-        let sync_shutdown = shutdown.clone();
-        tokio::spawn(async move {
+        let sync_shutdown = acct.logout_cancel.clone();
+        let handle = tokio::spawn(async move {
             run_sync_supervisor(sync_daemon, acct, sync_shutdown, rt_handle).await;
-        })
-    });
+        });
+        if let Ok(mut slot) = daemon.sync_task.lock() {
+            *slot = Some(handle);
+        }
+    }
 
     // 9. Wait for SIGTERM / SIGINT for clean bounded unmount and teardown.
     shutdown.cancelled().await;
@@ -2003,6 +2907,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         .await;
     }
 
+    let sync_task = daemon.sync_task.lock().ok().and_then(|mut g| g.take());
     if let Some(mut task) = sync_task {
         if tokio::time::timeout(SHUTDOWN_TASK_JOIN_TIMEOUT, &mut task)
             .await
@@ -2266,8 +3171,18 @@ async fn run_sync_supervisor(
             }
         };
 
-        // Run replay_all concurrently in a cancelable background task so live SSE
-        // `auth.revoked` events interrupt and unmount IMMEDIATELY even mid-replay (M4)!
+        // Run compatibility + daily passive update checks asynchronously in a cancelable
+        // background task so SSE `auth.revoked` events are NEVER delayed (Findings #15 & #19).
+        let mut updates_task = Some(spawn_daily_compat_and_updates_task(
+            Arc::clone(&daemon),
+            Arc::clone(&acct),
+            access_token.clone(),
+            shutdown.clone(),
+        ));
+
+        // Run replay_all + reconcile_available_offline concurrently in a cancelable
+        // background task so live SSE `auth.revoked` events interrupt and unmount
+        // IMMEDIATELY even mid-replay (M4)!
         let mut replay_task: Option<tokio::task::JoinHandle<()>> = if !is_paused {
             Some(spawn_replay_task(
                 Arc::clone(&daemon),
@@ -2277,22 +3192,50 @@ async fn run_sync_supervisor(
         } else {
             None
         };
+        let mut replay_dirty = false;
 
         // Stream SSE events until disconnect, revocation, or shutdown.
         loop {
             let next_ev = tokio::select! {
                 _ = shutdown.cancelled() => {
                     abort_replay_task(&mut replay_task);
+                    abort_replay_task(&mut updates_task);
                     return;
                 }
-                _ = daemon.sync_wake.notified() => {
+                _ = async {
+                    if let Some(handle) = replay_task.as_mut() {
+                        let _ = handle.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    replay_task = None;
                     let paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
-                    if !paused && replay_task.as_ref().is_none_or(|h| h.is_finished()) {
+                    if replay_dirty && !paused {
+                        replay_dirty = false;
                         replay_task = Some(spawn_replay_task(
                             Arc::clone(&daemon),
                             Arc::clone(&acct),
                             access_token.clone(),
                         ));
+                    }
+                    continue;
+                }
+                _ = daemon.sync_wake.notified() => {
+                    let paused = daemon.counters.read().map(|c| c.paused).unwrap_or(false);
+                    if !paused {
+                        if replay_task.as_ref().is_none_or(|h| h.is_finished()) {
+                            replay_dirty = false;
+                            replay_task = Some(spawn_replay_task(
+                                Arc::clone(&daemon),
+                                Arc::clone(&acct),
+                                access_token.clone(),
+                            ));
+                        } else {
+                            // Remember wake-ups arriving mid-pass so newly marked
+                            // Available Offline items are never dropped (Finding #16).
+                            replay_dirty = true;
+                        }
                     }
                     continue;
                 }
@@ -2316,6 +3259,7 @@ async fn run_sync_supervisor(
                     let outcome_res = tokio::select! {
                         _ = shutdown.cancelled() => {
                             abort_replay_task(&mut replay_task);
+                            abort_replay_task(&mut updates_task);
                             return;
                         }
                         res = sync_engine.apply_sse_event(&access_token, event) => res,
@@ -2324,6 +3268,7 @@ async fn run_sync_supervisor(
                     match outcome_res {
                         Ok(SseEventOutcome::AuthRevoked { reason }) => {
                             abort_replay_task(&mut replay_task);
+                            abort_replay_task(&mut updates_task);
                             let coord = RevocationCoordinator::new(
                                 &acct.client,
                                 acct.keystore.as_ref().as_ref(),
@@ -2375,6 +3320,7 @@ async fn run_sync_supervisor(
                         }
                         Ok(SseEventOutcome::AuthExpired { .. }) => {
                             abort_replay_task(&mut replay_task);
+                            abort_replay_task(&mut updates_task);
                             let refresh_res = tokio::select! {
                                 _ = shutdown.cancelled() => return,
                                 res = refresh_and_persist(
@@ -2406,23 +3352,160 @@ async fn run_sync_supervisor(
                                 Err(_) => break,
                             }
                         }
-                        Ok(_) => {}
+                        Ok(SseEventOutcome::Applied(_) | SseEventOutcome::Resynced { .. }) => {
+                            // Proactively reconcile Available Offline items whenever SSE
+                            // applies remote Drive changes or completes a resync.
+                            daemon.sync_wake.notify_one();
+                        }
+                        Ok(
+                            SseEventOutcome::IgnoredDuplicate { .. }
+                            | SseEventOutcome::Operational(_),
+                        ) => {}
                         Err(_) => break,
                     }
                 }
                 Ok(None) | Err(_) => {
                     abort_replay_task(&mut replay_task);
+                    abort_replay_task(&mut updates_task);
                     break;
                 }
             }
         }
 
         abort_replay_task(&mut replay_task);
+        abort_replay_task(&mut updates_task);
 
         if !sleep_or_wake(&shutdown, &daemon.sync_wake, backoff).await {
             break;
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn spawn_daily_compat_and_updates_task(
+    daemon: Arc<DaemonState>,
+    acct: Arc<ActiveAccountRuntime>,
+    access_token: String,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(86_400));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = refresh_compat_and_updates(&daemon, &acct, &access_token) => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn refresh_compat_and_updates(
+    daemon: &Arc<DaemonState>,
+    acct: &ActiveAccountRuntime,
+    access_token: &str,
+) {
+    let meta = match acct.client.get_meta().await {
+        Ok(m) => m,
+        Err(DriveError::ProtocolTooOld {
+            min_revision,
+            message,
+        }) => {
+            let compat = CompatibilityStatus::from_protocol_too_old(
+                DRIVE_PROTOCOL_REVISION,
+                min_revision,
+                Some(&message),
+            );
+            let update_status = UpdateStatus {
+                state: UpdateStatusKind::NotCheckedYet,
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version: None,
+                release_tag: None,
+                release_url: None,
+                published_at: None,
+                last_checked_at_unix: None,
+                next_check_after_unix: None,
+                check_enabled_locally: acct.updates_config.check_enabled,
+                allowed_by_instance: None,
+                notice_headline: None,
+                notice_detail: None,
+                last_error: None,
+            };
+            publish_updates_if_changed(
+                daemon,
+                UpdateAndCompatibilityStatus::from_parts(compat, update_status),
+            );
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let compat = CompatibilityStatus::from_meta(&meta, DRIVE_PROTOCOL_REVISION);
+    let caps = acct.client.get_capabilities(access_token).await.ok();
+
+    let mut checker_cfg = UpdateCheckerConfig::default();
+    if let Ok(custom_url) = std::env::var("OUTPOST_DRIVE_UPDATES_URL") {
+        let trimmed = custom_url.trim();
+        if !trimmed.is_empty() {
+            checker_cfg.releases_url = trimmed.to_string();
+        }
+    }
+    checker_cfg.ca_cert_path = acct.ca_cert_path.clone();
+
+    let state_store = Arc::new(FileUpdateStateStore::new(
+        acct.storage_roots.update_check_state_path(),
+    ));
+    let ctx = UpdateCheckContext {
+        signed_in: true,
+        capabilities: caps.as_ref(),
+        local_config: &acct.updates_config,
+    };
+
+    let update_status =
+        match UpdateChecker::new(checker_cfg, Arc::new(SystemUpdateClock), state_store) {
+            Ok(checker) => checker.check_if_due(&ctx).await,
+            Err(_) => UpdateStatus {
+                state: UpdateStatusKind::NotCheckedYet,
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version: None,
+                release_tag: None,
+                release_url: None,
+                published_at: None,
+                last_checked_at_unix: None,
+                next_check_after_unix: None,
+                check_enabled_locally: acct.updates_config.check_enabled,
+                allowed_by_instance: caps.as_ref().map(|c| c.allows_external_lookups()),
+                notice_headline: None,
+                notice_detail: None,
+                last_error: None,
+            },
+        };
+
+    let combined = UpdateAndCompatibilityStatus::from_parts(compat, update_status);
+    publish_updates_if_changed(daemon, combined);
+}
+
+fn publish_updates_if_changed(daemon: &DaemonState, combined: UpdateAndCompatibilityStatus) {
+    let changed = match daemon.counters.write() {
+        Ok(mut c) => {
+            let diff = c.updates.as_ref() != Some(&combined);
+            if diff {
+                c.updates = Some(combined.clone());
+            }
+            diff
+        }
+        Err(_) => false,
+    };
+    if changed {
+        daemon.publish_event(IpcEvent::UpdateChanged {
+            status: Box::new(combined),
+        });
+        daemon.publish_status_changed();
     }
 }
 
@@ -2432,16 +3515,51 @@ fn spawn_replay_task(
     access_token: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let _ = acct.offline_engine.replay_all(&access_token).await;
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut c) = daemon.counters.write() {
-                if !c.paused && c.online && !c.locked && c.signed_in && c.state == "syncing" {
-                    c.state = "idle".to_string();
+        let _op_guard = acct.sync_op_lock.lock().await;
+        let _transfer_guard = ActiveTransferGuard::enter(&daemon);
+
+        let replay_res = acct.offline_engine.replay_all(&access_token).await;
+        let cache = acct.content_cache();
+        let offline_res = cache.reconcile_available_offline(&access_token).await;
+
+        match (&replay_res, &offline_res) {
+            (Err(err), _) | (_, Err(err)) => {
+                if let Ok(mut c) = daemon.counters.write() {
+                    c.last_error = Some(err.to_string());
                 }
             }
-            daemon.publish_status_changed();
-        })
-        .await;
+            (Ok(r), Ok(o)) => {
+                record_replay_last_error(&daemon, Some(r), Some(o));
+            }
+        }
+
+        let replay_changed = replay_res.as_ref().is_ok_and(|r| {
+            !r.completed.is_empty()
+                || !r.self_healed.is_empty()
+                || !r.conflicts_held.is_empty()
+                || !r.trash_impact_held.is_empty()
+        });
+        let conflicts_added = replay_res
+            .as_ref()
+            .is_ok_and(|r| !r.conflicts_held.is_empty() || !r.trash_impact_held.is_empty());
+        let offline_changed = offline_res
+            .as_ref()
+            .is_ok_and(|r| !r.downloaded_ids.is_empty() || !r.pruned_ids.is_empty());
+
+        if replay_changed || offline_changed {
+            let state_token = daemon.bump_state_token();
+            daemon.publish_event(IpcEvent::ItemStatusChanged {
+                state_token,
+                paths: Vec::new(),
+            });
+            if conflicts_added {
+                let (_, conflicts_count) = daemon.storage_counts();
+                daemon.publish_event(IpcEvent::ConflictsChanged {
+                    conflicts_count,
+                    state_token,
+                });
+            }
+        }
     })
 }
 
@@ -2571,7 +3689,7 @@ async fn sleep_or_wake(shutdown: &CancellationToken, wake: &Notify, delay: Durat
     }
 }
 
-fn resolve_active_account_key(
+pub(crate) fn resolve_active_account_key(
     cfg: &DriveAppConfig,
     roots: &StorageRoots,
 ) -> Result<Option<AccountKey>> {
@@ -2582,10 +3700,19 @@ fn resolve_active_account_key(
     Ok(stored.into_iter().next().map(|a| a.account_key))
 }
 
-fn open_configured_keystore(
+pub(crate) fn open_configured_keystore(
     cfg: &DriveAppConfig,
     roots: &StorageRoots,
     passphrase_env: Option<&str>,
+) -> Result<Box<dyn CredentialStore>> {
+    open_configured_keystore_with_passphrase(cfg, roots, passphrase_env, None)
+}
+
+pub(crate) fn open_configured_keystore_with_passphrase(
+    cfg: &DriveAppConfig,
+    roots: &StorageRoots,
+    passphrase_env: Option<&str>,
+    passphrase_override: Option<zeroize::Zeroizing<String>>,
 ) -> Result<Box<dyn CredentialStore>> {
     if !cfg.allow_file_keystore {
         return Ok(open_keystore(KeystorePolicy::OsKeyringOnly)?);
@@ -2596,13 +3723,15 @@ fn open_configured_keystore(
         .clone()
         .unwrap_or_else(|| roots.data_root.join(DEFAULT_KEYSTORE_FILENAME));
 
-    let key_source = if let Some(var_name) = passphrase_env {
-        let raw = std::env::var(var_name).map_err(|_| {
+    let key_source = if let Some(secret) = passphrase_override {
+        FileKeySource::Passphrase(passphrase_secret(secret.as_str().to_string()))
+    } else if let Some(var_name) = passphrase_env {
+        let raw = zeroize::Zeroizing::new(std::env::var(var_name).map_err(|_| {
             CliError::Config(format!(
                 "--passphrase-env {var_name} is not set in environment"
             ))
-        })?;
-        FileKeySource::Passphrase(passphrase_secret(raw))
+        })?);
+        FileKeySource::Passphrase(passphrase_secret(raw.as_str().to_string()))
     } else {
         let cred_name = cfg
             .systemd_credential_name

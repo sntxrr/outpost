@@ -222,13 +222,31 @@ pub struct ConflictSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_copy_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_abs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_copy_abs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_copy_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_modified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_modified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_write_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_share_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_item_count: Option<u64>,
     pub reason: String,
     pub created_at: i64,
 }
@@ -418,6 +436,20 @@ impl IpcEventKind {
             Self::ResyncRequired,
         ]
     }
+
+    /// Canonical snake_case event kind identifier matching serde wire encoding.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StatusChanged => "status_changed",
+            Self::ItemStatusChanged => "item_status_changed",
+            Self::ConflictsChanged => "conflicts_changed",
+            Self::TrayModeChanged => "tray_mode_changed",
+            Self::Revocation => "revocation",
+            Self::UpdateChanged => "update_changed",
+            Self::OpenUiRequested => "open_ui_requested",
+            Self::ResyncRequired => "resync_required",
+        }
+    }
 }
 
 /// Parameters for `subscribe`.
@@ -477,7 +509,9 @@ pub struct ListSharesResult {
 }
 
 /// Parameters for `create_share`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Custom `Debug` implementation redacts `password` so secrets never leak in logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateShareParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -489,6 +523,18 @@ pub struct CreateShareParams {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for CreateShareParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateShareParams")
+            .field("path", &self.path)
+            .field("item_id", &self.item_id)
+            .field("label", &self.label)
+            .field("expires_at", &self.expires_at)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Result of `create_share`.
@@ -536,9 +582,29 @@ pub struct SyncControlParams {
 pub struct SyncControlResult {
     pub paused: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_fresh_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_downloaded: Option<u64>,
 }
 
-/// Result of `cache_status`.
+/// Configured auto-cache capacity policy over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CacheCapSpec {
+    Percent { percent: u8 },
+    FixedBytes { bytes: u64 },
+}
+
+/// Parameters for `set_cache_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCacheLimitParams {
+    pub cap: CacheCapSpec,
+}
+
+/// Result of `cache_status` and `set_cache_limit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStatusResult {
     pub auto_cache_bytes: u64,
@@ -548,6 +614,63 @@ pub struct CacheStatusResult {
     pub filesystem_free_bytes: u64,
     pub auto_cache_paused: bool,
     pub offline_items_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_cap: Option<CacheCapSpec>,
+}
+
+/// One `Available Offline` item returned by `list_offline` or `set_available_offline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineItemEntry {
+    pub item_id: String,
+    pub path: String,
+    pub rel_path: String,
+    pub kind: String,
+    pub recursive: bool,
+    pub sync_state: PathSyncState,
+    pub display_label: String,
+    pub size_bytes: u64,
+    pub marked_at: i64,
+}
+
+/// Result of `list_offline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListOfflineResult {
+    pub mountpoint: String,
+    pub items: Vec<OfflineItemEntry>,
+}
+
+/// Parameters for `set_available_offline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAvailableOfflineParams {
+    pub paths: Vec<String>,
+}
+
+/// Result of `set_available_offline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAvailableOfflineResult {
+    pub items: Vec<OfflineItemEntry>,
+}
+
+/// Parameters for `logout`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_unsaved_dir: Option<String>,
+    #[serde(default)]
+    pub discard: bool,
+}
+
+/// Result of `logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutResult {
+    pub signed_out: bool,
+    pub unmounted: bool,
+    pub token_revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_dir: Option<String>,
+    pub exported_files: usize,
+    pub discarded_pending_changes: usize,
+    pub discarded_conflicts: usize,
 }
 
 /// Parameters for `free_up_space`.
@@ -610,8 +733,13 @@ pub enum IpcRequest {
     RevokeShare(RevokeShareParams),
     SyncControl(SyncControlParams),
     CacheStatus,
+    SetCacheLimit(SetCacheLimitParams),
+    ListOffline,
+    SetAvailableOffline(SetAvailableOfflineParams),
     FreeUpSpace(FreeUpSpaceParams),
     MountControl(MountControlParams),
+    Logout(LogoutParams),
+    ReloadAccount,
 }
 
 /// Top-level NDJSON request envelope sent from client to daemon.
@@ -843,5 +971,40 @@ mod tests {
         assert!(json.contains("\"event\":\"revocation\""));
         let decoded: PushEventEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn cli_verb_requests_roundtrip_and_preserve_remote_error_codes() {
+        for req in [
+            IpcRequest::ListOffline,
+            IpcRequest::SetAvailableOffline(SetAvailableOfflineParams {
+                paths: vec!["Notes/a.md".to_string()],
+            }),
+            IpcRequest::SetCacheLimit(SetCacheLimitParams {
+                cap: CacheCapSpec::Percent { percent: 15 },
+            }),
+            IpcRequest::SetCacheLimit(SetCacheLimitParams {
+                cap: CacheCapSpec::FixedBytes {
+                    bytes: 512 * 1024 * 1024,
+                },
+            }),
+            IpcRequest::Logout(LogoutParams {
+                export_unsaved_dir: Some("/tmp/backup".to_string()),
+                discard: false,
+            }),
+        ] {
+            let env = RequestEnvelope::new(Some("req-cli".to_string()), req);
+            let encoded = serde_json::to_string(&env).unwrap();
+            assert!(!encoded.contains('\n'));
+            let decoded: RequestEnvelope = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, env);
+        }
+
+        let err = crate::IpcError::Remote {
+            code: "unsaved_changes".to_string(),
+            message: "pending edits exist".to_string(),
+        };
+        assert_eq!(err.wire_code(), "unsaved_changes");
+        assert_eq!(err.wire_message(), "pending edits exist");
     }
 }

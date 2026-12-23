@@ -17,17 +17,19 @@ pub use client::{AsyncIpcClient, EventSubscription, SyncIpcClient, DEFAULT_IPC_R
 pub use error::{IpcError, Result};
 pub use lease::{LeaseClock, PluginLeaseEntry, PluginLeaseRegistry, SystemLeaseClock};
 pub use protocol::{
-    ActionsParams, ActionsResult, CacheStatusResult, ConflictResolutionChoice, ConflictSummary,
-    ContextAction, ContextActionId, CreateShareParams, CreateShareResult, DaemonStatus,
-    FreeUpSpaceParams, FreeUpSpaceResult, IpcErrorBody, IpcEvent, IpcEventKind, IpcRequest,
-    LeasePluginParams, LeasePluginResult, ListConflictsResult, ListSharesParams, ListSharesResult,
-    MountControlCommand, MountControlParams, MountControlResult, OpenUiParams, OpenUiResult,
+    ActionsParams, ActionsResult, CacheCapSpec, CacheStatusResult, ConflictResolutionChoice,
+    ConflictSummary, ContextAction, ContextActionId, CreateShareParams, CreateShareResult,
+    DaemonStatus, FreeUpSpaceParams, FreeUpSpaceResult, IpcErrorBody, IpcEvent, IpcEventKind,
+    IpcRequest, LeasePluginParams, LeasePluginResult, ListConflictsResult, ListOfflineResult,
+    ListSharesParams, ListSharesResult, LogoutParams, LogoutResult, MountControlCommand,
+    MountControlParams, MountControlResult, OfflineItemEntry, OpenUiParams, OpenUiResult,
     OpenUiTarget, PathStatusEntry, PathSyncState, PerformActionParams, PerformActionResult,
     PushEventEnvelope, RegisterRootsParams, RegisterRootsResult, RequestEnvelope,
     ResolveConflictParams, ResolveConflictResult, ResponseEnvelope, RevokeShareParams,
-    RevokeShareResult, StatusBatchParams, StatusBatchResult, SubscribeParams, SubscribeResult,
-    SyncControlCommand, SyncControlParams, SyncControlResult, TrayModeName, TrayModeSnapshot,
-    UiTab, IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES,
+    RevokeShareResult, SetAvailableOfflineParams, SetAvailableOfflineResult, SetCacheLimitParams,
+    StatusBatchParams, StatusBatchResult, SubscribeParams, SubscribeResult, SyncControlCommand,
+    SyncControlParams, SyncControlResult, TrayModeName, TrayModeSnapshot, UiTab,
+    IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 pub use server::{
