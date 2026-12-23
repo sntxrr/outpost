@@ -25,6 +25,11 @@ const (
 	// HeaderLatestSeq carries the Workspace's latest workspace_changes sequence
 	// number observed in a response snapshot or when an SSE stream registers.
 	HeaderLatestSeq = "X-Outpost-Latest-Seq"
+
+	// PillarSettings and ResourcePushDevice identify workspace_changes and SSE
+	// item.changed events for push-device and browser-subscription mutations.
+	PillarSettings     = "settings"
+	ResourcePushDevice = "push_device"
 )
 
 // Op classifies a workspace_changes mutation as either an upsert or delete tombstone.

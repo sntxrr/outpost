@@ -9,8 +9,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
+	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 // Unified OAuth family teardown scope:
@@ -112,6 +114,8 @@ type oauthTeardownParams struct {
 	Reason      OAuthTeardownReason
 	ClientIP    string
 	NowStr      string
+	Clock       clock.Clock
+	PushChanges *[]wsync.Change
 	TxHook      func(ctx context.Context, q *sqlcgen.Queries, revoked []RevokedOAuthFamily) error
 }
 
@@ -204,6 +208,9 @@ func teardownOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, familyID
 	if familyID == "" {
 		return nil, nil
 	}
+	if err := deleteMobilePushDevicesForOAuthFamilyTx(ctx, q, params.Clock, familyID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	row, err := q.DeleteOAuthFamilyReturning(ctx, familyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -221,6 +228,9 @@ func teardownOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, familyID
 }
 
 func teardownUserAPIOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteMobilePushDevicesForUserAPIOAuthFamilyTx(ctx, q, params.Clock, userID, familyID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	row, err := q.DeleteUserAPIOAuthFamilyReturning(ctx, sqlcgen.DeleteUserAPIOAuthFamilyReturningParams{
 		ID:     familyID,
 		UserID: userID,
@@ -241,6 +251,9 @@ func teardownUserAPIOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, u
 }
 
 func teardownUserMobileOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries, userID, familyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteMobilePushDevicesForUserMobileOAuthFamilyTx(ctx, q, params.Clock, userID, familyID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	row, err := q.DeleteUserMobileOAuthFamilyReturning(ctx, sqlcgen.DeleteUserMobileOAuthFamilyReturningParams{
 		ID:     familyID,
 		UserID: userID,
@@ -261,6 +274,9 @@ func teardownUserMobileOAuthFamilyByIDTx(ctx context.Context, q *sqlcgen.Queries
 }
 
 func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, userID, sessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteMobilePushDevicesForSessionOAuthFamiliesTx(ctx, q, params.Clock, userID, sessionID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteOAuthFamiliesForSession(ctx, sqlcgen.DeleteOAuthFamiliesForSessionParams{
 		SessionID: nullStr(sessionID),
 		UserID:    userID,
@@ -280,6 +296,9 @@ func teardownSessionOAuthFamiliesTx(ctx context.Context, q *sqlcgen.Queries, use
 }
 
 func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID, keepSessionID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteOtherMobilePushDevicesForUserTx(ctx, q, params.Clock, userID, keepSessionID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteOtherOAuthFamiliesForUser(ctx, sqlcgen.DeleteOtherOAuthFamiliesForUserParams{
 		UserID:    userID,
 		SessionID: keepSessionID,
@@ -299,6 +318,9 @@ func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Quer
 }
 
 func teardownAllAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Queries, userID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteAllAPIMobilePushDevicesForUserTx(ctx, q, params.Clock, userID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	rows, err := q.DeleteAPIOAuthFamiliesForUser(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -366,8 +388,12 @@ func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, m
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())
-	var revoked []RevokedOAuthFamily
+	var (
+		revoked     []RevokedOAuthFamily
+		pushChanges []wsync.Change
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if p != nil {
 			if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 				return err
@@ -380,6 +406,8 @@ func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, m
 			Reason:      OAuthTeardownReasonDeviceRevoked,
 			ClientIP:    clientIP,
 			NowStr:      nowStr,
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		}
 		var terr error
@@ -394,5 +422,6 @@ func (s *Service) revokeOAuthFamily(ctx context.Context, p *authctx.Principal, m
 		return err
 	}
 	s.finishOAuthFamilyTeardown(revoked)
+	s.notifyWorkspaceChanges(pushChanges)
 	return nil
 }

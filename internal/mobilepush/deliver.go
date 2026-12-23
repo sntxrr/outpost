@@ -16,6 +16,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
 
@@ -367,19 +368,35 @@ func (s *Service) handleDeliverSendError(
 		return nil
 
 	case IsDeviceNotRegistered(sendErr):
+		var (
+			changed bool
+			change  wsync.Change
+		)
 		if merr := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-			_, err := q.MarkMobilePushDeviceNeedsReregister(ctx, sqlcgen.MarkMobilePushDeviceNeedsReregisterParams{
+			changed = false
+			updated, err := q.MarkMobilePushDeviceNeedsReregister(ctx, sqlcgen.MarkMobilePushDeviceNeedsReregisterParams{
 				WorkspaceID: device.WorkspaceID,
 				ID:          device.ID,
 				TokenHash:   device.TokenHash,
 			})
-			return err
+			if err != nil || updated == 0 {
+				return err
+			}
+			change, err = s.appendPushDeviceChangeTx(ctx, q, device.WorkspaceID, device.ID, wsync.OpUpsert)
+			if err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		}); merr != nil {
 			s.logger.WarnContext(ctx, "failed to mark mobile push device needs_reregister after relay 410",
 				"device_id", device.ID,
 				"error", merr,
 			)
 		} else {
+			if changed {
+				s.notifyWorkspaceChanges([]wsync.Change{change})
+			}
 			s.logger.InfoContext(ctx, "marked mobile push device needs_reregister after relay 410 device_not_registered",
 				"device_id", device.ID,
 				"platform", device.Platform,
@@ -416,7 +433,12 @@ func (s *Service) handleDeliverSendError(
 // Instance does not send a redundant unregister call for a binding the relay
 // already deleted or rebound.
 func (s *Service) deleteDeviceAfterRelayGone(ctx context.Context, device sqlcgen.MobilePushDevice) error {
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	var (
+		changed bool
+		change  wsync.Change
+	)
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changed = false
 		deleted, err := q.DeleteMobilePushDeviceIfTokenHashMatches(ctx, sqlcgen.DeleteMobilePushDeviceIfTokenHashMatchesParams{
 			WorkspaceID: device.WorkspaceID,
 			ID:          device.ID,
@@ -432,9 +454,21 @@ func (s *Service) deleteDeviceAfterRelayGone(ctx context.Context, device sqlcgen
 			}); err != nil {
 				return err
 			}
+			change, err = s.appendPushDeviceChangeTx(ctx, q, device.WorkspaceID, device.ID, wsync.OpDelete)
+			if err != nil {
+				return err
+			}
+			changed = true
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.notifyWorkspaceChanges([]wsync.Change{change})
+	}
+	return nil
 }
 
 func (s *Service) resolveWorkspacePrefsForDevice(ctx context.Context, device sqlcgen.MobilePushDevice) (badgeMode, today string) {

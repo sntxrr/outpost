@@ -28,6 +28,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/version"
 )
 
@@ -153,6 +154,7 @@ type Options struct {
 	SettingsLock         OperationalSettingsLock
 	AuthorizeMutation    httpx.AuthorizeMutationFunc
 	AdminStream          *adminstream.Hub
+	OnWorkspaceChange    func(wsync.Change)
 	Clock                clock.Clock
 	Logger               *slog.Logger
 	ProviderNetwork      outbound.Network
@@ -165,19 +167,20 @@ type Options struct {
 // Service owns Instance-level Push Relay enrollment, signing keys, weekly
 // heartbeats, operator notices, and revocation state.
 type Service struct {
-	store            *db.Store
-	crypto           *crypto.Service
-	jobs             *jobs.Manager
-	cfgFn            func() *config.Config
-	applyConfig      func(*config.Config)
-	settingsLock     OperationalSettingsLock
-	authorize        httpx.AuthorizeMutationFunc
-	adminStream      *adminstream.Hub
-	clock            clock.Clock
-	logger           *slog.Logger
-	relay            *RelayClient
-	outpostVersion   string
-	workspacePrefsFn func(ctx context.Context, workspaceID string) (WorkspacePreferences, error)
+	store             *db.Store
+	crypto            *crypto.Service
+	jobs              *jobs.Manager
+	cfgFn             func() *config.Config
+	applyConfig       func(*config.Config)
+	settingsLock      OperationalSettingsLock
+	authorize         httpx.AuthorizeMutationFunc
+	adminStream       *adminstream.Hub
+	onWorkspaceChange func(wsync.Change)
+	clock             clock.Clock
+	logger            *slog.Logger
+	relay             *RelayClient
+	outpostVersion    string
+	workspacePrefsFn  func(ctx context.Context, workspaceID string) (WorkspacePreferences, error)
 
 	opMu               sync.Mutex
 	deviceRelayMu      sync.Mutex // serializes relay device register + commit against outbox unregister (always acquired before opMu)
@@ -219,17 +222,18 @@ func NewService(opts Options) (*Service, error) {
 		outpostVer = version.ServerVersion
 	}
 	return &Service{
-		store:            opts.Store,
-		crypto:           opts.Crypto,
-		jobs:             opts.Jobs,
-		cfgFn:            cfgFn,
-		applyConfig:      opts.ApplyConfig,
-		settingsLock:     opts.SettingsLock,
-		authorize:        opts.AuthorizeMutation,
-		adminStream:      opts.AdminStream,
-		clock:            clk,
-		logger:           logger,
-		relay:            NewRelayClient(cfgFn, clk, opts.ProviderNetwork),
+		store:              opts.Store,
+		crypto:             opts.Crypto,
+		jobs:               opts.Jobs,
+		cfgFn:              cfgFn,
+		applyConfig:        opts.ApplyConfig,
+		settingsLock:       opts.SettingsLock,
+		authorize:          opts.AuthorizeMutation,
+		adminStream:        opts.AdminStream,
+		onWorkspaceChange:  opts.OnWorkspaceChange,
+		clock:              clk,
+		logger:             logger,
+		relay:              NewRelayClient(cfgFn, clk, opts.ProviderNetwork),
 		outpostVersion:     outpostVer,
 		onReenrolled:       opts.OnReenrolled,
 		workspacePrefsFn:   opts.WorkspacePreferences,
@@ -1053,8 +1057,12 @@ func (s *Service) reenrollOnNotFoundLocked(ctx context.Context, privKey ed25519.
 
 	now := s.clock.Now().UTC()
 	nowStr := db.FormatTime(now)
-	var finalState storedState
+	var (
+		finalState storedState
+		changes    []wsync.Change
+	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changes = changes[:0]
 		st, err := loadStateTx(ctx, q)
 		if err != nil {
 			return err
@@ -1069,13 +1077,22 @@ func (s *Service) reenrollOnNotFoundLocked(ctx context.Context, privKey ed25519.
 		if err := saveStateTx(ctx, q, st, nowStr); err != nil {
 			return err
 		}
-		if _, err := q.MarkAllMobilePushDevicesNeedsReregister(ctx); err != nil {
+		markedRows, err := q.MarkAllMobilePushDevicesNeedsReregister(ctx)
+		if err != nil {
 			return fmt.Errorf("mobilepush: mark devices needs_reregister: %w", err)
+		}
+		for _, row := range markedRows {
+			ch, cerr := s.appendPushDeviceChangeTx(ctx, q, row.WorkspaceID, row.ID, wsync.OpUpsert)
+			if cerr != nil {
+				return fmt.Errorf("mobilepush: record needs_reregister sync change: %w", cerr)
+			}
+			changes = append(changes, ch)
 		}
 		return nil
 	}); err != nil {
 		return "", err
 	}
+	s.notifyWorkspaceChanges(changes)
 
 	if hook := s.reenrolledHook(); hook != nil {
 		if herr := hook(ctx, resp.RelayInstanceID); herr != nil {
@@ -1125,6 +1142,25 @@ func (s *Service) publishAdminUpdate(status AdminStatus) {
 		return
 	}
 	s.adminStream.Publish(adminstream.EventMobilePushUpdated, "", status)
+}
+
+func (s *Service) appendPushDeviceChangeTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, resourceID string, op wsync.Op) (wsync.Change, error) {
+	return wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+		WorkspaceID:  workspaceID,
+		Pillar:       wsync.PillarSettings,
+		ResourceType: wsync.ResourcePushDevice,
+		ResourceID:   resourceID,
+		Op:           op,
+	})
+}
+
+func (s *Service) notifyWorkspaceChanges(changes []wsync.Change) {
+	if s == nil || s.onWorkspaceChange == nil {
+		return
+	}
+	for _, ch := range changes {
+		s.onWorkspaceChange(ch)
+	}
 }
 
 func insertAuditLogTx(

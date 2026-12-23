@@ -15,6 +15,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -238,8 +239,11 @@ func (s *Service) RegisterDevice(ctx context.Context, p *authctx.Principal, in R
 	var (
 		saved        sqlcgen.MobilePushDevice
 		tokenRotated bool
+		changes      []wsync.Change
 	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changes = changes[:0]
+		tokenRotated = false
 		if s.authorize != nil {
 			if err := s.authorize(ctx, q, p, false, false); err != nil {
 				return err
@@ -269,8 +273,16 @@ func (s *Service) RegisterDevice(ctx context.Context, p *authctx.Principal, in R
 		// prior User on the same phone or a prior OAuth family on this Instance).
 		if stale, serr := q.GetMobilePushDeviceByTokenHash(ctx, tokenHash); serr == nil {
 			if !hasExisting || stale.ID != existingByFamily.ID {
-				if _, derr := q.DeleteMobilePushDeviceByTokenHash(ctx, tokenHash); derr != nil {
+				deletedStale, derr := q.DeleteMobilePushDeviceByTokenHash(ctx, tokenHash)
+				if derr != nil {
 					return derr
+				}
+				for _, del := range deletedStale {
+					ch, cerr := s.appendPushDeviceChangeTx(ctx, q, del.WorkspaceID, del.ID, wsync.OpDelete)
+					if cerr != nil {
+						return cerr
+					}
+					changes = append(changes, ch)
 				}
 			}
 		} else if !errors.Is(serr, sql.ErrNoRows) {
@@ -354,11 +366,17 @@ func (s *Service) RegisterDevice(ctx context.Context, p *authctx.Principal, in R
 		}); derr != nil {
 			return derr
 		}
+		ch, cerr := s.appendPushDeviceChangeTx(ctx, q, saved.WorkspaceID, saved.ID, wsync.OpUpsert)
+		if cerr != nil {
+			return cerr
+		}
+		changes = append(changes, ch)
 		return nil
 	}); err != nil {
 		return RegisterDeviceResult{}, err
 	}
 
+	s.notifyWorkspaceChanges(changes)
 	if tokenRotated {
 		s.WakeUnregisterOutbox(ctx)
 	}
@@ -460,7 +478,10 @@ func (s *Service) VerifyDevice(ctx context.Context, p *authctx.Principal, device
 	}
 
 	nowStr := db.FormatTime(s.clock.Now().UTC())
-	var saved sqlcgen.MobilePushDevice
+	var (
+		saved  sqlcgen.MobilePushDevice
+		change wsync.Change
+	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if s.authorize != nil {
 			if err := s.authorize(ctx, q, p, false, false); err != nil {
@@ -488,11 +509,17 @@ func (s *Service) VerifyDevice(ctx context.Context, p *authctx.Principal, device
 			}
 			return ErrNotFound
 		}
-		return uerr
+		if uerr != nil {
+			return uerr
+		}
+		var cerr error
+		change, cerr = s.appendPushDeviceChangeTx(ctx, q, saved.WorkspaceID, saved.ID, wsync.OpUpsert)
+		return cerr
 	}); err != nil {
 		return Device{}, err
 	}
 
+	s.notifyWorkspaceChanges([]wsync.Change{change})
 	return deviceFromRow(saved, p.OAuthFamilyID), nil
 }
 
@@ -530,8 +557,13 @@ func (s *Service) PatchDevice(ctx context.Context, p *authctx.Principal, deviceI
 	}
 
 	nowStr := db.FormatTime(s.clock.Now().UTC())
-	var saved sqlcgen.MobilePushDevice
+	var (
+		saved   sqlcgen.MobilePushDevice
+		changed bool
+		change  wsync.Change
+	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changed = false
 		if s.authorize != nil {
 			if err := s.authorize(ctx, q, p, false, false); err != nil {
 				return err
@@ -565,6 +597,11 @@ func (s *Service) PatchDevice(ctx context.Context, p *authctx.Principal, deviceI
 			tz = *validatedTZ
 		}
 
+		visibleChanged := enabled != existing.Enabled ||
+			osEnabled != existing.OsNotificationsEnabled ||
+			label != existing.DeviceLabel ||
+			tz != existing.Timezone
+
 		var uerr error
 		saved, uerr = q.UpdateMobilePushDeviceSettings(ctx, sqlcgen.UpdateMobilePushDeviceSettingsParams{
 			Enabled:                enabled,
@@ -575,11 +612,23 @@ func (s *Service) PatchDevice(ctx context.Context, p *authctx.Principal, deviceI
 			WorkspaceID:            p.WorkspaceID,
 			ID:                     deviceID,
 		})
-		return uerr
+		if uerr != nil || !visibleChanged {
+			return uerr
+		}
+		var cerr error
+		change, cerr = s.appendPushDeviceChangeTx(ctx, q, saved.WorkspaceID, saved.ID, wsync.OpUpsert)
+		if cerr != nil {
+			return cerr
+		}
+		changed = true
+		return nil
 	}); err != nil {
 		return Device{}, err
 	}
 
+	if changed {
+		s.notifyWorkspaceChanges([]wsync.Change{change})
+	}
 	currentFamilyID := ""
 	if p.AuthKind == authctx.AuthKindOAuthBearer {
 		currentFamilyID = p.OAuthFamilyID
@@ -599,8 +648,12 @@ func (s *Service) DeleteDevice(ctx context.Context, p *authctx.Principal, device
 		return ErrNotFound
 	}
 
-	var deleted int64
+	var (
+		deleted int64
+		change  wsync.Change
+	)
 	if err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		deleted = 0
 		if s.authorize != nil {
 			if err := s.authorize(ctx, q, p, false, false); err != nil {
 				return err
@@ -611,13 +664,19 @@ func (s *Service) DeleteDevice(ctx context.Context, p *authctx.Principal, device
 			WorkspaceID: p.WorkspaceID,
 			ID:          deviceID,
 		})
-		return derr
+		if derr != nil || deleted == 0 {
+			return derr
+		}
+		var cerr error
+		change, cerr = s.appendPushDeviceChangeTx(ctx, q, p.WorkspaceID, deviceID, wsync.OpDelete)
+		return cerr
 	}); err != nil {
 		return err
 	}
 	if deleted == 0 {
 		return ErrNotFound
 	}
+	s.notifyWorkspaceChanges([]wsync.Change{change})
 	s.WakeUnregisterOutbox(ctx)
 	return nil
 }
@@ -681,13 +740,32 @@ func (s *Service) DeviceTimezoneByFamily(ctx context.Context, workspaceID, oauth
 // MarkAllDevicesNeedsReregister marks all registered mobile push devices as
 // needs_reregister (for example, after the Instance auto-re-enrolls on 404).
 func (s *Service) MarkAllDevicesNeedsReregister(ctx context.Context) (int64, error) {
-	var updated int64
+	var (
+		updated int64
+		changes []wsync.Change
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		var uerr error
-		updated, uerr = q.MarkAllMobilePushDevicesNeedsReregister(ctx)
-		return uerr
+		changes = changes[:0]
+		updated = 0
+		rows, uerr := q.MarkAllMobilePushDevicesNeedsReregister(ctx)
+		if uerr != nil {
+			return uerr
+		}
+		for _, row := range rows {
+			ch, cerr := s.appendPushDeviceChangeTx(ctx, q, row.WorkspaceID, row.ID, wsync.OpUpsert)
+			if cerr != nil {
+				return cerr
+			}
+			changes = append(changes, ch)
+		}
+		updated = int64(len(rows))
+		return nil
 	})
-	return updated, err
+	if err != nil {
+		return 0, err
+	}
+	s.notifyWorkspaceChanges(changes)
+	return updated, nil
 }
 
 // PruneInactivePushDevices removes browser push subscriptions and mobile push
@@ -696,22 +774,41 @@ func (s *Service) MarkAllDevicesNeedsReregister(ctx context.Context) (int64, err
 // devices, and this method wakes the PoolIO outbox drainer when any are pruned.
 func (s *Service) PruneInactivePushDevices(ctx context.Context) (prunedBrowsers, prunedMobile int64, err error) {
 	cutoff := sql.NullString{String: db.FormatTime(s.clock.Now().UTC().Add(-InactivePushDeviceRetention)), Valid: true}
+	var changes []wsync.Change
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		var berr error
-		prunedBrowsers, berr = q.PruneInactivePushSubscriptions(ctx, cutoff)
+		changes = changes[:0]
+		prunedBrowsers = 0
+		prunedMobile = 0
+		browserRows, berr := q.PruneInactivePushSubscriptions(ctx, cutoff)
 		if berr != nil {
 			return fmt.Errorf("mobilepush: prune inactive push_subscriptions: %w", berr)
 		}
-		var merr error
-		prunedMobile, merr = q.PruneInactiveMobilePushDevices(ctx, cutoff)
+		for _, row := range browserRows {
+			ch, cerr := s.appendPushDeviceChangeTx(ctx, q, row.WorkspaceID, row.ID, wsync.OpDelete)
+			if cerr != nil {
+				return fmt.Errorf("mobilepush: record pruned push_subscription sync change: %w", cerr)
+			}
+			changes = append(changes, ch)
+		}
+		mobileRows, merr := q.PruneInactiveMobilePushDevices(ctx, cutoff)
 		if merr != nil {
 			return fmt.Errorf("mobilepush: prune inactive mobile_push_devices: %w", merr)
 		}
+		for _, row := range mobileRows {
+			ch, cerr := s.appendPushDeviceChangeTx(ctx, q, row.WorkspaceID, row.ID, wsync.OpDelete)
+			if cerr != nil {
+				return fmt.Errorf("mobilepush: record pruned mobile_push_device sync change: %w", cerr)
+			}
+			changes = append(changes, ch)
+		}
+		prunedBrowsers = int64(len(browserRows))
+		prunedMobile = int64(len(mobileRows))
 		return nil
 	})
 	if err != nil {
 		return 0, 0, err
 	}
+	s.notifyWorkspaceChanges(changes)
 	if prunedMobile > 0 {
 		s.WakeUnregisterOutbox(ctx)
 	}

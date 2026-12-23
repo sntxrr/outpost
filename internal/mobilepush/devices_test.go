@@ -32,6 +32,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 type captureUpstreamSender struct {
@@ -66,6 +67,23 @@ type deviceHarness struct {
 	relayStore *pushrelay.Store
 	relayReqs  *atomic.Int64
 	upstream   *captureUpstreamSender
+	changesMu  sync.Mutex
+	changes    []wsync.Change
+	onChangeFn func(wsync.Change)
+}
+
+func (h *deviceHarness) takeChanges() []wsync.Change {
+	h.changesMu.Lock()
+	defer h.changesMu.Unlock()
+	out := append([]wsync.Change(nil), h.changes...)
+	h.changes = nil
+	return out
+}
+
+func (h *deviceHarness) setOnChange(fn func(wsync.Change)) {
+	h.changesMu.Lock()
+	h.onChangeFn = fn
+	h.changesMu.Unlock()
 }
 
 func newDeviceHarness(t *testing.T) *deviceHarness {
@@ -142,6 +160,15 @@ func newDeviceHarness(t *testing.T) *deviceHarness {
 		},
 		AuthorizeMutation: func(context.Context, *sqlcgen.Queries, *authctx.Principal, bool, bool) error {
 			return nil
+		},
+		OnWorkspaceChange: func(ch wsync.Change) {
+			h.changesMu.Lock()
+			h.changes = append(h.changes, ch)
+			fn := h.onChangeFn
+			h.changesMu.Unlock()
+			if fn != nil {
+				fn(ch)
+			}
 		},
 		Clock:          clk,
 		OutpostVersion: "1.2.3-test",
@@ -710,5 +737,228 @@ func TestMobilePushOutboxDropsPermanent4xxAndDrainsSubsequentRows(t *testing.T) 
 	}
 	if remaining != 0 {
 		t.Fatalf("remaining outbox rows = %d, want 0", remaining)
+	}
+}
+
+func TestPushDeviceSyncChangesAllWriteAndCleanupPaths(t *testing.T) {
+	t.Parallel()
+	h := newDeviceHarness(t)
+	relayInstanceID := h.enroll(t)
+
+	alice := h.seedMobileUser(t, "alice-sync@example.test", "alice-sync", auth.ClientIDMobile, "Alice iPhone")
+	bob := h.seedMobileUser(t, "bob-sync@example.test", "bob-sync", auth.ClientIDMobile, "Bob Pixel")
+
+	// Prove OnWorkspaceChange fires strictly post-commit: reading from the DB
+	// inside the callback must see the committed workspace_changes row.
+	var postCommitErrors []string
+	var postCommitMu sync.Mutex
+	h.setOnChange(func(ch wsync.Change) {
+		rows, err := h.store.Queries().ListWorkspaceChangesSince(t.Context(), sqlcgen.ListWorkspaceChangesSinceParams{
+			WorkspaceID: ch.WorkspaceID,
+			Seq:         ch.Seq - 1,
+			Limit:       10,
+		})
+		if err != nil || len(rows) == 0 || rows[0].Seq != ch.Seq {
+			postCommitMu.Lock()
+			postCommitErrors = append(postCommitErrors, "change not committed when OnWorkspaceChange fired")
+			postCommitMu.Unlock()
+		}
+	})
+
+	assertChange := func(t *testing.T, got wsync.Change, wantWS, wantID string, wantOp wsync.Op) {
+		t.Helper()
+		if got.WorkspaceID != wantWS || got.Pillar != "settings" || got.ResourceType != "push_device" || got.ResourceID != wantID || got.Op != wantOp || got.Seq <= 0 {
+			t.Fatalf("got change %+v, want ws=%q pillar=settings resource_type=push_device id=%q op=%q seq>0", got, wantWS, wantID, wantOp)
+		}
+	}
+
+	// 1. RegisterDevice (insert) -> OpUpsert for Alice.
+	privA, pubA := newTestDeviceKey(t)
+	const sharedToken = "shared-phone-apns-token-01"
+	regA, err := h.svc.RegisterDevice(t.Context(), alice.principal, signedRegisterInput(
+		t, privA, pubA, wire.PlatformIOS, sharedToken, "com.tumbleweedlabs.outpost", wire.APNsEnvProduction, "Alice iPhone", 1,
+	))
+	if err != nil {
+		t.Fatalf("RegisterDevice(alice): %v", err)
+	}
+	changes := h.takeChanges()
+	if len(changes) != 1 {
+		t.Fatalf("RegisterDevice(alice) changes = %+v, want 1", changes)
+	}
+	assertChange(t, changes[0], alice.workspaceID, regA.Device.ID, wsync.OpUpsert)
+
+	// 2. VerifyDevice (pending -> active) -> OpUpsert for Alice.
+	chalA, ok := h.upstream.lastChallenge()
+	if !ok {
+		t.Fatal("missing ownership challenge for Alice")
+	}
+	if _, err := h.svc.VerifyDevice(t.Context(), alice.principal, regA.Device.ID, signedVerifyInput(
+		t, privA, pubA, chalA.ChallengeNonce, sharedToken, chalA.InstanceIDHash,
+	)); err != nil {
+		t.Fatalf("VerifyDevice(alice): %v", err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 1 {
+		t.Fatalf("VerifyDevice(alice) changes = %+v, want 1", changes)
+	}
+	assertChange(t, changes[0], alice.workspaceID, regA.Device.ID, wsync.OpUpsert)
+
+	// 3. PatchDevice -> OpUpsert for Alice; no-op PatchDevice (unchanged visible fields) emits 0 changes.
+	disabled := false
+	if _, err := h.svc.PatchDevice(t.Context(), alice.principal, regA.Device.ID, mobilepush.PatchDeviceInput{
+		Enabled: &disabled,
+	}); err != nil {
+		t.Fatalf("PatchDevice(alice): %v", err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 1 {
+		t.Fatalf("PatchDevice(alice) changes = %+v, want 1", changes)
+	}
+	assertChange(t, changes[0], alice.workspaceID, regA.Device.ID, wsync.OpUpsert)
+
+	if _, err := h.svc.PatchDevice(t.Context(), alice.principal, regA.Device.ID, mobilepush.PatchDeviceInput{
+		Enabled: &disabled,
+	}); err != nil {
+		t.Fatalf("PatchDevice(alice no-op): %v", err)
+	}
+	if got := h.takeChanges(); len(got) != 0 {
+		t.Fatalf("no-op PatchDevice emitted %+v, want none", got)
+	}
+
+	// 4. RegisterDevice takeover by Bob with same token_hash -> OpDelete for Alice + OpUpsert for Bob.
+	regB, err := h.svc.RegisterDevice(t.Context(), bob.principal, signedRegisterInput(
+		t, privA, pubA, wire.PlatformIOS, sharedToken, "com.tumbleweedlabs.outpost", wire.APNsEnvProduction, "Bob iPhone", 2,
+	))
+	if err != nil {
+		t.Fatalf("RegisterDevice(bob takeover): %v", err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 2 {
+		t.Fatalf("RegisterDevice(bob takeover) changes = %+v, want 2", changes)
+	}
+	assertChange(t, changes[0], alice.workspaceID, regA.Device.ID, wsync.OpDelete)
+	assertChange(t, changes[1], bob.workspaceID, regB.Device.ID, wsync.OpUpsert)
+
+	// Re-register Alice with her own distinct token and verify both so both Workspaces have active devices.
+	privA2, pubA2 := newTestDeviceKey(t)
+	regA2, err := h.svc.RegisterDevice(t.Context(), alice.principal, signedRegisterInput(
+		t, privA2, pubA2, wire.PlatformAndroid, "alice-android-tok-2", "com.tumbleweedlabs.outpost", "", "Alice Pixel", 1,
+	))
+	if err != nil {
+		t.Fatalf("RegisterDevice(alice2): %v", err)
+	}
+	chalA2, _ := h.upstream.lastChallenge()
+	if _, err := h.svc.VerifyDevice(t.Context(), alice.principal, regA2.Device.ID, signedVerifyInput(
+		t, privA2, pubA2, chalA2.ChallengeNonce, "alice-android-tok-2", chalA2.InstanceIDHash,
+	)); err != nil {
+		t.Fatalf("VerifyDevice(alice2): %v", err)
+	}
+	h.takeChanges()
+
+	// 5. Bulk MarkAllDevicesNeedsReregister across both Workspaces -> per-Workspace OpUpsert; second call emits 0.
+	updated, err := h.svc.MarkAllDevicesNeedsReregister(t.Context())
+	if err != nil || updated != 2 {
+		t.Fatalf("MarkAllDevicesNeedsReregister = (%d, %v), want (2, nil)", updated, err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 2 {
+		t.Fatalf("MarkAllDevicesNeedsReregister changes = %+v, want 2", changes)
+	}
+	byID := map[string]wsync.Change{}
+	for _, ch := range changes {
+		byID[ch.ResourceID] = ch
+	}
+	assertChange(t, byID[regA2.Device.ID], alice.workspaceID, regA2.Device.ID, wsync.OpUpsert)
+	assertChange(t, byID[regB.Device.ID], bob.workspaceID, regB.Device.ID, wsync.OpUpsert)
+
+	if updated2, err := h.svc.MarkAllDevicesNeedsReregister(t.Context()); err != nil || updated2 != 0 {
+		t.Fatalf("second MarkAllDevicesNeedsReregister = (%d, %v), want (0, nil)", updated2, err)
+	}
+	if got := h.takeChanges(); len(got) != 0 {
+		t.Fatalf("idempotent MarkAllDevicesNeedsReregister emitted %+v, want none", got)
+	}
+
+	// 6. Auto-re-enrollment (HandleInstanceNotFound) marks active devices needs_reregister and publishes per-Workspace OpUpsert.
+	if _, err := h.store.Writer().ExecContext(t.Context(), `UPDATE mobile_push_devices SET registration_state = 'active'`); err != nil {
+		t.Fatalf("reset registration_state: %v", err)
+	}
+	newRelayID, err := h.svc.HandleInstanceNotFound(t.Context(), relayInstanceID)
+	if err != nil || newRelayID == "" || newRelayID == relayInstanceID {
+		t.Fatalf("HandleInstanceNotFound = (%q, %v), want new ID", newRelayID, err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 2 {
+		t.Fatalf("HandleInstanceNotFound changes = %+v, want 2", changes)
+	}
+	byID = map[string]wsync.Change{}
+	for _, ch := range changes {
+		byID[ch.ResourceID] = ch
+	}
+	assertChange(t, byID[regA2.Device.ID], alice.workspaceID, regA2.Device.ID, wsync.OpUpsert)
+	assertChange(t, byID[regB.Device.ID], bob.workspaceID, regB.Device.ID, wsync.OpUpsert)
+
+	// 7. DeleteDevice -> OpDelete; deleting nonexistent device emits 0.
+	if err := h.svc.DeleteDevice(t.Context(), bob.principal, regB.Device.ID); err != nil {
+		t.Fatalf("DeleteDevice(bob): %v", err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 1 {
+		t.Fatalf("DeleteDevice(bob) changes = %+v, want 1", changes)
+	}
+	assertChange(t, changes[0], bob.workspaceID, regB.Device.ID, wsync.OpDelete)
+	if err := h.svc.DeleteDevice(t.Context(), bob.principal, regB.Device.ID); !errors.Is(err, mobilepush.ErrNotFound) {
+		t.Fatalf("second DeleteDevice(bob) = %v, want ErrNotFound", err)
+	}
+	if got := h.takeChanges(); len(got) != 0 {
+		t.Fatalf("nonexistent DeleteDevice emitted %+v, want none", got)
+	}
+
+	// 8. PruneInactivePushDevices across both Workspaces for both push_subscriptions and mobile_push_devices.
+	staleSubID := id.MustNew(id.PrefixPushSub)
+	freshSubID := id.MustNew(id.PrefixPushSub)
+	staleTime := db.FormatTime(h.clock.Now().UTC())
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		if _, err := q.InsertPushSubscription(ctx, sqlcgen.InsertPushSubscriptionParams{
+			ID: staleSubID, UserID: bob.userID, WorkspaceID: bob.workspaceID, SessionID: "ses_bob_stale",
+			Endpoint: "https://fcm.googleapis.com/fcm/send/bob-stale", KeysCipher: "cipher", DeviceLabel: "Bob Old Browser",
+			CreatedAt: staleTime, Timezone: "UTC",
+		}); err != nil {
+			return err
+		}
+		_, err := q.InsertPushSubscription(ctx, sqlcgen.InsertPushSubscriptionParams{
+			ID: freshSubID, UserID: alice.userID, WorkspaceID: alice.workspaceID, SessionID: "ses_alice_fresh",
+			Endpoint: "https://fcm.googleapis.com/fcm/send/alice-fresh", KeysCipher: "cipher", DeviceLabel: "Alice Active Browser",
+			CreatedAt: db.FormatTime(h.clock.Now().UTC().Add(80 * 24 * time.Hour)), Timezone: "UTC",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed push subscriptions: %v", err)
+	}
+
+	// Advance clock 91 days so Alice's mobile device (regA2) and Bob's browser sub (staleSubID) expire,
+	// while Alice's fresh browser sub (freshSubID) stays active.
+	h.clock.Advance(91 * 24 * time.Hour)
+	prunedBrowsers, prunedMobile, err := h.svc.PruneInactivePushDevices(t.Context())
+	if err != nil || prunedBrowsers != 1 || prunedMobile != 1 {
+		t.Fatalf("PruneInactivePushDevices = (%d, %d, %v), want (1, 1, nil)", prunedBrowsers, prunedMobile, err)
+	}
+	changes = h.takeChanges()
+	if len(changes) != 2 {
+		t.Fatalf("PruneInactivePushDevices changes = %+v, want 2", changes)
+	}
+	byID = map[string]wsync.Change{}
+	for _, ch := range changes {
+		byID[ch.ResourceID] = ch
+	}
+	assertChange(t, byID[staleSubID], bob.workspaceID, staleSubID, wsync.OpDelete)
+	assertChange(t, byID[regA2.Device.ID], alice.workspaceID, regA2.Device.ID, wsync.OpDelete)
+	if _, leakedFresh := byID[freshSubID]; leakedFresh {
+		t.Fatalf("active subscription %s unexpectedly pruned/emitted", freshSubID)
+	}
+
+	postCommitMu.Lock()
+	defer postCommitMu.Unlock()
+	if len(postCommitErrors) > 0 {
+		t.Fatalf("post-commit checks failed: %v", postCommitErrors)
 	}
 }

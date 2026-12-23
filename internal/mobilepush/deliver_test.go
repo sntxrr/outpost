@@ -30,6 +30,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
 
@@ -121,6 +122,30 @@ type deliverHarness struct {
 	prefsMu    sync.Mutex
 	prefs      mobilepush.WorkspacePreferences
 	jobDoneCh  chan jobs.Job
+	changesMu  sync.Mutex
+	changes    []wsync.Change
+	changeCh   chan wsync.Change
+}
+
+func (h *deliverHarness) takeChanges() []wsync.Change {
+	h.changesMu.Lock()
+	defer h.changesMu.Unlock()
+	out := append([]wsync.Change(nil), h.changes...)
+	h.changes = nil
+	return out
+}
+
+func (h *deliverHarness) waitChange(t *testing.T) wsync.Change {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	select {
+	case ch := <-h.changeCh:
+		return ch
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for workspace push_device change")
+		return wsync.Change{}
+	}
 }
 
 func newDeliverHarness(t *testing.T) *deliverHarness {
@@ -149,6 +174,7 @@ func newDeliverHarness(t *testing.T) *deliverHarness {
 		upstream:   upstream,
 		prefs:      mobilepush.WorkspacePreferences{BadgeMode: "dot", Timezone: "UTC"},
 		jobDoneCh:  make(chan jobs.Job, 64),
+		changeCh:   make(chan wsync.Change, 64),
 	}
 
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +246,16 @@ func newDeliverHarness(t *testing.T) *deliverHarness {
 		Jobs:        mgr,
 		Config:      func() *config.Config { return h.cfg.Load() },
 		ApplyConfig: func(next *config.Config) { h.cfg.Store(next) },
-		Clock:       clk,
+		OnWorkspaceChange: func(ch wsync.Change) {
+			h.changesMu.Lock()
+			h.changes = append(h.changes, ch)
+			h.changesMu.Unlock()
+			select {
+			case h.changeCh <- ch:
+			default:
+			}
+		},
+		Clock: clk,
 		WorkspacePreferences: func(_ context.Context, _ string) (mobilepush.WorkspacePreferences, error) {
 			h.prefsMu.Lock()
 			defer h.prefsMu.Unlock()
@@ -1057,6 +1092,97 @@ func TestDeliverRelayErrorHandling(t *testing.T) {
 			t.Fatalf("relay send attempts = %d, want 3", got)
 		}
 	})
+}
+
+func TestDeliverSingleDeviceStatusAndGoneSyncChanges(t *testing.T) {
+	t.Parallel()
+	h := newDeliverHarness(t)
+
+	aliceUser, aliceWS := h.seedUser(t, "alice-deliv-sync@example.test", "alice-deliv-sync", true)
+	h.enroll(t, &authctx.Principal{UserID: aliceUser, WorkspaceID: aliceWS, IsAdmin: true})
+
+	// Subtest 1: Relay 410 device_not_registered marks single device needs_reregister and emits OpUpsert.
+	dev1 := h.registerActiveDevice(t, aliceUser, aliceWS, wire.PlatformIOS, "tok-410-not-reg-sync", "Alice iPhone", "UTC")
+	// Drain register + verify changes.
+	for len(h.changeCh) > 0 {
+		<-h.changeCh
+	}
+	h.takeChanges()
+
+	msgID1 := seedDeliverMailMessage(t, h.store, aliceWS, 0, "inbox")
+	ref1 := allocateTestRef(t, h.store, h.clock.Now(), aliceWS, aliceUser, webpush.NotificationTarget{
+		EventType:  webpush.EventTypeMail,
+		ResourceID: msgID1,
+	})
+
+	h.setRelayHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/push/send" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte(`{"error":"device_not_registered","message":"missing"}`))
+		return true
+	})
+
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.EnqueueNotificationForDeviceIDsTx(ctx, q, aliceWS, []string{dev1.ID}, ref1, "mail:"+msgID1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+	ch1 := h.waitChange(t)
+	if ch1.WorkspaceID != aliceWS || ch1.Pillar != "settings" || ch1.ResourceType != "push_device" || ch1.ResourceID != dev1.ID || ch1.Op != wsync.OpUpsert {
+		t.Fatalf("device_not_registered change = %+v, want ws=%q id=%q op=upsert", ch1, aliceWS, dev1.ID)
+	}
+	row, err := h.store.Queries().GetMobilePushDevice(t.Context(), sqlcgen.GetMobilePushDeviceParams{
+		WorkspaceID: aliceWS, ID: dev1.ID,
+	})
+	if err != nil || row.RegistrationState != mobilepush.RegistrationStateNeedsReregister {
+		t.Fatalf("device state after 410 device_not_registered = (%q, %v), want needs_reregister", row.RegistrationState, err)
+	}
+
+	// Subtest 2: Relay 410 device_unregistered deletes device and emits OpDelete.
+	h.setRelayHook(nil)
+	dev2 := h.registerActiveDevice(t, aliceUser, aliceWS, wire.PlatformAndroid, "tok-410-unreg-sync", "Alice Pixel", "UTC")
+	for len(h.changeCh) > 0 {
+		<-h.changeCh
+	}
+	h.takeChanges()
+
+	msgID2 := seedDeliverMailMessage(t, h.store, aliceWS, 0, "inbox")
+	ref2 := allocateTestRef(t, h.store, h.clock.Now(), aliceWS, aliceUser, webpush.NotificationTarget{
+		EventType:  webpush.EventTypeMail,
+		ResourceID: msgID2,
+	})
+
+	h.setRelayHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/push/send" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte(`{"error":"device_unregistered","message":"gone"}`))
+		return true
+	})
+
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.EnqueueNotificationForDeviceIDsTx(ctx, q, aliceWS, []string{dev2.ID}, ref2, "mail:"+msgID2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+	ch2 := h.waitChange(t)
+	if ch2.WorkspaceID != aliceWS || ch2.Pillar != "settings" || ch2.ResourceType != "push_device" || ch2.ResourceID != dev2.ID || ch2.Op != wsync.OpDelete {
+		t.Fatalf("device_unregistered change = %+v, want ws=%q id=%q op=delete", ch2, aliceWS, dev2.ID)
+	}
+	if _, err := h.store.Queries().GetMobilePushDevice(t.Context(), sqlcgen.GetMobilePushDeviceParams{
+		WorkspaceID: aliceWS, ID: dev2.ID,
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected deleted device after 410 device_unregistered, err=%v", err)
+	}
 }
 
 // Keep unused imports guard happy for sql/errors if needed.

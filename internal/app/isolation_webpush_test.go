@@ -349,3 +349,52 @@ func listPushSubscriptionsHTTP(t *testing.T, ti *testutilInstance, cookie *http.
 	}](t, body)
 	return payload.Items
 }
+
+func TestWebPushSubscriptionSSEWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	sseCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	aliceResp, aliceReader := openSSEWithCookie(t, f.ti, sseCtx, "/api/v1/events?pillars=settings", f.aliceCookie)
+	defer aliceResp.Body.Close()
+	bobResp, bobReader := openSSEWithCookie(t, f.ti, sseCtx, "/api/v1/events?pillars=settings", f.bobCookie)
+	defer bobResp.Body.Close()
+
+	// 1. Alice subscribes -> Alice receives push_device upsert.
+	aliceSub, _, _ := createTestPushSubscriptionHTTP(t, f.ti, f.aliceCookie, "https://fcm.googleapis.com/fcm/send/sse-iso-alice-1", "Alice Chrome")
+	evA := readNextPushDeviceSSEEvent(t, aliceReader)
+	if evA.ResourceID != aliceSub.ID || evA.Op != "upsert" {
+		t.Fatalf("alice subscribe SSE = %+v, want id=%s op=upsert", evA, aliceSub.ID)
+	}
+
+	// 2. Alice unsubscribes -> Alice receives push_device delete.
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, pushSubscriptionsPath+"/"+aliceSub.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	evA = readNextPushDeviceSSEEvent(t, aliceReader)
+	if evA.ResourceID != aliceSub.ID || evA.Op != "delete" {
+		t.Fatalf("alice delete sub SSE = %+v, want id=%s op=delete", evA, aliceSub.ID)
+	}
+
+	// 3. Bob subscribes -> FIRST event on Bob's stream must be Bob's own subscription (proving zero Alice leakage).
+	bobSub, _, _ := createTestPushSubscriptionHTTP(t, f.ti, f.bobCookie, "https://fcm.googleapis.com/fcm/send/sse-iso-bob-1", "Bob Firefox")
+	evB := readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != bobSub.ID || evB.Op != "upsert" {
+		t.Fatalf("bob first SSE = %+v, want strictly bob's id=%s op=upsert", evB, bobSub.ID)
+	}
+
+	// 4. Bob signs out from a second browser session -> Bob's first open browser SSE receives delete for that session's subscription.
+	bobSess2Cookie := loginAccount(t, f.ti, "bob@example.test", isolationPassword)
+	bobSub2, _, _ := createTestPushSubscriptionHTTP(t, f.ti, bobSess2Cookie, "https://fcm.googleapis.com/fcm/send/sse-iso-bob-2", "Bob Safari")
+	evB = readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != bobSub2.ID || evB.Op != "upsert" {
+		t.Fatalf("bob second subscribe SSE = %+v, want id=%s op=upsert", evB, bobSub2.ID)
+	}
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/auth/logout", nil, bobSess2Cookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	evB = readNextPushDeviceSSEEvent(t, bobReader)
+	if evB.ResourceID != bobSub2.ID || evB.Op != "delete" {
+		t.Fatalf("bob session logout cleanup SSE = %+v, want id=%s op=delete", evB, bobSub2.ID)
+	}
+}
