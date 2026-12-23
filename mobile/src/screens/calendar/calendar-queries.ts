@@ -51,6 +51,11 @@ import {
   type StorageScope,
   type TextFileStore,
 } from '@/storage';
+import {
+  runUpstreamSyncAndWaitForJobs,
+  type MobileSyncEngine,
+  type UpstreamSyncJobsResult,
+} from '@/sync';
 
 import {
   CALENDAR_COLOR_PALETTE,
@@ -1997,4 +2002,138 @@ export function useCalendarViewPreference(
     view,
     setView: (next: CalendarViewMode) => setRememberedCalendarView(isTablet, next),
   };
+}
+
+const REFRESHABLE_CALENDAR_CONNECTION_KINDS: ReadonlySet<string> = new Set([
+  'ical_feed',
+  'caldav',
+  'google',
+]);
+
+/**
+ * Returns true when a Sync Connection is a refreshable calendar-bearing
+ * connection (`ical_feed`, `caldav`, `google`) whose state is not
+ * `reauthorization_required`.
+ */
+export function isRefreshableCalendarConnection(
+  connection: CalendarSyncConnection,
+  calendarConnectionIds?: ReadonlySet<string>,
+): boolean {
+  if (!connection.refreshable) {
+    return false;
+  }
+  if (connection.state === 'reauthorization_required') {
+    return false;
+  }
+  if (!REFRESHABLE_CALENDAR_CONNECTION_KINDS.has(connection.kind)) {
+    return false;
+  }
+  if (connection.kind === 'ical_feed') {
+    return true;
+  }
+  if (connection.calendar_id.trim().length > 0) {
+    return true;
+  }
+  if (calendarConnectionIds?.has(connection.id)) {
+    return true;
+  }
+  const collections = connection.collections;
+  if (Array.isArray(collections) && collections.length > 0) {
+    return collections.some(
+      (collection) =>
+        collection.pillar === 'calendar' ||
+        Boolean(collection.calendar_id && collection.calendar_id.trim().length > 0),
+    );
+  }
+  return true;
+}
+
+/**
+ * Filters Sync Connections down to every unique refreshable calendar-bearing
+ * connection eligible for `POST /api/v1/sync/connections/{id}/refresh`.
+ */
+export function selectRefreshableCalendarConnections(
+  connections: readonly CalendarSyncConnection[],
+  calendars?: readonly CalendarResource[],
+): readonly CalendarSyncConnection[] {
+  const calendarConnectionIds = new Set<string>();
+  for (const cal of calendars ?? []) {
+    if (cal.sync_connection_id) {
+      calendarConnectionIds.add(cal.sync_connection_id);
+    }
+  }
+  const selected: CalendarSyncConnection[] = [];
+  const seen = new Set<string>();
+  for (const conn of connections) {
+    if (seen.has(conn.id)) {
+      continue;
+    }
+    if (isRefreshableCalendarConnection(conn, calendarConnectionIds)) {
+      seen.add(conn.id);
+      selected.push(conn);
+    }
+  }
+  return selected;
+}
+
+export interface TriggerCalendarUpstreamSyncOptions {
+  readonly apiClient: OutpostApiClient | null;
+  readonly isOffline: boolean;
+  readonly connections: readonly CalendarSyncConnection[];
+  readonly calendars?: readonly CalendarResource[];
+  readonly syncEngine: Pick<
+    MobileSyncEngine,
+    'getSnapshot' | 'subscribe' | 'subscribeEvents'
+  > | null;
+  readonly maxWaitMs: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Triggers upstream Calendar sync (`POST /api/v1/sync/connections/{id}/refresh`,
+ * `202 Accepted` `{ job_id }`) for every refreshable calendar-bearing connection
+ * whose state is not `reauthorization_required`. Subscribes to SSE `job.updated`
+ * strictly before issuing any POST and degrades non-fatally on offline,
+ * per-connection, and `409` Conflict errors.
+ */
+export async function triggerCalendarUpstreamSync(
+  options: TriggerCalendarUpstreamSyncOptions,
+): Promise<UpstreamSyncJobsResult> {
+  const { apiClient, isOffline, connections, calendars, syncEngine, maxWaitMs, signal } =
+    options;
+  if (isOffline || !apiClient || signal?.aborted) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  const targets = selectRefreshableCalendarConnections(connections, calendars);
+  if (targets.length === 0) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  return runUpstreamSyncAndWaitForJobs({
+    syncEngine,
+    maxWaitMs,
+    signal,
+    enqueue: async (enqueueSignal) => {
+      const settled = await Promise.allSettled(
+        targets.map(async (conn) => {
+          const res = await apiClient.POST('/api/v1/sync/connections/{id}/refresh', {
+            params: { path: { id: conn.id } },
+            signal: enqueueSignal,
+          });
+          if (res.response.ok && typeof res.data?.job_id === 'string' && res.data.job_id.trim()) {
+            return res.data.job_id.trim();
+          }
+          return null;
+        }),
+      );
+      const jobIds: string[] = [];
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value) {
+          jobIds.push(entry.value);
+        }
+      }
+      return jobIds;
+    },
+  });
 }

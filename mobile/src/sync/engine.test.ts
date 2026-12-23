@@ -1210,4 +1210,361 @@ describe('MobileSyncEngine', () => {
       temp.cleanup();
     }
   });
+
+  it('exposes subscribeEvents for operational SSE job.updated events without interfering with query invalidation', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const streams: ControllableSseStream[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(JSON.stringify({ items: [], latest_seq: 3, has_more: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+    });
+
+    try {
+      queryClient.setQueryData(['jobs'], [{ id: 'job_1', status: 'queued' }]);
+      const received: { event: string; jobId?: unknown; status?: unknown }[] = [];
+      let resolveJobDone!: () => void;
+      const jobDone = new Promise<void>((resolve) => {
+        resolveJobDone = resolve;
+      });
+
+      const unsubThrowing = engine.subscribeEvents(() => {
+        throw new Error('subscriber failure must be isolated');
+      });
+      const unsubHealthy = engine.subscribeEvents((ev) => {
+        received.push({
+          event: ev.event,
+          jobId: ev.payload?.job_id,
+          status: ev.payload?.status,
+        });
+        if (ev.event === 'job.updated' && ev.payload?.status === 'succeeded') {
+          resolveJobDone();
+        }
+      });
+
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(streams).toHaveLength(1);
+
+      streams[0]!.push(
+        'event: job.updated\n' +
+          'data: {"job_id":"job_mail_1","kind":"mail.sync","status":"running"}\n\n' +
+          'event: job.updated\n' +
+          'data: {"job_id":"job_mail_1","kind":"mail.sync","status":"succeeded"}\n\n',
+      );
+
+      await jobDone;
+      expect(received).toEqual([
+        { event: 'job.updated', jobId: 'job_mail_1', status: 'running' },
+        { event: 'job.updated', jobId: 'job_mail_1', status: 'succeeded' },
+      ]);
+      // Query invalidation for operational `job.updated` still ran normally.
+      expect(queryClient.getQueryState(['jobs'])?.isInvalidated).toBe(true);
+
+      // Unsubscribing stops future event delivery cleanly.
+      unsubThrowing();
+      unsubHealthy();
+      let resolveNext!: () => void;
+      const nextObserved = new Promise<void>((resolve) => {
+        resolveNext = resolve;
+      });
+      const unsubProbe = engine.subscribeEvents(() => resolveNext());
+      streams[0]!.push(
+        'event: job.updated\ndata: {"job_id":"job_mail_2","kind":"mail.sync","status":"succeeded"}\n\n',
+      );
+      await nextObserved;
+      unsubProbe();
+      expect(received).toHaveLength(2);
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('catchUpNow runs awaitable delta catch-up without tearing down a healthy foreground SSE stream and honors abort without closing SSE', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const streams: ControllableSseStream[] = [];
+
+    let catchUpCall = 0;
+    let resolveHangingCatchUpStarted!: () => void;
+    const hangingCatchUpStarted = new Promise<void>((resolve) => {
+      resolveHangingCatchUpStarted = resolve;
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/sync/changes')) {
+        catchUpCall += 1;
+        if (catchUpCall === 1) {
+          return new Response(JSON.stringify({ items: [], latest_seq: 10, has_more: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (catchUpCall === 2) {
+          expect(url).toContain('since=10');
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  seq: 11,
+                  pillar: 'mail',
+                  resource_type: 'mail_message',
+                  resource_id: 'msg_11',
+                  op: 'upsert',
+                },
+              ],
+              latest_seq: 11,
+              has_more: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        // Third catch-up hangs until caller aborts its signal.
+        resolveHangingCatchUpStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      clock,
+      fetchImpl,
+    });
+
+    try {
+      queryClient.setQueryData(['mail', 'list'], { items: [] });
+
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(streams).toHaveLength(1);
+      expect(engine.getSnapshot().cursor).toBe('10');
+
+      // Healthy foreground SSE: catchUpNow must fetch deltas and advance cursor
+      // WITHOUT closing or reopening the active SSE stream.
+      const result = await engine.catchUpNow();
+      expect(result.status).toBe('caught_up');
+      if (result.status === 'caught_up') {
+        expect(result.cursor).toBe('11');
+        expect(result.changesApplied).toBe(1);
+      }
+      expect(streams).toHaveLength(1);
+      expect(streams[0]!.isClosed()).toBe(false);
+      expect(engine.getSnapshot().sseState).toBe('connected');
+      expect(engine.getSnapshot().cursor).toBe('11');
+      expect(queryClient.getQueryState(['mail', 'list'])?.isInvalidated).toBe(true);
+
+      // Aborting a hung catchUpNow request returns 'aborted' without tearing down SSE.
+      const callerAbort = new AbortController();
+      const abortedPromise = engine.catchUpNow({ signal: callerAbort.signal });
+      await hangingCatchUpStarted;
+      callerAbort.abort();
+      const abortedResult = await abortedPromise;
+      expect(abortedResult).toEqual({ status: 'aborted' });
+      expect(streams).toHaveLength(1);
+      expect(streams[0]!.isClosed()).toBe(false);
+      expect(engine.getSnapshot().sseState).toBe('connected');
+    } finally {
+      engine.stop();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('catchUpNow performs full reconnect recovery when SSE is disconnected or stale and resolves as soon as catch-up completes', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const sharedReachability = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: 0,
+    });
+
+    let serverHealthy = false;
+    let latestSeq = 4;
+    const streams: ControllableSseStream[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (!serverHealthy) {
+        throw new TypeError('Network unavailable');
+      }
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(
+          JSON.stringify({ items: [], latest_seq: latestSeq, has_more: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      reachability: sharedReachability,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 30_000, maxDelayMs: 30_000 },
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'reconnecting' && s.reachability.status === 'offline',
+      );
+      expect(streams).toHaveLength(0);
+
+      // Case 1: disconnected / waiting on 30s backoff. Server recovers; catchUpNow
+      // immediately reconnects without waiting on backoff and resolves on catch-up.
+      serverHealthy = true;
+      latestSeq = 8;
+      const recovered = await engine.catchUpNow();
+      expect(recovered.status).toBe('caught_up');
+      if (recovered.status === 'caught_up') {
+        expect(recovered.cursor).toBe('8');
+      }
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(streams).toHaveLength(1);
+
+      // Case 2: stale SSE stream (still 'connected' locally while reachability is offline).
+      sharedReachability.recordFailure('instance_unreachable', { immediate: true });
+      expect(engine.getSnapshot().sseState).toBe('connected');
+      expect(engine.getSnapshot().reachability.status).toBe('offline');
+
+      latestSeq = 12;
+      const staleRecovery = await engine.catchUpNow();
+      expect(staleRecovery.status).toBe('caught_up');
+      if (staleRecovery.status === 'caught_up') {
+        expect(staleRecovery.cursor).toBe('12');
+      }
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'connected' && s.reachability.status === 'online',
+      );
+      expect(streams).toHaveLength(2);
+      expect(streams[0]!.isClosed()).toBe(true);
+
+      // Case 3: reconnect recovery does NOT inherit a tiny pull-to-refresh requestTimeoutMs
+      // (a short caller signal aborts only the caller wait while background recovery uses
+      // the engine's standard timeout).
+      const { clock: recoveryClock, pendingDelays } = createManualClock();
+      const recoveryStorage = await temp.open();
+      try {
+        let resolveSlowCatchUp!: (res: Response) => void;
+        let resolveSlowFetchStarted!: () => void;
+        const slowFetchStarted = new Promise<void>((resolve) => {
+          resolveSlowFetchStarted = resolve;
+        });
+        let catchUpAttempt = 0;
+        const slowEngine = createMobileSyncEngine({
+          instanceUrl: 'https://outpost.example.test',
+          cacheStore: recoveryStorage.cache,
+          queryClient,
+          authSession: createAuthSession(),
+          foregroundLifecycle: lifecycle.source,
+          clock: recoveryClock,
+          backoff: { initialDelayMs: 30_000, maxDelayMs: 30_000 },
+          fetchImpl: async (input, init) => {
+            const url = typeof input === 'string' ? input : input.toString();
+            if (url.includes('/api/v1/sync/changes')) {
+              catchUpAttempt += 1;
+              if (catchUpAttempt === 1) {
+                throw new TypeError('offline');
+              }
+              resolveSlowFetchStarted();
+              return new Promise<Response>((resolve) => {
+                resolveSlowCatchUp = resolve;
+              });
+            }
+            return createControllableSseStream({}, init?.signal).response;
+          },
+        });
+        slowEngine.start();
+        await waitForSnapshot(slowEngine, (s) => s.sseState === 'reconnecting');
+
+        const callerAbort = new AbortController();
+        const pending = slowEngine.catchUpNow({
+          signal: callerAbort.signal,
+          requestTimeoutMs: 50,
+        });
+        // Reconnect catch-up must arm the standard 8000ms timeout, NOT 50ms!
+        await slowFetchStarted;
+        expect(pendingDelays()).toContain(8_000);
+        expect(pendingDelays()).not.toContain(50);
+
+        callerAbort.abort();
+        expect(await pending).toEqual({ status: 'aborted' });
+
+        resolveSlowCatchUp(
+          new Response(JSON.stringify({ items: [], latest_seq: 1, has_more: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+        await waitForSnapshot(slowEngine, (s) => s.sseState === 'connected');
+        slowEngine.stop();
+      } finally {
+        await recoveryStorage.close();
+      }
+    } finally {
+      engine.stop();
+      sharedReachability.dispose();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
 });

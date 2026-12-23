@@ -11,6 +11,7 @@ export {
   DEFAULT_SSE_INITIAL_BACKOFF_MS,
   DEFAULT_SSE_MAX_BACKOFF_MS,
   createMobileSyncEngine,
+  type CatchUpNowOptions,
   type MobileSyncEngine,
   type MobileSyncEngineOptions,
   type SyncBackoffConfig,
@@ -54,12 +55,21 @@ export {
   type SseStreamOutcome,
 } from './sse';
 export {
+  DEFAULT_SSE_READY_WAIT_MS,
+  TERMINAL_SYNC_JOB_STATUSES,
+  runUpstreamSyncAndWaitForJobs,
+  type RunUpstreamSyncJobsOptions,
+  type UpstreamSyncJobsResult,
+} from './job-waiter';
+export {
   MOBILE_PROTOCOL_HEADER,
   createSystemSyncClock,
   type AppTooOldDetails,
   type SyncAuthSession,
   type SyncChangeItem,
   type SyncClock,
+  type SyncEngineEvent,
+  type SyncEngineEventListener,
   type SyncEngineListener,
   type SyncEngineSnapshot,
   type SyncSseState,

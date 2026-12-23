@@ -1454,21 +1454,19 @@ describe('NotesScreen (live Notes App)', () => {
 
   it('wires Notes pull-to-refresh through shared usePullToRefresh to trigger live syncEngine catch-up and queue flush', async () => {
     const server = createFakeNotesServer();
-    let listeners: ((snapshot: { sseState: string }) => void)[] = [];
     const syncEngine = {
       getSnapshot: jest.fn(() => ({ sseState: 'connected' })),
-      subscribe: jest.fn((cb: (snapshot: { sseState: string }) => void) => {
-        listeners.push(cb);
-        return () => {
-          listeners = listeners.filter((l) => l !== cb);
-        };
-      }),
-      triggerSyncNow: jest.fn(() => {
-        for (const l of listeners) {
-          l({ sseState: 'catching_up' });
-          l({ sseState: 'connected' });
-        }
-      }),
+      subscribe: jest.fn(() => () => undefined),
+      subscribeEvents: jest.fn(() => () => undefined),
+      triggerSyncNow: jest.fn(),
+      catchUpNow: jest.fn(async () => ({
+        status: 'caught_up' as const,
+        previousCursor: '1',
+        cursor: '2',
+        changesApplied: 0,
+        pagesFetched: 1,
+        changes: [],
+      })),
     };
     const emptyQueueSnapshot = {
       items: [],
@@ -1509,7 +1507,8 @@ describe('NotesScreen (live Notes App)', () => {
       refreshControl.props.onRefresh();
     });
 
-    await waitFor(() => expect(syncEngine.triggerSyncNow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(1));
+    expect(syncEngine.triggerSyncNow).not.toHaveBeenCalled();
     expect(queueEngine.flush).toHaveBeenCalledWith({ ignoreBackoff: true });
     await waitFor(() => expect(server.count('GET', '/api/v1/notes')).toBeGreaterThan(listFetchesBefore));
   });

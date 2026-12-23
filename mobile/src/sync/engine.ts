@@ -9,7 +9,11 @@ import type {
 } from '../core/contracts';
 import { normalizeInstanceUrl, type HostHttpScheduler } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
-import { runDeltaCatchUp } from './catch-up';
+import {
+  persistSyncCursorMonotonic,
+  runDeltaCatchUp,
+  type DeltaCatchUpResult,
+} from './catch-up';
 import {
   invalidateAllSyncQueries,
   invalidateQueriesForChanges,
@@ -28,6 +32,8 @@ import {
   type SyncAuthSession,
   type SyncChangeItem,
   type SyncClock,
+  type SyncEngineEvent,
+  type SyncEngineEventListener,
   type SyncEngineListener,
   type SyncEngineSnapshot,
   type SyncSseState,
@@ -84,14 +90,32 @@ export interface MobileSyncEngineOptions {
   readonly onEvent?: (event: EventSourceMessage) => void;
 }
 
+export interface CatchUpNowOptions {
+  /** Aborts waiting for (and, on healthy SSE, cancels) this catch-up request. */
+  readonly signal?: AbortSignal;
+  /** Optional per-request timeout (ms) forwarded to `runDeltaCatchUp`. */
+  readonly requestTimeoutMs?: number;
+}
+
 export interface MobileSyncEngine {
   readonly reachability: InstanceReachabilityTracker;
   start(): void;
   stop(): void;
   /** Immediately runs catch-up -> SSE when started, in foreground, and not halted. */
   triggerSyncNow(): void;
+  /**
+   * Runs an awaitable delta catch-up (`GET /api/v1/sync/changes`).
+   * Keeps a healthy foreground SSE stream (`connected` + `online`) intact instead
+   * of tearing it down; reserves full reconnect for disconnected/stale recovery.
+   */
+  catchUpNow(options?: CatchUpNowOptions): Promise<DeltaCatchUpResult>;
   getSnapshot(): SyncEngineSnapshot;
   subscribe(listener: SyncEngineListener): () => void;
+  /**
+   * Subscribes to incoming SSE frames (including operational `job.updated` and
+   * `sync.status` events) without interfering with query invalidation.
+   */
+  subscribeEvents(listener: SyncEngineEventListener): () => void;
 }
 
 function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
@@ -212,9 +236,12 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
   let nextBackoffMs = initialDelayMs;
   let consecutiveAuthRetries = 0;
   let lastError: string | null = null;
+  let lastAppTooOldDetails: AppTooOldDetails = {};
+  let lastTerminalReason: TerminalWipeReason = 'auth_revoked';
   let eventWorkTail: Promise<void> = Promise.resolve();
 
   const listeners = new Set<SyncEngineListener>();
+  const eventListeners = new Set<SyncEngineEventListener>();
   let snapshot: SyncEngineSnapshot = buildSnapshot();
 
   function buildSnapshot(): SyncEngineSnapshot {
@@ -352,8 +379,45 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     };
   }
 
+  function emitEvent(
+    msg: EventSourceMessage,
+    payload: Readonly<Record<string, unknown>> | null,
+  ): void {
+    if (eventListeners.size === 0) {
+      return;
+    }
+    const engineEvent: SyncEngineEvent = {
+      event: msg.event ?? 'message',
+      data: msg.data,
+      ...(msg.id !== undefined ? { id: msg.id } : {}),
+      payload,
+    };
+    for (const listener of [...eventListeners]) {
+      if (!eventListeners.has(listener)) {
+        continue;
+      }
+      try {
+        listener(engineEvent);
+      } catch {
+        // Isolate operational subscriber errors from sync processing and invalidation.
+      }
+    }
+  }
+
+  function isForegroundSseHealthy(): boolean {
+    return (
+      started &&
+      !permanentlyHalted &&
+      foregroundLifecycle.getState() === 'foreground' &&
+      sseState === 'connected' &&
+      reachability.getState().status === 'online' &&
+      activeController !== null
+    );
+  }
+
   function haltAppTooOld(details: AppTooOldDetails): void {
     permanentlyHalted = true;
+    lastAppTooOldDetails = details;
     generation += 1;
     abortActiveWork();
     stopHealthProbe();
@@ -368,6 +432,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       return;
     }
     permanentlyHalted = true;
+    lastTerminalReason = reason;
     generation += 1;
     abortActiveWork();
     stopHealthProbe();
@@ -424,6 +489,8 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       return;
     }
 
+    const parsedPayload = parseJsonObjectSafe(msg.data);
+
     if (msg.event === 'item.changed') {
       const change = parseItemChangedEvent(msg);
       if (change) {
@@ -460,7 +527,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
           }
           if (gapCatchUp.status === 'caught_up') {
             const caughtCursor = parseLatestSeq(gapCatchUp.cursor);
-            if (caughtCursor !== undefined) {
+            if (caughtCursor !== undefined && (currentCursor === null || caughtCursor > currentCursor)) {
               currentCursor = caughtCursor;
             }
             lastSyncAt = clock.nowIso();
@@ -504,45 +571,64 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
             return;
           }
           if (currentCursor === null || seq > currentCursor) {
-            await cacheStore.setSyncCursor(seq, nowIso);
+            const persisted = await persistSyncCursorMonotonic(cacheStore, seq, nowIso);
             if (!isCurrent(gen)) {
               return;
             }
-            currentCursor = seq;
+            currentCursor = persisted;
           }
           lastSyncAt = nowIso;
           emitSnapshot();
         }
       }
     } else if (msg.event) {
-      const payload = parseJsonObjectSafe(msg.data);
-      invalidateQueriesForOperationalEvent(queryClient, msg.event, payload);
+      invalidateQueriesForOperationalEvent(queryClient, msg.event, parsedPayload);
     }
 
     if (isCurrent(gen)) {
       onEvent?.(msg);
+      emitEvent(msg, parsedPayload);
     }
   }
 
-  async function runSyncCycle(cycle: {
-    readonly gen: number;
-    readonly signal: AbortSignal;
-  }): Promise<void> {
+  interface SyncCycleOptions {
+    readonly onCatchUpSettled?: (result: DeltaCatchUpResult) => void;
+  }
+
+  async function runSyncCycle(
+    cycle: {
+      readonly gen: number;
+      readonly signal: AbortSignal;
+    },
+    cycleOptions?: SyncCycleOptions,
+  ): Promise<void> {
     const { gen, signal } = cycle;
     if (!isCurrent(gen)) {
+      cycleOptions?.onCatchUpSettled?.({ status: 'aborted' });
       return;
     }
 
     try {
-      await runSyncCycleInner(gen, signal);
+      await runSyncCycleInner(gen, signal, cycleOptions);
     } catch (error) {
+      cycleOptions?.onCatchUpSettled?.({
+        status: 'error',
+        retryable: true,
+        error,
+      });
       if (isCurrent(gen)) {
         scheduleReconnect(gen, formatError(error));
       }
+    } finally {
+      cycleOptions?.onCatchUpSettled?.({ status: 'aborted' });
     }
   }
 
-  async function runSyncCycleInner(gen: number, signal: AbortSignal): Promise<void> {
+  async function runSyncCycleInner(
+    gen: number,
+    signal: AbortSignal,
+    cycleOptions?: SyncCycleOptions,
+  ): Promise<void> {
     // Step 1: Delta catch-up ALWAYS completes BEFORE opening the foreground SSE stream.
     sseState = 'catching_up';
     lastError = null;
@@ -569,38 +655,50 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     });
 
     if (!isCurrent(gen)) {
+      cycleOptions?.onCatchUpSettled?.({ status: 'aborted' });
       return;
     }
 
     switch (catchUpResult.status) {
-      case 'caught_up':
-        currentCursor = parseLatestSeq(catchUpResult.cursor) ?? currentCursor;
+      case 'caught_up': {
+        const caughtCursor = parseLatestSeq(catchUpResult.cursor);
+        if (caughtCursor !== undefined && (currentCursor === null || caughtCursor > currentCursor)) {
+          currentCursor = caughtCursor;
+        }
         lastSyncAt = clock.nowIso();
         emitSnapshot();
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         break;
+      }
       case 'rebuilt':
         currentCursor =
           catchUpResult.cursor !== null ? (parseLatestSeq(catchUpResult.cursor) ?? null) : null;
         lastSyncAt = clock.nowIso();
         emitSnapshot();
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         break;
       case 'app_too_old':
         haltAppTooOld({
           minMobileProtocolRevision: catchUpResult.minMobileProtocolRevision,
           serverVersion: catchUpResult.serverVersion,
         });
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         return;
       case 'terminal_rejected':
         await haltRevoked(catchUpResult.reason);
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         return;
       case 'signed_out':
         sseState = 'stopped';
         emitSnapshot();
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         return;
       case 'aborted':
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         return;
       case 'error':
         scheduleReconnect(gen, formatError(catchUpResult.error));
+        cycleOptions?.onCatchUpSettled?.(catchUpResult);
         return;
     }
 
@@ -937,16 +1035,210 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     void runSyncCycle(beginNewGeneration());
   }
 
+  async function catchUpNow(catchUpOptions?: CatchUpNowOptions): Promise<DeltaCatchUpResult> {
+    const callerSignal = catchUpOptions?.signal;
+    if (permanentlyHalted) {
+      if (sseState === 'blocked_app_too_old') {
+        return {
+          status: 'app_too_old',
+          ...lastAppTooOldDetails,
+        };
+      }
+      return {
+        status: 'terminal_rejected',
+        reason: lastTerminalReason,
+      };
+    }
+    if (!started || foregroundLifecycle.getState() !== 'foreground' || callerSignal?.aborted) {
+      return { status: 'aborted' };
+    }
+
+    // Healthy foreground SSE stream: run delta catch-up in place without tearing down
+    // the live stream, serialized on `eventWorkTail` to keep cursor advancement ordered.
+    if (isForegroundSseHealthy() && activeController) {
+      const gen = generation;
+      const streamSignal = activeController.signal;
+      const requestController = new AbortController();
+      const onCallerAbort = () => requestController.abort();
+      const onStreamAbort = () => requestController.abort();
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      streamSignal.addEventListener('abort', onStreamAbort, { once: true });
+      if (callerSignal?.aborted || streamSignal.aborted) {
+        requestController.abort();
+      }
+
+      let result: DeltaCatchUpResult = { status: 'aborted' };
+      const runInlineCatchUp = async (): Promise<void> => {
+        if (requestController.signal.aborted || !isCurrent(gen)) {
+          result = { status: 'aborted' };
+          return;
+        }
+        try {
+          const catchUpResult = await runDeltaCatchUp({
+            instanceUrl: baseUrl,
+            cacheStore,
+            queryClient,
+            authSession,
+            fetchImpl,
+            scheduler,
+            protocolRevision,
+            pillars,
+            pageLimit,
+            maxPages,
+            requestTimeoutMs: catchUpOptions?.requestTimeoutMs,
+            signal: requestController.signal,
+            reachability,
+            clock,
+            invalidationRegistry,
+            onTimeoutProbe: onCatchUpTimeoutProbe,
+            onRebuildCache: rebuildCache,
+            nowIso: () => clock.nowIso(),
+          });
+          result = catchUpResult;
+          if (!isCurrent(gen)) {
+            return;
+          }
+          switch (catchUpResult.status) {
+            case 'caught_up': {
+              const caughtCursor = parseLatestSeq(catchUpResult.cursor);
+              if (
+                caughtCursor !== undefined &&
+                (currentCursor === null || caughtCursor > currentCursor)
+              ) {
+                currentCursor = caughtCursor;
+              }
+              lastSyncAt = clock.nowIso();
+              lastError = null;
+              emitSnapshot();
+              break;
+            }
+            case 'rebuilt':
+              currentCursor =
+                catchUpResult.cursor !== null
+                  ? (parseLatestSeq(catchUpResult.cursor) ?? null)
+                  : null;
+              lastSyncAt = clock.nowIso();
+              lastError = null;
+              emitSnapshot();
+              break;
+            case 'app_too_old':
+              haltAppTooOld({
+                minMobileProtocolRevision: catchUpResult.minMobileProtocolRevision,
+                serverVersion: catchUpResult.serverVersion,
+              });
+              break;
+            case 'terminal_rejected':
+              await haltRevoked(catchUpResult.reason);
+              break;
+            case 'signed_out':
+              abortActiveWork();
+              sseState = 'stopped';
+              emitSnapshot();
+              break;
+            case 'error':
+              lastError = formatError(catchUpResult.error);
+              emitSnapshot();
+              break;
+            case 'aborted':
+              break;
+          }
+        } catch (error) {
+          result = {
+            status: 'error',
+            retryable: true,
+            error,
+          };
+          if (isCurrent(gen)) {
+            lastError = formatError(error);
+            emitSnapshot();
+          }
+        }
+      };
+
+      const queuedWork = eventWorkTail.then(runInlineCatchUp, runInlineCatchUp);
+      eventWorkTail = queuedWork.catch(() => undefined);
+
+      try {
+        if (!callerSignal) {
+          await queuedWork;
+          return result;
+        }
+        await new Promise<void>((resolve) => {
+          if (callerSignal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => resolve();
+          callerSignal.addEventListener('abort', onAbort, { once: true });
+          void queuedWork.finally(() => {
+            callerSignal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        return callerSignal.aborted ? { status: 'aborted' } : result;
+      } finally {
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+        streamSignal.removeEventListener('abort', onStreamAbort);
+      }
+    }
+
+    // Disconnected, reconnecting, or stale stream: perform full reconnect recovery
+    // and resolve as soon as Step 1 (delta catch-up) completes.
+    resetBackoff();
+    let settled = false;
+    let resolveCatchUp!: (res: DeltaCatchUpResult) => void;
+    const catchUpPromise = new Promise<DeltaCatchUpResult>((resolve) => {
+      resolveCatchUp = resolve;
+    });
+    const settleCatchUp = (res: DeltaCatchUpResult) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolveCatchUp(res);
+    };
+
+    // Reconnect recovery intentionally uses the engine's standard catch-up timeout
+    // so a short remaining pull-to-refresh budget never aborts background recovery
+    // prematurely; `callerSignal` already bounds how long `catchUpNow` waits.
+    void runSyncCycle(beginNewGeneration(), {
+      onCatchUpSettled: settleCatchUp,
+    });
+
+    if (!callerSignal) {
+      return catchUpPromise;
+    }
+    return new Promise<DeltaCatchUpResult>((resolve) => {
+      if (callerSignal.aborted) {
+        resolve({ status: 'aborted' });
+        return;
+      }
+      const onAbort = () => resolve({ status: 'aborted' });
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+      void catchUpPromise.then((res) => {
+        callerSignal.removeEventListener('abort', onAbort);
+        resolve(res);
+      });
+    });
+  }
+
   return {
     reachability,
     start,
     stop,
     triggerSyncNow,
+    catchUpNow,
     getSnapshot: () => snapshot,
     subscribe(listener) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    subscribeEvents(listener) {
+      eventListeners.add(listener);
+      return () => {
+        eventListeners.delete(listener);
       };
     },
   };
