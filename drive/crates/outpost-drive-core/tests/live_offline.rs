@@ -712,7 +712,21 @@ async fn prove_lock_vs_wipe_end_to_end(server: &LiveOutpostServer, is_s3: bool) 
         fs::read(&unsent_staged_abs).unwrap(),
         b"flight-work-survives-lock"
     );
-    assert_eq!(storage_u1.list_conflicts().unwrap().len(), 1);
+    let conflicts_after_lock = storage_u1.list_conflicts().unwrap();
+    assert_eq!(conflicts_after_lock.len(), 1);
+    let locked_cnf_rel = conflicts_after_lock[0]
+        .server_copy_path
+        .as_deref()
+        .expect("server conflict copy path must persist across lock");
+    let locked_cnf_abs = storage_u1
+        .paths()
+        .resolve_durable_relative_path(locked_cnf_rel)
+        .unwrap();
+    assert_eq!(
+        fs::read(&locked_cnf_abs).unwrap(),
+        b"v2-server-diverged",
+        "read-only server conflict copy file on disk MUST survive lock"
+    );
 
     // 6. SAME User signs back in -> unlocks, replays preserved Pending Change, re-syncs Available Offline!
     drop(engine_u1);
@@ -1357,6 +1371,199 @@ async fn live_local_disk_causal_replay_tus_share_link_hold_conflicts_and_lock_wi
         other => panic!("expected ResolvedKeepMine recreating file, got {other:?}"),
     }
     assert!(engine_resumed.list_conflicts().unwrap().is_empty());
+
+    // 4b. Post-conflict edits + folder-create/rename collisions + bulk KeepMine/KeepServer + transient 401 recovery!
+    let pc_km_up = server
+        .web_upload_file(None, "post_cnf_km.md", b"v1", None)
+        .await;
+    let pc_km_id = pc_km_up["id"].as_str().unwrap().to_string();
+    let pc_km_etag = pc_km_up["etag"].as_str().unwrap().to_string();
+
+    let pc_ks_up = server
+        .web_upload_file(None, "post_cnf_ks.md", b"v1", None)
+        .await;
+    let pc_ks_id = pc_ks_up["id"].as_str().unwrap().to_string();
+    let pc_ks_etag = pc_ks_up["etag"].as_str().unwrap().to_string();
+
+    let pc_kb_up = server
+        .web_upload_file(None, "post_cnf_kb.md", b"v1", None)
+        .await;
+    let pc_kb_id = pc_kb_up["id"].as_str().unwrap().to_string();
+    let pc_kb_etag = pc_kb_up["etag"].as_str().unwrap().to_string();
+
+    // Server file occupying folder name "CollidingDir" + two files for rename collision.
+    let _dir_blocker = server
+        .web_upload_file(None, "CollidingDir", b"server-file-not-folder", None)
+        .await;
+    let ren_src = server
+        .web_upload_file(None, "ren_src.txt", b"src", None)
+        .await;
+    let ren_src_id = ren_src["id"].as_str().unwrap().to_string();
+    let _ren_dst = server
+        .web_upload_file(None, "ren_dst.txt", b"dst-server", None)
+        .await;
+
+    sync_engine.initial_sync(&tok).await.unwrap();
+
+    // Remote edits trigger 412 conflicts.
+    server
+        .web_upload_file(None, "post_cnf_km.md", b"srv-km", Some(&pc_km_etag))
+        .await;
+    server
+        .web_upload_file(None, "post_cnf_ks.md", b"srv-ks", Some(&pc_ks_etag))
+        .await;
+    server
+        .web_upload_file(None, "post_cnf_kb.md", b"srv-kb", Some(&pc_kb_etag))
+        .await;
+
+    engine_resumed
+        .queue_edit_file(&pc_km_id, b"local-km-first")
+        .unwrap();
+    engine_resumed
+        .queue_edit_file(&pc_ks_id, b"local-ks-first")
+        .unwrap();
+    engine_resumed
+        .queue_edit_file(&pc_kb_id, b"local-kb-first")
+        .unwrap();
+    let fld_col = engine_resumed
+        .queue_create_folder(None, "CollidingDir")
+        .unwrap();
+    let _fld_col_child = engine_resumed
+        .queue_create_file(fld_col.item_id.as_deref(), "inside.txt", b"child-survives")
+        .unwrap();
+    engine_resumed
+        .queue_rename(&ren_src_id, "ren_dst.txt")
+        .unwrap();
+
+    // First try replaying with a bad/expired token -> transient 401 MUST leave queue `queued`!
+    let bad_tok_rep = engine_resumed
+        .replay_all("expired-invalid-token")
+        .await
+        .unwrap();
+    assert!(bad_tok_rep.stopped_transient_error.is_some());
+    assert!(bad_tok_rep.failed.is_empty());
+
+    // Now replay with valid token -> holds the 5 conflicts cleanly!
+    let rep_4b = engine_resumed.replay_all(&tok).await.unwrap();
+    assert!(
+        rep_4b.failed.is_empty(),
+        "unexpected 4b failures: {:?}",
+        rep_4b.failed
+    );
+    assert_eq!(rep_4b.conflicts_held.len(), 5);
+
+    // User saves AGAIN after conflicts appeared!
+    engine_resumed
+        .queue_edit_file(&pc_km_id, b"local-km-newest")
+        .unwrap();
+    engine_resumed
+        .queue_edit_file(&pc_ks_id, b"local-ks-must-be-discarded")
+        .unwrap();
+    engine_resumed
+        .queue_edit_file(&pc_kb_id, b"local-kb-newest")
+        .unwrap();
+
+    let pc_km_cnf = storage.get_conflict_by_item_id(&pc_km_id).unwrap().unwrap();
+    let pc_ks_cnf = storage.get_conflict_by_item_id(&pc_ks_id).unwrap().unwrap();
+    let pc_kb_cnf = storage.get_conflict_by_item_id(&pc_kb_id).unwrap().unwrap();
+
+    // Bulk KeepMine on pc_km -> uploads newest edit with zero self-412!
+    let bulk_km = engine_resumed
+        .resolve_conflicts_bulk(&tok, &[pc_km_cnf.id], ConflictResolution::KeepMine)
+        .await
+        .unwrap();
+    assert!(bulk_km.failed.is_empty());
+    assert_eq!(
+        client
+            .download_item_full(&tok, &pc_km_id, None, true)
+            .await
+            .unwrap()
+            .bytes,
+        b"local-km-newest"
+    );
+
+    // Bulk KeepServer on pc_ks -> discards post-conflict edit so replay_all does NOT overwrite server!
+    let bulk_ks = engine_resumed
+        .resolve_conflicts_bulk(&tok, &[pc_ks_cnf.id], ConflictResolution::KeepServer)
+        .await
+        .unwrap();
+    assert!(bulk_ks.failed.is_empty());
+
+    // KeepBoth on pc_kb -> folds newest post-conflict edit into the conflict copy!
+    match engine_resumed
+        .resolve_conflict(&tok, &pc_kb_cnf.id, ConflictResolution::KeepBoth)
+        .await
+        .unwrap()
+    {
+        ConflictResolutionOutcome::ResolvedKeepBoth { conflict_copy, .. } => {
+            assert_eq!(
+                client
+                    .download_item_full(&tok, &conflict_copy.id, None, true)
+                    .await
+                    .unwrap()
+                    .bytes,
+                b"local-kb-newest"
+            );
+        }
+        other => panic!("expected ResolvedKeepBoth, got {other:?}"),
+    }
+
+    // KeepBoth on CollidingDir folder collision -> creates conflict folder & remaps inside.txt!
+    let fld_cnf = storage
+        .get_conflict_by_item_id(fld_col.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    match engine_resumed
+        .resolve_conflict(&tok, &fld_cnf.id, ConflictResolution::KeepBoth)
+        .await
+        .unwrap()
+    {
+        ConflictResolutionOutcome::ResolvedKeepBoth { conflict_copy, .. } => {
+            assert_eq!(conflict_copy.kind, "folder");
+            assert_eq!(
+                conflict_copy.name,
+                "CollidingDir (Conflict from ThinkPad-Live 2026-12-23)"
+            );
+        }
+        other => panic!("expected folder ResolvedKeepBoth, got {other:?}"),
+    }
+
+    // KeepBoth on rename collision -> renames ren_src.txt to conflict-style name!
+    let ren_cnf = storage
+        .get_conflict_by_item_id(&ren_src_id)
+        .unwrap()
+        .unwrap();
+    match engine_resumed
+        .resolve_conflict(&tok, &ren_cnf.id, ConflictResolution::KeepBoth)
+        .await
+        .unwrap()
+    {
+        ConflictResolutionOutcome::ResolvedKeepBoth { conflict_copy, .. } => {
+            assert_eq!(
+                conflict_copy.name,
+                "ren_dst (Conflict from ThinkPad-Live 2026-12-23).txt"
+            );
+        }
+        other => panic!("expected rename ResolvedKeepBoth, got {other:?}"),
+    }
+
+    // Drain remaining queue: inside.txt uploads cleanly into the conflict folder, and pc_ks stays srv-ks!
+    let drain = engine_resumed.replay_all(&tok).await.unwrap();
+    assert!(drain.failed.is_empty());
+    assert!(drain.stopped_transient_error.is_none());
+    assert!(storage
+        .get_remote_item_by_path("CollidingDir (Conflict from ThinkPad-Live 2026-12-23)/inside.txt")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        client
+            .download_item_full(&tok, &pc_ks_id, None, true)
+            .await
+            .unwrap()
+            .bytes,
+        b"srv-ks",
+        "post-conflict edit MUST NOT overwrite server after KeepServer"
+    );
 
     // 5. Full lock-vs-wipe + same-User unlock + different-User wipe proof on Local Disk!
     prove_lock_vs_wipe_end_to_end(&server, false).await;

@@ -30,3 +30,4 @@ pub use protocol::{
     DRIVE_PROTOCOL_REVISION, HEADER_DRIVE_PROTOCOL, HEADER_LATEST_SEQ, OAUTH_CLIENT_ID,
     PARAM_DRIVE_PROTOCOL,
 };
+pub use revocation::{reconcile_accounts_on_sign_in, SignInReconciliation};

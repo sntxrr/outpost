@@ -129,7 +129,12 @@ pub fn reconcile_accounts_on_sign_in(
                 remove_dir_if_exists(&paths.cache_dir)?;
                 remove_dir_if_exists(&paths.data_dir)?;
                 report.completed_pending_wipe_for_same_user = true;
-            } else if acct.lock_status.locked {
+            } else if acct.lock_status.locked
+                || acct
+                    .pending_revocation
+                    .as_ref()
+                    .is_some_and(|p| p.action == RevocationAction::Lock)
+            {
                 let storage = AccountStorage::open(roots, signing_in_key)?;
                 storage.clear_locked()?;
                 storage.clear_pending_revocation()?;
@@ -137,7 +142,9 @@ pub fn reconcile_accounts_on_sign_in(
                 report.unlocked_same_user = true;
             }
         } else {
-            let _ = keystore.delete(&acct.account_key);
+            // Delete the other account's credentials BEFORE removing its durable directory
+            // so a keystore error can never leave orphaned tokens behind for an undiscoverable account.
+            keystore.delete(&acct.account_key)?;
             remove_dir_if_exists(&paths.cache_dir)?;
             remove_dir_if_exists(&paths.data_dir)?;
             report.wiped_other_accounts.push(acct.account_key);
