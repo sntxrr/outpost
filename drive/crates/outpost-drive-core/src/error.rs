@@ -108,6 +108,48 @@ pub enum DriveError {
     )]
     PreconditionFailed { item_id: String, message: String },
 
+    /// Drive write mutation hit HTTP `412 Precondition Failed` (`version_conflict`).
+    #[error("Drive version conflict: {message}")]
+    VersionConflict {
+        item_id: Option<String>,
+        existing_name: Option<String>,
+        current_etag: Option<String>,
+        updated_at: Option<String>,
+        message: String,
+    },
+
+    /// Drive write mutation hit HTTP `409 Conflict` (`already_exists`).
+    #[error("Drive name collision: {message}")]
+    NameConflict {
+        existing_name: Option<String>,
+        current_etag: Option<String>,
+        updated_at: Option<String>,
+        message: String,
+    },
+
+    /// `tus` v1.0 `PATCH /api/v1/uploads/{id}` returned `409 upload_offset_mismatch`.
+    #[error("tus upload {upload_id} offset mismatch (server offset is {server_offset})")]
+    TusOffsetMismatch {
+        upload_id: String,
+        server_offset: u64,
+    },
+
+    /// S3 Workspace already has an active storage mutation job (`409 storage_job_conflict`).
+    #[error("Drive storage job is currently active: {message}")]
+    StorageBusy { message: String },
+
+    /// Asynchronous S3 Drive job ended in `failed` or `cancelled`.
+    #[error("Drive job {job_id} ended with status {status}{}", last_error.as_deref().map(|e| format!(": {e}")).unwrap_or_default())]
+    DriveJobFailed {
+        job_id: String,
+        status: String,
+        last_error: Option<String>,
+    },
+
+    /// Referenced durable conflict record does not exist.
+    #[error("Drive conflict not found: {conflict_id}")]
+    ConflictNotFound { conflict_id: String },
+
     /// HTTP `416 Range Not Satisfiable` during a block Range download.
     #[error("requested byte range is not satisfiable for Drive item {item_id}")]
     RangeNotSatisfiable {

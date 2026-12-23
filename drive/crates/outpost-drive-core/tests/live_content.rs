@@ -1102,6 +1102,7 @@ async fn live_range_block_cache_lru_freshness_available_offline_free_up_space_an
             created_at: 30_001,
             state: "queued".to_string(),
             last_error: None,
+            ..Default::default()
         })
         .unwrap();
     let blocked = cache2

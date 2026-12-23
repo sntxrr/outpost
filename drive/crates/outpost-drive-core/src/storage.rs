@@ -36,7 +36,7 @@ const CACHEDIR_TAG_BODY: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Current forward-only schema version for the durable `durable.sqlite` database.
-pub const DURABLE_SCHEMA_VERSION: u32 = 2;
+pub const DURABLE_SCHEMA_VERSION: u32 = 4;
 
 const APP_DIR_NAME: &str = "outpost-drive";
 const ACCOUNT_STATE_INSTANCE_URL: &str = "instance_url";
@@ -47,6 +47,7 @@ const ACCOUNT_STATE_LOCKED_AT: &str = "locked_at";
 const ACCOUNT_STATE_PENDING_REVOCATION_ACTION: &str = "pending_revocation_action";
 const ACCOUNT_STATE_PENDING_REVOCATION_REASON: &str = "pending_revocation_reason";
 const ACCOUNT_STATE_VERIFICATION_PENDING_REASON: &str = "revocation_verification_pending_reason";
+const ACCOUNT_STATE_PENDING_CHANGE_SEQ: &str = "pending_change_seq";
 
 /// Root directories for the disposable cache tier and durable data tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +240,38 @@ impl AccountStoragePaths {
         validate_safe_item_filename(item_id)?;
         Ok(self.blocks_dir.join(format!("{item_id}.{block_index}.blk")))
     }
+
+    /// Returns a safe path inside `staged/` for storing an unsent `Pending Changes`
+    /// payload file, rejecting empty or path-traversal names.
+    pub fn staged_file_path(&self, filename: &str) -> Result<PathBuf> {
+        validate_safe_item_filename(filename)?;
+        Ok(self.staged_dir.join(filename))
+    }
+
+    /// Returns a safe path inside `conflicts/` for storing a read-only server conflict
+    /// copy, rejecting empty or path-traversal names.
+    pub fn conflict_file_path(&self, filename: &str) -> Result<PathBuf> {
+        validate_safe_item_filename(filename)?;
+        Ok(self.conflicts_dir.join(filename))
+    }
+
+    /// Resolves a stored relative path (such as `"staged/pch_1.bin"` or
+    /// `"conflicts/cnf_1.bin"`) strictly inside this account's durable directory.
+    pub fn resolve_durable_relative_path(&self, rel: &str) -> Result<PathBuf> {
+        let trimmed = rel.trim();
+        let (dir_name, file_name) = trimmed.split_once('/').ok_or_else(|| {
+            DriveError::InvalidConfig(format!("invalid durable relative path: {rel:?}"))
+        })?;
+        validate_safe_item_filename(file_name)?;
+        match dir_name {
+            "staged" => Ok(self.staged_dir.join(file_name)),
+            "conflicts" => Ok(self.conflicts_dir.join(file_name)),
+            "offline" => Ok(self.offline_dir.join(file_name)),
+            _ => Err(DriveError::InvalidConfig(format!(
+                "unsupported durable directory in relative path: {rel:?}"
+            ))),
+        }
+    }
 }
 
 /// Validates that an item ID is safe as a single filename inside `offline/` or `blocks/`.
@@ -357,7 +390,7 @@ pub struct AvailableOfflineMark {
 }
 
 /// Durable `Pending Changes` queue record (preserved across cache resets and `lock`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingChangeRecord {
     pub id: String,
     pub item_id: Option<String>,
@@ -369,10 +402,34 @@ pub struct PendingChangeRecord {
     pub created_at: i64,
     pub state: String,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub destination_parent_id: Option<String>,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub local_sha256: Option<String>,
+    #[serde(default)]
+    pub local_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub tus_upload_id: Option<String>,
+    #[serde(default)]
+    pub tus_offset: u64,
+    #[serde(default)]
+    pub active_job_id: Option<String>,
+    #[serde(default)]
+    pub trash_impact_confirmed: bool,
+    #[serde(default)]
+    pub conflict_id: Option<String>,
 }
 
 /// Durable unresolved Drive conflict record (preserved across cache resets and `lock`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictRecord {
     pub id: String,
     pub item_id: String,
@@ -386,6 +443,22 @@ pub struct ConflictRecord {
     pub server_source: Option<String>,
     pub reason: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub pending_change_id: Option<String>,
+    #[serde(default)]
+    pub local_copy_path: Option<String>,
+    #[serde(default)]
+    pub local_sha256: Option<String>,
+    #[serde(default)]
+    pub active_share_count: u64,
+    #[serde(default)]
+    pub affected_item_count: u64,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub server_parent_id: Option<String>,
+    #[serde(default)]
+    pub server_item_id: Option<String>,
 }
 
 /// Account lock state stored in the durable tier after a `lock` revocation.
@@ -1412,14 +1485,64 @@ impl AccountStorage {
         })
     }
 
-    /// Persists a durable `Pending Changes` record in `durable.sqlite`.
-    pub fn upsert_pending_change(&self, record: &PendingChangeRecord) -> Result<()> {
+    /// Allocates the next strictly monotonic sequence number for a new `Pending Changes`
+    /// record inside `durable.sqlite`.
+    pub fn next_pending_change_seq(&self) -> Result<i64> {
         self.with_durable(|conn| {
-            conn.execute(
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let next = alloc_pending_change_seq_tx(&tx)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok(next)
+        })
+    }
+
+    /// Persists a durable `Pending Changes` record in `durable.sqlite`.
+    /// When `record.seq == 0`, allocates the next monotonic sequence number atomically.
+    pub fn upsert_pending_change(&self, record: &PendingChangeRecord) -> Result<()> {
+        let depends_json = if record.depends_on.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&record.depends_on)
+                    .map_err(|e| DriveError::StorageDb(format!("encode depends_on: {e}")))?,
+            )
+        };
+        let size_i64 = record
+            .local_size_bytes
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let tus_offset_i64 = i64::try_from(record.tus_offset).unwrap_or(i64::MAX);
+
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+            let seq = if record.seq > 0 {
+                let existing_counter = get_account_state(&tx, ACCOUNT_STATE_PENDING_CHANGE_SEQ)?
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                if record.seq > existing_counter {
+                    set_account_state(
+                        &tx,
+                        ACCOUNT_STATE_PENDING_CHANGE_SEQ,
+                        &record.seq.to_string(),
+                    )?;
+                }
+                record.seq
+            } else {
+                alloc_pending_change_seq_tx(&tx)?
+            };
+            tx.execute(
                 "INSERT OR REPLACE INTO pending_changes (
                     id, item_id, parent_id, op, payload_path,
-                    expected_write_etag, idempotency_key, created_at, state, last_error
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    expected_write_etag, idempotency_key, created_at, state, last_error,
+                    seq, name, destination_parent_id, local_path, local_sha256,
+                    local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                    active_job_id, trash_impact_confirmed, conflict_id
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22
+                )",
                 params![
                     record.id,
                     record.item_id,
@@ -1431,38 +1554,318 @@ impl AccountStorage {
                     record.created_at,
                     record.state,
                     record.last_error,
+                    seq,
+                    record.name,
+                    record.destination_parent_id,
+                    record.local_path,
+                    record.local_sha256,
+                    size_i64,
+                    depends_json,
+                    record.tus_upload_id,
+                    tus_offset_i64,
+                    record.active_job_id,
+                    i64::from(record.trash_impact_confirmed),
+                    record.conflict_id,
                 ],
             )
             .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
             Ok(())
         })
     }
 
-    /// Lists all durable `Pending Changes` ordered by creation timestamp.
+    /// Reads one durable `Pending Changes` record by ID.
+    pub fn get_pending_change(&self, id: &str) -> Result<Option<PendingChangeRecord>> {
+        self.with_durable(|conn| {
+            conn.query_row(
+                "SELECT id, item_id, parent_id, op, payload_path,
+                        expected_write_etag, idempotency_key, created_at, state, last_error,
+                        seq, name, destination_parent_id, local_path, local_sha256,
+                        local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                        active_job_id, trash_impact_confirmed, conflict_id
+                 FROM pending_changes WHERE id = ?1",
+                params![id],
+                row_to_pending_change,
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Atomically updates an existing `pending_changes` row ONLY if its current `state`
+    /// is still `expected_state` (compare-and-set). Returns `Ok(true)` if updated, or
+    /// `Ok(false)` if another worker transitioned the row out of `expected_state` (e.g.
+    /// from `queued` to `in_progress`).
+    pub fn update_pending_change_if_state(
+        &self,
+        record: &PendingChangeRecord,
+        expected_state: &str,
+    ) -> Result<bool> {
+        let depends_json = if record.depends_on.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&record.depends_on)
+                    .map_err(|e| DriveError::StorageDb(format!("encode depends_on: {e}")))?,
+            )
+        };
+        let size_i64 = record
+            .local_size_bytes
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let tus_offset_i64 = i64::try_from(record.tus_offset).unwrap_or(i64::MAX);
+
+        self.with_durable(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE pending_changes SET
+                        item_id = ?2,
+                        parent_id = ?3,
+                        op = ?4,
+                        payload_path = ?5,
+                        expected_write_etag = ?6,
+                        idempotency_key = ?7,
+                        created_at = ?8,
+                        state = ?9,
+                        last_error = ?10,
+                        name = ?11,
+                        destination_parent_id = ?12,
+                        local_path = ?13,
+                        local_sha256 = ?14,
+                        local_size_bytes = ?15,
+                        depends_on = ?16,
+                        tus_upload_id = ?17,
+                        tus_offset = ?18,
+                        active_job_id = ?19,
+                        trash_impact_confirmed = ?20,
+                        conflict_id = ?21
+                     WHERE id = ?1 AND state = ?22",
+                    params![
+                        record.id,
+                        record.item_id,
+                        record.parent_id,
+                        record.op,
+                        record.payload_path,
+                        record.expected_write_etag,
+                        record.idempotency_key,
+                        record.created_at,
+                        record.state,
+                        record.last_error,
+                        record.name,
+                        record.destination_parent_id,
+                        record.local_path,
+                        record.local_sha256,
+                        size_i64,
+                        depends_json,
+                        record.tus_upload_id,
+                        tus_offset_i64,
+                        record.active_job_id,
+                        i64::from(record.trash_impact_confirmed),
+                        record.conflict_id,
+                        expected_state,
+                    ],
+                )
+                .map_err(map_db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically inserts or updates `edit_record` AND deletes `temp_op_id` inside one
+    /// `durable.sqlite` transaction (only when `temp_op_id` is still in `state = 'queued'`).
+    /// Returns `Ok(true)` if the temp op was deleted atomically, or `Ok(false)` if the
+    /// temp op had already left `queued` (e.g. started uploading).
+    pub fn atomic_commit_edit_and_drop_queued_temp(
+        &self,
+        edit_record: &PendingChangeRecord,
+        coalesce_existing_queued: bool,
+        temp_op_id: Option<&str>,
+    ) -> Result<(PendingChangeRecord, bool)> {
+        let depends_json = if edit_record.depends_on.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&edit_record.depends_on)
+                    .map_err(|e| DriveError::StorageDb(format!("encode depends_on: {e}")))?,
+            )
+        };
+        let size_i64 = edit_record
+            .local_size_bytes
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let tus_offset_i64 = i64::try_from(edit_record.tus_offset).unwrap_or(i64::MAX);
+
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+
+            let mut dropped_temp = false;
+            if let Some(tid) = temp_op_id {
+                let removed = tx
+                    .execute(
+                        "DELETE FROM pending_changes WHERE id = ?1 AND state = 'queued'",
+                        params![tid],
+                    )
+                    .map_err(map_db_err)?;
+                dropped_temp = removed > 0;
+            }
+
+            let mut final_rec = edit_record.clone();
+            if coalesce_existing_queued {
+                let updated = tx
+                    .execute(
+                        "UPDATE pending_changes SET
+                            payload_path = ?2,
+                            local_sha256 = ?3,
+                            local_size_bytes = ?4,
+                            idempotency_key = ?5,
+                            tus_upload_id = NULL,
+                            tus_offset = 0,
+                            last_error = NULL
+                         WHERE id = ?1 AND state = 'queued'",
+                        params![
+                            final_rec.id,
+                            final_rec.payload_path,
+                            final_rec.local_sha256,
+                            size_i64,
+                            final_rec.idempotency_key,
+                        ],
+                    )
+                    .map_err(map_db_err)?;
+                if updated == 0 {
+                    // Existing op started uploading concurrently -> insert as a fresh queued edit.
+                    final_rec.id = format!("pch_{}", uuid::Uuid::new_v4().simple());
+                    final_rec.op = "edit".to_string();
+                    let seq = alloc_pending_change_seq_tx(&tx)?;
+                    final_rec.seq = seq;
+                    tx.execute(
+                        "INSERT INTO pending_changes (
+                            id, item_id, parent_id, op, payload_path,
+                            expected_write_etag, idempotency_key, created_at, state, last_error,
+                            seq, name, destination_parent_id, local_path, local_sha256,
+                            local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                            active_job_id, trash_impact_confirmed, conflict_id
+                        ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5,
+                            ?6, ?7, ?8, ?9, ?10,
+                            ?11, ?12, ?13, ?14, ?15,
+                            ?16, ?17, ?18, ?19,
+                            ?20, ?21, ?22
+                        )",
+                        params![
+                            final_rec.id,
+                            final_rec.item_id,
+                            final_rec.parent_id,
+                            final_rec.op,
+                            final_rec.payload_path,
+                            final_rec.expected_write_etag,
+                            final_rec.idempotency_key,
+                            final_rec.created_at,
+                            final_rec.state,
+                            final_rec.last_error,
+                            final_rec.seq,
+                            final_rec.name,
+                            final_rec.destination_parent_id,
+                            final_rec.local_path,
+                            final_rec.local_sha256,
+                            size_i64,
+                            depends_json,
+                            final_rec.tus_upload_id,
+                            tus_offset_i64,
+                            final_rec.active_job_id,
+                            i64::from(final_rec.trash_impact_confirmed),
+                            final_rec.conflict_id,
+                        ],
+                    )
+                    .map_err(map_db_err)?;
+                }
+            } else {
+                let seq = if final_rec.seq > 0 {
+                    final_rec.seq
+                } else {
+                    alloc_pending_change_seq_tx(&tx)?
+                };
+                final_rec.seq = seq;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pending_changes (
+                        id, item_id, parent_id, op, payload_path,
+                        expected_write_etag, idempotency_key, created_at, state, last_error,
+                        seq, name, destination_parent_id, local_path, local_sha256,
+                        local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                        active_job_id, trash_impact_confirmed, conflict_id
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18, ?19,
+                        ?20, ?21, ?22
+                    )",
+                    params![
+                        final_rec.id,
+                        final_rec.item_id,
+                        final_rec.parent_id,
+                        final_rec.op,
+                        final_rec.payload_path,
+                        final_rec.expected_write_etag,
+                        final_rec.idempotency_key,
+                        final_rec.created_at,
+                        final_rec.state,
+                        final_rec.last_error,
+                        final_rec.seq,
+                        final_rec.name,
+                        final_rec.destination_parent_id,
+                        final_rec.local_path,
+                        final_rec.local_sha256,
+                        size_i64,
+                        depends_json,
+                        final_rec.tus_upload_id,
+                        tus_offset_i64,
+                        final_rec.active_job_id,
+                        i64::from(final_rec.trash_impact_confirmed),
+                        final_rec.conflict_id,
+                    ],
+                )
+                .map_err(map_db_err)?;
+            }
+
+            let stored = tx
+                .query_row(
+                    "SELECT id, item_id, parent_id, op, payload_path,
+                            expected_write_etag, idempotency_key, created_at, state, last_error,
+                            seq, name, destination_parent_id, local_path, local_sha256,
+                            local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                            active_job_id, trash_impact_confirmed, conflict_id
+                     FROM pending_changes WHERE id = ?1",
+                    params![final_rec.id],
+                    row_to_pending_change,
+                )
+                .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            Ok((stored, dropped_temp))
+        })
+    }
+
+    /// Deletes one durable `Pending Changes` record by ID, returning `true` if a row was removed.
+    pub fn delete_pending_change(&self, id: &str) -> Result<bool> {
+        self.with_durable(|conn| {
+            let changed = conn
+                .execute("DELETE FROM pending_changes WHERE id = ?1", params![id])
+                .map_err(map_db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Lists all durable `Pending Changes` in causal sequence order.
     pub fn list_pending_changes(&self) -> Result<Vec<PendingChangeRecord>> {
         self.with_durable(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, item_id, parent_id, op, payload_path,
-                            expected_write_etag, idempotency_key, created_at, state, last_error
-                     FROM pending_changes ORDER BY created_at ASC, id ASC",
+                            expected_write_etag, idempotency_key, created_at, state, last_error,
+                            seq, name, destination_parent_id, local_path, local_sha256,
+                            local_size_bytes, depends_on, tus_upload_id, tus_offset,
+                            active_job_id, trash_impact_confirmed, conflict_id
+                     FROM pending_changes ORDER BY seq ASC, created_at ASC, id ASC",
                 )
                 .map_err(map_db_err)?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(PendingChangeRecord {
-                        id: r.get(0)?,
-                        item_id: r.get(1)?,
-                        parent_id: r.get(2)?,
-                        op: r.get(3)?,
-                        payload_path: r.get(4)?,
-                        expected_write_etag: r.get(5)?,
-                        idempotency_key: r.get(6)?,
-                        created_at: r.get(7)?,
-                        state: r.get(8)?,
-                        last_error: r.get(9)?,
-                    })
-                })
+                .query_map([], row_to_pending_change)
                 .map_err(map_db_err)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_db_err)?;
@@ -1470,16 +1873,212 @@ impl AccountStorage {
         })
     }
 
+    /// Atomically completes `completed_op_id`, removes it from `depends_on` lists of
+    /// subsequent ops, optionally substitutes a local temporary ID (`temp_id -> server_id`)
+    /// across all durable tables, and chains `new_write_etag` into subsequent queued
+    /// operations on `target_item_id`.
+    pub fn complete_pending_change_and_chain(
+        &self,
+        completed_op_id: &str,
+        temp_to_server_id: Option<(&str, &str)>,
+        target_item_id: Option<&str>,
+        old_expected_etag: Option<&str>,
+        new_write_etag: Option<&str>,
+    ) -> Result<()> {
+        self.complete_pending_change_and_chain_with_rebase(
+            completed_op_id,
+            temp_to_server_id,
+            target_item_id,
+            old_expected_etag,
+            new_write_etag,
+            false,
+        )
+    }
+
+    /// Same as [`Self::complete_pending_change_and_chain`], with `rebase_all_for_item`
+    /// updating `expected_write_etag` on ALL non-conflicted remaining ops for `target_item_id`
+    /// (used after `KeepMine` resolves a conflict where follow-up edits still carried the
+    /// pre-conflict ETag).
+    pub fn complete_pending_change_and_chain_with_rebase(
+        &self,
+        completed_op_id: &str,
+        temp_to_server_id: Option<(&str, &str)>,
+        target_item_id: Option<&str>,
+        old_expected_etag: Option<&str>,
+        new_write_etag: Option<&str>,
+        rebase_all_for_item: bool,
+    ) -> Result<()> {
+        let now = now_unix_secs();
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+
+            tx.execute(
+                "DELETE FROM pending_changes WHERE id = ?1",
+                params![completed_op_id],
+            )
+            .map_err(map_db_err)?;
+
+            // Remove completed_op_id from explicit depends_on JSON arrays of remaining ops.
+            let mut dep_updates: Vec<(String, Option<String>)> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, depends_on FROM pending_changes WHERE depends_on IS NOT NULL",
+                    )
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (op_id, raw) = row.map_err(map_db_err)?;
+                    if let Ok(mut deps) = serde_json::from_str::<Vec<String>>(&raw) {
+                        let before = deps.len();
+                        deps.retain(|d| d != completed_op_id);
+                        if deps.len() != before {
+                            let encoded = if deps.is_empty() {
+                                None
+                            } else {
+                                serde_json::to_string(&deps).ok()
+                            };
+                            dep_updates.push((op_id, encoded));
+                        }
+                    }
+                }
+            }
+            for (op_id, encoded) in dep_updates {
+                tx.execute(
+                    "UPDATE pending_changes SET depends_on = ?2 WHERE id = ?1",
+                    params![op_id, encoded],
+                )
+                .map_err(map_db_err)?;
+            }
+
+            if let Some((temp_id, server_id)) = temp_to_server_id {
+                tx.execute(
+                    "INSERT OR REPLACE INTO temp_id_mappings (temp_id, server_id, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![temp_id, server_id, now],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE pending_changes SET item_id = ?2 WHERE item_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE pending_changes SET parent_id = ?2 WHERE parent_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE pending_changes SET destination_parent_id = ?2 WHERE destination_parent_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE OR REPLACE available_offline_marks SET item_id = ?2 WHERE item_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE OR REPLACE available_offline_exclusions SET item_id = ?2 WHERE item_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE OR REPLACE offline_files SET item_id = ?2 WHERE item_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+                tx.execute(
+                    "UPDATE conflicts SET server_parent_id = ?2 WHERE server_parent_id = ?1",
+                    params![temp_id, server_id],
+                )
+                .map_err(map_db_err)?;
+            }
+
+            if let (Some(item_id), Some(new_etag)) = (
+                target_item_id.filter(|s| !s.is_empty()),
+                new_write_etag.filter(|s| !s.is_empty()),
+            ) {
+                if rebase_all_for_item {
+                    tx.execute(
+                        "UPDATE pending_changes
+                         SET expected_write_etag = ?2
+                         WHERE item_id = ?1
+                           AND state != 'conflict'",
+                        params![item_id, new_etag],
+                    )
+                    .map_err(map_db_err)?;
+                } else {
+                    match old_expected_etag.filter(|s| !s.is_empty()) {
+                        Some(old_etag) => {
+                            tx.execute(
+                                "UPDATE pending_changes
+                                 SET expected_write_etag = ?2
+                                 WHERE item_id = ?1
+                                   AND state != 'conflict'
+                                   AND (expected_write_etag IS NULL OR expected_write_etag = '' OR expected_write_etag = ?3)",
+                                params![item_id, new_etag, old_etag],
+                            )
+                            .map_err(map_db_err)?;
+                        }
+                        None => {
+                            tx.execute(
+                                "UPDATE pending_changes
+                                 SET expected_write_etag = ?2
+                                 WHERE item_id = ?1
+                                   AND state != 'conflict'
+                                   AND (expected_write_etag IS NULL OR expected_write_etag = '')",
+                                params![item_id, new_etag],
+                            )
+                            .map_err(map_db_err)?;
+                        }
+                    }
+                }
+            }
+
+            tx.commit().map_err(map_db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Resolves a previously mapped local temporary ID to its assigned server Drive item ID.
+    pub fn resolve_temp_id(&self, temp_id: &str) -> Result<Option<String>> {
+        self.with_durable(|conn| {
+            conn.query_row(
+                "SELECT server_id FROM temp_id_mappings WHERE temp_id = ?1",
+                params![temp_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
     /// Persists an unresolved conflict record in `durable.sqlite`.
     pub fn upsert_conflict(&self, record: &ConflictRecord) -> Result<()> {
+        let active_shares = i64::try_from(record.active_share_count).unwrap_or(i64::MAX);
+        let affected_items = i64::try_from(record.affected_item_count).unwrap_or(i64::MAX);
         self.with_durable(|conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO conflicts (
                     id, item_id, local_path, server_copy_path,
                     local_modified_at, server_modified_at, server_write_etag,
                     server_content_sha256, server_device_name, server_source,
-                    reason, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    reason, created_at,
+                    pending_change_id, local_copy_path, local_sha256,
+                    active_share_count, affected_item_count, server_name, server_parent_id,
+                    server_item_id
+                ) VALUES (
+                    ?1, ?2, ?3, ?4,
+                    ?5, ?6, ?7,
+                    ?8, ?9, ?10,
+                    ?11, ?12,
+                    ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19,
+                    ?20
+                )",
                 params![
                     record.id,
                     record.item_id,
@@ -1493,10 +2092,93 @@ impl AccountStorage {
                     record.server_source,
                     record.reason,
                     record.created_at,
+                    record.pending_change_id,
+                    record.local_copy_path,
+                    record.local_sha256,
+                    active_shares,
+                    affected_items,
+                    record.server_name,
+                    record.server_parent_id,
+                    record.server_item_id,
                 ],
             )
             .map_err(map_db_err)?;
             Ok(())
+        })
+    }
+
+    /// Reads one durable conflict record by conflict ID.
+    pub fn get_conflict(&self, id: &str) -> Result<Option<ConflictRecord>> {
+        self.with_durable(|conn| {
+            conn.query_row(
+                "SELECT id, item_id, local_path, server_copy_path,
+                        local_modified_at, server_modified_at, server_write_etag,
+                        server_content_sha256, server_device_name, server_source,
+                        reason, created_at,
+                        pending_change_id, local_copy_path, local_sha256,
+                        active_share_count, affected_item_count, server_name, server_parent_id,
+                        server_item_id
+                 FROM conflicts WHERE id = ?1",
+                params![id],
+                row_to_conflict,
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Reads the earliest durable conflict record associated with `item_id`.
+    pub fn get_conflict_by_item_id(&self, item_id: &str) -> Result<Option<ConflictRecord>> {
+        self.with_durable(|conn| {
+            conn.query_row(
+                "SELECT id, item_id, local_path, server_copy_path,
+                        local_modified_at, server_modified_at, server_write_etag,
+                        server_content_sha256, server_device_name, server_source,
+                        reason, created_at,
+                        pending_change_id, local_copy_path, local_sha256,
+                        active_share_count, affected_item_count, server_name, server_parent_id,
+                        server_item_id
+                 FROM conflicts WHERE item_id = ?1 ORDER BY created_at ASC, id ASC LIMIT 1",
+                params![item_id],
+                row_to_conflict,
+            )
+            .optional()
+            .map_err(map_db_err)
+        })
+    }
+
+    /// Lists all durable conflict records referencing `item_id` (or colliding with `item_id`).
+    pub fn list_conflicts_by_item_id(&self, item_id: &str) -> Result<Vec<ConflictRecord>> {
+        self.with_durable(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, item_id, local_path, server_copy_path,
+                            local_modified_at, server_modified_at, server_write_etag,
+                            server_content_sha256, server_device_name, server_source,
+                            reason, created_at,
+                            pending_change_id, local_copy_path, local_sha256,
+                            active_share_count, affected_item_count, server_name, server_parent_id,
+                            server_item_id
+                     FROM conflicts WHERE item_id = ?1 OR server_item_id = ?1
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![item_id], row_to_conflict)
+                .map_err(map_db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            Ok(rows)
+        })
+    }
+
+    /// Deletes one durable conflict record by conflict ID.
+    pub fn delete_conflict(&self, id: &str) -> Result<bool> {
+        self.with_durable(|conn| {
+            let changed = conn
+                .execute("DELETE FROM conflicts WHERE id = ?1", params![id])
+                .map_err(map_db_err)?;
+            Ok(changed > 0)
         })
     }
 
@@ -1508,27 +2190,15 @@ impl AccountStorage {
                     "SELECT id, item_id, local_path, server_copy_path,
                             local_modified_at, server_modified_at, server_write_etag,
                             server_content_sha256, server_device_name, server_source,
-                            reason, created_at
+                            reason, created_at,
+                            pending_change_id, local_copy_path, local_sha256,
+                            active_share_count, affected_item_count, server_name, server_parent_id,
+                            server_item_id
                      FROM conflicts ORDER BY created_at ASC, id ASC",
                 )
                 .map_err(map_db_err)?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(ConflictRecord {
-                        id: r.get(0)?,
-                        item_id: r.get(1)?,
-                        local_path: r.get(2)?,
-                        server_copy_path: r.get(3)?,
-                        local_modified_at: r.get(4)?,
-                        server_modified_at: r.get(5)?,
-                        server_write_etag: r.get(6)?,
-                        server_content_sha256: r.get(7)?,
-                        server_device_name: r.get(8)?,
-                        server_source: r.get(9)?,
-                        reason: r.get(10)?,
-                        created_at: r.get(11)?,
-                    })
-                })
+                .query_map([], row_to_conflict)
                 .map_err(map_db_err)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(map_db_err)?;
@@ -1672,6 +2342,81 @@ impl AccountStorage {
         })?;
         f(conn)
     }
+}
+
+fn alloc_pending_change_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    let current = get_account_state(tx, ACCOUNT_STATE_PENDING_CHANGE_SEQ)?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let max_existing: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM pending_changes",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_db_err)?;
+    let next = current.max(max_existing).saturating_add(1);
+    set_account_state(tx, ACCOUNT_STATE_PENDING_CHANGE_SEQ, &next.to_string())?;
+    Ok(next)
+}
+
+fn row_to_pending_change(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingChangeRecord> {
+    let depends_raw: Option<String> = r.get(16)?;
+    let depends_on = depends_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default();
+    let local_size_bytes = r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64);
+    let tus_offset = r.get::<_, i64>(18)?.max(0) as u64;
+    Ok(PendingChangeRecord {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        parent_id: r.get(2)?,
+        op: r.get(3)?,
+        payload_path: r.get(4)?,
+        expected_write_etag: r.get(5)?,
+        idempotency_key: r.get(6)?,
+        created_at: r.get(7)?,
+        state: r.get(8)?,
+        last_error: r.get(9)?,
+        seq: r.get(10)?,
+        name: r.get(11)?,
+        destination_parent_id: r.get(12)?,
+        local_path: r.get(13)?,
+        local_sha256: r.get(14)?,
+        local_size_bytes,
+        depends_on,
+        tus_upload_id: r.get(17)?,
+        tus_offset,
+        active_job_id: r.get(19)?,
+        trash_impact_confirmed: r.get::<_, i64>(20)? != 0,
+        conflict_id: r.get(21)?,
+    })
+}
+
+fn row_to_conflict(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> {
+    Ok(ConflictRecord {
+        id: r.get(0)?,
+        item_id: r.get(1)?,
+        local_path: r.get(2)?,
+        server_copy_path: r.get(3)?,
+        local_modified_at: r.get(4)?,
+        server_modified_at: r.get(5)?,
+        server_write_etag: r.get(6)?,
+        server_content_sha256: r.get(7)?,
+        server_device_name: r.get(8)?,
+        server_source: r.get(9)?,
+        reason: r.get(10)?,
+        created_at: r.get(11)?,
+        pending_change_id: r.get(12)?,
+        local_copy_path: r.get(13)?,
+        local_sha256: r.get(14)?,
+        active_share_count: r.get::<_, i64>(15)?.max(0) as u64,
+        affected_item_count: r.get::<_, i64>(16)?.max(0) as u64,
+        server_name: r.get(17)?,
+        server_parent_id: r.get(18)?,
+        server_item_id: r.get(19)?,
+    })
 }
 
 fn next_cache_access_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
@@ -1846,14 +2591,48 @@ fn write_cachedir_tag(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
+pub(crate) fn remove_dir_if_exists(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(DriveError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(_) => {
+            // Clear read-only flags on nested files (e.g. 0444 conflict copies) and retry.
+            clear_readonly_recursive(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(DriveError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }),
+            }
+        }
+    }
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() {
+                clear_readonly_recursive(&p);
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&p, perms);
+                }
+            }
+        }
     }
 }
 
@@ -2106,6 +2885,112 @@ fn open_and_migrate_durable_db(db_path: &Path, key: &AccountKey) -> Result<Conne
         tx.commit().map_err(map_db_err)?;
     }
 
+    if current_version < 3 {
+        let now = now_unix_secs();
+        let tx = conn.transaction().map_err(map_db_err)?;
+        tx.execute_batch(
+            "ALTER TABLE pending_changes ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE pending_changes ADD COLUMN name TEXT;
+             ALTER TABLE pending_changes ADD COLUMN destination_parent_id TEXT;
+             ALTER TABLE pending_changes ADD COLUMN local_path TEXT;
+             ALTER TABLE pending_changes ADD COLUMN local_sha256 TEXT;
+             ALTER TABLE pending_changes ADD COLUMN local_size_bytes INTEGER;
+             ALTER TABLE pending_changes ADD COLUMN depends_on TEXT;
+             ALTER TABLE pending_changes ADD COLUMN tus_upload_id TEXT;
+             ALTER TABLE pending_changes ADD COLUMN tus_offset INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE pending_changes ADD COLUMN active_job_id TEXT;
+             ALTER TABLE pending_changes ADD COLUMN trash_impact_confirmed INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE pending_changes ADD COLUMN conflict_id TEXT;
+             UPDATE pending_changes SET seq = rowid WHERE seq = 0;
+             CREATE INDEX IF NOT EXISTS idx_pending_changes_seq ON pending_changes(seq ASC, created_at ASC, id ASC);
+
+             ALTER TABLE conflicts ADD COLUMN pending_change_id TEXT;
+             ALTER TABLE conflicts ADD COLUMN local_copy_path TEXT;
+             ALTER TABLE conflicts ADD COLUMN local_sha256 TEXT;
+             ALTER TABLE conflicts ADD COLUMN active_share_count INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE conflicts ADD COLUMN affected_item_count INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE conflicts ADD COLUMN server_name TEXT;
+             ALTER TABLE conflicts ADD COLUMN server_parent_id TEXT;
+
+             CREATE TABLE IF NOT EXISTS temp_id_mappings (
+                 temp_id TEXT PRIMARY KEY,
+                 server_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );",
+        )
+        .map_err(map_db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (3, '0003_pending_changes_causal_and_conflicts', ?1)",
+            params![now],
+        )
+        .map_err(map_db_err)?;
+        tx.pragma_update(None, "user_version", 3u32)
+            .map_err(map_db_err)?;
+        tx.commit().map_err(map_db_err)?;
+    }
+
+    if current_version < 4 {
+        let now = now_unix_secs();
+        let tx = conn.transaction().map_err(map_db_err)?;
+        // Rebuild conflicts table to remove UNIQUE(item_id) so two distinct pending changes
+        // (e.g. an edit conflict and a colliding create) can never erase each other's conflict,
+        // and add server_item_id to keep colliding server targets distinct from local item_id.
+        tx.execute_batch(
+            "CREATE TABLE conflicts_v4 (
+                id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                server_copy_path TEXT,
+                local_modified_at INTEGER,
+                server_modified_at INTEGER,
+                server_write_etag TEXT,
+                server_content_sha256 TEXT,
+                server_device_name TEXT,
+                server_source TEXT,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                pending_change_id TEXT UNIQUE,
+                local_copy_path TEXT,
+                local_sha256 TEXT,
+                active_share_count INTEGER NOT NULL DEFAULT 0,
+                affected_item_count INTEGER NOT NULL DEFAULT 0,
+                server_name TEXT,
+                server_parent_id TEXT,
+                server_item_id TEXT
+            );
+            INSERT INTO conflicts_v4 (
+                id, item_id, local_path, server_copy_path,
+                local_modified_at, server_modified_at, server_write_etag,
+                server_content_sha256, server_device_name, server_source,
+                reason, created_at,
+                pending_change_id, local_copy_path, local_sha256,
+                active_share_count, affected_item_count, server_name, server_parent_id,
+                server_item_id
+            )
+            SELECT
+                id, item_id, local_path, server_copy_path,
+                local_modified_at, server_modified_at, server_write_etag,
+                server_content_sha256, server_device_name, server_source,
+                reason, created_at,
+                pending_change_id, local_copy_path, local_sha256,
+                active_share_count, affected_item_count, server_name, server_parent_id,
+                NULL
+            FROM conflicts;
+            DROP TABLE conflicts;
+            ALTER TABLE conflicts_v4 RENAME TO conflicts;
+            CREATE INDEX IF NOT EXISTS idx_conflicts_item_id ON conflicts(item_id);",
+        )
+        .map_err(map_db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (4, '0004_conflicts_keyed_by_pending_change', ?1)",
+            params![now],
+        )
+        .map_err(map_db_err)?;
+        tx.pragma_update(None, "user_version", 4u32)
+            .map_err(map_db_err)?;
+        tx.commit().map_err(map_db_err)?;
+    }
+
     // Record (or verify) the (instance_url, user_id) identity inside durable.sqlite so
     // callers can discover locked state belonging to another User on the same Instance.
     let existing_url = get_account_state(&conn, ACCOUNT_STATE_INSTANCE_URL)?;
@@ -2319,6 +3204,7 @@ mod tests {
                 created_at: 101,
                 state: "queued".to_string(),
                 last_error: None,
+                ..Default::default()
             })
             .unwrap();
         store
@@ -2335,6 +3221,7 @@ mod tests {
                 server_source: Some("mobile".to_string()),
                 reason: "version_conflict".to_string(),
                 created_at: 104,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2531,5 +3418,116 @@ mod tests {
         let lru = store.list_lru_cached_blocks(10).unwrap();
         let order: Vec<&str> = lru.iter().map(|b| b.item_id.as_str()).collect();
         assert_eq!(order, vec!["drv_b", "drv_c", "drv_a"]);
+    }
+
+    #[test]
+    fn complete_pending_change_atomically_substitutes_temp_ids_and_chains_write_etag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = StorageRoots::from_xdg_dirs(tmp.path().join("cache"), tmp.path().join("data"));
+        let key = sample_key("https://cloud.example.test", "usr_chain");
+        let store = AccountStorage::open(&roots, &key).unwrap();
+
+        // Queue: create_folder(local_fld) -> create_file(local_file in local_fld) -> rename(local_file) -> edit(local_file)
+        store
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "op_1".to_string(),
+                item_id: Some("local_fld".to_string()),
+                op: "create_folder".to_string(),
+                name: Some("Reports".to_string()),
+                created_at: 100,
+                state: "queued".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "op_2".to_string(),
+                item_id: Some("local_file".to_string()),
+                parent_id: Some("local_fld".to_string()),
+                op: "create_file".to_string(),
+                name: Some("draft.md".to_string()),
+                created_at: 100,
+                state: "queued".to_string(),
+                depends_on: vec!["op_1".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "op_3".to_string(),
+                item_id: Some("local_file".to_string()),
+                parent_id: Some("local_fld".to_string()),
+                op: "rename".to_string(),
+                name: Some("final.md".to_string()),
+                created_at: 100,
+                state: "queued".to_string(),
+                depends_on: vec!["op_2".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "op_4".to_string(),
+                item_id: Some("local_file".to_string()),
+                parent_id: Some("local_fld".to_string()),
+                op: "edit".to_string(),
+                name: Some("final.md".to_string()),
+                created_at: 100,
+                state: "queued".to_string(),
+                depends_on: vec!["op_3".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Complete op_1 (folder create) -> substitutes local_fld -> itm_fld_1.
+        store
+            .complete_pending_change_and_chain(
+                "op_1",
+                Some(("local_fld", "itm_fld_1")),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.resolve_temp_id("local_fld").unwrap().as_deref(),
+            Some("itm_fld_1")
+        );
+        let op2 = store.get_pending_change("op_2").unwrap().unwrap();
+        assert_eq!(op2.parent_id.as_deref(), Some("itm_fld_1"));
+        assert!(op2.depends_on.is_empty());
+
+        // Complete op_2 (file create) -> substitutes local_file -> itm_file_1 and chains etag-v1.
+        store
+            .complete_pending_change_and_chain(
+                "op_2",
+                Some(("local_file", "itm_file_1")),
+                Some("itm_file_1"),
+                None,
+                Some("\"etag-v1\""),
+            )
+            .unwrap();
+        let op3 = store.get_pending_change("op_3").unwrap().unwrap();
+        assert_eq!(op3.item_id.as_deref(), Some("itm_file_1"));
+        assert_eq!(op3.expected_write_etag.as_deref(), Some("\"etag-v1\""));
+        let op4 = store.get_pending_change("op_4").unwrap().unwrap();
+        assert_eq!(op4.item_id.as_deref(), Some("itm_file_1"));
+        assert_eq!(op4.expected_write_etag.as_deref(), Some("\"etag-v1\""));
+
+        // Complete op_3 (rename) -> chains etag-v2 into op_4!
+        store
+            .complete_pending_change_and_chain(
+                "op_3",
+                None,
+                Some("itm_file_1"),
+                Some("\"etag-v1\""),
+                Some("\"etag-v2\""),
+            )
+            .unwrap();
+        let op4_after = store.get_pending_change("op_4").unwrap().unwrap();
+        assert_eq!(
+            op4_after.expected_write_etag.as_deref(),
+            Some("\"etag-v2\"")
+        );
     }
 }
