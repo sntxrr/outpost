@@ -168,6 +168,64 @@ impl LocalContentStore {
                 source,
             }
         })?;
+        sync_dir(&self.paths.offline_dir)?;
+        Ok(target)
+    }
+
+    /// Creates a private (`0600`) temporary staging file inside `offline/` for streaming
+    /// large `Available Offline` downloads directly to disk with O(1) memory.
+    /// Fails with [`DriveError::ContentStoreRevoked`] once `lock` or `wipe` has started.
+    pub fn create_offline_temp_file(&self, item_id: &str) -> Result<(PathBuf, fs::File)> {
+        let _read_guard = self
+            .io_gate
+            .read()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(DriveError::ContentStoreRevoked);
+        }
+        validate_safe_item_filename(item_id)?;
+        ensure_private_dir(&self.paths.offline_dir)?;
+
+        let tmp = self
+            .paths
+            .offline_dir
+            .join(format!(".{item_id}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp).map_err(|source| DriveError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        Ok((tmp, file))
+    }
+
+    /// Atomically commits a fully written & synced temporary staging file into
+    /// `offline/<item_id>` under the revocation gate, fsyncing the parent directory
+    /// so power loss cannot leave the durable DB ahead of the file on disk.
+    pub fn commit_offline_temp_file(&self, item_id: &str, tmp_path: &Path) -> Result<PathBuf> {
+        let _read_guard = self
+            .io_gate
+            .read()
+            .map_err(|_| DriveError::StorageDb("content store gate poisoned".to_string()))?;
+        if self.revoked.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(DriveError::ContentStoreRevoked);
+        }
+
+        let target = self.paths.offline_file_path(item_id)?;
+        fs::rename(tmp_path, &target).map_err(|source| {
+            let _ = fs::remove_file(tmp_path);
+            DriveError::Io {
+                path: target.clone(),
+                source,
+            }
+        })?;
+        sync_dir(&self.paths.offline_dir)?;
         Ok(target)
     }
 
@@ -458,6 +516,25 @@ impl OsSyncAdapter for NoopOsSyncAdapter {
     fn on_protocol_too_old(&self, _min_revision: u32) -> Result<()> {
         Ok(())
     }
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let f = fs::File::open(dir).map_err(|source| DriveError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        f.sync_all().map_err(|source| DriveError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 fn clear_dir_contents(dir: &Path) -> Result<()> {

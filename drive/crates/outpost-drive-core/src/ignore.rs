@@ -51,20 +51,19 @@ pub fn is_ignored_name(name: &str) -> bool {
     false
 }
 
-/// Returns `true` if `path` contains a `.git` directory component at any depth or
-/// ends with an ignored OS/app junk, temp, lock, or swap filename.
+/// Returns `true` if any component of `path` matches the built-in Outpost Drive
+/// ignore list (including `.git/` at any depth and OS/app junk, lock, swap, or
+/// backup files/directories).
 pub fn is_ignored_path(path: &str) -> bool {
-    let mut last: Option<&str> = None;
     for segment in path.split(['/', '\\']) {
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".git" {
+        if is_ignored_name(segment) {
             return true;
         }
-        last = Some(segment);
     }
-    last.is_some_and(is_ignored_name)
+    false
 }
 
 #[cfg(test)]
@@ -98,6 +97,7 @@ mod tests {
             "#notes.md#",
             "Notes/#autosave.md#",
             "##",
+            "temp~/child.txt",
         ];
 
         for path in ignored {

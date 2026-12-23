@@ -5,14 +5,14 @@
 //! semantics (Ticket #1288 / ADR-0039).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::adapter::{ContentStore, LocalContentStore, TreeChangeBatch};
 use crate::error::{DriveError, Result};
@@ -236,7 +236,11 @@ pub enum OpenedFileSource {
 }
 
 /// Verified open file handle (mirrors FUSE3 `open` -> `read` lifecycle).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// For `DurableOffline` files, pins an open OS file descriptor so background
+/// refreshes (atomic rename) or `Free Up Space` (unlink) never mix versions or
+/// break in-flight reads on an already-open handle.
+#[derive(Debug, Clone)]
 pub struct OpenedFile {
     pub item_id: String,
     pub size_bytes: u64,
@@ -245,6 +249,7 @@ pub struct OpenedFile {
     pub modified_at: Option<String>,
     pub http_etag: Option<String>,
     pub source: OpenedFileSource,
+    offline_fd: Option<Arc<File>>,
 }
 
 /// Summary of an LRU eviction sweep.
@@ -256,6 +261,15 @@ pub struct EvictionReport {
     pub remaining_auto_cache_bytes: u64,
 }
 
+/// Per-item failure recorded during an `Available Offline` sync without aborting
+/// subsequent items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineSyncFailure {
+    pub item_id: String,
+    pub path: String,
+    pub error: String,
+}
+
 /// Summary of an `Available Offline` reconciliation or `sync now [path]` run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OfflineSyncReport {
@@ -265,6 +279,8 @@ pub struct OfflineSyncReport {
     pub already_fresh_ids: Vec<String>,
     /// Stale or deleted item IDs removed from `offline/`.
     pub pruned_ids: Vec<String>,
+    /// Per-item failures that did not abort syncing of other items.
+    pub failed_items: Vec<OfflineSyncFailure>,
     /// Total bytes downloaded into durable `offline/`.
     pub bytes_downloaded: u64,
 }
@@ -275,6 +291,11 @@ pub struct FreeUpSpaceReport {
     pub unmarked_items: usize,
     pub freed_auto_cache_bytes: u64,
     pub freed_offline_bytes: u64,
+}
+
+enum OfflineDownloadOutcome {
+    Synced(OfflineFileRecord),
+    CancelledByRemoval,
 }
 
 /// Linux `ContentStore` byte-cache backend owning 256 KiB Range auto-cache blocks,
@@ -289,6 +310,8 @@ pub struct ContentCache {
     clock: Arc<dyn Clock>,
     cap_state: Mutex<CacheCapSnapshot>,
     eviction_lock: Mutex<()>,
+    offline_commit_lock: Mutex<()>,
+    invalidation_seq: AtomicU64,
 }
 
 impl ContentCache {
@@ -322,7 +345,7 @@ impl ContentCache {
         local_store.clean_stale_temp_files()?;
 
         let initial_cap = Self::compute_cap_now(&storage, &config, &*fs_stats, &*clock)?;
-        Ok(Self {
+        let cache = Self {
             client,
             storage,
             local_store,
@@ -331,7 +354,14 @@ impl ContentCache {
             clock,
             cap_state: Mutex::new(initial_cap),
             eviction_lock: Mutex::new(()),
-        })
+            offline_commit_lock: Mutex::new(()),
+            invalidation_seq: AtomicU64::new(0),
+        };
+        // Enforce the startup cap immediately if existing auto-cache exceeds it.
+        if initial_cap.current_auto_cache_bytes > initial_cap.effective_cap_bytes {
+            let _ = cache.evict_auto_cache()?;
+        }
+        Ok(cache)
     }
 
     /// Re-enables writes after a locked account re-authenticates.
@@ -361,13 +391,13 @@ impl ContentCache {
     }
 
     /// Returns the current auto-cache cap snapshot, recalculating automatically if
-    /// `cap_recalc_interval` (default 15 minutes) has elapsed since the last calculation.
+    /// `cap_recalc_interval` (default 15 minutes) has elapsed or the clock jumped backward.
     pub fn cap_snapshot(&self) -> Result<CacheCapSnapshot> {
         let now = self.clock.now_unix_secs();
         let interval = self.config.cap_recalc_interval.as_secs() as i64;
         let stale = {
             let guard = lock_mutex(&self.cap_state, "cap_state")?;
-            now.saturating_sub(guard.computed_at) >= interval
+            now < guard.computed_at || now.saturating_sub(guard.computed_at) >= interval
         };
         if stale {
             self.recalculate_cap()
@@ -453,6 +483,9 @@ impl ContentCache {
     /// Reports the observable local hydration state of `item_id`.
     ///
     /// - A file with only header/partial blocks cached stays [`ItemHydrationState::OnlineOnly`].
+    /// - A folder marked `Available Offline` derives its state from its non-ignored,
+    ///   effectively-offline descendant files (`AvailableOffline` when all are synced and
+    ///   up to date, `AvailableOfflinePending` if any is missing or stale).
     /// - Works for `Available Offline` files even after `$XDG_CACHE_HOME` has been wiped.
     pub fn item_state(&self, item_id: &str) -> Result<ItemHydrationState> {
         let remote = self.storage.get_remote_item(item_id)?;
@@ -465,13 +498,42 @@ impl ContentCache {
         let marks_map: BTreeMap<String, AvailableOfflineMark> =
             marks.into_iter().map(|m| (m.item_id.clone(), m)).collect();
 
-        let effectively_offline = match &remote {
-            Some(item) => {
-                let items = self.storage.list_remote_items()?;
-                let by_id: BTreeMap<String, RemoteDriveItem> =
-                    items.into_iter().map(|i| (i.id.clone(), i)).collect();
-                is_item_effectively_offline(item, &by_id, &marks_map, &exclusions)
+        if let Some(remote_item) = &remote {
+            if remote_item.kind == "folder" {
+                let effectively_offline =
+                    self.is_item_effectively_offline_fast(remote_item, &marks_map, &exclusions)?;
+                if !effectively_offline {
+                    return Ok(ItemHydrationState::OnlineOnly);
+                }
+                let all_items = self.storage.list_remote_items()?;
+                let by_id: BTreeMap<String, RemoteDriveItem> = all_items
+                    .iter()
+                    .map(|i| (i.id.clone(), i.clone()))
+                    .collect();
+                let subtree_ids = collect_subtree_ids(&remote_item.id, &all_items);
+                for desc_id in subtree_ids {
+                    if desc_id == remote_item.id {
+                        continue;
+                    }
+                    let Some(desc) = by_id.get(&desc_id) else {
+                        continue;
+                    };
+                    if desc.kind != "file" {
+                        continue;
+                    }
+                    if !is_item_effectively_offline(desc, &by_id, &marks_map, &exclusions) {
+                        continue;
+                    }
+                    if !self.is_offline_copy_fresh(desc, marks_map.get(&desc.id))? {
+                        return Ok(ItemHydrationState::AvailableOfflinePending);
+                    }
+                }
+                return Ok(ItemHydrationState::AvailableOffline);
             }
+        }
+
+        let effectively_offline = match &remote {
+            Some(item) => self.is_item_effectively_offline_fast(item, &marks_map, &exclusions)?,
             None => {
                 // Even if cache.sqlite was wiped, durable marks or offline_files identify
                 // materialized Available Offline files.
@@ -524,7 +586,8 @@ impl ContentCache {
     }
 
     /// Returns `true` if `item_id` is marked `Available Offline` directly or via a
-    /// recursively marked ancestor folder (respecting any closer per-item exclusion).
+    /// recursively marked ancestor folder (respecting any closer per-item exclusion
+    /// and built-in ignore list). Runs in O(tree depth) via parent-ID lookups.
     pub fn is_effectively_available_offline(&self, item_id: &str) -> Result<bool> {
         let marks: BTreeMap<String, AvailableOfflineMark> = self
             .storage
@@ -538,21 +601,46 @@ impl ContentCache {
             .into_iter()
             .collect();
         if let Some(item) = self.storage.get_remote_item(item_id)? {
-            let items: BTreeMap<String, RemoteDriveItem> = self
-                .storage
-                .list_remote_items()?
-                .into_iter()
-                .map(|i| (i.id.clone(), i))
-                .collect();
-            Ok(is_item_effectively_offline(
-                &item,
-                &items,
-                &marks,
-                &exclusions,
-            ))
+            self.is_item_effectively_offline_fast(&item, &marks, &exclusions)
         } else {
             Ok(marks.contains_key(item_id) && !exclusions.contains(item_id))
         }
+    }
+
+    fn is_item_effectively_offline_fast(
+        &self,
+        item: &RemoteDriveItem,
+        marks: &BTreeMap<String, AvailableOfflineMark>,
+        exclusions: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if is_ignored_path(&item.path) && !marks.contains_key(&item.id) {
+            return Ok(false);
+        }
+        let mut visited = BTreeSet::new();
+        let mut cur_id = item.id.clone();
+        let mut is_self = true;
+
+        while !cur_id.is_empty() && visited.insert(cur_id.clone()) {
+            if let Some(mark) = marks.get(&cur_id) {
+                if is_self || mark.recursive {
+                    return Ok(true);
+                }
+            }
+            if exclusions.contains(&cur_id) {
+                return Ok(false);
+            }
+            let next_parent = if is_self {
+                item.parent_id.clone()
+            } else {
+                match self.storage.get_remote_item(&cur_id)? {
+                    Some(node) => node.parent_id,
+                    None => break,
+                }
+            };
+            cur_id = next_parent;
+            is_self = false;
+        }
+        Ok(false)
     }
 
     /// Opens `item_id` for reading.
@@ -569,32 +657,43 @@ impl ContentCache {
         }
     }
 
+    fn open_pinned_offline_fd(&self, item_id: &str) -> Result<Option<(Arc<File>, u64)>> {
+        let path = self.storage.paths().offline_file_path(item_id)?;
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(DriveError::Io { path, source }),
+        };
+        let meta = file.metadata().map_err(|source| DriveError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(Some((Arc::new(file), meta.len())))
+    }
+
     fn open_file_offline(&self, item_id: &str) -> Result<OpenedFile> {
-        if self.local_store.has_offline_bytes(item_id)? {
+        if let Some((fd, fd_len)) = self.open_pinned_offline_fd(item_id)? {
             if let Some(rec) = self.storage.get_offline_file(item_id)? {
                 return Ok(OpenedFile {
                     item_id: item_id.to_string(),
-                    size_bytes: rec.size_bytes,
+                    size_bytes: fd_len,
                     write_etag: rec.write_etag,
                     content_sha256: rec.content_sha256,
                     modified_at: rec.modified_at,
                     http_etag: None,
                     source: OpenedFileSource::DurableOffline,
+                    offline_fd: Some(fd),
                 });
             }
-            let path = self.storage.paths().offline_file_path(item_id)?;
-            let meta = std::fs::metadata(&path).map_err(|source| DriveError::Io {
-                path: path.clone(),
-                source,
-            })?;
             return Ok(OpenedFile {
                 item_id: item_id.to_string(),
-                size_bytes: meta.len(),
+                size_bytes: fd_len,
                 write_etag: None,
                 content_sha256: None,
                 modified_at: None,
                 http_etag: None,
                 source: OpenedFileSource::DurableOffline,
+                offline_fd: Some(fd),
             });
         }
 
@@ -607,6 +706,7 @@ impl ContentCache {
                 modified_at: ver.modified_at,
                 http_etag: ver.http_etag,
                 source: OpenedFileSource::AutoCache,
+                offline_fd: None,
             });
         }
 
@@ -620,6 +720,7 @@ impl ContentCache {
                     modified_at: remote.modified_at,
                     http_etag: None,
                     source: OpenedFileSource::AutoCache,
+                    offline_fd: None,
                 });
             }
             return Err(DriveError::OfflineContentUnavailable {
@@ -667,50 +768,66 @@ impl ContentCache {
                 true
             };
 
-            let rec = if needs_refresh {
-                self.download_and_store_offline_item(access_token, &remote)
+            let synced_rec = if needs_refresh {
+                match self
+                    .download_and_store_offline_item(access_token, &remote)
                     .await?
+                {
+                    OfflineDownloadOutcome::Synced(rec) => Some(rec),
+                    OfflineDownloadOutcome::CancelledByRemoval => None,
+                }
             } else {
-                self.storage
-                    .get_offline_file(&remote.id)?
-                    .unwrap_or(OfflineFileRecord {
-                        item_id: remote.id.clone(),
-                        size_bytes: remote.size_bytes.max(0) as u64,
-                        write_etag: remote.write_etag.clone(),
-                        content_sha256: remote.content_sha256.clone(),
-                        modified_at: remote.modified_at.clone(),
-                        synced_at: self.clock.now_unix_secs(),
-                    })
+                Some(
+                    self.storage
+                        .get_offline_file(&remote.id)?
+                        .unwrap_or(OfflineFileRecord {
+                            item_id: remote.id.clone(),
+                            size_bytes: remote.size_bytes.max(0) as u64,
+                            write_etag: remote.write_etag.clone(),
+                            content_sha256: remote.content_sha256.clone(),
+                            modified_at: remote.modified_at.clone(),
+                            synced_at: self.clock.now_unix_secs(),
+                        }),
+                )
             };
-            return Ok(OpenedFile {
-                item_id: remote.id,
-                size_bytes: rec.size_bytes,
-                write_etag: rec.write_etag,
-                content_sha256: rec.content_sha256,
-                modified_at: rec.modified_at,
-                http_etag: None,
-                source: OpenedFileSource::DurableOffline,
-            });
+
+            if let Some(rec) = synced_rec {
+                if let Some((fd, fd_len)) = self.open_pinned_offline_fd(&remote.id)? {
+                    return Ok(OpenedFile {
+                        item_id: remote.id,
+                        size_bytes: fd_len,
+                        write_etag: rec.write_etag,
+                        content_sha256: rec.content_sha256,
+                        modified_at: rec.modified_at,
+                        http_etag: None,
+                        source: OpenedFileSource::DurableOffline,
+                        offline_fd: Some(fd),
+                    });
+                }
+            }
         }
 
         let now = self.clock.now_unix_secs();
         let mut http_etag = None;
-        if let Some(mut cached) = self.storage.get_cached_file_version(&remote.id)? {
-            if cached_version_matches_remote(&cached, &remote) {
-                if cached.write_etag != remote.write_etag {
-                    cached.write_etag = remote.write_etag.clone();
-                    cached.http_etag = None;
+        {
+            let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+            if let Some(mut cached) = self.storage.get_cached_file_version(&remote.id)? {
+                if cached_version_matches_remote(&cached, &remote) {
+                    if cached.write_etag != remote.write_etag {
+                        cached.write_etag = remote.write_etag.clone();
+                        cached.http_etag = None;
+                    }
+                    if cached.content_sha256.is_none() && remote.content_sha256.is_some() {
+                        cached.content_sha256 = remote.content_sha256.clone();
+                    }
+                    cached.modified_at = remote.modified_at.clone();
+                    cached.last_verified_at = now;
+                    http_etag = cached.http_etag.clone();
+                    self.storage.upsert_cached_file_version(&cached)?;
+                } else {
+                    // Server version changed -> invalidate stale blocks transparently.
+                    self.invalidate_auto_cache_item_locked(&remote.id, true)?;
                 }
-                if cached.content_sha256.is_none() && remote.content_sha256.is_some() {
-                    cached.content_sha256 = remote.content_sha256.clone();
-                }
-                cached.modified_at = remote.modified_at.clone();
-                cached.last_verified_at = now;
-                http_etag = cached.http_etag.clone();
-                self.storage.upsert_cached_file_version(&cached)?;
-            } else {
-                // Server version changed -> invalidate stale blocks transparently.
-                self.invalidate_auto_cache_item(&remote.id)?;
             }
         }
 
@@ -722,6 +839,7 @@ impl ContentCache {
             modified_at: remote.modified_at,
             http_etag,
             source: OpenedFileSource::AutoCache,
+            offline_fd: None,
         })
     }
 
@@ -755,12 +873,12 @@ impl ContentCache {
         }
 
         if opened.source == OpenedFileSource::DurableOffline {
-            return self.read_offline_slice(&opened.item_id, offset, len);
+            return self.read_pinned_offline_slice(opened, offset, len);
         }
 
         if opened.size_bytes == 0 {
             if matches!(mode, ReadMode::Online { .. }) {
-                self.record_zero_byte_cached(opened)?;
+                let _ = self.record_zero_byte_cached(opened);
             }
             return Ok(Vec::new());
         }
@@ -792,7 +910,7 @@ impl ContentCache {
                 let expected_blk_len = (blk_end - blk_start + 1) as usize;
 
                 if let Some(blk_bytes) =
-                    self.try_read_cached_block(&opened.item_id, block_idx, expected_blk_len)?
+                    self.try_read_cached_block(opened, block_idx, expected_blk_len)?
                 {
                     append_block_slice(&mut out, &blk_bytes, blk_start, offset, read_end_inclusive);
                     continue;
@@ -807,6 +925,7 @@ impl ContentCache {
                     }
                 };
 
+                let gen_before_fetch = self.invalidation_seq.load(Ordering::SeqCst);
                 let resp = self
                     .client
                     .download_item_range(
@@ -852,7 +971,18 @@ impl ContentCache {
                             opened.write_etag = write_etag;
                         }
 
-                        self.try_store_auto_cache_block(opened, block_idx, &bytes)?;
+                        // Best-effort block caching: never fail an already-succeeded read on
+                        // cache disk/SQLite/statvfs errors (only propagate revocation).
+                        if let Err(err) = self.try_store_auto_cache_block(
+                            opened,
+                            block_idx,
+                            &bytes,
+                            gen_before_fetch,
+                        ) {
+                            if matches!(err, DriveError::ContentStoreRevoked) {
+                                return Err(err);
+                            }
+                        }
                         append_block_slice(&mut out, &bytes, blk_start, offset, read_end_inclusive);
                     }
                     Ok(RangeDownloadResponse::Full {
@@ -890,7 +1020,16 @@ impl ContentCache {
                             let e =
                                 ((req_idx + 1) * CACHE_BLOCK_SIZE).min(opened.size_bytes) as usize;
                             if s < bytes.len() && e <= bytes.len() {
-                                self.try_store_auto_cache_block(opened, req_idx, &bytes[s..e])?;
+                                if let Err(err) = self.try_store_auto_cache_block(
+                                    opened,
+                                    req_idx,
+                                    &bytes[s..e],
+                                    gen_before_fetch,
+                                ) {
+                                    if matches!(err, DriveError::ContentStoreRevoked) {
+                                        return Err(err);
+                                    }
+                                }
                                 append_block_slice(
                                     &mut out,
                                     &bytes[s..e],
@@ -954,18 +1093,25 @@ impl ContentCache {
         Ok(())
     }
 
-    fn read_offline_slice(&self, item_id: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let path = self.storage.paths().offline_file_path(item_id)?;
-        let mut file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(DriveError::OfflineContentUnavailable {
-                    item_id: item_id.to_string(),
-                });
+    fn read_pinned_offline_slice(
+        &self,
+        opened: &OpenedFile,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let path = self.storage.paths().offline_file_path(&opened.item_id)?;
+        let fd = match &opened.offline_fd {
+            Some(f) => Arc::clone(f),
+            None => {
+                let (f, _) = self
+                    .open_pinned_offline_fd(&opened.item_id)?
+                    .ok_or_else(|| DriveError::OfflineContentUnavailable {
+                        item_id: opened.item_id.clone(),
+                    })?;
+                f
             }
-            Err(source) => return Err(DriveError::Io { path, source }),
         };
-        let meta = file.metadata().map_err(|source| DriveError::Io {
+        let meta = fd.metadata().map_err(|source| DriveError::Io {
             path: path.clone(),
             source,
         })?;
@@ -974,24 +1120,49 @@ impl ContentCache {
             return Ok(Vec::new());
         }
         let to_read = (size - offset).min(len as u64) as usize;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|source| DriveError::Io {
+        let mut buf = vec![0u8; to_read];
+        let mut filled = 0usize;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            while filled < to_read {
+                let n = fd
+                    .read_at(&mut buf[filled..], offset.saturating_add(filled as u64))
+                    .map_err(|source| DriveError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut cloned = fd.try_clone().map_err(|source| DriveError::Io {
                 path: path.clone(),
                 source,
             })?;
-        let mut buf = vec![0u8; to_read];
-        let mut filled = 0usize;
-        while filled < to_read {
-            let n = file
-                .read(&mut buf[filled..])
+            cloned
+                .seek(SeekFrom::Start(offset))
                 .map_err(|source| DriveError::Io {
                     path: path.clone(),
                     source,
                 })?;
-            if n == 0 {
-                break;
+            while filled < to_read {
+                let n = cloned
+                    .read(&mut buf[filled..])
+                    .map_err(|source| DriveError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
             }
-            filled += n;
         }
         buf.truncate(filled);
         Ok(buf)
@@ -999,31 +1170,56 @@ impl ContentCache {
 
     fn try_read_cached_block(
         &self,
-        item_id: &str,
+        opened: &OpenedFile,
         block_index: u64,
         expected_len: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(bytes) = self.local_store.read_block_bytes(item_id, block_index)? else {
+        let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+
+        // Tie every cached block read to the handle's exact file version so concurrent
+        // opens on a newer same-size edit can NEVER mix bytes across versions.
+        let Some(stored_ver) = self.storage.get_cached_file_version(&opened.item_id)? else {
+            return Ok(None);
+        };
+        if !cached_version_matches_opened(&stored_ver, opened) {
+            return Ok(None);
+        }
+
+        let Some(bytes) = self
+            .local_store
+            .read_block_bytes(&opened.item_id, block_index)?
+        else {
             // Reconcile stale SQLite row if file vanished from blocks/.
-            let _ = self.storage.delete_cached_block(item_id, block_index);
+            let _ = self
+                .storage
+                .delete_cached_block(&opened.item_id, block_index);
             return Ok(None);
         };
         if bytes.len() != expected_len {
-            let _ = self.local_store.remove_block_file(item_id, block_index);
-            let _ = self.storage.delete_cached_block(item_id, block_index);
+            let _ = self
+                .local_store
+                .remove_block_file(&opened.item_id, block_index);
+            let _ = self
+                .storage
+                .delete_cached_block(&opened.item_id, block_index);
             return Ok(None);
         }
         let now = self.clock.now_unix_secs();
-        let tracked = self.storage.touch_cached_block(item_id, block_index, now)?;
+        let tracked = self
+            .storage
+            .touch_cached_block(&opened.item_id, block_index, now)?;
         if !tracked {
             // Untracked block file (e.g. from crash): ignore and refetch cleanly.
-            let _ = self.local_store.remove_block_file(item_id, block_index);
+            let _ = self
+                .local_store
+                .remove_block_file(&opened.item_id, block_index);
             return Ok(None);
         }
         Ok(Some(bytes))
     }
 
     fn record_zero_byte_cached(&self, opened: &OpenedFile) -> Result<()> {
+        let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
         let now = self.clock.now_unix_secs();
         let ver = CachedFileVersion {
             item_id: opened.item_id.clone(),
@@ -1043,15 +1239,35 @@ impl ContentCache {
         opened: &OpenedFile,
         block_index: u64,
         bytes: &[u8],
+        gen_before_fetch: u64,
     ) -> Result<bool> {
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+
+        // Never resurrect stale blocks if an invalidation raced this download OR if
+        // another handle has already cached blocks for a newer version of the file.
+        if self.invalidation_seq.load(Ordering::SeqCst) != gen_before_fetch {
+            return Ok(false);
+        }
+        if let Some(existing_ver) = self.storage.get_cached_file_version(&opened.item_id)? {
+            if !cached_version_matches_opened(&existing_ver, opened) {
+                return Ok(false);
+            }
+        }
 
         let block_len = bytes.len() as u64;
         let mut snap = self.cap_snapshot()?;
         let current_bytes = self.storage.total_cached_block_bytes()?;
 
-        // Recalculate cap before any eviction sweep or if disk pressure may apply.
-        if current_bytes.saturating_add(block_len) > snap.effective_cap_bytes
+        // Check live host free disk before every block write so the 1 GiB free-disk
+        // safety floor is enforced immediately even inside the 15-minute cap window.
+        let live_free = self
+            .fs_stats
+            .available_bytes(&self.storage.paths().blocks_dir)?;
+        let near_disk_floor =
+            live_free.saturating_sub(block_len) < self.config.free_disk_floor_bytes;
+
+        if near_disk_floor
+            || current_bytes.saturating_add(block_len) > snap.effective_cap_bytes
             || snap.auto_cache_paused
         {
             snap = self.recalculate_cap()?;
@@ -1101,27 +1317,38 @@ impl ContentCache {
 
     fn invalidate_auto_cache_item(&self, item_id: &str) -> Result<u64> {
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+        self.invalidate_auto_cache_item_locked(item_id, true)
+    }
+
+    fn invalidate_auto_cache_item_locked(
+        &self,
+        item_id: &str,
+        scan_stray_files: bool,
+    ) -> Result<u64> {
+        self.invalidation_seq.fetch_add(1, Ordering::SeqCst);
         let (indices, removed_bytes) = self.storage.delete_cached_file_and_blocks(item_id)?;
         for idx in indices {
             self.local_store.remove_block_file(item_id, idx)?;
         }
-        // Also remove any stray block files for this item on disk.
-        self.local_store.on_remote_item_updated(&RemoteDriveItem {
-            id: item_id.to_string(),
-            parent_id: String::new(),
-            name: String::new(),
-            kind: "file".to_string(),
-            size_bytes: 0,
-            modified_at: None,
-            path: String::new(),
-            mime_type: None,
-            write_etag: None,
-            content_sha256: None,
-            last_modified_device_name: None,
-            last_modified_source: None,
-            starred: false,
-            hidden: false,
-        })?;
+        if scan_stray_files {
+            // Also remove any stray block files for this item on disk.
+            self.local_store.on_remote_item_updated(&RemoteDriveItem {
+                id: item_id.to_string(),
+                parent_id: String::new(),
+                name: String::new(),
+                kind: "file".to_string(),
+                size_bytes: 0,
+                modified_at: None,
+                path: String::new(),
+                mime_type: None,
+                write_etag: None,
+                content_sha256: None,
+                last_modified_device_name: None,
+                last_modified_source: None,
+                starred: false,
+                hidden: false,
+            })?;
+        }
         Ok(removed_bytes)
     }
 
@@ -1263,11 +1490,6 @@ impl ContentCache {
             if !is_item_effectively_offline(item, &items_by_id, &marks_map, &exclusions) {
                 continue;
             }
-            // Built-in safe ignore list filters OS/app junk, swap/lock files, and .git/
-            // during recursive folder sync (while preserving .obsidian/ and other dotfiles).
-            if is_ignored_path(&item.path) && !marks_map.contains_key(&item.id) {
-                continue;
-            }
             effective_file_ids.insert(item.id.clone());
             effective_files.push(item.clone());
         }
@@ -1325,11 +1547,35 @@ impl ContentCache {
                 report.already_fresh_ids.push(item.id);
                 continue;
             }
-            let rec = self
+            match self
                 .download_and_store_offline_item(access_token, &item)
-                .await?;
-            report.bytes_downloaded = report.bytes_downloaded.saturating_add(rec.size_bytes);
-            report.downloaded_ids.push(item.id);
+                .await
+            {
+                Ok(OfflineDownloadOutcome::Synced(rec)) => {
+                    report.bytes_downloaded =
+                        report.bytes_downloaded.saturating_add(rec.size_bytes);
+                    report.downloaded_ids.push(item.id);
+                }
+                Ok(OfflineDownloadOutcome::CancelledByRemoval) => {
+                    // Item was Freed Up or removed remotely while downloading.
+                }
+                Err(DriveError::ItemNotFound { .. }) => {
+                    // Item was deleted on the server mid-sync: clean up and continue!
+                    self.on_remote_item_removed(&item.id)?;
+                    let _ = self.storage.delete_remote_item(&item.id, None);
+                    report.pruned_ids.push(item.id);
+                }
+                Err(err) if is_fatal_sync_error(&err) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    report.failed_items.push(OfflineSyncFailure {
+                        item_id: item.id,
+                        path: item.path,
+                        error: err.to_string(),
+                    });
+                }
+            }
         }
 
         Ok(report)
@@ -1370,25 +1616,58 @@ impl ContentCache {
         &self,
         access_token: &str,
         initial_remote: &RemoteDriveItem,
-    ) -> Result<OfflineFileRecord> {
+    ) -> Result<OfflineDownloadOutcome> {
         let mut current = initial_remote.clone();
 
         for attempt in 0..=MAX_VERSION_CHANGE_RETRIES {
-            let dl = self
+            let (tmp_path, tmp_file) = self.local_store.create_offline_temp_file(&current.id)?;
+            let mut writer = BufWriter::new(tmp_file);
+
+            let dl_res = self
                 .client
-                .download_item_full(access_token, &current.id, None, self.config.show_hidden)
-                .await?;
-            let actual_sha256 = sha256_hex(&dl.bytes);
+                .download_item_to_writer(
+                    access_token,
+                    &current.id,
+                    None,
+                    self.config.show_hidden,
+                    &mut writer,
+                    &tmp_path,
+                )
+                .await;
+
+            let dl = match dl_res {
+                Ok(meta) => meta,
+                Err(err) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+
+            let flush_sync_res = (|| -> std::io::Result<()> {
+                writer.flush()?;
+                let file = writer.into_inner().map_err(|e| e.into_error())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(source) = flush_sync_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(DriveError::Io {
+                    path: tmp_path,
+                    source,
+                });
+            }
 
             let sha_mismatch = current
                 .content_sha256
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .is_some_and(|expected| expected != actual_sha256);
+                .is_some_and(|expected| expected != dl.sha256_hex);
             let etag_mismatch =
                 etag_drifted(current.write_etag.as_deref(), dl.write_etag.as_deref());
 
             if sha_mismatch || etag_mismatch {
+                let _ = fs::remove_file(&tmp_path);
                 if attempt == MAX_VERSION_CHANGE_RETRIES {
                     return Err(DriveError::PreconditionFailed {
                         item_id: current.id.clone(),
@@ -1402,6 +1681,7 @@ impl ContentCache {
                     .await?
                 else {
                     self.on_remote_item_removed(&current.id)?;
+                    let _ = self.storage.delete_remote_item(&current.id, None);
                     return Err(DriveError::ItemNotFound {
                         item_id: current.id,
                     });
@@ -1411,29 +1691,42 @@ impl ContentCache {
                 continue;
             }
 
-            // Durable atomic write under revocation gate into $XDG_DATA_HOME/.../offline/.
-            self.local_store
-                .write_offline_bytes(&current.id, &dl.bytes)?;
+            // Recheck under `offline_commit_lock` so a concurrent Free Up Space or remote
+            // delete can NEVER be undone by an in-flight download finishing late.
+            let record = {
+                let _commit_guard = lock_mutex(&self.offline_commit_lock, "offline_commit_lock")?;
+                let still_wanted = self.storage.get_remote_item(&current.id)?.is_some()
+                    && self.is_effectively_available_offline(&current.id)?;
+                if !still_wanted {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(OfflineDownloadOutcome::CancelledByRemoval);
+                }
 
-            let write_etag = dl.write_etag.or(current.write_etag.clone());
-            let record = OfflineFileRecord {
-                item_id: current.id.clone(),
-                size_bytes: dl.bytes.len() as u64,
-                write_etag: write_etag.clone(),
-                content_sha256: Some(actual_sha256.clone()),
-                modified_at: current.modified_at.clone(),
-                synced_at: self.clock.now_unix_secs(),
+                // Atomic rename + directory fsync under revocation gate.
+                self.local_store
+                    .commit_offline_temp_file(&current.id, &tmp_path)?;
+
+                let write_etag = dl.write_etag.or(current.write_etag.clone());
+                let record = OfflineFileRecord {
+                    item_id: current.id.clone(),
+                    size_bytes: dl.bytes_written,
+                    write_etag: write_etag.clone(),
+                    content_sha256: Some(dl.sha256_hex.clone()),
+                    modified_at: current.modified_at.clone(),
+                    synced_at: self.clock.now_unix_secs(),
+                };
+                self.storage.upsert_offline_file(&record)?;
+                self.storage.update_available_offline_mark_synced(
+                    &current.id,
+                    write_etag.as_deref(),
+                    Some(&dl.sha256_hex),
+                )?;
+                record
             };
-            self.storage.upsert_offline_file(&record)?;
-            self.storage.update_available_offline_mark_synced(
-                &current.id,
-                write_etag.as_deref(),
-                Some(&actual_sha256),
-            )?;
 
             // Drop any redundant auto-cache blocks for this file so we don't duplicate bytes.
             let _ = self.invalidate_auto_cache_item(&current.id)?;
-            return Ok(record);
+            return Ok(OfflineDownloadOutcome::Synced(record));
         }
 
         Err(DriveError::PreconditionFailed {
@@ -1443,12 +1736,13 @@ impl ContentCache {
     }
 
     /// Per-item / per-folder `Free Up Space`:
-    /// - Refuses atomically if any unsent `Pending Changes` or unresolved conflicts exist
-    ///   on the item or its recursive subtree.
+    /// - Refuses atomically (in one `durable.sqlite` transaction) if any unsent
+    ///   `Pending Changes` or unresolved conflicts exist on the item or its subtree.
     /// - Unmarks `Available Offline` (recursively for folders; records an exclusion if an
     ///   ancestor folder remains recursively marked so the item genuinely stays `online_only`).
     /// - Evicts all auto-cache blocks and durable `offline/` bytes back to `online_only`.
     pub fn free_up_space_item(&self, item_id: &str) -> Result<FreeUpSpaceReport> {
+        let _commit_guard = lock_mutex(&self.offline_commit_lock, "offline_commit_lock")?;
         let all_items = self.storage.list_remote_items()?;
         let items_by_id: BTreeMap<String, RemoteDriveItem> = all_items
             .iter()
@@ -1461,44 +1755,7 @@ impl ContentCache {
             })?;
 
         let subtree_ids = collect_subtree_ids(&target.id, &all_items);
-        let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
         let target_path = normalize_rel_path(&target.path);
-        let target_prefix = format!("{target_path}/");
-
-        // Refuse atomically if ANY unsent Pending Changes or unresolved conflicts touch the subtree!
-        let pending_count = self
-            .storage
-            .list_pending_changes()?
-            .into_iter()
-            .filter(|p| {
-                p.item_id
-                    .as_deref()
-                    .is_some_and(|id| subtree_set.contains(id))
-                    || p.parent_id
-                        .as_deref()
-                        .is_some_and(|pid| subtree_set.contains(pid))
-            })
-            .count();
-
-        let conflicts_count = self
-            .storage
-            .list_conflicts()?
-            .into_iter()
-            .filter(|c| {
-                subtree_set.contains(c.item_id.as_str()) || {
-                    let cp = normalize_rel_path(&c.local_path);
-                    cp == target_path || (target.kind == "folder" && cp.starts_with(&target_prefix))
-                }
-            })
-            .count();
-
-        if pending_count > 0 || conflicts_count > 0 {
-            return Err(DriveError::FreeUpSpaceBlocked {
-                item_id: target.id.clone(),
-                pending_changes: pending_count,
-                conflicts: conflicts_count,
-            });
-        }
 
         // Check whether an ancestor folder above `target` is recursively marked Available Offline
         // BEFORE removing subtree records.
@@ -1515,22 +1772,28 @@ impl ContentCache {
             .collect();
         let has_marked_ancestor =
             has_effective_offline_ancestor(target, &items_by_id, &marks_map, &exclusions);
+        let exclude_ts = has_marked_ancestor.then(|| self.clock.now_unix_secs());
 
-        let unmarked_items = self
-            .storage
-            .remove_available_offline_subtree_records(&subtree_ids)?;
-        if has_marked_ancestor {
-            self.storage
-                .add_available_offline_exclusion(&target.id, self.clock.now_unix_secs())?;
-        }
+        // Single atomic transaction checking pending_changes + conflicts, removing subtree
+        // marks/exclusions/offline_files, and inserting any ancestor exclusion.
+        let unmarked_items = self.storage.atomic_free_up_space_durable(
+            &target.id,
+            &target_path,
+            target.kind == "folder",
+            &subtree_ids,
+            exclude_ts,
+        )?;
 
         let mut freed_auto_cache_bytes = 0u64;
         let mut freed_offline_bytes = 0u64;
-        for id in &subtree_ids {
-            freed_auto_cache_bytes =
-                freed_auto_cache_bytes.saturating_add(self.invalidate_auto_cache_item(id)?);
-            freed_offline_bytes =
-                freed_offline_bytes.saturating_add(self.local_store.remove_offline_bytes(id)?);
+        {
+            let _evict_guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+            for id in &subtree_ids {
+                freed_auto_cache_bytes = freed_auto_cache_bytes
+                    .saturating_add(self.invalidate_auto_cache_item_locked(id, false)?);
+                freed_offline_bytes =
+                    freed_offline_bytes.saturating_add(self.local_store.remove_offline_bytes(id)?);
+            }
         }
 
         Ok(FreeUpSpaceReport {
@@ -1556,6 +1819,7 @@ impl ContentCache {
     /// preserves all `Available Offline` marks and bytes (and staged `Pending Changes`).
     pub fn free_up_space_global(&self) -> Result<FreeUpSpaceReport> {
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+        self.invalidation_seq.fetch_add(1, Ordering::SeqCst);
         let freed_auto_cache_bytes = self.storage.clear_all_cached_blocks()?;
         self.local_store.on_cache_reset()?;
         Ok(FreeUpSpaceReport {
@@ -1573,23 +1837,30 @@ impl ContentStore for ContentCache {
     }
 
     fn on_remote_item_removed(&self, item_id: &str) -> Result<()> {
+        let _commit_guard = lock_mutex(&self.offline_commit_lock, "offline_commit_lock")?;
         let _ = self.invalidate_auto_cache_item(item_id)?;
         let _ = self.local_store.remove_offline_bytes(item_id)?;
         self.storage.remove_offline_file(item_id)?;
-        self.storage.remove_available_offline_mark(item_id)?;
-        self.storage.remove_available_offline_exclusion(item_id)?;
+        // Preserve marks/exclusions if an unsent Pending Change still references this item.
+        if !self.storage.is_item_referenced_by_pending_change(item_id)? {
+            self.storage.remove_available_offline_mark(item_id)?;
+            self.storage.remove_available_offline_exclusion(item_id)?;
+        }
         Ok(())
     }
 
     fn on_cache_reset(&self) -> Result<()> {
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+        self.invalidation_seq.fetch_add(1, Ordering::SeqCst);
         self.local_store.on_cache_reset()?;
         let _ = self.storage.clear_all_cached_blocks()?;
         Ok(())
     }
 
     fn purge_synced_offline_bytes(&self) -> Result<()> {
+        let _commit_guard = lock_mutex(&self.offline_commit_lock, "offline_commit_lock")?;
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+        self.invalidation_seq.fetch_add(1, Ordering::SeqCst);
         self.local_store.purge_synced_offline_bytes()?;
         let _ = self.storage.clear_all_cached_blocks();
         self.storage.clear_offline_files()?;
@@ -1597,7 +1868,9 @@ impl ContentStore for ContentCache {
     }
 
     fn purge_all_bytes(&self) -> Result<()> {
+        let _commit_guard = lock_mutex(&self.offline_commit_lock, "offline_commit_lock")?;
         let _guard = lock_mutex(&self.eviction_lock, "eviction_lock")?;
+        self.invalidation_seq.fetch_add(1, Ordering::SeqCst);
         self.local_store.purge_all_bytes()?;
         let _ = self.storage.clear_all_cached_blocks();
         let _ = self.storage.clear_offline_files();
@@ -1715,12 +1988,60 @@ fn mark_synced_matches_remote(mark: &AvailableOfflineMark, remote: &RemoteDriveI
     false
 }
 
+fn cached_version_matches_opened(cached: &CachedFileVersion, opened: &OpenedFile) -> bool {
+    if cached.size_bytes != opened.size_bytes {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        cached.content_sha256.as_deref().filter(|s| !s.is_empty()),
+        opened.content_sha256.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        cached.write_etag.as_deref().filter(|s| !s.is_empty()),
+        opened.write_etag.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        cached.http_etag.as_deref().filter(|s| !s.is_empty()),
+        opened.http_etag.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        return a == b;
+    }
+    match (
+        cached.modified_at.as_deref().filter(|s| !s.is_empty()),
+        opened.modified_at.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_fatal_sync_error(err: &DriveError) -> bool {
+    matches!(
+        err,
+        DriveError::ProtocolTooOld { .. }
+            | DriveError::AccountLocked { .. }
+            | DriveError::ContentStoreRevoked
+            | DriveError::OAuthInvalidGrant { .. }
+            | DriveError::ApiError {
+                status: 401 | 403,
+                ..
+            }
+    )
+}
+
 fn is_item_effectively_offline(
     item: &RemoteDriveItem,
     by_id: &BTreeMap<String, RemoteDriveItem>,
     marks: &BTreeMap<String, AvailableOfflineMark>,
     exclusions: &BTreeSet<String>,
 ) -> bool {
+    if is_ignored_path(&item.path) && !marks.contains_key(&item.id) {
+        return false;
+    }
     let mut visited = BTreeSet::new();
     let mut cur_id = item.id.as_str();
     let mut is_self = true;
@@ -1816,16 +2137,6 @@ fn normalize_rel_path(path: &str) -> String {
     path.trim().trim_matches('/').to_string()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<std::sync::MutexGuard<'a, T>> {
     mutex
         .lock()
@@ -1836,6 +2147,7 @@ fn lock_mutex<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<std::sync::Mute
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::fs;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -1844,6 +2156,16 @@ mod tests {
 
     use crate::config::{AccountKey, DriveClientConfig, InstanceUrl};
     use crate::storage::{ConflictRecord, PendingChangeRecord, StorageRoots};
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
 
     struct MockFsStats {
         free_bytes: AtomicU64,
@@ -3071,6 +3393,362 @@ mod tests {
                 .await
                 .unwrap(),
             v2
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_handles_with_same_size_edit_never_mix_versions_or_poison_cache() {
+        let srv = MockDriveServer::start().await;
+        let len = (CACHE_BLOCK_SIZE as usize) * 2;
+        let v_a = patterned_bytes(len, 11);
+        let v_b = patterned_bytes(len, 77);
+        let item_a = srv.put_file(
+            "drv_same",
+            "",
+            "same.bin",
+            "same.bin",
+            "\"w-a\"",
+            "\"h-a\"",
+            v_a.clone(),
+        );
+
+        let (_tmp, _roots, _key, storage, _fs, _clk, cache) = make_cache(
+            &srv.base_url,
+            CacheConfig::default(),
+            20 * FREE_DISK_FLOOR_BYTES,
+            1000,
+        );
+        storage.replace_remote_tree(&[item_a], 1).unwrap();
+
+        // Handle 1 opens version A and reads block 0.
+        let mut h1 = cache
+            .open_file(
+                "drv_same",
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        let h1_b0 = cache
+            .read_opened_range(
+                &mut h1,
+                0,
+                CACHE_BLOCK_SIZE as usize,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(h1_b0, v_a[..CACHE_BLOCK_SIZE as usize]);
+
+        // Server moves to SAME-SIZE version B; Handle 2 opens B (invalidating A) and caches B's block 1.
+        srv.put_file(
+            "drv_same",
+            "",
+            "same.bin",
+            "same.bin",
+            "\"w-b\"",
+            "\"h-b\"",
+            v_b.clone(),
+        );
+        let mut h2 = cache
+            .open_file(
+                "drv_same",
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        let h2_b1 = cache
+            .read_opened_range(
+                &mut h2,
+                CACHE_BLOCK_SIZE,
+                CACHE_BLOCK_SIZE as usize,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(h2_b1, v_b[CACHE_BLOCK_SIZE as usize..]);
+
+        // Handle 1 (still on A) tries to read block 1: MUST NOT get a cache hit on B's block 1
+        // while staying labeled as A! It misses cache, sends If-Match "h-a", gets 412, and
+        // updates h1 cleanly to version B!
+        let h1_b1 = cache
+            .read_opened_range(
+                &mut h1,
+                CACHE_BLOCK_SIZE,
+                CACHE_BLOCK_SIZE as usize,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(h1_b1, v_b[CACHE_BLOCK_SIZE as usize..]);
+        assert_eq!(h1.write_etag.as_deref(), Some("\"w-b\""));
+
+        // Late store after invalidation: simulate an in-flight download of A finishing AFTER
+        // invalidation -> try_store_auto_cache_block MUST skip storing A's block!
+        let stale_gen = cache.invalidation_seq.load(Ordering::SeqCst);
+        cache.invalidate_auto_cache_item("drv_same").unwrap();
+        let stale_handle = OpenedFile {
+            item_id: "drv_same".to_string(),
+            size_bytes: len as u64,
+            write_etag: Some("\"w-a\"".to_string()),
+            content_sha256: Some(sha256_hex(&v_a)),
+            modified_at: None,
+            http_etag: Some("\"h-a\"".to_string()),
+            source: OpenedFileSource::AutoCache,
+            offline_fd: None,
+        };
+        let stored = cache
+            .try_store_auto_cache_block(
+                &stale_handle,
+                0,
+                &v_a[..CACHE_BLOCK_SIZE as usize],
+                stale_gen,
+            )
+            .unwrap();
+        assert!(
+            !stored,
+            "late stale block store after invalidation must be skipped"
+        );
+        assert!(cache.cached_block_indices("drv_same").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_now_isolates_per_item_404_and_pinned_offline_fd_survives_free_up_space() {
+        let srv = MockDriveServer::start().await;
+        let f_gone = srv.put_file(
+            "drv_gone",
+            "",
+            "a-gone.md",
+            "a-gone.md",
+            "\"wg\"",
+            "\"hg\"",
+            b"gone".to_vec(),
+        );
+        let f_ok = srv.put_file(
+            "drv_ok",
+            "",
+            "b-ok.md",
+            "b-ok.md",
+            "\"wo\"",
+            "\"ho\"",
+            b"survives-offline".to_vec(),
+        );
+
+        let (_tmp, _roots, _key, storage, _fs, _clk, cache) = make_cache(
+            &srv.base_url,
+            CacheConfig::default(),
+            20 * FREE_DISK_FLOOR_BYTES,
+            1000,
+        );
+        storage.replace_remote_tree(&[f_gone, f_ok], 1).unwrap();
+        cache.mark_available_offline("drv_gone").unwrap();
+        cache.mark_available_offline("drv_ok").unwrap();
+
+        // Remove drv_gone on server right before sync_now -> 404 on drv_gone must NOT stop drv_ok!
+        srv.state.lock().unwrap().files.remove("drv_gone");
+        let rep = cache.sync_now("tok", None).await.unwrap();
+        assert!(rep.pruned_ids.contains(&"drv_gone".to_string()));
+        assert!(rep.downloaded_ids.contains(&"drv_ok".to_string()));
+        assert!(storage.get_remote_item("drv_gone").unwrap().is_none());
+
+        // Open drv_ok offline, then immediately Free Up Space on drv_ok:
+        // pinned OS file descriptor MUST keep serving the original bytes cleanly!
+        let mut opened = cache.open_file("drv_ok", ReadMode::Offline).await.unwrap();
+        cache.free_up_space_item("drv_ok").unwrap();
+        assert!(!cache.has_offline_bytes("drv_ok").unwrap());
+        let bytes = cache
+            .read_opened_range(&mut opened, 0, 100, ReadMode::Offline)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"survives-offline");
+    }
+
+    #[tokio::test]
+    async fn disk_floor_enforced_immediately_within_15m_window_and_cache_write_error_does_not_fail_read(
+    ) {
+        struct FailingFsStats;
+        impl FilesystemStats for FailingFsStats {
+            fn available_bytes(&self, _path: &Path) -> Result<u64> {
+                Err(DriveError::Io {
+                    path: std::path::PathBuf::from("/"),
+                    source: std::io::Error::other("simulated statvfs failure"),
+                })
+            }
+        }
+
+        let srv = MockDriveServer::start().await;
+        let data = patterned_bytes(CACHE_BLOCK_SIZE as usize, 5);
+        let item = srv.put_file(
+            "drv_fl",
+            "",
+            "fl.bin",
+            "fl.bin",
+            "\"w1\"",
+            "\"h1\"",
+            data.clone(),
+        );
+
+        let (_tmp, _roots, _key, storage, fs_stats, _clk, cache) = make_cache(
+            &srv.base_url,
+            CacheConfig::default(),
+            20 * FREE_DISK_FLOOR_BYTES,
+            1000,
+        );
+        storage
+            .replace_remote_tree(std::slice::from_ref(&item), 1)
+            .unwrap();
+
+        // Drop free disk below 1 GiB WITHOUT advancing the 15-minute clock!
+        fs_stats.set(500 * 1024 * 1024);
+        let got = cache
+            .read_range(
+                "drv_fl",
+                0,
+                64,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, data[..64]);
+        assert_eq!(
+            cache.auto_cache_bytes().unwrap(),
+            0,
+            "1 GiB disk floor must pause caching immediately even inside the 15m cap window"
+        );
+
+        // Even if statvfs fails on block write, online read still succeeds with downloaded bytes!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let roots2 =
+            StorageRoots::from_xdg_dirs(tmp2.path().join("cache"), tmp2.path().join("data"));
+        let url2 = InstanceUrl::parse(&srv.base_url).unwrap();
+        let key2 = AccountKey::new(url2.clone(), "usr_fail").unwrap();
+        let storage2 = Arc::new(AccountStorage::open(&roots2, &key2).unwrap());
+        storage2.replace_remote_tree(&[item], 1).unwrap();
+        // Start with working stats so startup succeeds, then swap to failing during read via a toggle.
+        struct ToggleFsStats(std::sync::atomic::AtomicBool);
+        impl FilesystemStats for ToggleFsStats {
+            fn available_bytes(&self, path: &Path) -> Result<u64> {
+                if self.0.load(Ordering::SeqCst) {
+                    FailingFsStats.available_bytes(path)
+                } else {
+                    Ok(20 * FREE_DISK_FLOOR_BYTES)
+                }
+            }
+        }
+        let toggle = Arc::new(ToggleFsStats(std::sync::atomic::AtomicBool::new(false)));
+        let cache2 = ContentCache::with_providers(
+            DriveHttpClient::new(DriveClientConfig::new(url2)).unwrap(),
+            storage2,
+            CacheConfig::default(),
+            toggle.clone(),
+            Arc::new(MockClock::new(1000)),
+        )
+        .unwrap();
+        toggle.0.store(true, Ordering::SeqCst);
+        let got2 = cache2
+            .read_range(
+                "drv_fl",
+                0,
+                64,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(got2, data[..64]);
+        assert_eq!(cache2.auto_cache_bytes().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn folder_item_state_tracks_non_ignored_children_and_ignored_files_stay_online_only() {
+        let srv = MockDriveServer::start().await;
+        let folder = RemoteDriveItem {
+            id: "fld_proj".to_string(),
+            parent_id: String::new(),
+            name: "Proj".to_string(),
+            kind: "folder".to_string(),
+            size_bytes: 0,
+            modified_at: None,
+            path: "Proj".to_string(),
+            mime_type: None,
+            write_etag: None,
+            content_sha256: None,
+            last_modified_device_name: None,
+            last_modified_source: None,
+            starred: false,
+            hidden: false,
+        };
+        let doc = srv.put_file(
+            "drv_doc",
+            "fld_proj",
+            "doc.md",
+            "Proj/doc.md",
+            "\"wd\"",
+            "\"hd\"",
+            b"hello".to_vec(),
+        );
+        let junk = srv.put_file(
+            "drv_ds",
+            "fld_proj",
+            ".DS_Store",
+            "Proj/.DS_Store",
+            "\"wj\"",
+            "\"hj\"",
+            b"junk".to_vec(),
+        );
+
+        let (_tmp, _roots, _key, storage, _fs, _clk, cache) = make_cache(
+            &srv.base_url,
+            CacheConfig::default(),
+            20 * FREE_DISK_FLOOR_BYTES,
+            1000,
+        );
+        storage
+            .replace_remote_tree(&[folder, doc, junk], 1)
+            .unwrap();
+
+        cache.mark_available_offline("fld_proj").unwrap();
+        // Before sync: folder is AvailableOfflinePending, ignored .DS_Store is OnlineOnly!
+        assert_eq!(
+            cache.item_state("fld_proj").unwrap(),
+            ItemHydrationState::AvailableOfflinePending
+        );
+        assert_eq!(
+            cache.item_state("drv_ds").unwrap(),
+            ItemHydrationState::OnlineOnly
+        );
+
+        // Opening ignored .DS_Store online must NOT materialize it into durable offline/!
+        let _ = cache
+            .read_range(
+                "drv_ds",
+                0,
+                10,
+                ReadMode::Online {
+                    access_token: "tok",
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!cache.has_offline_bytes("drv_ds").unwrap());
+
+        // After sync_now: doc.md is synced -> folder transitions cleanly to AvailableOffline!
+        cache.sync_now("tok", None).await.unwrap();
+        assert_eq!(
+            cache.item_state("fld_proj").unwrap(),
+            ItemHydrationState::AvailableOffline
         );
     }
 }

@@ -827,8 +827,8 @@ impl AccountStorage {
         })
     }
 
-    /// Lists cached blocks ordered strictly least-recently-used first
-    /// (`last_accessed_at ASC, access_seq ASC`).
+    /// Lists cached blocks ordered strictly least-recently-used first by monotonic
+    /// `access_seq ASC` (immune to backward wall-clock/NTP jumps).
     pub fn list_lru_cached_blocks(&self, limit: usize) -> Result<Vec<CachedBlockRecord>> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_cache(|conn| {
@@ -836,7 +836,7 @@ impl AccountStorage {
                 .prepare(
                     "SELECT item_id, block_index, size_bytes, last_accessed_at, access_seq
                      FROM cached_blocks
-                     ORDER BY last_accessed_at ASC, access_seq ASC
+                     ORDER BY access_seq ASC
                      LIMIT ?1",
                 )
                 .map_err(map_db_err)?;
@@ -1288,6 +1288,127 @@ impl AccountStorage {
             }
             tx.commit().map_err(map_db_err)?;
             Ok(removed_marks)
+        })
+    }
+
+    /// Atomically verifies no unsent `Pending Changes` or unresolved `conflicts` touch
+    /// `subtree_ids` / `target_path`, removes `available_offline_marks`,
+    /// `available_offline_exclusions`, and `offline_files` for `subtree_ids`, and optionally
+    /// records an ancestor exclusion on `exclude_target_id` — all inside one `durable.sqlite`
+    /// transaction so concurrent Pending Changes or crashes can never leave partial state.
+    pub fn atomic_free_up_space_durable(
+        &self,
+        target_id: &str,
+        target_path: &str,
+        target_is_folder: bool,
+        subtree_ids: &[String],
+        exclude_target_if_marked_ancestor: Option<i64>,
+    ) -> Result<usize> {
+        let subtree_set: std::collections::BTreeSet<&str> =
+            subtree_ids.iter().map(String::as_str).collect();
+        let target_prefix = format!("{target_path}/");
+
+        self.with_durable(|conn| {
+            let tx = conn.transaction().map_err(map_db_err)?;
+
+            let mut pending_count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT item_id, parent_id FROM pending_changes")
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    })
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (item_id, parent_id) = row.map_err(map_db_err)?;
+                    if item_id
+                        .as_deref()
+                        .is_some_and(|id| subtree_set.contains(id))
+                        || parent_id
+                            .as_deref()
+                            .is_some_and(|pid| subtree_set.contains(pid))
+                    {
+                        pending_count += 1;
+                    }
+                }
+            }
+
+            let mut conflicts_count = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT item_id, local_path FROM conflicts")
+                    .map_err(map_db_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(map_db_err)?;
+                for row in rows {
+                    let (item_id, local_path) = row.map_err(map_db_err)?;
+                    let cp = local_path.trim().trim_matches('/');
+                    if subtree_set.contains(item_id.as_str())
+                        || cp == target_path
+                        || (target_is_folder && cp.starts_with(&target_prefix))
+                    {
+                        conflicts_count += 1;
+                    }
+                }
+            }
+
+            if pending_count > 0 || conflicts_count > 0 {
+                return Err(DriveError::FreeUpSpaceBlocked {
+                    item_id: target_id.to_string(),
+                    pending_changes: pending_count,
+                    conflicts: conflicts_count,
+                });
+            }
+
+            let mut removed_marks = 0usize;
+            {
+                let mut del_mark = tx
+                    .prepare("DELETE FROM available_offline_marks WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_excl = tx
+                    .prepare("DELETE FROM available_offline_exclusions WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                let mut del_file = tx
+                    .prepare("DELETE FROM offline_files WHERE item_id = ?1")
+                    .map_err(map_db_err)?;
+                for id in subtree_ids {
+                    removed_marks += del_mark.execute(params![id]).map_err(map_db_err)?;
+                    del_excl.execute(params![id]).map_err(map_db_err)?;
+                    del_file.execute(params![id]).map_err(map_db_err)?;
+                }
+            }
+
+            if let Some(excluded_at) = exclude_target_if_marked_ancestor {
+                tx.execute(
+                    "INSERT OR REPLACE INTO available_offline_exclusions (item_id, excluded_at)
+                     VALUES (?1, ?2)",
+                    params![target_id, excluded_at],
+                )
+                .map_err(map_db_err)?;
+            }
+
+            tx.commit().map_err(map_db_err)?;
+            Ok(removed_marks)
+        })
+    }
+
+    /// Returns `true` if any `pending_changes` row references `item_id` (as `item_id` or `parent_id`).
+    pub fn is_item_referenced_by_pending_change(&self, item_id: &str) -> Result<bool> {
+        self.with_durable(|conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_changes WHERE item_id = ?1 OR parent_id = ?1",
+                    params![item_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_db_err)?;
+            Ok(count > 0)
         })
     }
 

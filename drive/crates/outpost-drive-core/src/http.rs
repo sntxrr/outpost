@@ -22,6 +22,9 @@ use crate::tls::build_tls_client_config;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-read idle timeout for streaming file downloads (no total timeout so multi-GB
+/// `Available Offline` files on slower links never abort at 60 seconds).
+const DEFAULT_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-read idle timeout for SSE streams (server sends `: ping` every 25s, so
 /// 75s catches dead/half-open connections after sleep or network changes).
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
@@ -158,6 +161,16 @@ pub struct FullDownloadResponse {
     pub bytes: Vec<u8>,
 }
 
+/// Metadata returned after streaming `GET /api/v1/drive/items/{id}/download` directly
+/// into an `io::Write` sink while computing SHA-256 incrementally (O(1) RAM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedDownloadMeta {
+    pub bytes_written: u64,
+    pub sha256_hex: String,
+    pub http_etag: Option<String>,
+    pub write_etag: Option<String>,
+}
+
 /// RFC 9457 Problem Details or OAuth error payload parsed from non-2xx responses.
 #[derive(Debug, Default, Deserialize)]
 struct ErrorPayload {
@@ -189,6 +202,7 @@ struct ErrorPayload {
 #[derive(Clone)]
 pub struct DriveHttpClient {
     http: Client,
+    download_http: Client,
     sse_http: Client,
     instance_url: InstanceUrl,
     protocol_revision: u32,
@@ -199,6 +213,7 @@ impl DriveHttpClient {
     /// Builds a new `DriveHttpClient` from `config`.
     pub fn new(config: DriveClientConfig) -> Result<Self> {
         let tls_config = build_tls_client_config(config.ca_cert_path.as_deref())?;
+        let download_tls_config = tls_config.clone();
         let sse_tls_config = tls_config.clone();
 
         let mut default_headers = HeaderMap::new();
@@ -225,6 +240,14 @@ impl DriveHttpClient {
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .user_agent(user_agent.clone());
 
+        let mut download_builder = Client::builder()
+            .use_preconfigured_tls(download_tls_config)
+            .default_headers(default_headers.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_DOWNLOAD_READ_TIMEOUT)
+            .user_agent(user_agent.clone());
+
         let mut sse_builder = Client::builder()
             .use_preconfigured_tls(sse_tls_config)
             .default_headers(default_headers)
@@ -237,14 +260,17 @@ impl DriveHttpClient {
         // environment variables, which could leak plaintext tokens to another host.
         if config.instance_url.is_loopback_http() {
             builder = builder.no_proxy();
+            download_builder = download_builder.no_proxy();
             sse_builder = sse_builder.no_proxy();
         }
 
         let http = builder.build()?;
+        let download_http = download_builder.build()?;
         let sse_http = sse_builder.build()?;
 
         Ok(Self {
             http,
+            download_http,
             sse_http,
             instance_url: config.instance_url,
             protocol_revision: config.protocol_revision,
@@ -433,7 +459,7 @@ impl DriveHttpClient {
             .map_err(|e| DriveError::InvalidConfig(format!("invalid Range header: {e}")))?;
 
         let mut req = self
-            .http
+            .download_http
             .request(Method::GET, url)
             .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
             .header(AUTHORIZATION, bearer)
@@ -556,7 +582,7 @@ impl DriveHttpClient {
         bearer.set_sensitive(true);
 
         let mut req = self
-            .http
+            .download_http
             .request(Method::GET, url)
             .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
             .header(AUTHORIZATION, bearer)
@@ -608,6 +634,100 @@ impl DriveHttpClient {
             http_etag,
             write_etag,
             bytes,
+        })
+    }
+
+    /// Streams a Drive file directly into `writer` while computing lowercase hex SHA-256
+    /// incrementally using the idle-`read_timeout` download client (no total request timeout
+    /// and O(1) memory footprint for multi-GB `Available Offline` files).
+    pub async fn download_item_to_writer<W: std::io::Write>(
+        &self,
+        access_token: &str,
+        item_id: &str,
+        if_match: Option<&str>,
+        show_hidden: bool,
+        writer: &mut W,
+        writer_path: &std::path::Path,
+    ) -> Result<StreamedDownloadMeta> {
+        use sha2::{Digest, Sha256};
+
+        let url = self.drive_item_download_url(item_id, show_hidden)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| DriveError::InvalidConfig(format!("invalid Bearer token header: {e}")))?;
+        bearer.set_sensitive(true);
+
+        let mut req = self
+            .download_http
+            .request(Method::GET, url)
+            .header(HEADER_DRIVE_PROTOCOL, self.protocol_revision.to_string())
+            .header(AUTHORIZATION, bearer)
+            .header(
+                ACCEPT,
+                HeaderValue::from_static("application/octet-stream, application/json;q=0.9"),
+            );
+
+        if let Some(etag) = if_match.map(str::trim).filter(|s| !s.is_empty()) {
+            let val = HeaderValue::from_str(etag)
+                .map_err(|e| DriveError::InvalidConfig(format!("invalid If-Match header: {e}")))?;
+            req = req.header(IF_MATCH, val);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+
+        if status == StatusCode::PRECONDITION_FAILED {
+            let body = resp.bytes().await.unwrap_or_default();
+            let parsed: ErrorPayload = serde_json::from_slice(&body).unwrap_or_default();
+            let message = parsed
+                .detail
+                .or(parsed.title)
+                .unwrap_or_else(|| "precondition failed".to_string());
+            return Err(DriveError::PreconditionFailed {
+                item_id: item_id.to_string(),
+                message,
+            });
+        }
+
+        let mut resp = match ensure_success_status(resp, false).await {
+            Ok(r) => r,
+            Err(DriveError::ApiError {
+                status: 404,
+                ref code,
+                ..
+            }) if code == "not_found" => {
+                return Err(DriveError::ItemNotFound {
+                    item_id: item_id.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let http_etag = header_string(&resp, ETAG);
+        let write_etag = header_string_name(&resp, "x-outpost-write-etag");
+        let mut hasher = Sha256::new();
+        let mut bytes_written: u64 = 0;
+
+        while let Some(chunk) = resp.chunk().await? {
+            writer.write_all(&chunk).map_err(|source| DriveError::Io {
+                path: writer_path.to_path_buf(),
+                source,
+            })?;
+            hasher.update(&chunk);
+            bytes_written = bytes_written.saturating_add(chunk.len() as u64);
+        }
+
+        let digest = hasher.finalize();
+        let mut sha256_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha256_hex, "{b:02x}");
+        }
+
+        Ok(StreamedDownloadMeta {
+            bytes_written,
+            sha256_hex,
+            http_etag,
+            write_etag,
         })
     }
 
