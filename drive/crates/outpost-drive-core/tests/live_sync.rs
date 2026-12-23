@@ -735,6 +735,7 @@ fn seed_durable_state(
             created_at: 101,
             state: "queued".to_string(),
             last_error: None,
+            ..Default::default()
         })
         .unwrap();
     let staged_file = storage.paths().staged_dir.join("pch_live_1.bin");
@@ -753,6 +754,7 @@ fn seed_durable_state(
             server_source: Some("web".to_string()),
             reason: "version_conflict".to_string(),
             created_at: 104,
+            ..Default::default()
         })
         .unwrap();
     let conflict_file = storage.paths().conflicts_dir.join("cnf_live_1.bin");

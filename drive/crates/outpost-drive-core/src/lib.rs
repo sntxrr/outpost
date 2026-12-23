@@ -11,9 +11,12 @@
 pub mod adapter;
 pub mod auth;
 pub mod config;
+pub mod content;
 pub mod error;
 pub mod http;
+pub mod ignore;
 pub mod keystore;
+pub mod offline;
 pub mod protocol;
 pub mod revocation;
 pub mod sse;
@@ -27,3 +30,4 @@ pub use protocol::{
     DRIVE_PROTOCOL_REVISION, HEADER_DRIVE_PROTOCOL, HEADER_LATEST_SEQ, OAUTH_CLIENT_ID,
     PARAM_DRIVE_PROTOCOL,
 };
+pub use revocation::{reconcile_accounts_on_sign_in, SignInReconciliation};
