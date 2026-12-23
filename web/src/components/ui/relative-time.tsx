@@ -129,7 +129,7 @@ function subscribe(listener: () => void) {
 }
 
 function useNow() {
-  return useSyncExternalStore(subscribe, () => now);
+  return useSyncExternalStore(subscribe, () => now, () => now);
 }
 
 export function RelativeTime({ value, className, format = 'relative', midSentence = false }: {

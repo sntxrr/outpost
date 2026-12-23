@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ExternalLink,
   Globe,
+  HardDrive,
   LogOut,
   RefreshCw,
   Shield,
@@ -31,7 +32,7 @@ import {
   type AuthSessionProvider,
   type MobileUserProfile,
 } from '@/core';
-import { formatCapabilityGateMessage, MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import { formatCapabilityGateMessage, hasCapability, MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import { useResponsiveLayout } from '@/layout';
 import {
   APP_LOCK_FILES_DISCLOSURE,
@@ -56,14 +57,18 @@ import { useTheme } from '@/theme';
 import {
   buildWebSecuritySettingsUrl,
   fetchSignedInDevices,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceLocation,
   formatDeviceName,
   formatDevicePlatform,
   isCurrentDevice,
+  isLockedDevice,
   isTabletDeviceName,
   revokeSignedInDevice,
+  signOutOtherDevices,
   sortDevicesWithCurrentFirst,
+  wipeLockedDriveDevice,
   type SignedInDevice,
 } from './security-service';
 
@@ -246,6 +251,11 @@ export function SecurityScreen({
       ? sessionState.instanceUrl
       : null;
   const currentFamilyId = sessionState?.status === 'signed_in' ? sessionState.familyId : null;
+  const sessionCapabilities = sessionState?.status === 'signed_in' ? sessionState.capabilities : null;
+  const canBulkSignOutOtherDevices = hasCapability(
+    sessionCapabilities,
+    MOBILE_CAPABILITIES.DRIVE_OAUTH,
+  );
   const isAdmin =
     userProfile?.isAdmin ?? (sessionState?.status === 'signed_in' ? sessionState.isAdmin : false);
 
@@ -256,6 +266,13 @@ export function SecurityScreen({
   const [loadingMore, setLoadingMore] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [wipingId, setWipingId] = useState<string | null>(null);
+  const [pendingDeviceAction, setPendingDeviceAction] = useState<{
+    readonly deviceId: string;
+    readonly kind: 'revoke_drive' | 'wipe_locked';
+  } | null>(null);
+  const [confirmingSignOutOthers, setConfirmingSignOutOthers] = useState(false);
+  const [signingOutOthers, setSigningOutOthers] = useState(false);
   const [confirmingSignOut, setConfirmingSignOut] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -274,6 +291,8 @@ export function SecurityScreen({
         setLoadingMore(true);
       } else {
         setLoadingDevices(true);
+        setPendingDeviceAction(null);
+        setConfirmingSignOutOthers(false);
       }
       setDevicesError(null);
 
@@ -322,12 +341,28 @@ export function SecurityScreen({
     () => sortDevicesWithCurrentFirst(devices, currentFamilyId),
     [devices, currentFamilyId],
   );
+  const activeDeviceCount = useMemo(
+    () => sortedDevices.filter((device) => !isLockedDevice(device)).length,
+    [sortedDevices],
+  );
+  const lockedDeviceCount = sortedDevices.length - activeDeviceCount;
+  const hasOtherActiveDevices = useMemo(
+    () =>
+      hasMore ||
+      sortedDevices.some(
+        (device) => !isCurrentDevice(device, currentFamilyId) && !isLockedDevice(device),
+      ),
+    [hasMore, sortedDevices, currentFamilyId],
+  );
+  const deviceActionBusy = Boolean(revokingId || wipingId || signingOutOthers);
 
   const handleRevokeDevice = useCallback(
     async (deviceId: string) => {
-      if (!apiClient || revokingId) {
+      if (!apiClient || deviceActionBusy) {
         return;
       }
+      setPendingDeviceAction(null);
+      setConfirmingSignOutOthers(false);
       setRevokingId(deviceId);
       setActionMessage(null);
       const res = await revokeSignedInDevice(apiClient, deviceId);
@@ -337,11 +372,58 @@ export function SecurityScreen({
         setDevices((prev) => prev.filter((item) => item.id !== deviceId));
         setActionMessage('Device signed out.');
       } else {
+        if (res.statusCode === 404) {
+          await loadDevices();
+        }
         setActionMessage(res.message ?? 'Could not sign out that device.');
       }
     },
-    [apiClient, revokingId],
+    [apiClient, deviceActionBusy, loadDevices],
   );
+
+  const handleWipeLockedDevice = useCallback(
+    async (deviceId: string) => {
+      if (!apiClient || deviceActionBusy) {
+        return;
+      }
+      setPendingDeviceAction(null);
+      setConfirmingSignOutOthers(false);
+      setWipingId(deviceId);
+      setActionMessage(null);
+      const res = await wipeLockedDriveDevice(apiClient, deviceId);
+      setWipingId(null);
+
+      if (res.status === 'ok') {
+        setDevices((prev) => prev.filter((item) => item.id !== deviceId));
+        setActionMessage('Remote wipe queued.');
+      } else {
+        if (res.statusCode === 404) {
+          await loadDevices();
+        }
+        setActionMessage(res.message ?? 'Could not queue remote wipe.');
+      }
+    },
+    [apiClient, deviceActionBusy, loadDevices],
+  );
+
+  const handleSignOutOtherDevices = useCallback(async () => {
+    if (!apiClient || deviceActionBusy) {
+      return;
+    }
+    setConfirmingSignOutOthers(false);
+    setPendingDeviceAction(null);
+    setSigningOutOthers(true);
+    setActionMessage(null);
+    const res = await signOutOtherDevices(apiClient);
+    setSigningOutOthers(false);
+
+    if (res.status === 'ok') {
+      await loadDevices();
+      setActionMessage('Signed out of other devices.');
+    } else {
+      setActionMessage(res.message ?? 'Could not sign out of other devices.');
+    }
+  }, [apiClient, deviceActionBusy, loadDevices]);
 
   const handleConfirmSignOut = useCallback(async () => {
     if (!authSession || signingOut) {
@@ -650,7 +732,7 @@ export function SecurityScreen({
 
         <SurfaceSection
           title="Signed-in devices"
-          description="Browsers and mobile apps signed in to your Outpost account."
+          description="Browsers, mobile apps, and Outpost Drive computers signed in to your Outpost account."
           grouped
         >
           <View
@@ -664,9 +746,11 @@ export function SecurityScreen({
             ]}
           >
             <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              {sortedDevices.length === 1
-                ? '1 active device'
-                : `${sortedDevices.length} active devices`}
+              {lockedDeviceCount > 0
+                ? `${activeDeviceCount} active · ${lockedDeviceCount} locked`
+                : activeDeviceCount === 1
+                  ? '1 active device'
+                  : `${activeDeviceCount} active devices`}
             </Text>
             <Pressable
               testID="security-refresh-devices"
@@ -733,30 +817,48 @@ export function SecurityScreen({
             <>
               {sortedDevices.map((device, index) => {
                 const current = isCurrentDevice(device, currentFamilyId);
-                const isLast = index === sortedDevices.length - 1 && !hasMore;
+                const locked = isLockedDevice(device);
+                const isLast =
+                  index === sortedDevices.length - 1 && !hasMore && !hasOtherActiveDevices;
                 const isTabletMobile =
                   device.kind === 'mobile' &&
                   (isTabletDeviceName(device.name) || (current && layout.isTablet));
                 const Icon =
-                  device.kind === 'mobile'
-                    ? isTabletMobile
-                      ? Tablet
-                      : Smartphone
-                    : Globe;
+                  device.kind === 'drive'
+                    ? HardDrive
+                    : device.kind === 'mobile'
+                      ? isTabletMobile
+                        ? Tablet
+                        : Smartphone
+                      : Globe;
                 const iconTestId =
-                  device.kind === 'mobile'
-                    ? isTabletMobile
-                      ? `security-device-icon-tablet-${device.id}`
-                      : `security-device-icon-phone-${device.id}`
-                    : `security-device-icon-browser-${device.id}`;
+                  device.kind === 'drive'
+                    ? `security-device-icon-drive-${device.id}`
+                    : device.kind === 'mobile'
+                      ? isTabletMobile
+                        ? `security-device-icon-tablet-${device.id}`
+                        : `security-device-icon-phone-${device.id}`
+                      : `security-device-icon-browser-${device.id}`;
+                const deviceLabel = formatDeviceName(device);
                 const platform = formatDevicePlatform(device.platform);
+                const appVersion = formatDeviceAppVersion(device.app_version);
                 const location = formatDeviceLocation(device.client_ip);
                 const subtitleParts = [
                   formatDeviceKind(device.kind),
                   platform || null,
-                  device.app_version ? `v${device.app_version}` : null,
+                  appVersion || null,
                   location || null,
                 ].filter(Boolean);
+                const confirmingThisDevice =
+                  pendingDeviceAction?.deviceId === device.id
+                    ? locked
+                      ? pendingDeviceAction.kind === 'wipe_locked'
+                        ? 'wipe_locked'
+                        : null
+                      : device.kind === 'drive' && pendingDeviceAction.kind === 'revoke_drive'
+                        ? 'revoke_drive'
+                        : null
+                    : null;
 
                 return (
                   <SurfaceCard
@@ -764,69 +866,215 @@ export function SecurityScreen({
                     testID={`security-device-${device.id}`}
                     isLast={isLast}
                   >
-                    <View style={styles.deviceRow}>
-                      <View testID={iconTestId} style={styles.deviceIcon}>
-                        <Icon
-                          size={17}
-                          color={current ? colors.accentText : colors.textSecondary}
-                          strokeWidth={1.85}
-                        />
-                      </View>
-                      <View style={styles.deviceCopy}>
-                        <View style={styles.nameRow}>
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.bodyMedium, { color: colors.textPrimary }]}
-                          >
-                            {formatDeviceName(device)}
-                          </Text>
-                          {current ? (
-                            <View
-                              testID={`security-device-current-badge-${device.id}`}
-                              style={[
-                                styles.badge,
-                                {
-                                  borderRadius: radii.xs,
-                                  backgroundColor: colors.selectionBg,
-                                  borderWidth: 1,
-                                  borderColor: colors.selectionBorder,
-                                },
-                              ]}
-                            >
-                              <Text style={[typography.micro, { color: colors.accentText }]}>
-                                This device
-                              </Text>
-                            </View>
-                          ) : null}
+                    <View style={{ gap: spacing.sm }}>
+                      <View style={styles.deviceRow}>
+                        <View testID={iconTestId} style={styles.deviceIcon}>
+                          <Icon
+                            size={17}
+                            color={
+                              locked
+                                ? colors.statusWarn
+                                : current
+                                  ? colors.accentText
+                                  : colors.textSecondary
+                            }
+                            strokeWidth={1.85}
+                          />
                         </View>
-                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                          {subtitleParts.join(' · ')}
-                        </Text>
-                        <Text style={[typography.micro, { color: colors.textMuted }]}>
-                          {`Last active: ${formatTimestamp(device.last_seen_at)}`}
-                        </Text>
+                        <View style={styles.deviceCopy}>
+                          <View style={styles.nameRow}>
+                            <Text
+                              numberOfLines={1}
+                              style={[typography.bodyMedium, { color: colors.textPrimary }]}
+                            >
+                              {deviceLabel}
+                            </Text>
+                            {current ? (
+                              <View
+                                testID={`security-device-current-badge-${device.id}`}
+                                style={[
+                                  styles.badge,
+                                  {
+                                    borderRadius: radii.xs,
+                                    backgroundColor: colors.selectionBg,
+                                    borderWidth: 1,
+                                    borderColor: colors.selectionBorder,
+                                  },
+                                ]}
+                              >
+                                <Text style={[typography.micro, { color: colors.accentText }]}>
+                                  This device
+                                </Text>
+                              </View>
+                            ) : null}
+                            {locked ? (
+                              <View
+                                testID={`security-device-locked-badge-${device.id}`}
+                                style={[
+                                  styles.badge,
+                                  {
+                                    borderRadius: radii.xs,
+                                    backgroundColor: colors.bgSubtle,
+                                    borderWidth: 1,
+                                    borderColor: colors.statusWarn,
+                                  },
+                                ]}
+                              >
+                                <Text style={[typography.micro, { color: colors.statusWarn }]}>
+                                  Locked — pending re-sign-in
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                            {subtitleParts.join(' · ')}
+                          </Text>
+                          <Text style={[typography.micro, { color: colors.textMuted }]}>
+                            {`Last active: ${formatTimestamp(device.last_seen_at)}`}
+                          </Text>
+                        </View>
+
+                        {locked ? (
+                          <Pressable
+                            testID={`security-device-wipe-${device.id}`}
+                            onPress={() => {
+                              setConfirmingSignOutOthers(false);
+                              setPendingDeviceAction({
+                                deviceId: device.id,
+                                kind: 'wipe_locked',
+                              });
+                            }}
+                            disabled={deviceActionBusy}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remote wipe ${deviceLabel}`}
+                            style={({ pressed }) => [
+                              styles.inlineButton,
+                              {
+                                borderColor: colors.statusErr,
+                                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                                opacity: deviceActionBusy ? 0.55 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={[typography.caption, { color: colors.statusErr }]}>
+                              {wipingId === device.id ? 'Wiping…' : 'Remote wipe'}
+                            </Text>
+                          </Pressable>
+                        ) : !current ? (
+                          <Pressable
+                            testID={`security-device-revoke-${device.id}`}
+                            onPress={() => {
+                              if (device.kind === 'drive') {
+                                setConfirmingSignOutOthers(false);
+                                setPendingDeviceAction({
+                                  deviceId: device.id,
+                                  kind: 'revoke_drive',
+                                });
+                              } else {
+                                void handleRevokeDevice(device.id);
+                              }
+                            }}
+                            disabled={deviceActionBusy}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Sign out ${deviceLabel}`}
+                            style={({ pressed }) => [
+                              styles.inlineButton,
+                              {
+                                borderColor: colors.borderHairline,
+                                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                                opacity: deviceActionBusy ? 0.55 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={[typography.caption, { color: colors.statusErr }]}>
+                              {revokingId === device.id ? 'Signing out…' : 'Sign out'}
+                            </Text>
+                          </Pressable>
+                        ) : null}
                       </View>
 
-                      {!current ? (
-                        <Pressable
-                          testID={`security-device-revoke-${device.id}`}
-                          onPress={() => void handleRevokeDevice(device.id)}
-                          disabled={revokingId === device.id}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Sign out ${formatDeviceName(device)}`}
-                          style={({ pressed }) => [
-                            styles.inlineButton,
+                      {confirmingThisDevice ? (
+                        <View
+                          testID={`security-device-action-confirm-${device.id}`}
+                          style={[
+                            styles.confirmCard,
                             {
-                              borderColor: colors.borderHairline,
-                              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                              opacity: revokingId === device.id ? 0.55 : 1,
+                              borderColor: colors.statusErr,
+                              backgroundColor: colors.bgSubtle,
+                              padding: spacing.md,
+                              gap: spacing.sm,
                             },
                           ]}
                         >
-                          <Text style={[typography.caption, { color: colors.statusErr }]}>
-                            {revokingId === device.id ? 'Signing out…' : 'Sign out'}
+                          <View style={styles.confirmTitleRow}>
+                            <AlertTriangle size={16} color={colors.statusErr} strokeWidth={2} />
+                            <Text
+                              style={[
+                                typography.bodySemibold,
+                                styles.confirmTitleText,
+                                { color: colors.textPrimary },
+                              ]}
+                            >
+                              {confirmingThisDevice === 'wipe_locked'
+                                ? `Remote wipe ${deviceLabel}?`
+                                : `Sign out ${deviceLabel}?`}
+                            </Text>
+                          </View>
+                          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                            {confirmingThisDevice === 'wipe_locked'
+                              ? 'The next time this computer connects within 90 days, Outpost Drive will permanently erase its local data, including any unsent Pending Changes and unresolved conflicts. This cannot be undone.'
+                              : 'The next time this computer connects (immediately if online), Outpost Drive will unmount and permanently erase its saved credentials, cached files, Available Offline copies, unsent Pending Changes, and unresolved conflicts. This cannot be undone.'}
                           </Text>
-                        </Pressable>
+                          <View style={styles.confirmActions}>
+                            <Pressable
+                              testID={`security-device-action-confirm-cancel-${device.id}`}
+                              onPress={() => setPendingDeviceAction(null)}
+                              accessibilityRole="button"
+                              accessibilityLabel="Cancel"
+                              style={({ pressed }) => [
+                                styles.confirmActionButton,
+                                {
+                                  borderColor: colors.borderStrong,
+                                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                                },
+                              ]}
+                            >
+                              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                                Cancel
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              testID={`security-device-action-confirm-submit-${device.id}`}
+                              onPress={() => {
+                                if (confirmingThisDevice === 'wipe_locked') {
+                                  void handleWipeLockedDevice(device.id);
+                                } else {
+                                  void handleRevokeDevice(device.id);
+                                }
+                              }}
+                              disabled={deviceActionBusy}
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                confirmingThisDevice === 'wipe_locked'
+                                  ? `Confirm remote wipe ${deviceLabel}`
+                                  : `Confirm sign out ${deviceLabel}`
+                              }
+                              style={({ pressed }) => [
+                                styles.confirmActionButton,
+                                {
+                                  borderColor: colors.statusErr,
+                                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                                },
+                              ]}
+                            >
+                              <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                                {confirmingThisDevice === 'wipe_locked'
+                                  ? 'Remote wipe'
+                                  : 'Sign out & wipe'}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
                       ) : null}
                     </View>
                   </SurfaceCard>
@@ -834,7 +1082,7 @@ export function SecurityScreen({
               })}
 
               {hasMore && nextCursor ? (
-                <SurfaceCard isLast>
+                <SurfaceCard isLast={!hasOtherActiveDevices}>
                   <Pressable
                     testID="security-load-more-devices"
                     onPress={() => void loadDevices({ append: true, cursor: nextCursor })}
@@ -853,6 +1101,111 @@ export function SecurityScreen({
                       {loadingMore ? 'Loading…' : 'Load more devices'}
                     </Text>
                   </Pressable>
+                </SurfaceCard>
+              ) : null}
+
+              {hasOtherActiveDevices ? (
+                <SurfaceCard isLast>
+                  {!canBulkSignOutOtherDevices ? (
+                    <InlineNoticeBanner
+                      testID="security-sign-out-others-unsupported-note"
+                      tone="info"
+                      compact
+                      title={formatCapabilityGateMessage(MOBILE_CAPABILITIES.DRIVE_OAUTH)}
+                      message="Signing out of all other devices at once requires a newer Outpost server. You can still sign out individual devices above."
+                    />
+                  ) : !confirmingSignOutOthers ? (
+                    <Pressable
+                      testID="security-sign-out-others-button"
+                      onPress={() => {
+                        setPendingDeviceAction(null);
+                        setConfirmingSignOutOthers(true);
+                      }}
+                      disabled={deviceActionBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Sign out of other devices"
+                      style={({ pressed }) => [
+                        styles.secondaryButton,
+                        {
+                          borderColor: colors.borderStrong,
+                          backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                          opacity: deviceActionBusy ? 0.55 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                        {signingOutOthers ? 'Signing out…' : 'Sign out of other devices'}
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <View
+                      testID="security-sign-out-others-confirm-card"
+                      style={[
+                        styles.confirmCard,
+                        {
+                          borderColor: colors.statusWarn,
+                          backgroundColor: colors.bgSubtle,
+                          padding: spacing.md,
+                          gap: spacing.sm,
+                        },
+                      ]}
+                    >
+                      <View style={styles.confirmTitleRow}>
+                        <AlertTriangle size={16} color={colors.statusWarn} strokeWidth={2} />
+                        <Text
+                          style={[
+                            typography.bodySemibold,
+                            styles.confirmTitleText,
+                            { color: colors.textPrimary },
+                          ]}
+                        >
+                          Sign out of other devices?
+                        </Text>
+                      </View>
+                      <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                        Other browsers and mobile devices will sign out and need to sign in again.
+                        Outpost Drive computers will lock while preserving unsent edits until you
+                        sign in again or remotely wipe them.
+                      </Text>
+                      <View style={styles.confirmActions}>
+                        <Pressable
+                          testID="security-sign-out-others-cancel"
+                          onPress={() => setConfirmingSignOutOthers(false)}
+                          accessibilityRole="button"
+                          accessibilityLabel="Cancel sign out of other devices"
+                          style={({ pressed }) => [
+                            styles.confirmActionButton,
+                            {
+                              borderColor: colors.borderStrong,
+                              backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                            },
+                          ]}
+                        >
+                          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                            Cancel
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          testID="security-sign-out-others-confirm"
+                          onPress={() => void handleSignOutOtherDevices()}
+                          disabled={deviceActionBusy}
+                          accessibilityRole="button"
+                          accessibilityLabel="Confirm sign out of other devices"
+                          style={({ pressed }) => [
+                            styles.confirmActionButton,
+                            {
+                              borderColor: colors.statusErr,
+                              backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                            },
+                          ]}
+                        >
+                          <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                            Sign out others
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
                 </SurfaceCard>
               ) : null}
             </>
@@ -1115,6 +1468,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  confirmTitleText: {
+    flex: 1,
+    flexShrink: 1,
   },
   confirmActions: {
     flexDirection: 'row',

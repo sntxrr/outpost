@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ChevronRight, Clock, ExternalLink, Monitor, RefreshCw, Smartphone } from 'lucide-react';
+import { ChevronRight, Clock, ExternalLink, HardDrive, Monitor, RefreshCw, Smartphone } from 'lucide-react';
 import { type RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { endSession, instanceQuery, profileQuery } from '../api/queries';
@@ -17,10 +17,12 @@ import { showToast } from '../components/ui/toast';
 import { ActivityRow, securityActivityKey } from './activity';
 import {
   computePairingDeadlineMs,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceName,
   formatDevicePlatform,
   formatPairingCountdown,
+  isLockedDevice,
   type MobilePairingPayload,
   placeName,
   remainingPairingMs,
@@ -477,35 +479,49 @@ function LinkedIdentities({ userID }: { userID: string }) {
   </>;
 }
 
-function SignedInDevices({ userID }: { userID: string }) {
+export const SIGN_OUT_OTHER_DEVICES_DESCRIPTION =
+  'Other browsers and mobile devices will sign out and need to sign in again. Outpost Drive computers will lock while preserving unsent edits until you sign in again or remotely wipe them.';
+
+export const REMOTE_WIPE_DRIVE_DESCRIPTION =
+  'The next time this computer connects within 90 days, Outpost Drive will permanently erase its local data, including any unsent Pending Changes and unresolved conflicts. This cannot be undone.';
+
+export function deviceSignOutConfirmDescription(
+  device: Pick<components['schemas']['DeviceResponse'], 'kind' | 'is_current'>,
+): string {
+  if (device.is_current) {
+    return 'You will go back to the sign-in page.';
+  }
+  if (device.kind === 'drive') {
+    return 'The next time this computer connects (immediately if online), Outpost Drive will unmount and permanently erase its saved credentials, cached files, Available Offline copies, unsent Pending Changes, and unresolved conflicts. This cannot be undone.';
+  }
+  if (device.kind === 'mobile') {
+    return 'It will need to sign in again, and it will erase its Outpost data the next time it connects.';
+  }
+  return 'It will need to sign in again.';
+}
+
+export function SignedInDevices({ userID }: { userID: string }) {
   const queryKey = devicesQueryKey(userID);
   const queryClient = useQueryClient();
   const action = useAction();
   const list = useCursorList(queryKey, async (cursor, signal) =>
     requireData(await apiClient.GET('/api/v1/me/devices', { signal, params: { query: { cursor } } })));
-  const others = list.items.some((device) => !device.is_current);
+  const hasOtherActiveDevices =
+    list.hasNextPage || list.items.some((device) => !device.is_current && !isLockedDevice(device));
 
   const signOutOthers = () => void action.run(async () => {
-    // Every page, not only the loaded ones — revokes both other browsers and mobile devices.
-    const ids: string[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = requireData(await apiClient.GET('/api/v1/me/devices', { params: { query: { cursor } } }));
-      for (const device of page.items ?? []) if (!device.is_current) ids.push(device.id);
-      cursor = page.has_more && page.next_cursor ? page.next_cursor : undefined;
-    } while (cursor);
-    for (const id of ids) checkResponse(await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id } } }));
+    checkResponse(await apiClient.POST('/api/v1/me/devices/sign-out-others'));
     await queryClient.invalidateQueries({ queryKey });
     await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
-    showToast({ message: ids.length === 1 ? 'Signed out 1 other device' : `Signed out ${ids.length} other devices` });
+    showToast({ message: 'Signed out of other devices' });
   });
 
   return (
     <section id="sessions" className="settings-group" aria-labelledby="sessions-title" data-testid="session-settings">
       <div className="settings-group-header">
         <h2 id="sessions-title">Signed-in devices</h2>
-        {others && <ConfirmButton title="Sign out of other devices?" disabled={action.pending}
-          description="Every other browser and mobile device signed in to your account will need to sign in again."
+        {hasOtherActiveDevices && <ConfirmButton title="Sign out of other devices?" disabled={action.pending}
+          description={SIGN_OUT_OTHER_DEVICES_DESCRIPTION}
           confirm={signOutOthers}>Sign out of other devices</ConfirmButton>}
       </div>
       <ul className="account-list">
@@ -514,13 +530,16 @@ function SignedInDevices({ userID }: { userID: string }) {
           const name = formatDeviceName(device);
           const kindLabel = formatDeviceKind(device.kind);
           const platformLabel = formatDevicePlatform(device.platform);
+          const appVersionLabel = device.kind === 'drive' ? formatDeviceAppVersion(device.app_version) : '';
           const place = placeName(device.client_ip);
-          const DeviceIcon = device.kind === 'mobile' ? Smartphone : Monitor;
+          const locked = isLockedDevice(device);
+          const DeviceIcon = device.kind === 'drive' ? HardDrive : device.kind === 'mobile' ? Smartphone : Monitor;
           return <li
             className="account-row security-device-row"
             key={device.id}
             data-testid="session-row"
             data-kind={device.kind}
+            data-status={locked ? 'locked' : 'active'}
             data-current={device.is_current || undefined}
           >
             <div className="security-device-info">
@@ -533,34 +552,68 @@ function SignedInDevices({ userID }: { userID: string }) {
                   <span className="security-device-kind" data-kind={device.kind} data-testid="device-kind">
                     {kindLabel}
                   </span>
+                  {locked && (
+                    <span className="security-device-status" data-status="locked" data-testid="device-status">
+                      Locked — pending re-sign-in
+                    </span>
+                  )}
                 </div>
                 <p className="muted">
                   {device.is_current
                     ? <><span className="security-on">This device</span> · Active now</>
-                    : <>{platformLabel && `${platformLabel} · `}Last active <RelativeTime value={device.last_seen_at} midSentence /></>}
+                    : <>
+                      {platformLabel && `${platformLabel} · `}
+                      {appVersionLabel && `${appVersionLabel} · `}
+                      Last active <RelativeTime value={device.last_seen_at} midSentence />
+                    </>}
                   {place && ' · ' + place}
                 </p>
               </div>
             </div>
-            <ConfirmButton
-              title={device.is_current ? 'Sign out of this device?' : `Sign out ${name}?`}
-              description={device.is_current
-                ? 'You will go back to the sign-in page.'
-                : device.kind === 'mobile'
-                  ? 'It will need to sign in again, and it will erase its Outpost data the next time it connects.'
-                  : 'It will need to sign in again.'}
-              disabled={action.pending}
-              confirm={() => void action.run(async () => {
-                checkResponse(await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id: device.id } } }));
-                if (device.is_current) await endSession(queryClient, userID);
-                else {
+            {locked ? (
+              <ConfirmButton
+                title={`Remote wipe ${name}?`}
+                description={REMOTE_WIPE_DRIVE_DESCRIPTION}
+                tone="danger"
+                triggerTone="danger"
+                disabled={action.pending}
+                confirm={() => void action.run(async () => {
+                  const res = await apiClient.POST('/api/v1/me/devices/{id}/wipe', {
+                    params: { path: { id: device.id } },
+                  });
+                  if (res.response.status === 404) {
+                    await queryClient.invalidateQueries({ queryKey });
+                  }
+                  checkResponse(res);
                   await queryClient.invalidateQueries({ queryKey });
                   await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
-                }
-              })}
-            >
-              {device.is_current ? 'Sign out of this device' : 'Sign out'}
-            </ConfirmButton>
+                  showToast({ message: `Remote wipe queued for ${name}` });
+                })}
+              >
+                Remote wipe
+              </ConfirmButton>
+            ) : (
+              <ConfirmButton
+                title={device.is_current ? 'Sign out of this device?' : `Sign out ${name}?`}
+                description={deviceSignOutConfirmDescription(device)}
+                tone={device.kind === 'drive' ? 'danger' : undefined}
+                disabled={action.pending}
+                confirm={() => void action.run(async () => {
+                  const res = await apiClient.DELETE('/api/v1/me/devices/{id}', { params: { path: { id: device.id } } });
+                  if (res.response.status === 404) {
+                    await queryClient.invalidateQueries({ queryKey });
+                  }
+                  checkResponse(res);
+                  if (device.is_current) await endSession(queryClient, userID);
+                  else {
+                    await queryClient.invalidateQueries({ queryKey });
+                    await queryClient.invalidateQueries({ queryKey: securityActivityKey(userID) });
+                  }
+                })}
+              >
+                {device.is_current ? 'Sign out of this device' : 'Sign out'}
+              </ConfirmButton>
+            )}
           </li>;
         })}
       </ul>
