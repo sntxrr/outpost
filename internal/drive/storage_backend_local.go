@@ -385,14 +385,19 @@ func (b *localStorageBackend) WriteStaged(ctx context.Context, req storageStaged
 	}
 
 	for n := 1; ; n++ {
-		info, err := commitStagedFile(ctx, req.Staging, parent, req.Stage, target, sibling, validateReplace)
+		info, matchedStaged, err := commitStagedFile(ctx, req.Staging, parent, req.Stage, target, sibling, validateReplace)
 		if info != nil {
 			rel := itemPath(req.ParentPath, target)
+			stagedSHA := ""
+			if matchedStaged {
+				stagedSHA = req.ContentSHA256
+			}
 			found := foundItem{
-				relPath: rel,
-				info:    info,
-				class:   classify(target, false, visible),
-				localID: localIdentityIn(parent, target, info),
+				relPath:       rel,
+				info:          info,
+				class:         classify(target, false, visible),
+				localID:       localIdentityIn(parent, target, info),
+				contentSHA256: stagedSHA,
 			}
 			return storageWriteResult{
 				Found:     found,

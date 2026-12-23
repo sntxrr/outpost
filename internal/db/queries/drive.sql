@@ -38,8 +38,9 @@ ON CONFLICT (workspace_id, rel_path) DO UPDATE SET
 
 -- name: InsertDiscoveredDriveItem :exec
 INSERT INTO drive_items (id, workspace_id, rel_path, parent_id, name, kind,
-    size_bytes, modified_ns, classification, local_identity, local_version, content_hash)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    size_bytes, modified_ns, classification, local_identity, local_version, content_hash,
+    content_sha256, last_modified_device_name, last_modified_source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: DeleteDriveItem :exec
 DELETE FROM drive_items WHERE workspace_id = ? AND id = ?;
@@ -48,7 +49,14 @@ DELETE FROM drive_items WHERE workspace_id = ? AND id = ?;
 SELECT * FROM drive_items WHERE workspace_id = ? AND (rel_path < '.trash/' OR rel_path >= '.trash0');
 
 -- name: SetDriveObservation :exec
-UPDATE drive_items SET local_identity = ?, local_version = ?, content_hash = ?, missing_since = 0
+UPDATE drive_items
+SET local_identity = ?,
+    local_version = ?,
+    content_hash = ?,
+    content_sha256 = ?,
+    last_modified_device_name = ?,
+    last_modified_source = ?,
+    missing_since = 0
 WHERE workspace_id = ? AND id = ?;
 
 -- name: MarkDriveItemMissing :exec

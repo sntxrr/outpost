@@ -6217,6 +6217,10 @@
       "DriveUploadResult": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -6261,6 +6265,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -7563,6 +7584,10 @@
       "Item": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -7604,6 +7629,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -13884,6 +13926,10 @@
       "NoteAttachment": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -13925,6 +13971,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -18214,6 +18277,10 @@
       "RenameResult": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -18255,6 +18322,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },

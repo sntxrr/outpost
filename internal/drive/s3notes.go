@@ -30,7 +30,7 @@ func (s *Service) renameS3Note(ctx context.Context, m *storageMutation, row sqlc
 	}
 	target := itemPath(parent, name)
 	obj := s3MutationObject{Source: row.RelPath, Target: target, ETag: source.ETag, Size: source.Size}
-	meta, err := s.copyS3Object(ctx, m.s3, obj, uuid.NewString())
+	meta, contentSHA256, err := s.copyS3Object(ctx, m.s3, obj, uuid.NewString())
 	if err != nil {
 		return "", err
 	}
@@ -47,6 +47,7 @@ func (s *Service) renameS3Note(ctx context.Context, m *storageMutation, row sqlc
 		} else {
 			// The DELETE reached storage before the connection failed.
 			found := s3FileObservation(target, s3Class(target, false), meta)
+			found.contentSHA256 = contentSHA256
 			m.applied = append(m.applied, appliedMutation{move: &row, entries: []foundItem{found}})
 			return s3ContentETag(meta), nil
 		}
@@ -56,6 +57,7 @@ func (s *Service) renameS3Note(ctx context.Context, m *storageMutation, row sqlc
 		return "", err
 	}
 	found := s3FileObservation(target, s3Class(target, false), meta)
+	found.contentSHA256 = contentSHA256
 	m.applied = append(m.applied, appliedMutation{move: &row, entries: []foundItem{found}})
 	return s3ContentETag(meta), nil
 }

@@ -8888,6 +8888,8 @@ export interface components {
             updated_at?: string;
         };
         DriveUploadResult: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             etag: string;
@@ -8906,6 +8908,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -9347,6 +9356,8 @@ export interface components {
             s3?: components["schemas"]["WorkspaceS3View"];
         };
         Item: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -9364,6 +9375,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -11613,6 +11631,8 @@ export interface components {
             username?: string;
         };
         NoteAttachment: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -11630,6 +11650,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -13045,6 +13072,8 @@ export interface components {
             name: string;
         };
         RenameResult: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -13062,6 +13091,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             link_updates?: components["schemas"]["LinkUpdateSummary"];
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;

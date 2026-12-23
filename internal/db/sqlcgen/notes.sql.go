@@ -120,7 +120,7 @@ func (q *Queries) DeleteNoteTagPaths(ctx context.Context, arg DeleteNoteTagPaths
 }
 
 const findWikiAttachmentMatches = `-- name: FindWikiAttachmentMatches :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source
 FROM drive_items
 WHERE workspace_id = ?1 AND kind = 'file'
   AND classification = 'visible' AND missing_since = 0
@@ -171,6 +171,9 @@ func (q *Queries) FindWikiAttachmentMatches(ctx context.Context, arg FindWikiAtt
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -271,7 +274,7 @@ WITH ranked_notes AS (
       )
 
 )
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, r.pinned, r.sort_pinned, r.sort_modified, r.sort_name
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, r.pinned, r.sort_pinned, r.sort_modified, r.sort_name
 FROM ranked_notes AS r
 JOIN drive_items ON drive_items.id = r.id AND drive_items.workspace_id = ?1
 WHERE CAST(?2 AS INTEGER) = 0
@@ -360,6 +363,9 @@ func (q *Queries) ListNotesInRegisteredFolders(ctx context.Context, arg ListNote
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.Pinned,
 			&i.SortPinned,
 			&i.SortModified,
@@ -379,7 +385,7 @@ func (q *Queries) ListNotesInRegisteredFolders(ctx context.Context, arg ListNote
 }
 
 const listRegisteredNoteFolders = `-- name: ListRegisteredNoteFolders :many
-SELECT d.id, d.workspace_id, d.rel_path, d.parent_id, d.name, d.kind, d.size_bytes, d.modified_ns, d.classification, d.scan_generation, d.self_write, d.sort_key, d.local_identity, d.local_version, d.content_hash, d.missing_since
+SELECT d.id, d.workspace_id, d.rel_path, d.parent_id, d.name, d.kind, d.size_bytes, d.modified_ns, d.classification, d.scan_generation, d.self_write, d.sort_key, d.local_identity, d.local_version, d.content_hash, d.missing_since, d.content_sha256, d.last_modified_device_name, d.last_modified_source
 FROM active_note_folders AS nf
 JOIN drive_items AS d ON d.workspace_id = nf.workspace_id AND d.id = nf.item_id
 WHERE nf.workspace_id = ?
@@ -412,6 +418,9 @@ func (q *Queries) ListRegisteredNoteFolders(ctx context.Context, workspaceID str
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -427,7 +436,7 @@ func (q *Queries) ListRegisteredNoteFolders(ctx context.Context, workspaceID str
 }
 
 const listUnindexedNoteMetadata = `-- name: ListUnindexedNoteMetadata :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, CAST(e.content_version AS TEXT) AS content_version
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, CAST(e.content_version AS TEXT) AS content_version
 FROM drive_items
 JOIN eligible_notes AS e ON e.workspace_id = drive_items.workspace_id AND e.item_id = drive_items.id
 LEFT JOIN note_metadata AS m ON m.workspace_id = e.workspace_id AND m.item_id = e.item_id
@@ -484,6 +493,9 @@ func (q *Queries) ListUnindexedNoteMetadata(ctx context.Context, arg ListUnindex
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.ContentVersion,
 		); err != nil {
 			return nil, err
@@ -500,7 +512,7 @@ func (q *Queries) ListUnindexedNoteMetadata(ctx context.Context, arg ListUnindex
 }
 
 const listUnindexedNoteProjections = `-- name: ListUnindexedNoteProjections :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, CAST(e.content_version AS TEXT) AS content_version
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, CAST(e.content_version AS TEXT) AS content_version
 FROM drive_items
 JOIN eligible_notes AS e ON e.workspace_id = drive_items.workspace_id AND e.item_id = drive_items.id
 LEFT JOIN note_metadata AS m ON m.workspace_id = e.workspace_id AND m.item_id = e.item_id
@@ -560,6 +572,9 @@ func (q *Queries) ListUnindexedNoteProjections(ctx context.Context, arg ListUnin
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.ContentVersion,
 		); err != nil {
 			return nil, err
@@ -576,7 +591,7 @@ func (q *Queries) ListUnindexedNoteProjections(ctx context.Context, arg ListUnin
 }
 
 const listUnindexedNoteProjectionsWithPreview = `-- name: ListUnindexedNoteProjectionsWithPreview :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, CAST(e.content_version AS TEXT) AS content_version
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, CAST(e.content_version AS TEXT) AS content_version
 FROM drive_items
 JOIN eligible_notes AS e ON e.workspace_id = drive_items.workspace_id AND e.item_id = drive_items.id
 LEFT JOIN note_metadata AS m ON m.workspace_id = e.workspace_id AND m.item_id = e.item_id
@@ -637,6 +652,9 @@ func (q *Queries) ListUnindexedNoteProjectionsWithPreview(ctx context.Context, a
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.ContentVersion,
 		); err != nil {
 			return nil, err
@@ -653,7 +671,7 @@ func (q *Queries) ListUnindexedNoteProjectionsWithPreview(ctx context.Context, a
 }
 
 const listUnindexedNoteSearch = `-- name: ListUnindexedNoteSearch :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, CAST(e.content_version AS TEXT) AS content_version
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, CAST(e.content_version AS TEXT) AS content_version
 FROM drive_items
 JOIN eligible_notes AS e ON e.workspace_id = drive_items.workspace_id AND e.item_id = drive_items.id
 LEFT JOIN note_metadata AS m ON m.workspace_id = e.workspace_id AND m.item_id = e.item_id
@@ -711,6 +729,9 @@ func (q *Queries) ListUnindexedNoteSearch(ctx context.Context, arg ListUnindexed
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.ContentVersion,
 		); err != nil {
 			return nil, err

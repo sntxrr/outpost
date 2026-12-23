@@ -43,7 +43,7 @@ func (q *Queries) FreeMissingDriveItemPath(ctx context.Context, arg FreeMissingD
 }
 
 const getDriveItemByPath = `-- name: GetDriveItemByPath :one
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND rel_path = ?
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND rel_path = ?
 `
 
 type GetDriveItemByPathParams struct {
@@ -71,6 +71,9 @@ func (q *Queries) GetDriveItemByPath(ctx context.Context, arg GetDriveItemByPath
 		&i.LocalVersion,
 		&i.ContentHash,
 		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
 	)
 	return i, err
 }
@@ -88,7 +91,7 @@ func (q *Queries) GetDriveStorageSlug(ctx context.Context, id string) (string, e
 }
 
 const getVisibleDriveItem = `-- name: GetVisibleDriveItem :one
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND id = ? AND classification = 'visible' AND missing_since = 0
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND id = ? AND classification = 'visible' AND missing_since = 0
 `
 
 type GetVisibleDriveItemParams struct {
@@ -116,29 +119,36 @@ func (q *Queries) GetVisibleDriveItem(ctx context.Context, arg GetVisibleDriveIt
 		&i.LocalVersion,
 		&i.ContentHash,
 		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
 	)
 	return i, err
 }
 
 const insertDiscoveredDriveItem = `-- name: InsertDiscoveredDriveItem :exec
 INSERT INTO drive_items (id, workspace_id, rel_path, parent_id, name, kind,
-    size_bytes, modified_ns, classification, local_identity, local_version, content_hash)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    size_bytes, modified_ns, classification, local_identity, local_version, content_hash,
+    content_sha256, last_modified_device_name, last_modified_source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertDiscoveredDriveItemParams struct {
-	ID             string `json:"id"`
-	WorkspaceID    string `json:"workspace_id"`
-	RelPath        string `json:"rel_path"`
-	ParentID       string `json:"parent_id"`
-	Name           string `json:"name"`
-	Kind           string `json:"kind"`
-	SizeBytes      int64  `json:"size_bytes"`
-	ModifiedNs     int64  `json:"modified_ns"`
-	Classification string `json:"classification"`
-	LocalIdentity  string `json:"local_identity"`
-	LocalVersion   string `json:"local_version"`
-	ContentHash    string `json:"content_hash"`
+	ID                     string         `json:"id"`
+	WorkspaceID            string         `json:"workspace_id"`
+	RelPath                string         `json:"rel_path"`
+	ParentID               string         `json:"parent_id"`
+	Name                   string         `json:"name"`
+	Kind                   string         `json:"kind"`
+	SizeBytes              int64          `json:"size_bytes"`
+	ModifiedNs             int64          `json:"modified_ns"`
+	Classification         string         `json:"classification"`
+	LocalIdentity          string         `json:"local_identity"`
+	LocalVersion           string         `json:"local_version"`
+	ContentHash            string         `json:"content_hash"`
+	ContentSha256          sql.NullString `json:"content_sha256"`
+	LastModifiedDeviceName sql.NullString `json:"last_modified_device_name"`
+	LastModifiedSource     sql.NullString `json:"last_modified_source"`
 }
 
 func (q *Queries) InsertDiscoveredDriveItem(ctx context.Context, arg InsertDiscoveredDriveItemParams) error {
@@ -155,6 +165,9 @@ func (q *Queries) InsertDiscoveredDriveItem(ctx context.Context, arg InsertDisco
 		arg.LocalIdentity,
 		arg.LocalVersion,
 		arg.ContentHash,
+		arg.ContentSha256,
+		arg.LastModifiedDeviceName,
+		arg.LastModifiedSource,
 	)
 	return err
 }
@@ -171,7 +184,7 @@ func (q *Queries) IsDriveProvisioned(ctx context.Context, workspaceID string) (b
 }
 
 const listDriveChildren = `-- name: ListDriveChildren :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items
 WHERE workspace_id = ? AND parent_id = ? AND classification = 'visible' AND missing_since = 0
 AND (?3 = 0 OR sort_key < '1')
 AND (sort_key, id) > (?4, ?5)
@@ -220,6 +233,9 @@ func (q *Queries) ListDriveChildren(ctx context.Context, arg ListDriveChildrenPa
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -235,7 +251,7 @@ func (q *Queries) ListDriveChildren(ctx context.Context, arg ListDriveChildrenPa
 }
 
 const listDriveIndex = `-- name: ListDriveIndex :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND (rel_path < '.trash/' OR rel_path >= '.trash0')
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND (rel_path < '.trash/' OR rel_path >= '.trash0')
 `
 
 func (q *Queries) ListDriveIndex(ctx context.Context, workspaceID string) ([]DriveItem, error) {
@@ -264,6 +280,9 @@ func (q *Queries) ListDriveIndex(ctx context.Context, workspaceID string) ([]Dri
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -279,7 +298,7 @@ func (q *Queries) ListDriveIndex(ctx context.Context, workspaceID string) ([]Dri
 }
 
 const listDriveSubtree = `-- name: ListDriveSubtree :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items
 WHERE workspace_id = ?1
 AND missing_since = 0
 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
@@ -324,6 +343,9 @@ func (q *Queries) ListDriveSubtree(ctx context.Context, arg ListDriveSubtreePara
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -339,7 +361,7 @@ func (q *Queries) ListDriveSubtree(ctx context.Context, arg ListDriveSubtreePara
 }
 
 const listDriveVacantSubtree = `-- name: ListDriveVacantSubtree :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ?1
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ?1
 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
 ORDER BY rel_path
 `
@@ -382,6 +404,9 @@ func (q *Queries) ListDriveVacantSubtree(ctx context.Context, arg ListDriveVacan
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -432,7 +457,7 @@ func (q *Queries) ListDriveWorkspaces(ctx context.Context, afterID string) ([]Li
 }
 
 const listSharedDriveChildren = `-- name: ListSharedDriveChildren :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items
 WHERE workspace_id = ? AND parent_id = ? AND classification = 'visible' AND missing_since = 0
 AND (sort_key, name) > (?3, ?4)
 AND (CAST(?5 AS TEXT) = '' OR instr(outpost_filename_key(name), outpost_filename_key(?5)) > 0)
@@ -481,6 +506,9 @@ func (q *Queries) ListSharedDriveChildren(ctx context.Context, arg ListSharedDri
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}
@@ -496,7 +524,7 @@ func (q *Queries) ListSharedDriveChildren(ctx context.Context, arg ListSharedDri
 }
 
 const listSharedReferenceCandidates = `-- name: ListSharedReferenceCandidates :many
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, parent_id = CAST(?1 AS TEXT) AS same_parent
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, drive_items.content_sha256, drive_items.last_modified_device_name, drive_items.last_modified_source, parent_id = CAST(?1 AS TEXT) AS same_parent
 FROM drive_items
 WHERE workspace_id = ?2
 AND rel_path >= ?3 AND rel_path < ?4
@@ -560,6 +588,9 @@ func (q *Queries) ListSharedReferenceCandidates(ctx context.Context, arg ListSha
 			&i.DriveItem.LocalVersion,
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
+			&i.DriveItem.ContentSha256,
+			&i.DriveItem.LastModifiedDeviceName,
+			&i.DriveItem.LastModifiedSource,
 			&i.SameParent,
 		); err != nil {
 			return nil, err
@@ -627,16 +658,26 @@ func (q *Queries) RelocateDriveItem(ctx context.Context, arg RelocateDriveItemPa
 }
 
 const setDriveObservation = `-- name: SetDriveObservation :exec
-UPDATE drive_items SET local_identity = ?, local_version = ?, content_hash = ?, missing_since = 0
+UPDATE drive_items
+SET local_identity = ?,
+    local_version = ?,
+    content_hash = ?,
+    content_sha256 = ?,
+    last_modified_device_name = ?,
+    last_modified_source = ?,
+    missing_since = 0
 WHERE workspace_id = ? AND id = ?
 `
 
 type SetDriveObservationParams struct {
-	LocalIdentity string `json:"local_identity"`
-	LocalVersion  string `json:"local_version"`
-	ContentHash   string `json:"content_hash"`
-	WorkspaceID   string `json:"workspace_id"`
-	ID            string `json:"id"`
+	LocalIdentity          string         `json:"local_identity"`
+	LocalVersion           string         `json:"local_version"`
+	ContentHash            string         `json:"content_hash"`
+	ContentSha256          sql.NullString `json:"content_sha256"`
+	LastModifiedDeviceName sql.NullString `json:"last_modified_device_name"`
+	LastModifiedSource     sql.NullString `json:"last_modified_source"`
+	WorkspaceID            string         `json:"workspace_id"`
+	ID                     string         `json:"id"`
 }
 
 func (q *Queries) SetDriveObservation(ctx context.Context, arg SetDriveObservationParams) error {
@@ -644,6 +685,9 @@ func (q *Queries) SetDriveObservation(ctx context.Context, arg SetDriveObservati
 		arg.LocalIdentity,
 		arg.LocalVersion,
 		arg.ContentHash,
+		arg.ContentSha256,
+		arg.LastModifiedDeviceName,
+		arg.LastModifiedSource,
 		arg.WorkspaceID,
 		arg.ID,
 	)

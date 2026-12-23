@@ -49,11 +49,11 @@ const (
 	maxOAuthAppVersionBytes     = 64
 	maxOAuthAttemptIDBytes      = 128
 
-	accessLifetime         = 15 * time.Minute
-	codeLifetime           = 5 * time.Minute
-	oauthApprovalLifetime  = 10 * time.Minute
-	mcpRefreshIdleLifetime = 30 * 24 * time.Hour
-	mcpRefreshMaxLifetime  = 90 * 24 * time.Hour
+	accessLifetime           = 15 * time.Minute
+	codeLifetime             = 5 * time.Minute
+	oauthApprovalLifetime    = 10 * time.Minute
+	mcpRefreshIdleLifetime   = 30 * 24 * time.Hour
+	mcpRefreshMaxLifetime    = 90 * 24 * time.Hour
 	refreshGrace             = 20 * time.Second
 	longLivedRefreshGrace    = 72 * time.Hour
 	driveRevocationRetention = 90 * 24 * time.Hour
@@ -1384,7 +1384,8 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}
 	return &authctx.Principal{
 		UserID: row.UserID, WorkspaceID: row.WorkspaceID, AuthKind: authctx.AuthKindOAuthBearer,
-		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
+		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, DeviceName: SanitizeOAuthDeviceName(row.DeviceName),
+		ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
 		IsAdmin: row.IsAdmin != 0 && hasOAuthScope(row.Scopes, ScopeAdmin),
 	}, nil
 }

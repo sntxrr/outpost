@@ -111,3 +111,32 @@ func TestPrincipalIsDriveScoped(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeDeviceNameAndFormatBrowserDeviceLabel(t *testing.T) {
+	t.Parallel()
+
+	if got := authctx.SanitizeDeviceName("\t  Andrew's\x00 \u202EMacBook\r\n  Pro  "); got != "Andrew's MacBook Pro" {
+		t.Fatalf("SanitizeDeviceName = %q, want %q", got, "Andrew's MacBook Pro")
+	}
+	if got := authctx.SanitizeDeviceName(string([]byte{0xff, 0xfe})); got != "" {
+		t.Fatalf("SanitizeDeviceName invalid UTF-8 = %q, want empty", got)
+	}
+
+	uaCases := []struct {
+		ua   string
+		want string
+	}{
+		{"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Chrome on Linux"},
+		{"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "Edge on Windows"},
+		{"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15", "Safari on Mac"},
+		{"Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1", "Safari on iPhone"},
+		{"Mozilla/5.0 (Android 14; Mobile; rv:125.0) Gecko/125.0 Firefox/125.0", "Firefox on Android"},
+		{"", "Web browser"},
+		{"Go-http-client/1.1", "Web browser"},
+	}
+	for _, tc := range uaCases {
+		if got := authctx.FormatBrowserDeviceLabel(tc.ua); got != tc.want {
+			t.Fatalf("FormatBrowserDeviceLabel(%q) = %q, want %q", tc.ua, got, tc.want)
+		}
+	}
+}

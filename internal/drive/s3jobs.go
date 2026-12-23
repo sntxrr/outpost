@@ -58,6 +58,7 @@ type s3MutationPayload struct {
 	UpdateLinks          bool                 `json:",omitempty"`
 	LinkUpdates          []incomingLinkUpdate `json:",omitempty"`
 	EnforceShareLinkWall bool                 `json:",omitempty"`
+	Attribution          WriteAttribution     `json:"attribution,omitzero"`
 }
 
 type s3MutationPlan struct {
@@ -82,6 +83,7 @@ type s3MutationObject struct {
 	ETag          string
 	PublishedETag string
 	Size          int64
+	ContentSHA256 string `json:"content_sha256,omitempty"`
 }
 
 type S3JobProgress struct {
@@ -186,16 +188,17 @@ func (s *Service) queueS3Mutation(ctx context.Context, workspaceID string, req s
 	if err != nil {
 		return "", err
 	}
-	return s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks, req.EnforceShareLinkWall)
+	return s.enqueueS3Mutation(ctx, workspaceID, target, req.Action, plans, false, req.UpdateLinks, req.EnforceShareLinkWall, WriteAttributionFromContext(ctx))
 }
 
-func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks, enforceShareLinkWall bool) (string, error) {
+func (s *Service) enqueueS3Mutation(ctx context.Context, workspaceID string, target s3WorkspaceTarget, action S3Action, plans []s3MutationPlan, automatic, updateLinks, enforceShareLinkWall bool, attr WriteAttribution) (string, error) {
 	if s.jobs == nil {
 		return "", ErrUnavailable
 	}
 	payload := s3MutationPayload{
 		Binding: target.bindingKey(), Action: action, Plans: plans, Automatic: automatic,
 		UpdateLinks: updateLinks, EnforceShareLinkWall: enforceShareLinkWall,
+		Attribution: normalizeWriteAttribution(attr),
 	}
 	if len(plans) != 0 {
 		payload.Name = plans[0].Name
@@ -451,7 +454,7 @@ func (s *Service) queueS3Retention(ctx context.Context, workspaceID string, targ
 		if slices.Contains(failed, row.ItemID) {
 			continue
 		}
-		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false, false)
+		_, err := s.enqueueS3Mutation(ctx, workspaceID, target, S3Purge, s3PurgePlans([]sqlcgen.DriveTrashItem{row}), true, false, false, ServerWriteAttribution())
 		if errors.Is(err, ErrStorageBusy) {
 			return nil // A user action took the slot before retention.
 		}

@@ -330,6 +330,8 @@ func instanceCapabilities() []string {
 		"address_book_colors",
 		"calendar_guest_status",
 		"calendar_response_idempotency",
+		"drive_content_sha256",
+		"drive_device_attribution",
 		"drive_folder_summary",
 		"drive_oauth",
 		"drive_write_etag",

@@ -55,6 +55,7 @@ type FileCommitOptions struct {
 	exactName     bool
 	preserveMode  bool
 	skipThumbnail bool
+	contentSHA256 string
 
 	// Before runs under the mutation lock after streaming. It can return an
 	// earlier result for the same request. Remember commits alongside the
@@ -88,10 +89,12 @@ func (s *Service) CommitFile(ctx context.Context, workspaceID, parentID, rawName
 	}
 	defer staging.Close()
 	stage := s.uploadStagePrefix() + uuid.NewString() + ".tmp"
-	if err := stageBytes(staging, stage, cancelableCopy{ctx: ctx, input: source}); err != nil {
+	contentSHA256, err := stageBytesWithSHA256(staging, stage, cancelableCopy{ctx: ctx, input: source})
+	if err != nil {
 		return UploadResult{}, err
 	}
 	defer staging.Remove(stage)
+	options.contentSHA256 = contentSHA256
 
 	var replay *UploadResult
 	var etag string

@@ -198,6 +198,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 		IsAdmin:                row.IsAdmin != 0,
 		AuthKind:               authctx.AuthKindSession,
 		TokenID:                row.ID,
+		DeviceName:             authctx.FormatBrowserDeviceLabel(row.UserAgent),
 		ExpiresAt:              &effectiveExp,
 		SessionCookieExpiresAt: &absExp,
 		StepUpAt:               stepUpAt,

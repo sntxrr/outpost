@@ -518,6 +518,7 @@ func contentKey(size int64, hash string) string {
 
 type reconciledItem struct {
 	found              foundItem
+	old                sqlcgen.DriveItem
 	displaced          sqlcgen.DriveItem
 	id, parentID, kind string
 	size, modified     int64
@@ -529,7 +530,7 @@ type reconciledItem struct {
 
 func planReconciledItem(found foundItem, old, atPath sqlcgen.DriveItem, parentID string) (reconciledItem, error) {
 	item := reconciledItem{
-		found: found, id: old.ID, parentID: parentID, kind: found.kind(),
+		found: found, old: old, id: old.ID, parentID: parentID, kind: found.kind(),
 		size: found.size(), modified: found.modified(), created: old.ID == "",
 	}
 	if item.kind == "folder" {
@@ -574,10 +575,12 @@ func (s *Service) reconcileItem(ctx context.Context, q *sqlcgen.Queries, workspa
 	case item.created:
 		// Insert the observation with the new row to avoid preparing triggers
 		// for an update of missing_since on an item that started active.
+		obs := resolveDriveObservation(found, nil, ExternalWriteAttribution(), false)
 		err = q.InsertDiscoveredDriveItem(ctx, sqlcgen.InsertDiscoveredDriveItemParams{
 			ID: item.id, WorkspaceID: workspaceID, RelPath: found.relPath, ParentID: item.parentID,
 			Name: path.Base(found.relPath), Kind: item.kind, SizeBytes: item.size, ModifiedNs: item.modified, Classification: found.class,
 			LocalIdentity: found.localID, LocalVersion: found.version(), ContentHash: found.contentHash,
+			ContentSha256: obs.contentSHA256, LastModifiedDeviceName: obs.lastModifiedDeviceName, LastModifiedSource: obs.lastModifiedSource,
 		})
 	case item.changed:
 		var updated int64
@@ -593,7 +596,12 @@ func (s *Service) reconcileItem(ctx context.Context, q *sqlcgen.Queries, workspa
 		return wsync.Change{}, err
 	}
 	if !item.created {
-		if err := setDriveObservation(ctx, q, workspaceID, item.id, found); err != nil {
+		existing := item.old
+		externalEdit := item.contentChanged ||
+			existing.RelPath != found.relPath ||
+			existing.SizeBytes != item.size ||
+			existing.ModifiedNs != item.modified
+		if _, err := applyDriveObservation(ctx, q, workspaceID, item.id, found, &existing, ExternalWriteAttribution(), !externalEdit); err != nil {
 			return wsync.Change{}, err
 		}
 	}
@@ -636,13 +644,6 @@ func (s *Service) expireDriveItem(ctx context.Context, q *sqlcgen.Queries, row s
 		return nil, err
 	}
 	return append(changes, change), nil
-}
-
-func setDriveObservation(ctx context.Context, q *sqlcgen.Queries, workspaceID, itemID string, found foundItem) error {
-	return q.SetDriveObservation(ctx, sqlcgen.SetDriveObservationParams{
-		WorkspaceID: workspaceID, ID: itemID, LocalIdentity: found.localID,
-		LocalVersion: found.version(), ContentHash: found.contentHash,
-	})
 }
 
 func (found foundItem) kind() string {
