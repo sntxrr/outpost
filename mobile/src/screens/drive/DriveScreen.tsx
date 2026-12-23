@@ -48,8 +48,9 @@ import {
   type ShareLinkTarget,
   type TrashImpactWarning,
 } from '@/shares';
-import { recordRecentOpenedItem, type CacheStore } from '@/storage';
+import { getCachedDriveItem, recordRecentOpenedItem, type CacheStore } from '@/storage';
 import { ConfirmSheet, HairlineDivider, WorkSurface, showToast } from '@/surfaces';
+import { setTabFocused } from '@/sync';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { useTheme } from '@/theme';
 
@@ -494,7 +495,7 @@ export function DriveScreen({
   const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
 
   // --- Data -----------------------------------------------------------------
-  const prefsQuery = useDrivePreferencesQuery(apiClient);
+  const prefsQuery = useDrivePreferencesQuery(apiClient, { isOffline });
   const prefs = prefsQuery.data ?? null;
   const showHidden = prefs?.show_hidden_files ?? false;
 
@@ -507,6 +508,7 @@ export function DriveScreen({
     order,
     showHidden,
     cacheStore,
+    isOffline,
     enabled: scope.kind === 'folder' || scope.kind === 'recent' || scope.kind === 'starred',
   });
   const taggedQuery = useDriveTaggedQuery({
@@ -539,7 +541,7 @@ export function DriveScreen({
     isOffline,
     enabled: scope.kind === 'shared' && sharedQuery.isSuccess,
   });
-  const tagsQuery = useDriveTagsQuery(apiClient);
+  const tagsQuery = useDriveTagsQuery(apiClient, { cacheStore, isOffline });
   const offlineMarks = useAvailableOfflineMarks(offlineController);
   const offlineItemsQuery = useAvailableOfflineItemsQuery({
     marks: offlineMarks.marks,
@@ -605,12 +607,35 @@ export function DriveScreen({
   const detailsTargetId =
     detailsId ?? (selectedIds.size === 1 ? [...selectedIds][0]! : isWide ? currentFolderId : null);
   const detailsFromList = detailsTargetId ? itemsById.get(detailsTargetId) : undefined;
-  const detailsQuery = useQuery<DriveItem>({
+  const detailsQuery = useQuery<DriveItem | null>({
     queryKey: driveQueryKeys.item(detailsTargetId ?? ''),
-    enabled: Boolean(detailsTargetId) && apiClient !== null && !isOffline && (isWide ? detailsPanelOpen : detailsSheetOpen),
+    enabled:
+      Boolean(detailsTargetId) &&
+      (apiClient !== null || Boolean(cacheStore)) &&
+      (isWide ? detailsPanelOpen : detailsSheetOpen),
+    networkMode: 'always',
     placeholderData: detailsFromList,
     staleTime: 10_000,
-    queryFn: ({ signal }) => fetchDriveItem(apiClient!, detailsTargetId!, { showHidden: true, signal }),
+    queryFn: async ({ signal }) => {
+      if (!detailsTargetId) {
+        return null;
+      }
+      if (isOffline || !apiClient) {
+        if (detailsFromList) {
+          return detailsFromList;
+        }
+        if (cacheStore && typeof cacheStore.withDatabase === 'function') {
+          const cached = await getCachedDriveItem<DriveItem>(cacheStore, detailsTargetId).catch(
+            () => null,
+          );
+          if (cached?.item) {
+            return cached.item;
+          }
+        }
+        return null;
+      }
+      return fetchDriveItem(apiClient, detailsTargetId, { showHidden: true, signal });
+    },
   });
   const detailsItem = detailsQuery.data ?? detailsFromList ?? null;
 
@@ -1185,6 +1210,12 @@ export function DriveScreen({
   useAppCreateRequest('drive', openNewMenu);
 
   const isRouteActive = useIsShellRouteActive('drive');
+  useEffect(() => {
+    setTabFocused('drive', isRouteActive);
+    return () => {
+      setTabFocused('drive', false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -1626,6 +1657,8 @@ export function DriveScreen({
           <DriveDrawerContent
             scope={scope}
             apiClient={apiClient}
+            cacheStore={cacheStore}
+            isOffline={isOffline}
             showHidden={showHidden}
             tags={tagsQuery.data ?? []}
             offlineCount={offlineMarks.marks.length}
@@ -1718,7 +1751,7 @@ export function DriveScreen({
       <ShareLinkSheet
         visible={shareTarget !== null}
         target={shareTarget}
-        apiClient={apiClient}
+        apiClient={isOffline ? null : apiClient}
         actions={shareLinkActions}
         onDismiss={() => setShareTarget(null)}
         testID="drive-share-sheet"

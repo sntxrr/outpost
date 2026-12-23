@@ -2991,6 +2991,52 @@ export function RootProviders({
               });
             },
           },
+          drive: {
+            reconcile: async (change) => {
+              const resourceType = change.resource_type.trim().toLowerCase();
+              if (resourceType === 'storage' || resourceType === 'trash_item') {
+                return false;
+              }
+              if (change.op.trim().toLowerCase() !== 'delete') {
+                return;
+              }
+              const { reconcileDriveBulkCacheForSyncChanges } = await import(
+                '../sync/drive-background-prefetch'
+              );
+              await reconcileDriveBulkCacheForSyncChanges(storage.cache, [change]);
+            },
+            refresh: async ({ changes, signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              if (!apiClient || cancelled || liveStorageRef.current !== storage) {
+                return;
+              }
+              const authState = liveAuthStore.getState();
+              const caps = authState.status === 'signed_in' ? authState.capabilities : [];
+              const targetItemIds = changes
+                .filter((c) => {
+                  const op = c.op.trim().toLowerCase();
+                  const resourceType = c.resource_type.trim().toLowerCase();
+                  return (
+                    op !== 'delete' &&
+                    (resourceType === 'item' || resourceType === 'drive_item') &&
+                    c.resource_id.trim().length > 0
+                  );
+                })
+                .map((c) => c.resource_id.trim());
+              const { runDriveBackgroundPrefetch } = await import(
+                '../sync/drive-background-prefetch'
+              );
+              await runDriveBackgroundPrefetch({
+                apiClient,
+                cacheStore: storage.cache,
+                queryClient,
+                capabilities: caps,
+                budget: 'short',
+                signal,
+                targetItemIds,
+              });
+            },
+          },
         },
       });
       const syncInvalidationRegistry = composeInvalidationRegistries(
@@ -3405,6 +3451,7 @@ export function RootProviders({
                   createBackgroundPrefetchFetchers,
                   createCalendarBackgroundPrefetchRunner,
                   createContactsBackgroundPrefetchRunner,
+                  createDriveBackgroundPrefetchRunner,
                   createMailBackgroundPrefetchRunner,
                   createTasksBackgroundPrefetchRunner,
                 },
@@ -3444,6 +3491,14 @@ export function RootProviders({
                       apiClient,
                       cacheStore: storage.cache,
                       queryClient,
+                    })
+                  : undefined,
+                prefetchDrive: apiClient
+                  ? createDriveBackgroundPrefetchRunner({
+                      apiClient,
+                      cacheStore: storage.cache,
+                      queryClient,
+                      capabilities: caps,
                     })
                   : undefined,
                 prefetchMail: apiClient

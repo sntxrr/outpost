@@ -1,6 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
 
+import type { CapabilitySource } from '../auth/capabilities';
 import { fetchCalendarOccurrencesRange } from '../screens/calendar/calendar-queries';
 import {
   fetchMailListPage,
@@ -24,6 +25,10 @@ import {
   runContactsBackgroundPrefetch,
   type ContactsBackgroundPrefetchResult,
 } from './contacts-background-prefetch';
+import {
+  runDriveBackgroundPrefetch,
+  type DriveBackgroundPrefetchResult,
+} from './drive-background-prefetch';
 import {
   runMailBackgroundPrefetch,
   type MailBackgroundPrefetchResult,
@@ -178,6 +183,37 @@ export function createTasksBackgroundPrefetchRunner(
       cacheStore: deps.cacheStore,
       queryClient: deps.queryClient,
       timezone: deps.timezone,
+      budget: ctx.budget,
+      signal: ctx.signal,
+      now: () => ctx.nowMs,
+      diskFullGuard: ctx.diskFullGuard,
+      onPersistQueryKey: deps.onPersistQueryKey,
+    });
+}
+
+export interface CreateDriveBackgroundPrefetchRunnerDeps {
+  readonly apiClient: OutpostApiClient;
+  readonly cacheStore: CacheStore;
+  readonly queryClient?: QueryClient;
+  readonly capabilities?: CapabilitySource;
+  readonly showHidden?: boolean;
+  readonly onPersistQueryKey?: (queryKey: QueryKey) => Promise<void>;
+}
+
+/**
+ * Builds the `prefetchDrive` runner passed to `runBackgroundReadPrefetch`,
+ * keeping screen/drive imports isolated from `background-prefetch.ts`.
+ */
+export function createDriveBackgroundPrefetchRunner(
+  deps: CreateDriveBackgroundPrefetchRunnerDeps,
+): (ctx: PrefetchPillarContext) => Promise<DriveBackgroundPrefetchResult> {
+  return (ctx) =>
+    runDriveBackgroundPrefetch({
+      apiClient: deps.apiClient,
+      cacheStore: deps.cacheStore,
+      queryClient: deps.queryClient,
+      capabilities: deps.capabilities,
+      showHidden: deps.showHidden,
       budget: ctx.budget,
       signal: ctx.signal,
       now: () => ctx.nowMs,

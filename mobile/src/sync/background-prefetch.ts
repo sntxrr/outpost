@@ -16,6 +16,10 @@ import {
  *   and contact list metadata into `contacts_cached_items` / `cache_values`, even when unvisited).
  * - Tasks: delegates to `prefetchTasks` (`Stage`s, Today, Upcoming, All Tasks
  *   `view=board`, and Archive page 1 into `cache_values` + FTS5, even when unvisited).
+ * - Drive: delegates to `prefetchDrive` (full folder tree metadata via `recursive=true`
+ *   when `drive_recursive_list` is advertised or capped-concurrency BFS fallback, plus
+ *   separate Recent & Starred queries into `drive_cached_items` / `cache_values`, never
+ *   downloading file bytes beyond `Available Offline`).
  * - Scratchpad: through its own session and `cache.db` copy (`refreshScratchpad`).
  * - Notes: changed Note text arrives through the offline Notes hydrator (500 MiB cap).
  * - Mail: delegates to `prefetchMail` last so multi-month Mail backfill never starves
@@ -120,6 +124,14 @@ export interface RunBackgroundReadPrefetchOptions {
     ctx: PrefetchPillarContext,
   ) => Promise<PrefetchPillarOutcome | void>;
   /**
+   * Drive full-tree metadata background prefetch (`drive_recursive_list` + delta replay
+   * or capped-concurrency BFS fallback, plus Recent & Starred), running even when Drive
+   * was never visited (#1327). Never downloads file bytes beyond `Available Offline`.
+   */
+  readonly prefetchDrive?: (
+    ctx: PrefetchPillarContext,
+  ) => Promise<PrefetchPillarOutcome | void>;
+  /**
    * All-account Mail background prefetch (folders, counts, newest Inbox, and
    * up to 1-year JSON + `load_remote=false` safe HTML in `cache.db`), running
    * even when the Mail tab was never visited in this session (#1322).
@@ -180,6 +192,9 @@ export async function runBackgroundReadPrefetch(
           return false;
         }
         if (options.prefetchTasks && query.queryKey[0] === 'tasks') {
+          return false;
+        }
+        if (options.prefetchDrive && query.queryKey[0] === 'drive') {
           return false;
         }
         return isBackgroundPrefetchTarget(query.queryKey, nowMs);
@@ -265,6 +280,7 @@ export async function runBackgroundReadPrefetch(
   await runPillarPrefetch('calendar', options.prefetchCalendar);
   await runPillarPrefetch('contacts', options.prefetchContacts);
   await runPillarPrefetch('tasks', options.prefetchTasks);
+  await runPillarPrefetch('drive', options.prefetchDrive);
 
   if (!signal?.aborted && !stoppedOnDiskFull && options.refreshScratchpad) {
     try {

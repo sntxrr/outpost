@@ -285,6 +285,10 @@ describe('runBackgroundReadPrefetch', () => {
           order.push('tasks');
           return { stoppedOnDiskFull: false };
         },
+        prefetchDrive: async () => {
+          order.push('drive');
+          return { stoppedOnDiskFull: false };
+        },
         refreshScratchpad: async () => {
           order.push('scratchpad');
         },
@@ -294,15 +298,16 @@ describe('runBackgroundReadPrefetch', () => {
         },
       });
 
-      expect(order).toEqual(['calendar', 'contacts', 'tasks', 'scratchpad', 'mail']);
+      expect(order).toEqual(['calendar', 'contacts', 'tasks', 'drive', 'scratchpad', 'mail']);
       expect(legacyFetcher).not.toHaveBeenCalled();
       expect(okRes.stoppedOnDiskFull).toBe(false);
       expect(okRes.failedKeys).toEqual([]);
-      expect(okRes.refreshedKeys).toEqual([['calendar'], ['contacts'], ['tasks'], ['mail']]);
+      expect(okRes.refreshedKeys).toEqual([['calendar'], ['contacts'], ['tasks'], ['drive'], ['mail']]);
 
-      // Disk-full triggered during Calendar immediately halts Contacts, Tasks, Scratchpad, and Mail.
+      // Disk-full triggered during Calendar immediately halts Contacts, Tasks, Drive, Scratchpad, and Mail.
       const contactsSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
       const tasksSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
+      const driveSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
       const mailSpy = jest.fn(async () => ({ stoppedOnDiskFull: false }));
       const fullRes = await runBackgroundReadPrefetch({
         queryClient,
@@ -311,12 +316,14 @@ describe('runBackgroundReadPrefetch', () => {
         prefetchCalendar: async () => ({ stoppedOnDiskFull: true }),
         prefetchContacts: contactsSpy,
         prefetchTasks: tasksSpy,
+        prefetchDrive: driveSpy,
         prefetchMail: mailSpy,
       });
       expect(fullRes.stoppedOnDiskFull).toBe(true);
       expect(fullRes.failedKeys).toEqual([]);
       expect(contactsSpy).not.toHaveBeenCalled();
       expect(tasksSpy).not.toHaveBeenCalled();
+      expect(driveSpy).not.toHaveBeenCalled();
       expect(mailSpy).not.toHaveBeenCalled();
     } finally {
       queryClient.clear();

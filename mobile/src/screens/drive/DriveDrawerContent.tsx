@@ -14,6 +14,7 @@ import {
 import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import type { CacheStore } from '@/storage';
 import { HairlineDivider } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -25,6 +26,8 @@ export const INITIAL_VISIBLE_DRIVE_TAGS = 10;
 export interface DriveDrawerContentProps {
   readonly scope: DriveScope;
   readonly apiClient: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
   readonly showHidden: boolean;
   readonly tags: readonly DriveTag[];
   readonly offlineCount: number;
@@ -52,6 +55,8 @@ function FolderTreeLevel({
   parentId,
   depth,
   apiClient,
+  cacheStore,
+  isOffline,
   showHidden,
   activeKey,
   onSelectScope,
@@ -59,6 +64,8 @@ function FolderTreeLevel({
   readonly parentId: string | null;
   readonly depth: number;
   readonly apiClient: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
   readonly showHidden: boolean;
   readonly activeKey: string;
   readonly onSelectScope: (scope: DriveScope) => void;
@@ -67,7 +74,13 @@ function FolderTreeLevel({
   const { colors, typography } = theme;
   const radius = useNavRowRadius();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const query = useDriveFolderChildrenQuery({ apiClient, parentId, showHidden });
+  const query = useDriveFolderChildrenQuery({
+    apiClient,
+    parentId,
+    showHidden,
+    cacheStore,
+    isOffline,
+  });
 
   if (query.isLoading) {
     return (
@@ -160,6 +173,8 @@ function FolderTreeLevel({
                 parentId={folder.id}
                 depth={depth + 1}
                 apiClient={apiClient}
+                cacheStore={cacheStore}
+                isOffline={isOffline}
                 showHidden={showHidden}
                 activeKey={activeKey}
                 onSelectScope={onSelectScope}
@@ -176,6 +191,8 @@ function FolderTreeLevel({
 export function DriveDrawerContent({
   scope,
   apiClient,
+  cacheStore,
+  isOffline,
   showHidden,
   tags,
   offlineCount,
@@ -266,6 +283,8 @@ export function DriveDrawerContent({
             parentId={null}
             depth={0}
             apiClient={apiClient}
+            cacheStore={cacheStore}
+            isOffline={isOffline}
             showHidden={showHidden}
             activeKey={activeKey}
             onSelectScope={onSelectScope}

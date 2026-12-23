@@ -2967,6 +2967,72 @@ export async function deleteCachedDriveItems(
 }
 
 /**
+ * Reconciles `drive_cached_items` after a completed full-tree sync, deleting rows
+ * absent from `observedItemIds`. When `onlyAtOrBeforeCachedAt` is supplied, rows
+ * written concurrently after the sync started (`cached_at > onlyAtOrBeforeCachedAt`)
+ * are preserved untouched. Returns every deleted `item_id` so callers can also evict
+ * swept items from `drive_search_items` FTS5.
+ */
+export async function reconcileCachedDriveTree(
+  cache: CacheStore,
+  observedItemIds: readonly string[],
+  options?: {
+    readonly onlyAtOrBeforeCachedAt?: string;
+    readonly priority?: CacheOperationPriority;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<{
+  readonly deletedCount: number;
+  readonly deletedIds: readonly string[];
+  readonly stoppedOnDiskFull: boolean;
+}> {
+  if (options?.diskFullGuard?.isDiskFull()) {
+    return { deletedCount: 0, deletedIds: [], stoppedOnDiskFull: true };
+  }
+  const keepSet = new Set(dedupeStrings(observedItemIds));
+  const cutoffIso = options?.onlyAtOrBeforeCachedAt?.trim() || null;
+
+  const runTx = () =>
+    cache.withTransaction(
+      async (tx) => {
+        const existingRows = cutoffIso
+          ? await tx.getAll<{ readonly item_id: string }>(
+              'SELECT item_id FROM drive_cached_items WHERE cached_at <= ?',
+              [cutoffIso],
+            )
+          : await tx.getAll<{ readonly item_id: string }>(
+              'SELECT item_id FROM drive_cached_items',
+            );
+
+        const deletedIds: string[] = [];
+        let deletedCount = 0;
+        for (const row of existingRows) {
+          if (!keepSet.has(row.item_id)) {
+            const res = await tx.run('DELETE FROM drive_cached_items WHERE item_id = ?', [
+              row.item_id,
+            ]);
+            if (res.changes > 0) {
+              deletedCount += res.changes;
+              deletedIds.push(row.item_id);
+            }
+          }
+        }
+        return { deletedCount, deletedIds };
+      },
+      { priority: options?.priority ?? 'background' },
+    );
+
+  if (options?.diskFullGuard) {
+    const guarded = await options.diskFullGuard.run(runTx);
+    return guarded.ok
+      ? { ...guarded.value, stoppedOnDiskFull: false }
+      : { deletedCount: 0, deletedIds: [], stoppedOnDiskFull: true };
+  }
+  const res = await runTx();
+  return { ...res, stoppedOnDiskFull: false };
+}
+
+/**
  * Deletes a Drive item and every descendant nested under it (by `parent_id` or
  * normalized path prefix) when a folder is deleted or moved to Trash.
  */

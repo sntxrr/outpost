@@ -5,19 +5,24 @@ import path from 'node:path';
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient } from '@tanstack/react-query';
 
+import { MOBILE_CAPABILITIES } from '../auth/capabilities';
 import {
   createDiskFullGuard,
   getCachedCalendarEvent,
   getCachedContact,
+  getCachedDriveBreadcrumbs,
+  getCachedDriveItem,
   getCachedMailConversation,
   getCachedMailMessage,
   getCachedMailSafeHtml,
   listCachedCalendarOccurrences,
   listCachedContacts,
+  listCachedDriveChildren,
   listCachedMailConversations,
   openCacheDatabase,
   upsertCachedCalendarOccurrences,
   upsertCachedContacts,
+  upsertCachedDriveItems,
   upsertCachedMailConversations,
   upsertCachedMailMessages,
 } from '../storage';
@@ -32,6 +37,13 @@ import {
   readCachedContactGroupsFromDb,
   readCachedContactsIndexFromDb,
 } from '../screens/contacts/contacts-queries';
+import {
+  driveQueryKeys,
+  readCachedDriveListingFromDb,
+  readCachedDriveListingWithMetaFromDb,
+  readCachedDriveViewListingFromDb,
+} from '../screens/drive/drive-queries';
+import type { DriveItem } from '../screens/drive/drive-logic';
 import { MAIL_QUERY_KEYS } from '../screens/email/mail-queries';
 import {
   DEFAULT_PAGED_TASKS_LIMIT,
@@ -45,6 +57,7 @@ import {
   createBackgroundPrefetchFetchers,
   createCalendarBackgroundPrefetchRunner,
   createContactsBackgroundPrefetchRunner,
+  createDriveBackgroundPrefetchRunner,
   createMailBackgroundPrefetchRunner,
   createTasksBackgroundPrefetchRunner,
 } from './background-prefetch-fetchers';
@@ -59,6 +72,16 @@ import {
   reconcileContactsBulkCacheForSyncChanges,
   runContactsBackgroundPrefetch,
 } from './contacts-background-prefetch';
+import {
+  reconcileDriveBulkCacheForSyncChanges,
+  runDriveBackgroundPrefetch,
+} from './drive-background-prefetch';
+import {
+  createInactiveTabInvalidationRegistry,
+  invalidateQueriesForChanges,
+  resetTabFocusState,
+  setTabFocused,
+} from './invalidation';
 import {
   DEFAULT_MOBILE_MAIL_LOCAL_COPY_WINDOW_DAYS,
   MOBILE_MAIL_PREFETCH_MAX_DAYS,
@@ -1940,6 +1963,1075 @@ describe('Calendar (±1y), Contacts, and Tasks background prefetch (#1326)', () 
       ]);
       const afterSubPrune = await readCachedTasksForViewFromDb(store, 'all');
       expect(afterSubPrune[0]?.subtasks?.map((s) => s.id)).toEqual(['t_sub_keep']);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+});
+
+describe('Drive full-tree background prefetch & delta sync (#1327)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    resetTabFocusState();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-drive-prefetch-'));
+  });
+
+  afterEach(async () => {
+    resetTabFocusState();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('uses GET /api/v1/drive/items?recursive=true when drive_recursive_list is advertised, replays /api/v1/sync/changes?since=<page1_seq>&pillars=drive, derives folder counts locally, and fetches Recent & Starred separately', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      const requestedUrls: string[] = [];
+      const recursiveQueries: Record<string, unknown>[] = [];
+      const syncChangeQueries: Record<string, unknown>[] = [];
+
+      // Recursive pages omit item_count and has_subfolders per #1284.
+      const page1Items: DriveItem[] = [
+        {
+          id: 'itm_01_fld_projects',
+          kind: 'folder',
+          name: 'Projects',
+          path: 'Projects',
+          hidden: false,
+          starred: false,
+          size_bytes: 0,
+        },
+        {
+          id: 'itm_02_fld_2026',
+          parent_id: 'itm_01_fld_projects',
+          kind: 'folder',
+          name: '2026',
+          path: 'Projects/2026',
+          hidden: false,
+          starred: true,
+          size_bytes: 0,
+        },
+        {
+          id: 'itm_03_stale_child',
+          parent_id: 'itm_01_fld_projects',
+          kind: 'file',
+          name: 'OldName.txt',
+          path: 'Projects/OldName.txt',
+          hidden: false,
+          starred: false,
+          size_bytes: 512,
+          modified_at: '2026-12-19T10:00:00Z',
+        },
+      ];
+      const page2Items: DriveItem[] = [
+        {
+          id: 'itm_04_spec',
+          parent_id: 'itm_02_fld_2026',
+          kind: 'file',
+          name: 'Spec.pdf',
+          path: 'Projects/2026/Spec.pdf',
+          hidden: false,
+          starred: true,
+          size_bytes: 4096,
+          modified_at: '2026-12-20T09:00:00Z',
+        },
+        {
+          id: 'itm_05_hidden',
+          parent_id: 'itm_01_fld_projects',
+          kind: 'file',
+          name: '.env',
+          path: 'Projects/.env',
+          hidden: true,
+          starred: false,
+          size_bytes: 128,
+          modified_at: '2026-12-18T08:00:00Z',
+        },
+        {
+          id: 'itm_06_trashed_midpage',
+          parent_id: 'itm_02_fld_2026',
+          kind: 'file',
+          name: 'Gone.txt',
+          path: 'Projects/2026/Gone.txt',
+          hidden: false,
+          starred: false,
+          size_bytes: 64,
+          modified_at: '2026-12-17T08:00:00Z',
+        },
+      ];
+
+      // Post-rename / mid-pagination live state for items replayed via /api/v1/sync/changes.
+      const liveItemsById = new Map<string, DriveItem>([
+        [
+          'itm_03_stale_child',
+          {
+            id: 'itm_03_stale_child',
+            parent_id: 'itm_02_fld_2026',
+            kind: 'file',
+            name: 'RenamedMoved.md',
+            path: 'Projects/2026/RenamedMoved.md',
+            hidden: false,
+            starred: false,
+            size_bytes: 1024,
+            modified_at: '2026-12-20T11:00:00Z',
+          },
+        ],
+        [
+          'itm_07_added_midpage',
+          {
+            id: 'itm_07_added_midpage',
+            kind: 'file',
+            name: 'RootReadme.md',
+            path: 'RootReadme.md',
+            hidden: false,
+            starred: false,
+            size_bytes: 256,
+            modified_at: '2026-12-20T11:30:00Z',
+          },
+        ],
+      ]);
+
+      const apiClient = {
+        GET: jest.fn(
+          async (
+            url: string,
+            opts?: { params?: { query?: Record<string, unknown>; path?: Record<string, string> } },
+          ) => {
+            requestedUrls.push(url);
+            const q = opts?.params?.query ?? {};
+
+            if (url === '/api/v1/drive/items' && q.recursive === true) {
+              recursiveQueries.push({ ...q });
+              // Enforce #1284's strict query contract.
+              expect(q).not.toHaveProperty('parent_id');
+              expect(q).not.toHaveProperty('view');
+              expect(q).not.toHaveProperty('folders_only');
+              expect(q).not.toHaveProperty('sort');
+              expect(q).not.toHaveProperty('order');
+
+              if (!q.cursor) {
+                return {
+                  response: new Response(null, {
+                    status: 200,
+                    headers: { 'X-Outpost-Latest-Seq': '42' },
+                  }),
+                  data: {
+                    items: page1Items,
+                    breadcrumbs: [],
+                    has_more: true,
+                    next_cursor: 'rec_cur_2',
+                  },
+                };
+              }
+              expect(q.cursor).toBe('rec_cur_2');
+              return {
+                response: new Response(null, {
+                  status: 200,
+                  headers: { 'X-Outpost-Latest-Seq': '45' },
+                }),
+                data: {
+                  items: page2Items,
+                  breadcrumbs: [],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+
+            if (url === '/api/v1/sync/changes') {
+              syncChangeQueries.push({ ...q });
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [
+                    {
+                      seq: 43,
+                      pillar: 'drive',
+                      resource_type: 'item',
+                      resource_id: 'itm_03_stale_child',
+                      op: 'upsert',
+                    },
+                    {
+                      seq: 44,
+                      pillar: 'drive',
+                      resource_type: 'item',
+                      resource_id: 'itm_06_trashed_midpage',
+                      op: 'delete',
+                    },
+                    {
+                      seq: 45,
+                      pillar: 'drive',
+                      resource_type: 'item',
+                      resource_id: 'itm_07_added_midpage',
+                      op: 'upsert',
+                    },
+                    {
+                      seq: 46,
+                      pillar: 'drive',
+                      resource_type: 'item',
+                      resource_id: 'itm_08_deleted_before_fetch',
+                      op: 'upsert',
+                    },
+                  ],
+                  latest_seq: 46,
+                  has_more: false,
+                },
+              };
+            }
+
+            if (url === '/api/v1/drive/items/{id}') {
+              const id = opts?.params?.path?.id ?? '';
+              const live = liveItemsById.get(id);
+              if (!live) {
+                return {
+                  response: new Response(null, { status: 404 }),
+                  error: { detail: 'Not found' },
+                };
+              }
+              return {
+                response: new Response(null, { status: 200 }),
+                data: live,
+              };
+            }
+
+            if (url === '/api/v1/drive/items' && q.view === 'recent') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [liveItemsById.get('itm_07_added_midpage')!, page2Items[0]!],
+                  breadcrumbs: [],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+
+            if (url === '/api/v1/drive/items' && q.view === 'starred') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [page1Items[1]!, page2Items[0]!],
+                  breadcrumbs: [],
+                  has_more: false,
+                  next_cursor: null,
+                },
+              };
+            }
+
+            if (url === '/api/v1/drive/tags') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: { items: [{ path: 'work', count: 2 }] },
+              };
+            }
+
+            throw new Error(`Unexpected GET ${url} ${JSON.stringify(q)}`);
+          },
+        ),
+      } as unknown as OutpostApiClient;
+
+      const persistedKeys: unknown[] = [];
+      const runner = createDriveBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore: store,
+        queryClient,
+        capabilities: [MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST],
+        onPersistQueryKey: async (key) => {
+          persistedKeys.push(key);
+        },
+      });
+
+      const res = await runner({
+        budget: 'full',
+        diskFullGuard: createDiskFullGuard(),
+        nowMs: Date.parse('2026-12-20T12:00:00Z'),
+      });
+
+      expect(res.strategy).toBe('recursive');
+      expect(res.treeComplete).toBe(true);
+      expect(res.recursivePagesFetched).toBe(2);
+      expect(res.deltaChangesReplayed).toBe(4);
+      expect(res.recentCount).toBe(2);
+      expect(res.starredCount).toBe(2);
+      expect(res.tagsCount).toBe(1);
+      expect(res.stoppedOnDiskFull).toBe(false);
+      expect(res.failedSteps).toEqual([]);
+
+      // Zero file-byte download calls.
+      expect(requestedUrls.some((u) => u.includes('download'))).toBe(false);
+      // Delta replay started from page 1's X-Outpost-Latest-Seq (42) with pillars=drive.
+      expect(syncChangeQueries).toEqual([{ since: 42, pillars: 'drive', limit: 200 }]);
+      expect(recursiveQueries).toHaveLength(2);
+
+      // Reconciled tree reflects mid-pagination move/rename, add, and delete!
+      expect(await getCachedDriveItem(store, 'itm_06_trashed_midpage')).toBeNull();
+      expect((await getCachedDriveItem<DriveItem>(store, 'itm_03_stale_child'))?.path).toBe(
+        'Projects/2026/RenamedMoved.md',
+      );
+      expect((await getCachedDriveItem<DriveItem>(store, 'itm_07_added_midpage'))?.name).toBe(
+        'RootReadme.md',
+      );
+
+      // Derived per-folder counts & breadcrumbs work offline without server summary subqueries.
+      const rootListing = await readCachedDriveListingFromDb(store, {
+        view: 'folder',
+        folderId: null,
+        sort: 'name',
+        order: 'asc',
+        showHidden: false,
+      });
+      expect(rootListing.items?.map((i) => i.name)).toEqual(['Projects', 'RootReadme.md']);
+      // Projects contains only `2026` visible (hidden `.env` excluded, `OldName.txt` moved into 2026).
+      expect(rootListing.items?.[0]?.item_count).toBe(1);
+      expect(rootListing.items?.[0]?.has_subfolders).toBe(true);
+
+      // With showHidden: true, Projects count includes `.env`.
+      const rootWithHidden = await readCachedDriveListingFromDb(store, {
+        view: 'folder',
+        folderId: null,
+        sort: 'name',
+        order: 'asc',
+        showHidden: true,
+      });
+      expect(rootWithHidden.items?.[0]?.item_count).toBe(2);
+
+      // Unvisited nested folder `2026` has exact breadcrumbs and locally sorted children.
+      const nestedBySize = await readCachedDriveListingFromDb(store, {
+        view: 'folder',
+        folderId: 'itm_02_fld_2026',
+        sort: 'size',
+        order: 'desc',
+        showHidden: false,
+      });
+      expect(nestedBySize.breadcrumbs).toEqual([
+        { id: 'itm_01_fld_projects', name: 'Projects', hidden: false },
+        { id: 'itm_02_fld_2026', name: '2026', hidden: false },
+      ]);
+      expect(nestedBySize.items?.map((i) => i.name)).toEqual(['Spec.pdf', 'RenamedMoved.md']);
+
+      // Recent and Starred were fetched separately and persisted.
+      const cachedRecent = await readCachedDriveViewListingFromDb(store, 'recent', false);
+      expect(cachedRecent?.map((i) => i.id)).toEqual(['itm_07_added_midpage', 'itm_04_spec']);
+      const cachedStarred = await readCachedDriveViewListingFromDb(store, 'starred', false);
+      expect(cachedStarred?.map((i) => i.id)).toEqual(['itm_02_fld_2026', 'itm_04_spec']);
+
+      expect(queryClient.getQueryData(driveQueryKeys.tags)).toEqual([{ path: 'work', count: 2 }]);
+      expect(persistedKeys.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('falls back to capped-concurrency BFS folder listing when drive_recursive_list is absent and never exceeds bfsConcurrency', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+
+    try {
+      // Tree: root -> 5 folders (f1..f5) -> f1 has child subfolder f1a -> file deep.txt
+      const folderContents = new Map<string, DriveItem[]>([
+        [
+          '',
+          ['f1', 'f2', 'f3', 'f4', 'f5'].map((id) => ({
+            id,
+            kind: 'folder' as const,
+            name: `Folder-${id}`,
+            path: `Folder-${id}`,
+            hidden: false,
+            starred: false,
+            size_bytes: 0,
+            item_count: 1,
+            has_subfolders: id === 'f1',
+          })),
+        ],
+        [
+          'f1',
+          [
+            {
+              id: 'f1a',
+              parent_id: 'f1',
+              kind: 'folder',
+              name: 'NestedA',
+              path: 'Folder-f1/NestedA',
+              hidden: false,
+              starred: false,
+              size_bytes: 0,
+            },
+          ],
+        ],
+        [
+          'f1a',
+          [
+            {
+              id: 'fil_deep',
+              parent_id: 'f1a',
+              kind: 'file',
+              name: 'DeepNotes.md',
+              path: 'Folder-f1/NestedA/DeepNotes.md',
+              hidden: false,
+              starred: true,
+              size_bytes: 500,
+              modified_at: '2026-12-20T10:00:00Z',
+            },
+          ],
+        ],
+        [
+          'f2',
+          [
+            {
+              id: 'fil_f2',
+              parent_id: 'f2',
+              kind: 'file',
+              name: 'Budget.csv',
+              path: 'Folder-f2/Budget.csv',
+              hidden: false,
+              starred: false,
+              size_bytes: 300,
+              modified_at: '2026-12-19T10:00:00Z',
+            },
+          ],
+        ],
+        ['f3', []],
+        ['f4', []],
+        // f5 simulates a subfolder deleted mid-walk (404) — should not fail the walk.
+      ]);
+
+      let inFlight = 0;
+      let peakInFlight = 0;
+      const pendingResolvers: (() => void)[] = [];
+
+      const apiClient = {
+        GET: jest.fn(async (url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          const q = opts?.params?.query ?? {};
+          expect(q.recursive).toBeUndefined();
+
+          if (url === '/api/v1/drive/items' && q.view === 'folder') {
+            const parentId = typeof q.parent_id === 'string' ? q.parent_id : '';
+            inFlight += 1;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            // Hold sibling folders f1 & f2 until both BFS workers overlap deterministically (zero timers).
+            if (parentId === 'f1' || parentId === 'f2') {
+              await new Promise<void>((resolve) => {
+                pendingResolvers.push(resolve);
+                if (pendingResolvers.length >= 2) {
+                  while (pendingResolvers.length > 0) {
+                    pendingResolvers.shift()!();
+                  }
+                }
+              });
+            } else {
+              await Promise.resolve();
+            }
+            inFlight -= 1;
+
+            if (parentId === 'f5') {
+              return {
+                response: new Response(null, { status: 404 }),
+                error: { detail: 'Folder not found' },
+              };
+            }
+            return {
+              response: new Response(null, {
+                status: 200,
+                headers: { 'X-Outpost-Latest-Seq': '20' },
+              }),
+              data: {
+                items: folderContents.get(parentId) ?? [],
+                breadcrumbs: [],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+
+          if (url === '/api/v1/sync/changes') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], latest_seq: 20, has_more: false },
+            };
+          }
+
+          if (url === '/api/v1/drive/items' && q.view === 'recent') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: folderContents.get('f1a') ?? [], breadcrumbs: [], has_more: false, next_cursor: null },
+            };
+          }
+          if (url === '/api/v1/drive/items' && q.view === 'starred') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: folderContents.get('f1a') ?? [], breadcrumbs: [], has_more: false, next_cursor: null },
+            };
+          }
+          if (url === '/api/v1/drive/tags') {
+            return { response: new Response(null, { status: 200 }), data: { items: [] } };
+          }
+          throw new Error(`Unexpected GET ${url}`);
+        }),
+      } as unknown as OutpostApiClient;
+
+      const res = await runDriveBackgroundPrefetch({
+        apiClient,
+        cacheStore: store,
+        capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH], // no drive_recursive_list
+        bfsConcurrency: 2,
+        budget: 'full',
+      });
+
+      expect(res.strategy).toBe('bfs');
+      expect(res.treeComplete).toBe(true);
+      expect(res.failedSteps).toEqual([]);
+      expect(res.stoppedOnDiskFull).toBe(false);
+      // Strictly capped at bfsConcurrency = 2, and exercised parallel workers.
+      expect(peakInFlight).toBe(2);
+      expect(res.foldersVisited).toBe(7); // root + f1..f5 + f1a
+
+      // Deep nested file and its full breadcrumb trail are cached; 404 folder f5 was removed.
+      expect(await getCachedDriveItem(store, 'fil_deep')).not.toBeNull();
+      expect(await getCachedDriveItem(store, 'f5')).toBeNull();
+      expect(await getCachedDriveBreadcrumbs(store, 'f1a')).toEqual([
+        { id: 'f1', name: 'Folder-f1', path: 'Folder-f1' },
+        { id: 'f1a', name: 'NestedA', path: 'Folder-f1/NestedA' },
+      ]);
+
+      // Partial BFS capped by maxBfsFolders persists a checkpoint so the next run
+      // resumes and completes the remaining folders instead of restarting from root.
+      const visitedInResumeTest: string[] = [];
+      const resumeApi = {
+        GET: jest.fn(async (url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          const q = opts?.params?.query ?? {};
+          if (url === '/api/v1/drive/items' && q.view === 'folder') {
+            const parentId = typeof q.parent_id === 'string' ? q.parent_id : '';
+            visitedInResumeTest.push(parentId || 'root');
+            return {
+              response: new Response(null, {
+                status: 200,
+                headers: { 'X-Outpost-Latest-Seq': '30' },
+              }),
+              data: {
+                items: parentId === 'f5' ? [] : (folderContents.get(parentId) ?? []),
+                breadcrumbs: [],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/sync/changes') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], latest_seq: 30, has_more: false },
+            };
+          }
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+          };
+        }),
+      } as unknown as OutpostApiClient;
+
+      const pass1 = await runDriveBackgroundPrefetch({
+        apiClient: resumeApi,
+        cacheStore: store,
+        capabilities: [],
+        bfsConcurrency: 1,
+        maxBfsFolders: 3,
+      });
+      expect(pass1.treeComplete).toBe(false);
+      expect(pass1.foldersVisited).toBe(3);
+      expect(visitedInResumeTest).toEqual(['root', 'f1', 'f2']);
+      // Previously cached deep file is still preserved during partial pass.
+      expect(await getCachedDriveItem(store, 'fil_deep')).not.toBeNull();
+
+      visitedInResumeTest.length = 0;
+      const pass2 = await runDriveBackgroundPrefetch({
+        apiClient: resumeApi,
+        cacheStore: store,
+        capabilities: [],
+        bfsConcurrency: 1,
+        maxBfsFolders: 10,
+      });
+      expect(pass2.treeComplete).toBe(true);
+      expect(pass2.failedSteps).toEqual([]);
+      // Resumed directly at the remaining unvisited folders without re-visiting root/f1/f2!
+      expect(visitedInResumeTest).not.toContain('root');
+      expect(visitedInResumeTest).toContain('f3');
+      expect(visitedInResumeTest).toContain('f1a');
+      expect(await getCachedDriveItem(store, 'fil_deep')).not.toBeNull();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('saves incremental progress on abort, reconciles BFS mid-walk moves via delta replay, serializes overlapping runs, avoids re-listing on small deltas, and never marks unlisted folders empty', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+
+    try {
+      // 1. Unlisted folder in an incomplete cache must NOT report hasCachedData=true ("empty"),
+      // and partial child rows must NOT override a server-provided item_count.
+      await upsertCachedDriveItems(store, [
+        {
+          itemId: 'fld_big',
+          parentId: null,
+          kind: 'folder',
+          name: 'BigFolder',
+          path: 'BigFolder',
+          item: {
+            id: 'fld_big',
+            kind: 'folder',
+            name: 'BigFolder',
+            path: 'BigFolder',
+            hidden: false,
+            starred: false,
+            size_bytes: 0,
+            item_count: 200,
+            has_subfolders: true,
+          },
+        },
+        {
+          itemId: 'fld_unlisted',
+          parentId: null,
+          kind: 'folder',
+          name: 'NeverOpened',
+          path: 'NeverOpened',
+          item: {
+            id: 'fld_unlisted',
+            kind: 'folder',
+            name: 'NeverOpened',
+            path: 'NeverOpened',
+            hidden: false,
+            starred: false,
+            size_bytes: 0,
+            item_count: 15,
+          },
+        },
+        {
+          itemId: 'fil_partial_one',
+          parentId: 'fld_big',
+          kind: 'file',
+          name: 'One.txt',
+          path: 'BigFolder/One.txt',
+          item: {
+            id: 'fil_partial_one',
+            parent_id: 'fld_big',
+            kind: 'file',
+            name: 'One.txt',
+            path: 'BigFolder/One.txt',
+            hidden: false,
+            starred: false,
+            size_bytes: 10,
+          },
+        },
+      ]);
+
+      const unlistedMeta = await readCachedDriveListingWithMetaFromDb(store, {
+        view: 'folder',
+        folderId: 'fld_unlisted',
+        sort: 'name',
+        order: 'asc',
+        showHidden: false,
+      });
+      expect(unlistedMeta.hasCachedData).toBe(false);
+
+      const partialRoot = await readCachedDriveListingFromDb(store, {
+        view: 'folder',
+        folderId: null,
+        sort: 'name',
+        order: 'asc',
+        showHidden: false,
+      });
+      // Incomplete tree preserves server item_count (200), never replacing with partial child count (1).
+      expect(partialRoot.items?.find((i) => i.id === 'fld_big')?.item_count).toBe(200);
+
+      // 2. Aborted run still persists Recent, Starred, and page 1 fetched before abort.
+      const abortCtrl = new AbortController();
+      const abortApi = {
+        GET: jest.fn(async (url: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+          const q = opts?.params?.query ?? {};
+          if (url === '/api/v1/drive/items' && q.view === 'recent') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: {
+                items: [
+                  {
+                    id: 'fil_recent_abort',
+                    kind: 'file',
+                    name: 'RecentBeforeAbort.txt',
+                    path: 'RecentBeforeAbort.txt',
+                    hidden: false,
+                    starred: false,
+                    size_bytes: 20,
+                  },
+                ],
+                breadcrumbs: [],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (url === '/api/v1/drive/items' && q.view === 'starred') {
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+            };
+          }
+          if (url === '/api/v1/drive/items' && q.recursive === true) {
+            if (!q.cursor) {
+              abortCtrl.abort();
+              return {
+                response: new Response(null, { status: 200, headers: { 'X-Outpost-Latest-Seq': '50' } }),
+                data: {
+                  items: [
+                    {
+                      id: 'fil_page1_saved',
+                      kind: 'file',
+                      name: 'Page1Saved.txt',
+                      path: 'Page1Saved.txt',
+                      hidden: false,
+                      starred: false,
+                      size_bytes: 30,
+                    },
+                  ],
+                  breadcrumbs: [],
+                  has_more: true,
+                  next_cursor: 'cur_page2',
+                },
+              };
+            }
+            throw new Error('Should not fetch page 2 after abort');
+          }
+          return { response: new Response(null, { status: 200 }), data: { items: [] } };
+        }),
+      } as unknown as OutpostApiClient;
+
+      const abortedRes = await runDriveBackgroundPrefetch({
+        apiClient: abortApi,
+        cacheStore: store,
+        capabilities: [MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST],
+        signal: abortCtrl.signal,
+      });
+      expect(abortedRes.treeComplete).toBe(false);
+      expect(abortedRes.recentCount).toBe(1);
+      expect(await getCachedDriveItem(store, 'fil_page1_saved')).not.toBeNull();
+      expect((await readCachedDriveViewListingFromDb(store, 'recent', false))?.map((i) => i.id)).toEqual([
+        'fil_recent_abort',
+      ]);
+
+      // 3. BFS fallback catches a file moved from unvisited folder B into already-visited folder A
+      // via X-Outpost-Latest-Seq + /api/v1/sync/changes, preserves concurrent foreground writes
+      // newer than startedAt, and never resurrects an item deleted mid-run.
+      const runStartMs = Date.parse('2026-12-20T12:00:00.000Z');
+      const movedItem: DriveItem = {
+        id: 'fil_moved_bfs',
+        parent_id: 'fld_a',
+        kind: 'file',
+        name: 'MovedMidWalk.txt',
+        path: 'A/MovedMidWalk.txt',
+        hidden: false,
+        starred: false,
+        size_bytes: 99,
+      };
+      const deletedMidRunItem: DriveItem = {
+        id: 'fil_deleted_midrun',
+        parent_id: 'fld_b',
+        kind: 'file',
+        name: 'DeletedMidRun.txt',
+        path: 'B/DeletedMidRun.txt',
+        hidden: false,
+        starred: false,
+        size_bytes: 11,
+      };
+
+      const bfsMoveApi = {
+        GET: jest.fn(
+          async (
+            url: string,
+            opts?: { params?: { query?: Record<string, unknown>; path?: Record<string, string> } },
+          ) => {
+            const q = opts?.params?.query ?? {};
+            if (url === '/api/v1/drive/items' && q.view === 'folder') {
+              const parentId = typeof q.parent_id === 'string' ? q.parent_id : '';
+              if (!parentId) {
+                return {
+                  response: new Response(null, { status: 200, headers: { 'X-Outpost-Latest-Seq': '60' } }),
+                  data: {
+                    items: [
+                      { id: 'fld_a', kind: 'folder', name: 'A', path: 'A', hidden: false, starred: false, size_bytes: 0 },
+                      { id: 'fld_b', kind: 'folder', name: 'B', path: 'B', hidden: false, starred: false, size_bytes: 0 },
+                    ],
+                    breadcrumbs: [],
+                    has_more: false,
+                    next_cursor: null,
+                  },
+                };
+              }
+              if (parentId === 'fld_a') {
+                // Simulate a newer foreground write + a mid-run delete while BFS is running.
+                await upsertCachedDriveItems(
+                  store,
+                  [
+                    {
+                      itemId: 'fil_fg_newer',
+                      parentId: null,
+                      kind: 'file',
+                      name: 'NewForeground.txt',
+                      path: 'NewForeground.txt',
+                      item: {
+                        id: 'fil_fg_newer',
+                        kind: 'file',
+                        name: 'NewForeground.txt',
+                        path: 'NewForeground.txt',
+                        hidden: false,
+                        starred: false,
+                        size_bytes: 42,
+                      },
+                    },
+                  ],
+                  { now: '2026-12-20T12:00:05.000Z' },
+                );
+                await reconcileDriveBulkCacheForSyncChanges(store, [
+                  { seq: 62, pillar: 'drive', resource_type: 'item', resource_id: 'fil_deleted_midrun', op: 'delete' },
+                ]);
+                return {
+                  response: new Response(null, { status: 200, headers: { 'X-Outpost-Latest-Seq': '60' } }),
+                  data: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+                };
+              }
+              if (parentId === 'fld_b') {
+                // `fil_moved_bfs` already moved out of B into A before B was visited!
+                return {
+                  response: new Response(null, { status: 200, headers: { 'X-Outpost-Latest-Seq': '61' } }),
+                  data: { items: [deletedMidRunItem], breadcrumbs: [], has_more: false, next_cursor: null },
+                };
+              }
+            }
+            if (url === '/api/v1/sync/changes') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: {
+                  items: [{ seq: 61, pillar: 'drive', resource_type: 'item', resource_id: 'fil_moved_bfs', op: 'upsert' }],
+                  latest_seq: 61,
+                  has_more: false,
+                },
+              };
+            }
+            if (url === '/api/v1/drive/items/{id}' && opts?.params?.path?.id === 'fil_moved_bfs') {
+              return { response: new Response(null, { status: 200 }), data: movedItem };
+            }
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+            };
+          },
+        ),
+      } as unknown as OutpostApiClient;
+
+      const [bfsRes1, bfsRes2] = await Promise.all([
+        runDriveBackgroundPrefetch({
+          apiClient: bfsMoveApi,
+          cacheStore: store,
+          capabilities: [],
+          bfsConcurrency: 1,
+          now: () => runStartMs,
+        }),
+        runDriveBackgroundPrefetch({
+          apiClient: bfsMoveApi,
+          cacheStore: store,
+          capabilities: [],
+          bfsConcurrency: 1,
+          now: () => runStartMs + 1000,
+        }),
+      ]);
+      expect(bfsRes1.treeComplete).toBe(true);
+      expect(bfsRes1.deltaChangesReplayed).toBe(1);
+      expect(bfsRes2.treeComplete).toBe(true);
+      // Moved file caught by BFS delta replay; foreground write preserved; mid-run delete not resurrected!
+      expect((await getCachedDriveItem<DriveItem>(store, 'fil_moved_bfs'))?.parentId).toBe('fld_a');
+      expect(await getCachedDriveItem(store, 'fil_fg_newer')).not.toBeNull();
+      expect(await getCachedDriveItem(store, 'fil_deleted_midrun')).toBeNull();
+
+      // 4. Short-budget quiet delta on a complete tree fetches ONLY targetItemIds (no tree re-list!).
+      const incrementalCalls: string[] = [];
+      const incrementalApi = {
+        GET: jest.fn(
+          async (
+            url: string,
+            opts?: { params?: { query?: Record<string, unknown>; path?: Record<string, string> } },
+          ) => {
+            const q = opts?.params?.query ?? {};
+            incrementalCalls.push(`${url}?${JSON.stringify(q)}`);
+            if (url === '/api/v1/drive/items/{id}' && opts?.params?.path?.id === 'fil_moved_bfs') {
+              return {
+                response: new Response(null, { status: 200 }),
+                data: { ...movedItem, name: 'RenamedIncrementally.txt', path: 'A/RenamedIncrementally.txt' },
+              };
+            }
+            return {
+              response: new Response(null, { status: 200 }),
+              data: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+            };
+          },
+        ),
+      } as unknown as OutpostApiClient;
+
+      const incRes = await runDriveBackgroundPrefetch({
+        apiClient: incrementalApi,
+        cacheStore: store,
+        capabilities: [MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST],
+        budget: 'short',
+        targetItemIds: ['fil_moved_bfs'],
+      });
+      expect(incRes.strategy).toBe('incremental');
+      expect(incRes.recursivePagesFetched).toBe(0);
+      expect(incRes.foldersVisited).toBe(0);
+      expect(incrementalCalls.some((c) => c.includes('"recursive":true'))).toBe(false);
+      expect((await getCachedDriveItem<DriveItem>(store, 'fil_moved_bfs'))?.name).toBe(
+        'RenamedIncrementally.txt',
+      );
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('reconciles Drive delete tombstones across drive_cached_items and Recent/Starred, respects diskFullGuard, and coalesces quiet inactive-tab refreshes', async () => {
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    try {
+      await upsertCachedDriveItems(store, [
+        {
+          itemId: 'fld_alpha',
+          parentId: null,
+          kind: 'folder',
+          name: 'Alpha',
+          path: 'Alpha',
+          item: { id: 'fld_alpha', kind: 'folder', name: 'Alpha', path: 'Alpha', hidden: false, starred: false, size_bytes: 0 },
+        },
+        {
+          itemId: 'fld_sub',
+          parentId: 'fld_alpha',
+          kind: 'folder',
+          name: 'Sub',
+          path: 'Alpha/Sub',
+          item: { id: 'fld_sub', parent_id: 'fld_alpha', kind: 'folder', name: 'Sub', path: 'Alpha/Sub', hidden: false, starred: false, size_bytes: 0 },
+        },
+        {
+          itemId: 'fil_grandchild',
+          parentId: 'fld_sub',
+          kind: 'file',
+          name: 'Grandchild.pdf',
+          path: 'Alpha/Sub/Grandchild.pdf',
+          starred: true,
+          item: { id: 'fil_grandchild', parent_id: 'fld_sub', kind: 'file', name: 'Grandchild.pdf', path: 'Alpha/Sub/Grandchild.pdf', hidden: false, starred: true, size_bytes: 100 },
+        },
+        {
+          itemId: 'fil_keep',
+          parentId: null,
+          kind: 'file',
+          name: 'Keep.txt',
+          path: 'Keep.txt',
+          starred: true,
+          item: { id: 'fil_keep', kind: 'file', name: 'Keep.txt', path: 'Keep.txt', hidden: false, starred: true, size_bytes: 50 },
+        },
+      ]);
+      await store.setValue('drive:cached:view:starred:visible', {
+        items: [
+          { id: 'fil_grandchild', parent_id: 'fld_sub', kind: 'file', name: 'Grandchild.pdf', path: 'Alpha/Sub/Grandchild.pdf', hidden: false, starred: true, size_bytes: 100 },
+          { id: 'fil_keep', kind: 'file', name: 'Keep.txt', path: 'Keep.txt', hidden: false, starred: true, size_bytes: 50 },
+        ],
+        cachedAt: '2026-12-20T00:00:00Z',
+      });
+
+      // Deleting parent folder `fld_alpha` deletes nested grandchildren AND prunes Starred snapshot.
+      await reconcileDriveBulkCacheForSyncChanges(store, [
+        { seq: 10, pillar: 'drive', resource_type: 'item', resource_id: 'fld_alpha', op: 'delete' },
+      ]);
+      expect(await getCachedDriveItem(store, 'fld_alpha')).toBeNull();
+      expect(await getCachedDriveItem(store, 'fil_grandchild')).toBeNull();
+      expect(await getCachedDriveItem(store, 'fil_keep')).not.toBeNull();
+      expect((await readCachedDriveViewListingFromDb(store, 'starred', false))?.map((i) => i.id)).toEqual(['fil_keep']);
+
+      // Pre-tripped diskFullGuard stops cleanly without modifying or deleting cached rows.
+      const trippedGuard = createDiskFullGuard();
+      await trippedGuard.run(async () => {
+        throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), { errcode: 13 });
+      });
+      const apiStub = { GET: jest.fn() } as unknown as OutpostApiClient;
+      const fullOutcome = await runDriveBackgroundPrefetch({
+        apiClient: apiStub,
+        cacheStore: store,
+        capabilities: [MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST],
+        diskFullGuard: trippedGuard,
+      });
+      expect(fullOutcome.stoppedOnDiskFull).toBe(true);
+      expect(apiStub.GET).not.toHaveBeenCalled();
+      expect((await listCachedDriveChildren(store, { parentId: null })).map((r) => r.itemId)).toEqual(['fil_keep']);
+
+      // Quiet inactive-tab registry coalesces Drive deltas when Drive is inactive and skips when active.
+      const refreshSpy = jest.fn(async () => undefined);
+      const inactiveReg = createInactiveTabInvalidationRegistry({
+        pillars: {
+          drive: {
+            reconcile: async (change) => {
+              const rt = change.resource_type.trim().toLowerCase();
+              if (rt === 'storage' || rt === 'trash_item') {
+                return false;
+              }
+              if (change.op === 'delete') {
+                await reconcileDriveBulkCacheForSyncChanges(store, [change]);
+              }
+            },
+            refresh: refreshSpy,
+          },
+        },
+      });
+
+      // Focused Drive tab skips quiet refresh.
+      setTabFocused('drive', true);
+      await invalidateQueriesForChanges(
+        queryClient,
+        [{ seq: 11, pillar: 'drive', resource_type: 'item', resource_id: 'fil_keep', op: 'upsert' }],
+        inactiveReg.registry,
+      );
+      await inactiveReg.waitForIdle('drive');
+      expect(refreshSpy).not.toHaveBeenCalled();
+
+      // Inactive Drive tab ignores storage-only deltas and refreshes once for coalesced item deltas.
+      setTabFocused('drive', false);
+      await invalidateQueriesForChanges(
+        queryClient,
+        [{ seq: 12, pillar: 'drive', resource_type: 'storage', resource_id: 'ws_1', op: 'upsert' }],
+        inactiveReg.registry,
+      );
+      await inactiveReg.waitForIdle('drive');
+      expect(refreshSpy).not.toHaveBeenCalled();
+
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          { seq: 13, pillar: 'drive', resource_type: 'item', resource_id: 'fil_a', op: 'upsert' },
+          { seq: 14, pillar: 'drive', resource_type: 'item', resource_id: 'fil_b', op: 'upsert' },
+        ],
+        inactiveReg.registry,
+      );
+      await inactiveReg.waitForIdle('drive');
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      inactiveReg.dispose();
     } finally {
       queryClient.clear();
       await store.close();
