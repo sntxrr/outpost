@@ -24,11 +24,13 @@ import {
 
 import { hasCapability, MOBILE_CAPABILITIES, type CapabilitySource } from '@/auth';
 import { CapabilityGateNotice } from '@/core';
+import { ConfirmSheet } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
   ADDRESS_BOOK_COLOR_PRESETS,
   isSyncedAddressBook,
+  resolveLocalAddressBookDeleteCopy,
   type AddressBook,
   type ContactsScope,
   type ContactsSyncBannerInfo,
@@ -39,7 +41,6 @@ type BookFormState =
   | { readonly mode: 'create'; readonly name: string; readonly color: string }
   | { readonly mode: 'edit-local'; readonly book: AddressBook; readonly name: string; readonly color: string }
   | { readonly mode: 'edit-synced-color'; readonly book: AddressBook; readonly color: string }
-  | { readonly mode: 'confirm-delete'; readonly book: AddressBook }
   | null;
 
 type GroupFormState =
@@ -115,6 +116,7 @@ export function ContactsDrawerContent({
   const [expandedBookActionsId, setExpandedBookActionsId] = useState<string | null>(null);
   const [expandedGroupActionsId, setExpandedGroupActionsId] = useState<string | null>(null);
   const [bookForm, setBookForm] = useState<BookFormState>(null);
+  const [pendingDeleteBook, setPendingDeleteBook] = useState<AddressBook | null>(null);
   const [groupForm, setGroupForm] = useState<GroupFormState>(null);
 
   const booksById = useMemo(() => {
@@ -176,14 +178,22 @@ export function ContactsDrawerContent({
       await onUpdateBook(bookForm.book.id, { color: bookForm.color });
       setBookForm(null);
       setExpandedBookActionsId(null);
-      return;
-    }
-    if (bookForm.mode === 'confirm-delete') {
-      await onDeleteBook(bookForm.book.id);
-      setBookForm(null);
-      setExpandedBookActionsId(null);
     }
   };
+
+  const handleConfirmDeleteBook = async () => {
+    if (!pendingDeleteBook || busy || isOffline) {
+      return;
+    }
+    const targetId = pendingDeleteBook.id;
+    setPendingDeleteBook(null);
+    setExpandedBookActionsId(null);
+    await onDeleteBook(targetId);
+  };
+
+  const pendingDeleteBookCopy = pendingDeleteBook
+    ? resolveLocalAddressBookDeleteCopy(pendingDeleteBook.name, capabilities, trashRetentionDays)
+    : null;
 
   const handleSaveGroupForm = async () => {
     if (!groupForm || busy || isOffline) {
@@ -393,9 +403,7 @@ export function ContactsDrawerContent({
                   ? 'New Address Book'
                   : bookForm.mode === 'edit-local'
                     ? 'Edit Address Book'
-                    : bookForm.mode === 'edit-synced-color'
-                      ? `Color for ${bookForm.book.name}`
-                      : `Delete "${bookForm.book.name}"?`}
+                    : `Color for ${bookForm.book.name}`}
               </Text>
               <Pressable
                 testID="drawer-book-form-cancel"
@@ -407,12 +415,6 @@ export function ContactsDrawerContent({
                 <X size={15} color={colors.textMuted} />
               </Pressable>
             </View>
-
-            {bookForm.mode === 'confirm-delete' ? (
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                Deleting this local Address Book moves its contacts to Trash.
-              </Text>
-            ) : null}
 
             {bookForm.mode === 'create' || bookForm.mode === 'edit-local' ? (
               <TextInput
@@ -440,48 +442,42 @@ export function ContactsDrawerContent({
               />
             ) : null}
 
-            {bookForm.mode !== 'confirm-delete' ? (
-              hasAddressBookColors ? (
-                <View style={styles.swatchRow}>
-                  {ADDRESS_BOOK_COLOR_PRESETS.map((hex) => {
-                    const selected = bookForm.color.toLowerCase() === hex.toLowerCase();
-                    return (
-                      <Pressable
-                        key={hex}
-                        testID={`drawer-color-swatch-${hex}`}
-                        onPress={() =>
-                          setBookForm((prev) =>
-                            prev && prev.mode !== 'confirm-delete'
-                              ? { ...prev, color: hex }
-                              : prev,
-                          )
-                        }
-                        accessibilityRole="button"
-                        accessibilityLabel={`Select color ${hex}`}
-                        accessibilityState={{ selected }}
-                        style={[
-                          styles.swatch,
-                          {
-                            backgroundColor: hex,
-                            borderColor: selected ? colors.textPrimary : 'transparent',
-                          },
-                        ]}
-                      >
-                        {selected ? <Check size={12} color="#ffffff" strokeWidth={2.5} /> : null}
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : (
-                <CapabilityGateNotice
-                  testID="drawer-book-form-color-gate"
-                  capability={MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS}
-                  capabilities={capabilities}
-                  featureLabel="Address Book colors"
-                  variant="inline"
-                />
-              )
-            ) : null}
+            {hasAddressBookColors ? (
+              <View style={styles.swatchRow}>
+                {ADDRESS_BOOK_COLOR_PRESETS.map((hex) => {
+                  const selected = bookForm.color.toLowerCase() === hex.toLowerCase();
+                  return (
+                    <Pressable
+                      key={hex}
+                      testID={`drawer-color-swatch-${hex}`}
+                      onPress={() =>
+                        setBookForm((prev) => (prev ? { ...prev, color: hex } : prev))
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel={`Select color ${hex}`}
+                      accessibilityState={{ selected }}
+                      style={[
+                        styles.swatch,
+                        {
+                          backgroundColor: hex,
+                          borderColor: selected ? colors.textPrimary : 'transparent',
+                        },
+                      ]}
+                    >
+                      {selected ? <Check size={12} color="#ffffff" strokeWidth={2.5} /> : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : (
+              <CapabilityGateNotice
+                testID="drawer-book-form-color-gate"
+                capability={MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS}
+                capabilities={capabilities}
+                featureLabel="Address Book colors"
+                variant="inline"
+              />
+            )}
 
             <View style={styles.formButtons}>
               <Pressable
@@ -489,25 +485,16 @@ export function ContactsDrawerContent({
                 disabled={busy}
                 onPress={() => void handleSaveBookForm()}
                 accessibilityRole="button"
-                accessibilityLabel={
-                  bookForm.mode === 'confirm-delete' ? 'Confirm delete Address Book' : 'Save Address Book'
-                }
+                accessibilityLabel="Save Address Book"
                 style={({ pressed }) => [
                   styles.primaryButton,
                   {
                     borderRadius: radii.xs,
-                    backgroundColor:
-                      bookForm.mode === 'confirm-delete'
-                        ? colors.statusErr
-                        : pressed
-                          ? colors.accentHover
-                          : colors.accent,
+                    backgroundColor: pressed ? colors.accentHover : colors.accent,
                   },
                 ]}
               >
-                <Text style={[typography.caption, { color: colors.accentFg }]}>
-                  {bookForm.mode === 'confirm-delete' ? 'Delete' : 'Save'}
-                </Text>
+                <Text style={[typography.caption, { color: colors.accentFg }]}>Save</Text>
               </Pressable>
             </View>
           </View>
@@ -517,6 +504,9 @@ export function ContactsDrawerContent({
           const isSelected = scope?.kind === 'book' && scope.bookId === book.id;
           const isSynced = isSyncedAddressBook(book);
           const isActionsOpen = expandedBookActionsId === book.id;
+          const bookDeleteCopy = isSynced
+            ? null
+            : resolveLocalAddressBookDeleteCopy(book.name, capabilities, trashRetentionDays);
 
           return (
             <View key={book.id} style={styles.itemGroup}>
@@ -655,26 +645,30 @@ export function ContactsDrawerContent({
                           {hasAddressBookColors ? 'Rename & color' : 'Rename'}
                         </Text>
                       </Pressable>
-                      <Pressable
-                        testID={`drawer-book-delete-${book.id}`}
-                        onPress={() =>
-                          setBookForm({
-                            mode: 'confirm-delete',
-                            book,
-                          })
-                        }
-                        accessibilityRole="button"
-                        accessibilityLabel={`Delete ${book.name}`}
-                        style={({ pressed }) => [
-                          styles.menuItem,
-                          pressed && { backgroundColor: colors.bgHover },
-                        ]}
-                      >
-                        <Trash2 size={14} color={colors.statusErr} />
-                        <Text style={[typography.caption, { color: colors.statusErr }]}>
-                          Delete
-                        </Text>
-                      </Pressable>
+                      {bookDeleteCopy ? (
+                        <Pressable
+                          testID={`drawer-book-delete-${book.id}`}
+                          onPress={() => {
+                            setBookForm(null);
+                            setPendingDeleteBook(book);
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            bookDeleteCopy.recoverable
+                              ? `Move ${book.name} to Trash`
+                              : `Delete ${book.name} permanently`
+                          }
+                          style={({ pressed }) => [
+                            styles.menuItem,
+                            pressed && { backgroundColor: colors.bgHover },
+                          ]}
+                        >
+                          <Trash2 size={14} color={colors.statusErr} />
+                          <Text style={[typography.caption, { color: colors.statusErr }]}>
+                            {bookDeleteCopy.menuLabel}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </>
                   )}
                 </View>
@@ -1039,6 +1033,21 @@ export function ContactsDrawerContent({
           ) : null}
         </Pressable>
       </View>
+
+      {pendingDeleteBook && pendingDeleteBookCopy ? (
+        <ConfirmSheet
+          visible
+          destructive
+          title={pendingDeleteBookCopy.confirmTitle}
+          message={pendingDeleteBookCopy.confirmMessage}
+          confirmLabel={pendingDeleteBookCopy.confirmButtonLabel}
+          cancelLabel="Cancel"
+          busy={busy || isOffline}
+          onConfirm={handleConfirmDeleteBook}
+          onDismiss={() => setPendingDeleteBook(null)}
+          testID="drawer-book-delete-confirm"
+        />
+      ) : null}
     </ScrollView>
   );
 }

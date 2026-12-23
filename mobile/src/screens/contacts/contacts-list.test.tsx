@@ -692,6 +692,102 @@ describe('ContactsDrawerContent', () => {
       /Needs Outpost server 1\.0\.4 or later/,
     );
   });
+
+  it('shows Move to Trash copy for local Address Book deletion only when address_book_trash is advertised, and keeps permanent-delete warning on older servers via ConfirmSheet', async () => {
+    const onDeleteBook = jest.fn().mockResolvedValue(undefined);
+    const safeMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 20, right: 0, bottom: 20, left: 0 },
+    };
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={safeMetrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsDrawerContent
+            books={[localBook]}
+            groupsByBook={{ ab_personal: [] }}
+            scope={{ kind: 'book', bookId: 'ab_personal' }}
+            capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
+            trashCount={0}
+            trashRetentionDays={30}
+            syncBanner={null}
+            onSelectScope={jest.fn()}
+            onCreateBook={jest.fn()}
+            onUpdateBook={jest.fn()}
+            onDeleteBook={onDeleteBook}
+            onCreateGroup={jest.fn()}
+            onRenameGroup={jest.fn()}
+            onDeleteGroup={jest.fn()}
+            onEmailGroup={jest.fn()}
+            onOpenSyncSettings={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // Without address_book_trash: honest permanent-delete wording via shared ConfirmSheet (never Move to Trash).
+      await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_personal'));
+      expect(screen.queryByText('Move to Trash')).toBeNull();
+      expect(screen.getByText('Delete permanently')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_personal'));
+      expect(screen.getByTestId('drawer-book-delete-confirm')).toBeTruthy();
+      expect(screen.getByText('Delete "Personal" permanently?')).toBeTruthy();
+      expect(
+        screen.getByText(
+          'This permanently deletes this address book, its groups, and all of its contacts. This cannot be undone.',
+        ),
+      ).toBeTruthy();
+      expect(screen.getByTestId('drawer-book-delete-confirm-confirm').props.accessibilityLabel).toBe(
+        'Delete permanently',
+      );
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-cancel'));
+
+      // With address_book_trash: Move to Trash menu item and 30-day recoverable Trash copy via ConfirmSheet.
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={safeMetrics}>
+          <ThemeProvider initialMode="light">
+            <ContactsDrawerContent
+              books={[localBook]}
+              groupsByBook={{ ab_personal: [] }}
+              scope={{ kind: 'book', bookId: 'ab_personal' }}
+              capabilities={[
+                MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+                MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
+              ]}
+              trashCount={0}
+              trashRetentionDays={30}
+              syncBanner={null}
+              onSelectScope={jest.fn()}
+              onCreateBook={jest.fn()}
+              onUpdateBook={jest.fn()}
+              onDeleteBook={onDeleteBook}
+              onCreateGroup={jest.fn()}
+              onRenameGroup={jest.fn()}
+              onDeleteGroup={jest.fn()}
+              onEmailGroup={jest.fn()}
+              onOpenSyncSettings={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      expect(screen.getByText('Move to Trash')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_personal'));
+      expect(screen.getByTestId('drawer-book-delete-confirm')).toBeTruthy();
+      expect(screen.getByText('Move "Personal" to Trash?')).toBeTruthy();
+      expect(
+        screen.getByText(
+          'This address book, its contacts, and its groups will move to Trash for 30 days. You can restore them together from Trash.',
+        ),
+      ).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
+      expect(onDeleteBook).toHaveBeenCalledWith('ab_personal');
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 interface RecordedRequest {
@@ -1424,7 +1520,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
       // Delete local Address Book (ab_team).
       await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_team'));
       await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_team'));
-      await fireEvent.press(screen.getByTestId('drawer-book-save-button'));
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
       await waitFor(() => {
         expect(
           server.requests.some(
