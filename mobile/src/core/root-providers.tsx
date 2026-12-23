@@ -454,7 +454,10 @@ if (
   }
 }
 
-function createForegroundLifecycleBridge(source: ForegroundLifecycleSource) {
+function createForegroundLifecycleBridge(
+  source: ForegroundLifecycleSource,
+  onBeforeNotify?: (next: ForegroundAppState) => void,
+) {
   const subscribers = new Set<ForegroundLifecycleListener>();
   let unsubscribeSource: (() => void) | null = null;
   let lastEmitted = source.getState();
@@ -469,6 +472,7 @@ function createForegroundLifecycleBridge(source: ForegroundLifecycleSource) {
         return;
       }
       lastEmitted = next;
+      onBeforeNotify?.(next);
       for (const listener of [...subscribers]) {
         listener(next);
       }
@@ -1085,11 +1089,18 @@ export function RootProviders({
     [triggerWipe, registerParticipant],
   );
 
+  const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
+
   // Foreground lifecycle bridge: maintains a single underlying subscription to
   // foregroundLifecycleSource, deduplicates consecutive identical emissions, and
-  // cleans up automatically when unmounted.
+  // cleans up automatically when unmounted. Clears the short-lived in-memory
+  // access-token cache BEFORE notifying any subscriber (and on backgrounding too,
+  // so direct AppState listeners on resume never observe a pre-background token).
   const foregroundBridge = useMemo(
-    () => createForegroundLifecycleBridge(foregroundLifecycleSource),
+    () =>
+      createForegroundLifecycleBridge(foregroundLifecycleSource, () => {
+        liveAuthStoreRef.current?.clearAccessTokenCache();
+      }),
     [foregroundLifecycleSource],
   );
 
@@ -1182,7 +1193,6 @@ export function RootProviders({
     liveReadyRef.current = liveReady;
   }, [liveReady]);
 
-  const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
   const liveSignOutControllerRef = useRef<AuthSignOutController | null>(null);
   const liveMarkerStoreRef = useRef<WipeInProgressMarkerStore | null>(null);
   const liveCapabilitiesRef = useRef<MeCapabilities | null>(null);

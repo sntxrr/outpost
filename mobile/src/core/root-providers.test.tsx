@@ -2575,4 +2575,123 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
+
+  it('clears the in-memory access-token cache on app foreground resume so extension rotations and revocations take effect immediately (#1311)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-root-token-cache-'));
+    const roots = {
+      persistentBaseDir: path.join(tempDir, 'persistent'),
+      cacheBaseDir: path.join(tempDir, 'caches'),
+      handoffBaseDir: path.join(tempDir, 'handoff'),
+    };
+    const driver = createNodeSqliteDriver();
+    const realFs = createNodeStorageFilesystem();
+    const textFileStore = createNodeTextFileStore();
+    const queryClient = new QueryClient();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeAuthRecord({
+          accessToken: 'at_initial_fg',
+          accessExpiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        }),
+        initialInstallMarker: true,
+      });
+      let nativeReadCalls = 0;
+      const wrappedBridge = {
+        ...bridge,
+        async readCredentials() {
+          nativeReadCalls += 1;
+          return bridge.readCredentials();
+        },
+      };
+      const fakeLifecycle = createFakeForegroundSource('foreground');
+      const offlineFetch = jest.fn(async () => {
+        throw new TypeError('Network request failed');
+      }) as unknown as typeof fetch;
+
+      let capturedAuthStore: NonNullable<ReturnType<typeof useOptionalMobileRuntime>>['authStore'] =
+        null;
+      function AuthStoreProbe() {
+        const mobileRuntime = useOptionalMobileRuntime();
+        capturedAuthStore = mobileRuntime?.authStore ?? null;
+        return (
+          <Text testID="probe-auth-status">
+            {mobileRuntime?.authStore?.getState().status ?? 'none'}
+          </Text>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: wrappedBridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem: realFs,
+              textFileStore,
+              fetchImpl: offlineFetch,
+              enableNetworkListener: false,
+            }}
+          >
+            <AuthStoreProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('probe-auth-status').props.children).toBe('signed_in');
+          expect(capturedAuthStore).not.toBeNull();
+        },
+        { timeout: 5000 },
+      );
+
+      const authStore = capturedAuthStore!;
+      authStore.clearAccessTokenCache();
+      nativeReadCalls = 0;
+
+      // Sequential calls in foreground reuse the in-memory access-token cache.
+      expect(await authStore.getAccessToken()).toBe('at_initial_fg');
+      expect(await authStore.getAccessToken()).toBe('at_initial_fg');
+      expect(nativeReadCalls).toBe(1);
+
+      // Background -> extension rotates credentials -> foreground resume clears cache immediately.
+      await act(async () => {
+        fakeLifecycle.emit('background');
+      });
+      await bridge.saveCredentials(
+        makeAuthRecord({
+          accessToken: 'at_rotated_in_extension',
+          accessExpiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        }),
+      );
+      await act(async () => {
+        fakeLifecycle.emit('foreground');
+      });
+
+      expect(await authStore.getAccessToken()).toBe('at_rotated_in_extension');
+      expect(nativeReadCalls).toBe(2);
+
+      // Background -> extension revokes/clears credentials -> foreground resume clears cache
+      // so the next access-token read sees revocation immediately instead of a cached token.
+      await act(async () => {
+        fakeLifecycle.emit('background');
+      });
+      await bridge.clearCredentials();
+      await act(async () => {
+        fakeLifecycle.emit('foreground');
+      });
+
+      expect(await authStore.getAccessToken()).toBeNull();
+      expect(authStore.getState()).toEqual({ status: 'signed_out', reason: 'auth_revoked' });
+
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
 });
