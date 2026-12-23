@@ -32,7 +32,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete a local Address Book with its Contacts and Contact Groups */
+        /** Move a local Address Book with its Contacts and Contact Groups to Trash */
         delete: operations["deleteAddressBook"];
         options?: never;
         head?: never;
@@ -1849,6 +1849,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/contacts/trash/address-books": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List trashed local Address Book bundles */
+        get: operations["listAddressBookTrash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contacts/trash/address-books/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a trashed local Address Book bundle's read-only details */
+        get: operations["getAddressBookTrashItem"];
+        put?: never;
+        post?: never;
+        /** Permanently delete a trashed local Address Book bundle */
+        delete: operations["deleteAddressBookTrashItem"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contacts/trash/address-books/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Atomically restore a trashed local Address Book bundle */
+        post: operations["restoreAddressBookTrashItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/contacts/trash/empty": {
         parameters: {
             query?: never;
@@ -1858,7 +1910,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Permanently delete all trashed Contacts */
+        /** Permanently delete all trashed Contacts and Address Books */
         post: operations["emptyContactsTrash"];
         delete?: never;
         options?: never;
@@ -6783,6 +6835,52 @@ export interface components {
             /** @description Whether this Address Book accepts Contact mutations */
             writable: boolean;
         };
+        AddressBookTrashDetailResource: {
+            color: string;
+            /** Format: int64 */
+            contact_count: number;
+            contacts: components["schemas"]["ContactsTrashSummaryResource"][];
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            group_count: number;
+            groups: components["schemas"]["TrashAddressBookGroupSummary"][];
+            id: string;
+            name: string;
+            slug: string;
+        };
+        AddressBookTrashListBody: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["AddressBookTrashSummaryResource"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Days trashed Address Books are kept before automatic permanent deletion.
+             */
+            retention_days: number;
+        };
+        AddressBookTrashRestoreOutputBody: {
+            address_book: components["schemas"]["AddressBook"];
+            /** Format: int64 */
+            restored_contacts: number;
+            /** Format: int64 */
+            restored_groups: number;
+        };
+        AddressBookTrashSummaryResource: {
+            color: string;
+            /** Format: int64 */
+            contact_count: number;
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            group_count: number;
+            id: string;
+            name: string;
+            slug: string;
+        };
         AdminAuditLogEntry: {
             /** @description Audited security or administration action name. */
             action: string;
@@ -7984,6 +8082,8 @@ export interface components {
         ContactSearchHit: {
             address_book: string;
             address_book_id: string;
+            /** @description Trashed Address Book bundle ID when this match belongs to a trashed local Address Book. */
+            address_book_trash_id?: string;
             /** @description UTC timestamp when the Contact was moved to Trash. */
             deleted_at?: string;
             /** @description The Contact's usable email addresses in card order, without duplicates. */
@@ -8051,6 +8151,7 @@ export interface components {
         ContactsTrashDetailResource: {
             address_book_id: string;
             address_book_name: string;
+            address_book_trash_id?: string;
             addresses: components["schemas"]["TrashAddressValue"][];
             birthday?: string;
             deleted_at: string;
@@ -8084,6 +8185,7 @@ export interface components {
         ContactsTrashSummaryResource: {
             address_book_id: string;
             address_book_name: string;
+            address_book_trash_id?: string;
             deleted_at: string;
             display_name: string;
             first_name?: string;
@@ -14934,6 +15036,12 @@ export interface components {
              * @description Entries omitted while copying, including ignored subdirectories counted once each.
              */
             skipped_entries?: number;
+        };
+        TrashAddressBookGroupSummary: {
+            id: string;
+            /** Format: int64 */
+            member_count: number;
+            name: string;
         };
         TrashAddressValue: {
             city?: string;
@@ -25211,6 +25319,348 @@ export interface operations {
             };
         };
     };
+    listAddressBookTrash: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashListBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashDetailResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashRestoreOutputBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     emptyContactsTrash: {
         parameters: {
             query?: never;
@@ -25457,7 +25907,10 @@ export interface operations {
     };
     restoreContactsTrashItem: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional writable destination Address Book ID when restoring a Contact whose original Address Book was deleted. */
+                address_book_id?: string;
+            };
             header?: never;
             path: {
                 id: string;

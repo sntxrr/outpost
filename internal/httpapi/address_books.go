@@ -41,7 +41,7 @@ func registerAddressBookEdits(api huma.API, deps Dependencies) {
 		return &bookOutput{Body: addressBookFromView(book)}, nil
 	})
 
-	remove := contactsOperation("deleteAddressBook", http.MethodDelete, booksPath+"/{id}", "Delete a local Address Book with its Contacts and Contact Groups")
+	remove := contactsOperation("deleteAddressBook", http.MethodDelete, booksPath+"/{id}", "Move a local Address Book with its Contacts and Contact Groups to Trash")
 	remove.DefaultStatus = http.StatusNoContent
 	remove.Errors = append(remove.Errors, http.StatusConflict)
 	huma.Register(api, remove, func(ctx context.Context, in *ContactIDInput) (*struct{}, error) {

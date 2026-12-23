@@ -679,10 +679,10 @@ test('keeps Address Book actions in the sidebar menu', async ({ page, context, o
   expect(file.suggestedFilename()).toMatch(/\.vcf$/);
 
   await page.getByRole('button', { name: 'More actions for Old club' }).click();
-  await page.getByRole('menuitem', { name: 'Delete' }).click();
-  const confirm = page.getByRole('alertdialog', { name: 'Delete Old club?' });
-  await expect(confirm).toContainText('Every contact and group in it is deleted too');
-  await confirm.getByRole('button', { name: 'Delete address book' }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash…' }).click();
+  const confirm = page.getByRole('alertdialog', { name: 'Move Old club to Trash?' });
+  await expect(confirm).toContainText('move to Trash for 30 days');
+  await confirm.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByRole('button', { name: 'Old club', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Close friends', exact: true })).toHaveAttribute('aria-current', 'true');
 });
@@ -1979,7 +1979,7 @@ test('opens selection-aware right-click menus on contacts and sidebar collection
   await expect(bookMenu.getByRole('menuitem', { name: 'Rename…' })).toBeVisible();
   await expect(bookMenu.getByRole('menuitemcheckbox', { name: 'Show Friends to DAV clients' })).toBeVisible();
   await expect(bookMenu.getByRole('menuitem', { name: 'Export as vCard' })).toBeVisible();
-  await expect(bookMenu.getByRole('menuitem', { name: 'Delete…' })).toBeVisible();
+  await expect(bookMenu.getByRole('menuitem', { name: 'Move to Trash…' })).toBeVisible();
   await bookMenu.getByRole('menuitem', { name: 'Rename…' }).click();
   const renameBook = page.getByRole('dialog', { name: 'Rename address book' });
   await renameBook.getByLabel('Name').fill('Close Friends');
@@ -2602,7 +2602,7 @@ test('returns keyboard focus to the Address Book menu trigger after dismissing R
   await expect(bookMenuBtn).toBeFocused();
 
   await bookMenuBtn.click();
-  await page.getByRole('menuitem', { name: 'Delete…', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash…', exact: true }).click();
   const deleteBookDialog = page.getByTestId('delete-address-book');
   await expect(deleteBookDialog).toBeVisible();
   await page.keyboard.press('Escape');

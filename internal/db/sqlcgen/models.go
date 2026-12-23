@@ -34,6 +34,17 @@ type AddressBookDavChange struct {
 	ObjectID      sql.NullString `json:"object_id"`
 }
 
+type AddressBookTrash struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+	Color       string `json:"color"`
+	DavExposed  bool   `json:"dav_exposed"`
+	GroupsJson  string `json:"groups_json"`
+	DeletedAt   string `json:"deleted_at"`
+}
+
 type AppPassword struct {
 	ID         string         `json:"id"`
 	UserID     string         `json:"user_id"`
@@ -285,18 +296,21 @@ type ContactSearchSource struct {
 }
 
 type ContactTrash struct {
-	ID            string         `json:"id"`
-	WorkspaceID   string         `json:"workspace_id"`
-	AddressBookID string         `json:"address_book_id"`
-	Uid           string         `json:"uid"`
-	DavName       sql.NullString `json:"dav_name"`
-	FirstName     string         `json:"first_name"`
-	LastName      string         `json:"last_name"`
-	Organization  string         `json:"organization"`
-	Card          string         `json:"card"`
-	GroupsJson    string         `json:"groups_json"`
-	GroupsText    string         `json:"groups_text"`
-	DeletedAt     string         `json:"deleted_at"`
+	ID                    string         `json:"id"`
+	WorkspaceID           string         `json:"workspace_id"`
+	AddressBookID         sql.NullString `json:"address_book_id"`
+	OriginalAddressBookID string         `json:"original_address_book_id"`
+	AddressBookName       string         `json:"address_book_name"`
+	AddressBookTrashID    sql.NullString `json:"address_book_trash_id"`
+	Uid                   string         `json:"uid"`
+	DavName               sql.NullString `json:"dav_name"`
+	FirstName             string         `json:"first_name"`
+	LastName              string         `json:"last_name"`
+	Organization          string         `json:"organization"`
+	Card                  string         `json:"card"`
+	GroupsJson            string         `json:"groups_json"`
+	GroupsText            string         `json:"groups_text"`
+	DeletedAt             string         `json:"deleted_at"`
 }
 
 type ContactTrashFt struct {

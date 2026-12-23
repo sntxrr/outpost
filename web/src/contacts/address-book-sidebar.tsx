@@ -10,6 +10,7 @@ import { Dialog } from '../components/ui/dialog';
 import { IconButton } from '../components/ui/icon-button';
 import { Menu, MenuCheckboxIndicator, MenuCheckboxItem, MenuItem, MenuLinkItem, MenuSeparator, MenuTrigger } from '../components/ui/menu';
 import { showToast } from '../components/ui/toast';
+import { formatSingleTrashToast } from '../components/ui/trash-toast';
 import type { AddressBook } from './contact-bulk-dialog';
 import { bookDropKey, type ContactDropController } from './contact-drag';
 import { ContactGroupSidebar } from './contact-groups';
@@ -80,8 +81,29 @@ export function AddressBookSidebar({ userID, books, activeBook, groupID, trashAc
     onSuccess: async (_, book) => {
       setDialog(undefined);
       deleted(book.id);
-      showToast({ message: `Deleted ${book.name}` });
       await cache.invalidateQueries({ queryKey: root });
+      showToast({
+        ...formatSingleTrashToast(book.name, 'address book'),
+        action: {
+          label: 'Undo',
+          run: () => {
+            void (async () => {
+              try {
+                requireData(await apiClient.POST('/api/v1/contacts/trash/address-books/{id}/restore', {
+                  params: { path: { id: book.id } },
+                }));
+                await cache.invalidateQueries({ queryKey: root });
+              } catch (failure) {
+                showToast({
+                  tone: 'error',
+                  message: `Could not restore ${book.name}`,
+                  detail: failure instanceof Error ? failure.message : undefined,
+                });
+              }
+            })();
+          },
+        },
+      });
     },
   });
   const headingID = useId();
@@ -109,7 +131,7 @@ export function AddressBookSidebar({ userID, books, activeBook, groupID, trashAc
         {local && <>
           <MenuSeparator className="menu-separator" />
           <MenuItem className="menu-item" data-tone="danger" disabled={busy}
-            onClick={() => { remove.reset(); setDialog({ kind: 'delete', book }); }}>Delete…</MenuItem>
+            onClick={() => { remove.reset(); setDialog({ kind: 'delete', book }); }}>Move to Trash…</MenuItem>
         </>}
       </>
     );
@@ -208,8 +230,8 @@ export function AddressBookSidebar({ userID, books, activeBook, groupID, trashAc
           setDialog(undefined);
           if (dialog.kind === 'create') created(book.id);
         }} />}
-      {dialog?.kind === 'delete' && <ConfirmDialog title={`Delete ${dialog.book.name}?`} confirmLabel="Delete address book" destructive
-        message="Every contact and group in it is deleted too, here and on every device that syncs it."
+      {dialog?.kind === 'delete' && <ConfirmDialog title={`Move ${dialog.book.name} to Trash?`} confirmLabel="Move to Trash" destructive
+        message="This address book, its contacts, and its groups will move to Trash for 30 days. You can restore them together from Trash."
         onConfirm={() => remove.mutate(dialog.book)} pending={remove.isPending} error={remove.error?.message}
         close={() => setDialog(undefined)} testID="delete-address-book" />}
     </div>
