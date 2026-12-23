@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Name": "Outpost Drive",
+        "Description": "State-aware Outpost Drive context menu actions for Dolphin",
+        "Icon": "outpost-drive",
+        "MimeTypes": [
+            "application/octet-stream",
+            "inode/directory"
+        ]
+    }
+}
