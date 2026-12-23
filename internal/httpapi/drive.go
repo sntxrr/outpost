@@ -79,17 +79,21 @@ type createDriveFolderOutput struct {
 }
 
 type renameDriveItemInput struct {
-	ID   string `path:"id" doc:"Type-prefixed Drive item ID."`
-	Body struct {
+	ID             string `path:"id" doc:"Type-prefixed Drive item ID."`
+	IfMatch        string `header:"If-Match" required:"false" doc:"Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage."`
+	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Optional UUID retry key, retained for 24 hours."`
+	Body           struct {
 		Name string `json:"name" minLength:"1"`
 	}
 }
 
 type transferDriveItemsInput struct {
-	Body struct {
-		DestinationID string   `json:"destination_id,omitempty" doc:"Omit for the Workspace root."`
-		ItemIDs       []string `json:"item_ids" minItems:"1" maxItems:"100"`
-		Operation     string   `json:"operation" enum:"move,copy"`
+	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Optional UUID retry key, retained for 24 hours."`
+	Body           struct {
+		DestinationID     string            `json:"destination_id,omitempty" doc:"Omit for the Workspace root."`
+		ItemIDs           []string          `json:"item_ids" minItems:"1" maxItems:"100"`
+		Operation         string            `json:"operation" enum:"move,copy"`
+		ExpectedWriteETag map[string]string `json:"expected_write_etag,omitempty" doc:"Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage."`
 	}
 }
 
@@ -196,25 +200,72 @@ func registerDriveMutations(api huma.API, deps Dependencies) {
 	})
 
 	rename := driveWriteOperation("renameDriveItem", http.MethodPatch, driveItemsPath+"/{id}", "Rename a Drive folder or file")
+	rename.Description = "Renames a Drive item inside its current parent. Send If-Match with the file's write_etag to fail with 412 version_conflict if the file changed remotely, and an optional UUID Idempotency-Key to replay the 200 or S3 202 response safely for 24 hours."
+	rename.Errors = append(rename.Errors, http.StatusPreconditionFailed)
 	rename.Responses = driveMutationResponses[drive.RenameResult](api, http.StatusOK, "RenameResult")
+	rename.Middlewares = huma.Middlewares{driveMutationHeadersMiddleware(api, true)}
 	huma.Register(api, rename, func(ctx context.Context, input *renameDriveItemInput) (*driveMutationOutput, error) {
 		svc, principal, err := driveRequest(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
-		outcome, err := svc.Rename(ctx, principal.WorkspaceID, input.ID, input.Body.Name)
+		if input.IfMatch != "" && !strongUploadETag(input.IfMatch) {
+			return nil, httpx.NewProblemWithContext(ctx, http.StatusUnprocessableEntity, "invalid_if_match", "Supply one strong ETag.")
+		}
+		opts, err := driveMutationIdempotencyOptions[drive.RenameResult](
+			ctx, deps, principal, http.MethodPatch, driveItemsPath+"/"+input.ID, input.IdempotencyKey,
+			struct {
+				Name    string `json:"name"`
+				IfMatch string `json:"if_match,omitempty"`
+			}{
+				Name:    input.Body.Name,
+				IfMatch: input.IfMatch,
+			},
+			http.StatusOK,
+			"Idempotency-Key was already used with a different Drive rename request.",
+		)
+		if err != nil {
+			return nil, err
+		}
+		opts.IfMatch = input.IfMatch
+		outcome, err := svc.RenameWithOptions(ctx, principal.WorkspaceID, input.ID, input.Body.Name, opts)
 		return driveMutationResult(ctx, deps, outcome, err, http.StatusOK)
 	})
 
 	transfer := driveWriteOperation("transferDriveItems", http.MethodPost, driveItemsPath+"/transfer", "Move or copy Drive items in the authenticated Workspace")
-	transfer.Description = "Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation."
+	transfer.Description = "Validates the selection and destination. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 200 or S3 202 response for 24 hours. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation."
+	transfer.Errors = append(transfer.Errors, http.StatusPreconditionFailed)
 	transfer.Responses = driveMutationResponses[drive.TransferResult](api, http.StatusOK, "TransferResult")
+	transfer.Middlewares = huma.Middlewares{driveMutationHeadersMiddleware(api, false)}
 	huma.Register(api, transfer, func(ctx context.Context, input *transferDriveItemsInput) (*driveMutationOutput, error) {
 		svc, principal, err := driveRequest(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
-		outcome, err := svc.Transfer(ctx, principal.WorkspaceID, input.Body.DestinationID, input.Body.ItemIDs, input.Body.Operation == "copy")
+		if prob := validateExpectedWriteETags(ctx, input.Body.ItemIDs, input.Body.ExpectedWriteETag); prob != nil {
+			return nil, prob
+		}
+		opts, err := driveMutationIdempotencyOptions[drive.TransferResult](
+			ctx, deps, principal, http.MethodPost, driveItemsPath+"/transfer", input.IdempotencyKey,
+			struct {
+				DestinationID     string            `json:"destination_id,omitempty"`
+				ItemIDs           []string          `json:"item_ids"`
+				Operation         string            `json:"operation"`
+				ExpectedWriteETag map[string]string `json:"expected_write_etag,omitempty"`
+			}{
+				DestinationID:     input.Body.DestinationID,
+				ItemIDs:           input.Body.ItemIDs,
+				Operation:         input.Body.Operation,
+				ExpectedWriteETag: nonEmptyStringMap(input.Body.ExpectedWriteETag),
+			},
+			http.StatusOK,
+			"Idempotency-Key was already used with a different Drive transfer request.",
+		)
+		if err != nil {
+			return nil, err
+		}
+		opts.ExpectedWriteETags = input.Body.ExpectedWriteETag
+		outcome, err := svc.TransferWithOptions(ctx, principal.WorkspaceID, input.Body.DestinationID, input.Body.ItemIDs, input.Body.Operation == "copy", opts)
 		return driveMutationResult(ctx, deps, outcome, err, http.StatusOK)
 	})
 
@@ -249,8 +300,30 @@ func driveRequest(ctx context.Context, deps Dependencies) (*drive.Service, *auth
 
 func mapDriveError(ctx context.Context, deps Dependencies, err error) error {
 	var problem *Problem
+	var conflict *drive.MutationConflict
 	var sourceName *drive.TransferNameError
 	switch {
+	case errors.As(err, &problem) && !errors.Is(err, drive.ErrPartialMutation):
+		if problem.RequestID == "" {
+			problem.RequestID = logging.RequestIDFromContext(ctx)
+		}
+		return problem
+	case errors.As(err, &conflict) && !errors.Is(err, drive.ErrPartialMutation):
+		problem = NewProblem(http.StatusPreconditionFailed, "version_conflict", "The item changed in storage.")
+		if conflict.ItemID != "" {
+			problem.WithExtension("item_id", conflict.ItemID)
+		}
+		if conflict.Name != "" {
+			problem.WithExtension("existing_name", conflict.Name)
+		}
+		if conflict.CurrentETag != "" {
+			problem.WithExtension("etag", conflict.CurrentETag).
+				WithExtension("current_etag", conflict.CurrentETag).
+				WithHeader("ETag", conflict.CurrentETag)
+		}
+		if !conflict.ModifiedAt.IsZero() {
+			problem.WithExtension("updated_at", conflict.ModifiedAt)
+		}
 	case errors.Is(err, authctx.ErrUnauthenticated):
 		return mapAuthError(ctx, deps.Logger, err)
 	case errors.Is(err, drive.ErrReadOnly):

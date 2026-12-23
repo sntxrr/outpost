@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
@@ -108,13 +110,19 @@ func init() {
 		},
 		{http.MethodPatch, driveItemsPath + "/{id}"}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
-				folder := driveCreateFolder(t, f, "", "Private folder", nil)
+				file := seedDownloadFile(t, f, "Private file.txt", "private")
+				live := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
 				return isolationTarget{
-					id: folder.ID, payload: map[string]string{"name": "Renamed folder"},
+					id:      file.ID,
+					payload: map[string]string{"name": "Renamed file.txt"},
+					headers: map[string]string{
+						"If-Match":        live.WriteETag,
+						"Idempotency-Key": uuid.NewString(),
+					},
 					assertUnchanged: func(t *testing.T) {
-						current := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, folder.Name)
-						if current.ID != folder.ID {
-							t.Fatalf("denied request changed Drive item identity: %+v", current)
+						current := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+						if current.ID != file.ID || current.Name != file.Name {
+							t.Fatalf("denied request changed Drive item identity/name: %+v", current)
 						}
 					},
 				}
@@ -124,10 +132,26 @@ func init() {
 		{http.MethodPost, driveItemsPath + "/transfer"}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
 				file := seedDownloadFile(t, f, "Transfer selection.txt", "private")
+				live := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
 				folder := driveCreateFolder(t, f, "", "Transfer destination", nil)
-				return isolationTarget{id: file.ID, payload: map[string]any{
-					"item_ids": []string{file.ID}, "destination_id": folder.ID, "operation": "move",
-				}}
+				return isolationTarget{
+					id: file.ID,
+					payload: map[string]any{
+						"item_ids":            []string{file.ID},
+						"destination_id":      folder.ID,
+						"operation":           "move",
+						"expected_write_etag": map[string]string{file.ID: live.WriteETag},
+					},
+					headers: map[string]string{
+						"Idempotency-Key": uuid.NewString(),
+					},
+					assertUnchanged: func(t *testing.T) {
+						current := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+						if current.ParentID == folder.ID {
+							t.Fatalf("denied transfer moved Alice's file: %+v", current)
+						}
+					},
+				}
 			},
 			allowed: http.StatusOK,
 		},
@@ -173,7 +197,23 @@ func init() {
 		{http.MethodPost, driveTrashPath}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
 				file := seedDownloadFile(t, f, "Trash selection.txt", "private")
-				return isolationTarget{id: file.ID, payload: trashSelection(file.ID)}
+				live := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+				return isolationTarget{
+					id: file.ID,
+					payload: map[string]any{
+						"item_ids":            []string{file.ID},
+						"expected_write_etag": map[string]string{file.ID: live.WriteETag},
+					},
+					headers: map[string]string{
+						"Idempotency-Key": uuid.NewString(),
+					},
+					assertUnchanged: func(t *testing.T) {
+						got := getDriveItem(t, f.ti, f.aliceCookie, file.ID)
+						if got.ID != file.ID {
+							t.Fatalf("denied trash removed Alice's file: %+v", got)
+						}
+					},
+				}
 			},
 			allowed: http.StatusNoContent,
 		},
@@ -357,4 +397,133 @@ func TestDriveRecursiveListingWorkspaceIsolation(t *testing.T) {
 			driveItemsPath+"?recursive=true&parent_id="+url.QueryEscape(aliceFiles.ID), nil, actor.cookie, actor.headers)
 		assertAccountStatus(t, resp, raw, http.StatusUnprocessableEntity, "invalid_drive_view")
 	}
+}
+
+func TestDriveMutationPreconditionsAndIdempotencyWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	createOrdinaryDriveFolders(t, f)
+
+	aliceRoot := f.ti.WorkspaceStoragePath(t, f.alice.WorkspaceID)
+	bobRoot := f.ti.WorkspaceStoragePath(t, f.bob.WorkspaceID)
+	apiclient.WriteFixtureFile(t, filepath.Join(aliceRoot, "Files", "alice-doc.txt"), []byte("alice v1"))
+	apiclient.WriteFixtureFile(t, filepath.Join(bobRoot, "Notes", "bob-doc.md"), []byte("bob v1"))
+	if err := f.ti.Instance.Drive().ScanExisting(t.Context()); err != nil {
+		t.Fatalf("ScanExisting: %v", err)
+	}
+
+	aliceFiles := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")
+	alicePhotos := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Photos")
+	aliceDoc := getDriveItem(t, f.ti, f.aliceCookie, driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "?parent_id="+aliceFiles.ID).Items, "alice-doc.txt").ID)
+
+	bobNotes := driveItemNamed(t, listDrive(t, f.ti, f.bobCookie, "").Items, "Notes")
+	bobDestResp, bobDestRaw := doJSONReq(t, f.ti, http.MethodPost, driveItemsPath+"/folders", map[string]any{"name": "BobDest"}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, bobDestResp, bobDestRaw, http.StatusCreated, "")
+	bobDest := decodeIsolation[drive.Item](t, bobDestRaw)
+	bobDoc := getDriveItem(t, f.ti, f.bobCookie, driveItemNamed(t, listDrive(t, f.ti, f.bobCookie, "?parent_id="+bobNotes.ID).Items, "bob-doc.md").ID)
+
+	// Issue least-privilege outpost-drive OAuth tokens.
+	aliceDriveRead, _ := issueDriveOAuthTokens(t, f.ti, f.aliceCookie, driveIPv4Redirect, auth.ScopeDriveRead)
+	aliceDriveRW, _ := issueDriveOAuthTokens(t, f.ti, f.aliceCookie, driveIPv6Redirect, auth.ScopeDriveRead+" "+auth.ScopeDriveWrite)
+
+	// 1. Bob probing Alice's file with stale OR live If-Match gets 404 not_found (never 412), leaving Alice's file untouched.
+	for _, tag := range []string{aliceDoc.WriteETag, `"stale-probe"`} {
+		h := sameOriginHeaders(f.ti)
+		h["If-Match"] = tag
+		resp, body := doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+aliceDoc.ID, map[string]string{"name": "hijacked.txt"}, f.bobCookie, h)
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+
+	// 2. Bob passing Alice's ID in item_ids + expected_write_etag gets 404 not_found (never 412).
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id":      bobDest.ID,
+		"item_ids":            []string{aliceDoc.ID},
+		"operation":           "move",
+		"expected_write_etag": map[string]string{aliceDoc.ID: `"stale-probe"`},
+	}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids":            []string{aliceDoc.ID},
+		"expected_write_etag": map[string]string{aliceDoc.ID: `"stale-probe"`},
+	}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	// 3. Bob passing Bob's own file in item_ids + Alice's ID in expected_write_etag gets 422 without probing Alice's Workspace.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids":            []string{bobDoc.ID},
+		"expected_write_etag": map[string]string{aliceDoc.ID: aliceDoc.WriteETag},
+	}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "invalid_expected_write_etag")
+
+	// 4. Shared Idempotency-Key UUIDs are strictly Workspace-isolated across rename, transfer, and trash.
+	// Also proves least-privilege drive:write OAuth tokens work while drive:read-only tokens are rejected with 403.
+	sharedRenameKey := uuid.NewString()
+	aliceReadHeaders := driveBearerHeaders(aliceDriveRead.Access)
+	aliceReadHeaders["If-Match"] = aliceDoc.WriteETag
+	aliceReadHeaders["Idempotency-Key"] = sharedRenameKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+aliceDoc.ID, map[string]string{"name": "alice-renamed.txt"}, nil, aliceReadHeaders)
+	assertAccountStatus(t, resp, body, http.StatusForbidden, "insufficient_scope")
+
+	aliceRWHeaders := driveBearerHeaders(aliceDriveRW.Access)
+	aliceRWHeaders["If-Match"] = aliceDoc.WriteETag
+	aliceRWHeaders["Idempotency-Key"] = sharedRenameKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+aliceDoc.ID, map[string]string{"name": "alice-renamed.txt"}, nil, aliceRWHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	aliceRenamed := decodeIsolation[drive.RenameResult](t, body)
+
+	// Bob uses the EXACT SAME Idempotency-Key UUID to rename Bob's own file without colliding with Alice's key.
+	bobRenameHeaders := sameOriginHeaders(f.ti)
+	bobRenameHeaders["If-Match"] = bobDoc.WriteETag
+	bobRenameHeaders["Idempotency-Key"] = sharedRenameKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPatch, driveItemsPath+"/"+bobDoc.ID, map[string]string{"name": "bob-renamed.md"}, f.bobCookie, bobRenameHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	bobRenamed := decodeIsolation[drive.RenameResult](t, body)
+	if bobRenamed.ID != bobDoc.ID || bobRenamed.Name != "bob-renamed.md" {
+		t.Fatalf("Bob rename with shared Idempotency-Key leaked or failed: %+v", bobRenamed)
+	}
+
+	// Same shared Idempotency-Key isolation for bulk transfer (with drive:write for Alice) and bulk trash.
+	sharedTransferKey := uuid.NewString()
+	aliceMoveHeaders := driveBearerHeaders(aliceDriveRW.Access)
+	aliceMoveHeaders["Idempotency-Key"] = sharedTransferKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id":      alicePhotos.ID,
+		"item_ids":            []string{aliceDoc.ID},
+		"operation":           "move",
+		"expected_write_etag": map[string]string{aliceDoc.ID: aliceRenamed.WriteETag},
+	}, nil, aliceMoveHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	aliceMoved := decodeIsolation[drive.TransferResult](t, body)
+
+	bobMoveHeaders := sameOriginHeaders(f.ti)
+	bobMoveHeaders["Idempotency-Key"] = sharedTransferKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveItemsPath+"/transfer", map[string]any{
+		"destination_id":      bobDest.ID,
+		"item_ids":            []string{bobDoc.ID},
+		"operation":           "move",
+		"expected_write_etag": map[string]string{bobDoc.ID: bobRenamed.WriteETag},
+	}, f.bobCookie, bobMoveHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	bobMoved := decodeIsolation[drive.TransferResult](t, body)
+	if len(bobMoved.Items) != 1 || bobMoved.Items[0].ID != bobDoc.ID {
+		t.Fatalf("Bob move with shared Idempotency-Key leaked or failed: %+v", bobMoved)
+	}
+
+	sharedTrashKey := uuid.NewString()
+	aliceTrashHeaders := driveBearerHeaders(aliceDriveRW.Access)
+	aliceTrashHeaders["Idempotency-Key"] = sharedTrashKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids":            []string{aliceDoc.ID},
+		"expected_write_etag": map[string]string{aliceDoc.ID: aliceMoved.Items[0].WriteETag},
+	}, nil, aliceTrashHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	bobTrashHeaders := sameOriginHeaders(f.ti)
+	bobTrashHeaders["Idempotency-Key"] = sharedTrashKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, driveTrashPath, map[string]any{
+		"item_ids":            []string{bobDoc.ID},
+		"expected_write_etag": map[string]string{bobDoc.ID: bobMoved.Items[0].WriteETag},
+	}, f.bobCookie, bobTrashHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
 }

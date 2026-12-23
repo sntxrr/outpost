@@ -10,6 +10,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -262,6 +263,9 @@ func (m *s3StorageBackend) snapshotS3Plan(ctx context.Context, plan *s3MutationP
 		if plan.TrashToken != "" && meta.Mutation != plan.TrashToken {
 			return ErrSourceChanged
 		}
+		if plan.ExpectedWriteETag != "" && s3ContentETag(meta) != plan.ExpectedWriteETag {
+			return ErrSourceChanged
+		}
 		plan.Objects = []s3MutationObject{{
 			Source: plan.Source, Target: plan.Target, ETag: meta.ETag, Size: meta.Size,
 		}}
@@ -275,6 +279,7 @@ func (m *s3StorageBackend) snapshotS3Plan(ctx context.Context, plan *s3MutationP
 	skipped := make(map[string]struct{})
 	var planErr error
 	found, rootMarker := false, false
+	matchedDescendants := make(map[string]struct{}, len(plan.ExpectedDescendantWriteETags))
 	err := m.client.walkObjects(ctx, prefix, "", func(page s3ListPage) bool {
 		for _, obj := range page.Objects {
 			suffix, ok := strings.CutPrefix(obj.Key, prefix)
@@ -307,6 +312,13 @@ func (m *s3StorageBackend) snapshotS3Plan(ctx context.Context, plan *s3MutationP
 				planErr = ErrUnavailable
 				return true
 			}
+			if expected, ok := plan.ExpectedDescendantWriteETags[source]; ok {
+				if s3ContentETag(s3ObjectMeta{Size: obj.Size, LastModified: obj.LastModified.Truncate(time.Second), ETag: obj.ETag}) != expected {
+					planErr = ErrSourceChanged
+					return true
+				}
+				matchedDescendants[source] = struct{}{}
+			}
 			if plan.TrashToken != "" {
 				meta, err := m.client.HeadObject(ctx, obj.Key)
 				if err != nil || meta.Mutation != plan.TrashToken || meta.ETag != obj.ETag {
@@ -322,6 +334,9 @@ func (m *s3StorageBackend) snapshotS3Plan(ctx context.Context, plan *s3MutationP
 	})
 	if err := errors.Join(err, planErr); err != nil {
 		return err
+	}
+	if len(matchedDescendants) != len(plan.ExpectedDescendantWriteETags) {
+		return ErrSourceChanged
 	}
 	if !found && !purge {
 		return ErrNotFound

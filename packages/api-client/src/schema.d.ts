@@ -2087,7 +2087,7 @@ export interface paths {
         put?: never;
         /**
          * Move or copy Drive items in the authenticated Workspace
-         * @description Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.
+         * @description Validates the selection and destination. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 200 or S3 202 response for 24 hours. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.
          */
         post: operations["transferDriveItems"];
         delete?: never;
@@ -2130,7 +2130,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Rename a Drive folder or file */
+        /**
+         * Rename a Drive folder or file
+         * @description Renames a Drive item inside its current parent. Send If-Match with the file's write_etag to fail with 412 version_conflict if the file changed remotely, and an optional UUID Idempotency-Key to replay the 200 or S3 202 response safely for 24 hours.
+         */
         patch: operations["renameDriveItem"];
         trace?: never;
     };
@@ -2384,7 +2387,7 @@ export interface paths {
         put?: never;
         /**
          * Move a Drive selection to Trash
-         * @description Selected descendants move with their selected ancestor folders. S3 operations return a durable job.
+         * @description Selected descendants move with their selected ancestor folders. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 204 or S3 202 response for 24 hours. S3 operations return a durable job.
          */
         post: operations["trashDriveItems"];
         /** Permanently delete all items in the authenticated Workspace's Drive Trash */
@@ -15032,6 +15035,10 @@ export interface components {
         TransferDriveItemsInputBody: {
             /** @description Omit for the Workspace root. */
             destination_id?: string;
+            /** @description Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage. */
+            expected_write_etag?: {
+                [key: string]: string;
+            };
             item_ids: string[] | null;
             /** @enum {string} */
             operation: "move" | "copy";
@@ -15055,6 +15062,10 @@ export interface components {
             type?: string;
         };
         TrashDriveItemsInputBody: {
+            /** @description Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage. */
+            expected_write_etag?: {
+                [key: string]: string;
+            };
             /** @description Drive item IDs in the current Workspace. */
             item_ids: string[] | null;
         };
@@ -26748,7 +26759,10 @@ export interface operations {
     transferDriveItems: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -26800,6 +26814,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -27064,7 +27087,12 @@ export interface operations {
     renameDriveItem: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage. */
+                "If-Match"?: string;
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 /** @description Type-prefixed Drive item ID. */
                 id: string;
@@ -27119,6 +27147,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28676,7 +28713,10 @@ export interface operations {
     trashDriveItems: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -28728,6 +28768,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

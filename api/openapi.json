@@ -23094,6 +23094,13 @@
             "description": "Omit for the Workspace root.",
             "type": "string"
           },
+          "expected_write_etag": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage.",
+            "type": "object"
+          },
           "item_ids": {
             "items": {
               "type": "string"
@@ -23173,6 +23180,13 @@
       "TrashDriveItemsInputBody": {
         "additionalProperties": false,
         "properties": {
+          "expected_write_etag": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage.",
+            "type": "object"
+          },
           "item_ids": {
             "description": "Drive item IDs in the current Workspace.",
             "items": {
@@ -41303,8 +41317,19 @@
     },
     "/api/v1/drive/items/transfer": {
       "post": {
-        "description": "Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.",
+        "description": "Validates the selection and destination. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 200 or S3 202 response for 24 hours. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.",
         "operationId": "transferDriveItems",
+        "parameters": [
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -41389,6 +41414,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {
@@ -41795,6 +41830,7 @@
         ]
       },
       "patch": {
+        "description": "Renames a Drive item inside its current parent. Send If-Match with the file's write_etag to fail with 412 version_conflict if the file changed remotely, and an optional UUID Idempotency-Key to replay the 200 or S3 202 response safely for 24 hours.",
         "operationId": "renameDriveItem",
         "parameters": [
           {
@@ -41804,6 +41840,24 @@
             "required": true,
             "schema": {
               "description": "Type-prefixed Drive item ID.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "description": "Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
               "type": "string"
             }
           }
@@ -41892,6 +41946,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {
@@ -44828,8 +44892,19 @@
         ]
       },
       "post": {
-        "description": "Selected descendants move with their selected ancestor folders. S3 operations return a durable job.",
+        "description": "Selected descendants move with their selected ancestor folders. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 204 or S3 202 response for 24 hours. S3 operations return a durable job.",
         "operationId": "trashDriveItems",
+        "parameters": [
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -44912,6 +44987,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {

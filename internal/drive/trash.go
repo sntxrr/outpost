@@ -120,24 +120,36 @@ func (s *Service) ListTrash(ctx context.Context, workspaceID, under, rawCursor s
 // Trash moves a selection to Workspace Trash. Local Workspaces complete
 // immediately; S3 Workspaces queue a durable background storage job.
 func (s *Service) Trash(ctx context.Context, workspaceID string, ids []string) (MutationOutcome[struct{}], error) {
-	jobID, err := s.queueS3Mutation(ctx, workspaceID, s3MutationRequest{
-		Action: S3Trash, ItemIDs: ids,
-	})
-	if err != nil {
-		return MutationOutcome[struct{}]{}, err
-	}
-	if jobID != "" {
-		return MutationOutcome[struct{}]{JobID: jobID}, nil
-	}
-	return MutationOutcome[struct{}]{}, s.trashLocal(ctx, workspaceID, ids)
+	return s.TrashWithOptions(ctx, workspaceID, ids, MutationOptions[struct{}]{})
 }
 
-func (s *Service) trashLocal(ctx context.Context, workspaceID string, ids []string) error {
-	if len(ids) == 0 || len(ids) > MaxTransferItems {
-		return ErrInvalidSelection
+// TrashWithOptions moves a selection to Workspace Trash with optional per-item
+// expected_write_etag preconditions and transactional Idempotency-Key hooks.
+func (s *Service) TrashWithOptions(ctx context.Context, workspaceID string, ids []string, opts MutationOptions[struct{}]) (MutationOutcome[struct{}], error) {
+	outcome, handled, err := queueS3MutationWithOptions(ctx, s, workspaceID, s3MutationRequest{
+		Action: S3Trash, ItemIDs: ids,
+		ExpectedWriteETags: opts.ExpectedWriteETags,
+	}, opts)
+	if err != nil || handled {
+		return outcome, err
 	}
+	return s.trashLocal(ctx, workspaceID, ids, opts)
+}
+
+func (s *Service) trashLocal(ctx context.Context, workspaceID string, ids []string, opts MutationOptions[struct{}]) (MutationOutcome[struct{}], error) {
+	if len(ids) == 0 || len(ids) > MaxTransferItems {
+		return MutationOutcome[struct{}]{}, ErrInvalidSelection
+	}
+	var replay *MutationOutcome[struct{}]
 	_, err := s.mutate(ctx, workspaceID, func(m *storageMutation) error {
-		selection, err := m.planTrash(ctx, ids)
+		if opts.Before != nil {
+			replayed, err := opts.Before(ctx)
+			replay = replayed
+			if err != nil || replay != nil {
+				return err
+			}
+		}
+		selection, err := m.planTrash(ctx, ids, opts.ExpectedWriteETags)
 		if err != nil {
 			return err
 		}
@@ -154,18 +166,26 @@ func (s *Service) trashLocal(ctx context.Context, workspaceID string, ids []stri
 			return err
 		}
 		defer dest.Close()
+		if opts.Remember != nil {
+			m.finalize = func(ctx context.Context, q *sqlcgen.Queries, _ []Item) error {
+				return opts.Remember(ctx, q, MutationOutcome[struct{}]{})
+			}
+		}
 		expiresAt := s.clock.Now().Add(s.trashRetention).Unix()
 		for _, item := range selection {
-			if err := s.trashItem(ctx, m, dest, item, expiresAt); err != nil {
+			if err := s.trashItem(ctx, m, dest, item, expiresAt, opts.ExpectedWriteETags[item.row.ID]); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	return err
+	if replay != nil {
+		return *replay, err
+	}
+	return MutationOutcome[struct{}]{}, err
 }
 
-func (m *storageMutation) planTrash(ctx context.Context, ids []string) ([]transferItem, error) {
+func (m *storageMutation) planTrash(ctx context.Context, ids []string, expectedWriteETags map[string]string) ([]transferItem, error) {
 	items := make([]transferItem, 0, len(ids))
 	paths := make(map[string]struct{}, len(ids))
 	for _, itemID := range ids {
@@ -182,11 +202,6 @@ func (m *storageMutation) planTrash(ctx context.Context, ids []string) ([]transf
 		paths[row.RelPath] = struct{}{}
 		items = append(items, transferItem{row: row})
 	}
-	// When both a folder and its descendant are selected, the folder
-	// already contains the descendant's bytes and index rows.
-	items = slices.DeleteFunc(items, func(item transferItem) bool {
-		return underSkippedPath(path.Dir(item.row.RelPath), paths)
-	})
 	for i := range items {
 		item := &items[i]
 		var err error
@@ -198,11 +213,29 @@ func (m *storageMutation) planTrash(ctx context.Context, ids []string) ([]transf
 			closeTransferSources(items[:i+1])
 			return nil, err
 		}
+		if expected := expectedWriteETags[item.row.ID]; expected != "" {
+			if err := checkLocalWriteETag(m.workspaceID, item.row, item.info, expected); err != nil {
+				closeTransferSources(items[:i+1])
+				return nil, err
+			}
+		}
 	}
+	// When both a folder and its descendant are selected, the folder
+	// already contains the descendant's bytes and index rows. Preconditions
+	// on selected descendants were checked above before collapsing.
+	items = slices.DeleteFunc(items, func(item transferItem) bool {
+		if underSkippedPath(path.Dir(item.row.RelPath), paths) {
+			if item.source != nil {
+				_ = item.source.Close()
+			}
+			return true
+		}
+		return false
+	})
 	return items, nil
 }
 
-func (s *Service) trashItem(ctx context.Context, m *storageMutation, dest *os.Root, item transferItem, expiresAt int64) error {
+func (s *Service) trashItem(ctx context.Context, m *storageMutation, dest *os.Root, item transferItem, expiresAt int64, expectedWriteETag string) error {
 	size, err := trashSize(ctx, item)
 	if err != nil {
 		return err
@@ -211,6 +244,11 @@ func (s *Service) trashItem(ctx context.Context, m *storageMutation, dest *os.Ro
 	live, err := liveItem(item.source, row)
 	if err != nil {
 		return err
+	}
+	if expectedWriteETag != "" {
+		if err := checkLocalWriteETag(m.workspaceID, row, live, expectedWriteETag); err != nil {
+			return err
+		}
 	}
 	identity := localIdentityIn(item.source, row.Name, live)
 	if identity == "" || !os.SameFile(item.info, live) || row.LocalIdentity != "" && !matchesLocalInode(row.LocalIdentity, identity) {
