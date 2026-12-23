@@ -1493,6 +1493,92 @@ test.describe('on a phone', () => {
     await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-01-05');
   });
 
+  test('steps one day on Month agenda swipe across month boundaries, keeps MonthGrid month swipe, and snaps active view re-tap to today', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+    const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+    for (const [summary, start, end] of [
+      ['March Finale', '2027-03-31T10:00:00', '2027-03-31T11:00:00'],
+      ['April Launch', '2027-04-01T14:00:00', '2027-04-01T15:00:00'],
+    ] as const) {
+      await post(context, origin, '/calendar/events', {
+        calendar_id: calendar.id, summary, start, end, timezone: 'UTC',
+      });
+    }
+
+    await page.clock.setFixedTime(new Date('2027-03-14T12:00:00Z'));
+    await page.goto('/calendar?view=month&date=2027-03-31');
+
+    const monthGrid = page.locator('.calendar-month-grid');
+    const monthAgenda = page.locator('.calendar-month-agenda');
+    await expect(monthGrid).toBeVisible();
+    await expect(monthAgenda).toBeVisible();
+    await expect(monthAgenda.getByRole('button', { name: 'March Finale' })).toBeVisible();
+
+    // Split layout keeps .calendar-month-agenda below <MonthGrid>.
+    const [gridBox, agendaBox] = await Promise.all([monthGrid.boundingBox(), monthAgenda.boundingBox()]);
+    expect(gridBox).not.toBeNull();
+    expect(agendaBox).not.toBeNull();
+    expect(agendaBox!.y).toBeGreaterThanOrEqual(gridBox!.y + gridBox!.height - 1);
+
+    // Horizontal swipe LEFT inside .calendar-month-agenda steps +1 day across March -> April.
+    const agendaSwipeY = agendaBox!.y + Math.min(36, agendaBox!.height / 2);
+    const swipeNextDay = await finger(page, 310, agendaSwipeY);
+    await swipeNextDay.down();
+    await swipeNextDay.move(-100);
+    await swipeNextDay.move(-190);
+    await swipeNextDay.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-04-01');
+    await expect(page.getByRole('button', { name: /April 2027, show month and calendars$/ })).toBeVisible();
+    await expect(monthGrid.getByRole('button', { name: 'Thursday, April 1, 2027' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(monthAgenda.getByRole('button', { name: 'April Launch' })).toBeVisible();
+
+    // Horizontal swipe RIGHT inside .calendar-month-agenda steps -1 day back across April -> March.
+    const swipePrevDay = await finger(page, 80, agendaSwipeY);
+    await swipePrevDay.down();
+    await swipePrevDay.move(100);
+    await swipePrevDay.move(190);
+    await swipePrevDay.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-03-31');
+    await expect(page.getByRole('button', { name: /March 2027, show month and calendars$/ })).toBeVisible();
+    await expect(monthAgenda.getByRole('button', { name: 'March Finale' })).toBeVisible();
+
+    // Horizontal swipe LEFT on <MonthGrid> itself keeps month-level stepping (March -> April).
+    const gridSwipeY = gridBox!.y + gridBox!.height / 2;
+    const swipeNextMonth = await finger(page, 310, gridSwipeY);
+    await swipeNextMonth.down();
+    await swipeNextMonth.move(-100);
+    await swipeNextMonth.move(-190);
+    await swipeNextMonth.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-04-30');
+    await expect(page.getByRole('button', { name: /April 2027, show month and calendars$/ })).toBeVisible();
+
+    // Horizontal swipe RIGHT on <MonthGrid> steps back one full month (April -> March).
+    const swipePrevMonth = await finger(page, 80, gridSwipeY);
+    await swipePrevMonth.down();
+    await swipePrevMonth.move(100);
+    await swipePrevMonth.move(190);
+    await swipePrevMonth.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-03-30');
+
+    // Switching to a different view in the phone view menu preserves the browsed date (2027-03-30).
+    await page.getByRole('button', { name: 'View: Month' }).click();
+    await page.getByRole('menuitemradio', { name: '3 days' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === '3day' && url.searchParams.get('date') === '2027-03-30');
+
+    // Re-tapping the currently active view (3 days) snaps back to today (2027-03-14).
+    await page.getByRole('button', { name: 'View: 3 days' }).click();
+    await page.getByRole('menuitemradio', { name: '3 days' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === '3day' && url.searchParams.get('date') === '2027-03-14');
+
+    // Active Month re-tap also snaps back to today.
+    await page.goto('/calendar?view=month&date=2027-05-20');
+    await expect(page.getByRole('button', { name: 'View: Month' })).toBeVisible();
+    await page.getByRole('button', { name: 'View: Month' }).click();
+    await page.getByRole('menuitemradio', { name: 'Month' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'month' && url.searchParams.get('date') === '2027-03-14');
+  });
+
   test('flattens Calendar containers on upright and landscape phones', async ({ page, context, origin }) => {
     await seedStandups(context, origin);
     await page.setViewportSize({ width: 390, height: 800 });
@@ -3087,4 +3173,42 @@ test('renders continuous multi-day Month bars across week rows with continuation
   await expect(page.locator('.calendar-month-day[data-calendar-day="2027-03-19"] .calendar-month-more')).toHaveText('+3');
   const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(phoneOverflow, 'Month phone overflow').toBeLessThanOrEqual(1);
+});
+
+test('re-clicking the active Calendar view tab snaps back to todayForView while switching views preserves the browsing date', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  // Fixed Sunday (2027-03-14) so Work Week todayForView lands on upcoming Monday (2027-03-15).
+  await page.clock.setFixedTime(new Date('2027-03-14T12:00:00Z'));
+  await page.goto('/calendar?view=month&date=2027-05-20');
+  await expect(page.getByRole('button', { name: 'Month', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  // Switching to a different view preserves the current browsing date (2027-05-20).
+  await page.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'week' && url.searchParams.get('date') === '2027-05-20');
+
+  // Re-clicking the active Week view tab snaps back to today (2027-03-14).
+  await page.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'week' && url.searchParams.get('date') === '2027-03-14');
+
+  // Re-clicking active Work Week on a Sunday snaps to upcoming Monday (2027-03-15).
+  await page.goto('/calendar?view=work-week&date=2027-05-20');
+  await expect(page.getByRole('button', { name: 'Work Week', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Work Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'work-week' && url.searchParams.get('date') === '2027-03-15');
+
+  // Re-clicking active Day, Month, and Agenda tabs each snap back to today (2027-03-14).
+  for (const [view, label] of [
+    ['day', 'Day'],
+    ['month', 'Month'],
+    ['agenda', 'Agenda'],
+  ] as const) {
+    await page.goto(`/calendar?view=${view}&date=2027-05-20`);
+    const tab = page.getByRole('button', { name: label, exact: true });
+    await expect(tab).toHaveAttribute('aria-pressed', 'true');
+    await tab.click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === view && url.searchParams.get('date') === '2027-03-14');
+  }
 });

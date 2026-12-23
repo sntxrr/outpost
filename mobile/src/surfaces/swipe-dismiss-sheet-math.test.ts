@@ -4,6 +4,8 @@ import {
   SHEET_DISMISS_MIN_DISTANCE,
   SHEET_EXPAND_DISTANCE,
   SHEET_FLICK_VELOCITY,
+  SHEET_HORIZONTAL_SWIPE_DISTANCE,
+  SHEET_HORIZONTAL_SWIPE_VELOCITY,
   SHEET_MAX_RELEASE_VELOCITY,
   SHEET_MIN_HEIGHT,
   SHEET_OPEN_SPRING_CONFIG,
@@ -16,6 +18,7 @@ import {
   computeSheetDragFrame,
   computeSheetMaxHeight,
   resolveDetentHeights,
+  resolveSheetHorizontalSwipe,
   resolveSheetRelease,
   rubberBand,
 } from './swipe-dismiss-sheet-math';
@@ -167,5 +170,50 @@ describe('swipe-dismiss-sheet-math', () => {
     expect(resolveDetentHeights([320, 'max'], 600)).toEqual([320, 600]);
     expect(resolveDetentHeights([900], 600)).toEqual([600]);
     expect(resolveDetentHeights(undefined, 600)).toEqual([]);
+  });
+
+  it('resolves horizontal sheet swipes by distance or flick while rejecting diagonal, short, or reversed drags', () => {
+    expect(
+      resolveSheetHorizontalSwipe({
+        translationX: -SHEET_HORIZONTAL_SWIPE_DISTANCE,
+        translationY: 4,
+        velocityX: 0,
+      }),
+    ).toBe(1);
+    expect(
+      resolveSheetHorizontalSwipe({
+        translationX: SHEET_HORIZONTAL_SWIPE_DISTANCE,
+        translationY: -4,
+        velocityX: 0,
+      }),
+    ).toBe(-1);
+    // Quick horizontal flick succeeds past minimum flick distance
+    expect(
+      resolveSheetHorizontalSwipe({
+        translationX: -20,
+        translationY: 2,
+        velocityX: -SHEET_HORIZONTAL_SWIPE_VELOCITY,
+      }),
+    ).toBe(1);
+    expect(
+      resolveSheetHorizontalSwipe({
+        translationX: 20,
+        translationY: 2,
+        velocityX: SHEET_HORIZONTAL_SWIPE_VELOCITY,
+      }),
+    ).toBe(-1);
+    // Diagonal/vertical-dominant, too short, or reversed-velocity drags return 0
+    expect(
+      resolveSheetHorizontalSwipe({ translationX: -60, translationY: 50, velocityX: -600 }),
+    ).toBe(0);
+    expect(
+      resolveSheetHorizontalSwipe({ translationX: -24, translationY: 0, velocityX: -100 }),
+    ).toBe(0);
+    expect(
+      resolveSheetHorizontalSwipe({ translationX: -80, translationY: 0, velocityX: 300 }),
+    ).toBe(0);
+    expect(
+      resolveSheetHorizontalSwipe({ translationX: 80, translationY: 0, velocityX: -300 }),
+    ).toBe(0);
   });
 });

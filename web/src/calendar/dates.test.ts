@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import {
-  compactTimeRange, createCalendarClock, eventRange, isScheduledTask, stepDate,
+  compactTimeRange, createCalendarClock, eventRange, isScheduledTask, resolveCalendarViewTabDate, resolveNarrowSwipeDate, stepDate,
   tasksCalendar, todayForView, validateCalendarSearch, visibleDays,
   type CalendarEvent, type CalendarResource, type CalendarTask,
 } from './dates';
@@ -362,4 +362,62 @@ it('counts multi-day spanning bars exceeding maxVisibleRows into every covered d
   expect(weekMar15.dayCells[1]!.overflowCount).toBe(2);
   // Thu Mar 18: 4 visible spans (Span 1..4), Span 5 ended Wed -> overflowCount = 0.
   expect(weekMar15.dayCells[3]!.overflowCount).toBe(0);
+});
+
+it('steps one day inside phone Month agenda across month boundaries while keeping month-level swipes on MonthGrid', () => {
+  // Swiping left inside .calendar-month-agenda steps +1 day across March -> April
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-31', view: 'month', dx: -80, dy: 4, inMonthAgenda: true,
+  })).toBe('2027-04-01');
+  // Swiping right inside .calendar-month-agenda steps -1 day across April -> March
+  expect(resolveNarrowSwipeDate({
+    date: '2027-04-01', view: 'month', dx: 80, dy: -6, inMonthAgenda: true,
+  })).toBe('2027-03-31');
+
+  // Swiping on <MonthGrid> itself keeps month-level stepping
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: 'month', dx: -80, dy: 4, inMonthAgenda: false,
+  })).toBe('2027-04-14');
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: 'month', dx: 80, dy: 0, inMonthAgenda: false,
+  })).toBe('2027-02-14');
+
+  // Short or vertical-dominant drags do nothing
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: 'month', dx: -40, dy: 0, inMonthAgenda: true,
+  })).toBeNull();
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: 'month', dx: -70, dy: 60, inMonthAgenda: true,
+  })).toBeNull();
+
+  // Other views keep their period step
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: '3day', dx: -80, dy: 0, inMonthAgenda: false,
+  })).toBe('2027-03-17');
+  expect(resolveNarrowSwipeDate({
+    date: '2027-03-14', view: 'day', dx: 80, dy: 0, inMonthAgenda: false,
+  })).toBe('2027-03-13');
+});
+
+it('snaps active Calendar view re-clicks to todayForView while preserving date when switching views or leaving Trash', () => {
+  // Active view re-click snaps to todayForView(today, view) across every view
+  for (const view of ['agenda', 'day', '3day', 'week', 'month'] as const) {
+    expect(resolveCalendarViewTabDate({
+      nextView: view, currentView: view, inTrash: false, currentDate: '2027-05-20', today: '2027-03-14',
+    })).toBe('2027-03-14');
+  }
+  // Work Week on a weekend (Sunday 2027-03-14) snaps to upcoming Monday (2027-03-15)
+  expect(resolveCalendarViewTabDate({
+    nextView: 'work-week', currentView: 'work-week', inTrash: false, currentDate: '2027-05-20', today: '2027-03-14',
+  })).toBe('2027-03-15');
+
+  // Switching to a different view preserves the current browsing date
+  expect(resolveCalendarViewTabDate({
+    nextView: 'day', currentView: 'month', inTrash: false, currentDate: '2027-05-20', today: '2027-03-14',
+  })).toBe('2027-05-20');
+
+  // Exiting Trash by clicking a view keeps the browsing date instead of snapping to today
+  expect(resolveCalendarViewTabDate({
+    nextView: 'week', currentView: 'week', inTrash: true, currentDate: '2027-05-20', today: '2027-03-14',
+  })).toBe('2027-05-20');
 });

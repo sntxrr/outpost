@@ -43,6 +43,24 @@ export const SHEET_ACTIVE_OFFSET_Y = 8;
 /** Horizontal distance (pt) that fails the sheet pan so tab rows and swipe rows keep working. */
 export const SHEET_FAIL_OFFSET_X = 24;
 
+/** Horizontal distance (pt) before an optional horizontal sheet swipe activates. */
+export const SHEET_HORIZONTAL_ACTIVE_OFFSET_X = 20;
+
+/** Vertical distance (pt) that fails an optional horizontal sheet swipe so vertical dismiss/scroll wins. */
+export const SHEET_HORIZONTAL_FAIL_OFFSET_Y = 14;
+
+/** Minimum horizontal drag distance (pt) to commit a horizontal sheet swipe. */
+export const SHEET_HORIZONTAL_SWIPE_DISTANCE = 48;
+
+/** Minimum horizontal velocity (pt/s) that counts as a deliberate horizontal flick. */
+export const SHEET_HORIZONTAL_SWIPE_VELOCITY = 500;
+
+/** Minimum horizontal distance (pt) required alongside a horizontal flick. */
+export const SHEET_HORIZONTAL_SWIPE_MIN_FLICK_DISTANCE = 16;
+
+/** Horizontal-to-vertical ratio required so diagonal drags never trigger horizontal steps. */
+export const SHEET_HORIZONTAL_SWIPE_RATIO = 1.5;
+
 /** Release velocity (pt/s) that counts as a deliberate flick. */
 export const SHEET_FLICK_VELOCITY = 800;
 
@@ -290,4 +308,48 @@ export function resolveDetentHeights(
   return detents.map((detent) =>
     detent === 'max' ? maxHeight : Math.min(maxHeight, Math.max(SHEET_MIN_HEIGHT, detent)),
   );
+}
+
+export interface SheetHorizontalSwipeInput {
+  /** Horizontal drag distance (pt), negative = swipe left, positive = swipe right. */
+  readonly translationX: number;
+  /** Vertical drag distance (pt). */
+  readonly translationY: number;
+  /** Horizontal release velocity (pt/s). */
+  readonly velocityX: number;
+}
+
+/**
+ * Resolves a horizontal swipe on a sheet:
+ * - Left swipe (`translationX < 0`) returns `+1` (next item/day).
+ * - Right swipe (`translationX > 0`) returns `-1` (previous item/day).
+ * - Vertical-dominant, short/slow, or reversed-velocity drags return `0`.
+ */
+export function resolveSheetHorizontalSwipe(input: SheetHorizontalSwipeInput): -1 | 0 | 1 {
+  'worklet';
+  const { translationX, translationY, velocityX } = input;
+  if (Math.abs(translationX) <= Math.abs(translationY) * SHEET_HORIZONTAL_SWIPE_RATIO) {
+    return 0;
+  }
+  if (translationX < 0) {
+    if (velocityX >= SHEET_REVERSE_VELOCITY_BLOCK) {
+      return 0;
+    }
+    const farEnough = translationX <= -SHEET_HORIZONTAL_SWIPE_DISTANCE;
+    const flick =
+      velocityX <= -SHEET_HORIZONTAL_SWIPE_VELOCITY &&
+      translationX <= -SHEET_HORIZONTAL_SWIPE_MIN_FLICK_DISTANCE;
+    return farEnough || flick ? 1 : 0;
+  }
+  if (translationX > 0) {
+    if (velocityX <= -SHEET_REVERSE_VELOCITY_BLOCK) {
+      return 0;
+    }
+    const farEnough = translationX >= SHEET_HORIZONTAL_SWIPE_DISTANCE;
+    const flick =
+      velocityX >= SHEET_HORIZONTAL_SWIPE_VELOCITY &&
+      translationX >= SHEET_HORIZONTAL_SWIPE_MIN_FLICK_DISTANCE;
+    return farEnough || flick ? -1 : 0;
+  }
+  return 0;
 }
