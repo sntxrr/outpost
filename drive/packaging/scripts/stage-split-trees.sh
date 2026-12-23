@@ -141,6 +141,40 @@ stage_core() {
         exit 1
     fi
 
+    # Strata Luau annotation plugin + Custom Actions (lightweight text files; zero GUI deps)
+    local strata_plugin_src="$repo_root/drive/linux/strata-plugin"
+    local strata_plugin_dst="$pkg_root/usr/share/outpost-drive/strata/plugin"
+    local strata_locale
+    for data_file in manifest.toml init.luau README.md; do
+        install -Dm0644 "$strata_plugin_src/$data_file" "$strata_plugin_dst/$data_file"
+    done
+    local found_strata_locale=0
+    for strata_locale in "$strata_plugin_src/locales"/*.json; do
+        [[ -f $strata_locale ]] || continue
+        found_strata_locale=1
+        install -Dm0644 "$strata_locale" \
+            "$strata_plugin_dst/locales/$(basename "$strata_locale")"
+    done
+    if ((found_strata_locale == 0)); then
+        echo "stage-split-trees: no locale JSON files found under $strata_plugin_src/locales" >&2
+        exit 1
+    fi
+
+    local strata_actions_src="$repo_root/drive/linux/strata-actions"
+    local strata_actions_dst="$pkg_root/usr/share/outpost-drive/strata/actions"
+    install -Dm0644 "$strata_actions_src/README.md" "$strata_actions_dst/README.md"
+    local strata_action
+    for strata_action in \
+        outpost-make-available-offline \
+        outpost-free-up-space \
+        outpost-copy-share-link \
+        outpost-resolve-conflicts; do
+        install -Dm0644 "$strata_actions_src/$strata_action/action.toml" \
+            "$strata_actions_dst/$strata_action/action.toml"
+        install -Dm0755 "$strata_actions_src/$strata_action/run.sh" \
+            "$strata_actions_dst/$strata_action/run.sh"
+    done
+
     # Arch-only Omarchy 4.6+ plugin copy (strictly excluding tests/ and __pycache__/)
     if ((include_omarchy_plugin)); then
         local omarchy_src="$repo_root/drive/linux/omarchy-plugin"

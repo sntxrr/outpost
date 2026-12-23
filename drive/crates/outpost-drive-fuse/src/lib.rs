@@ -14,12 +14,14 @@ pub mod mount;
 pub mod png;
 pub mod sleep;
 pub mod stale;
+pub mod status;
 pub mod thumbnailer;
 pub mod trash;
 pub mod tree;
 
 pub use cmdline::{
-    is_thumbnailer_cmdline, parse_proc_cmdline, ProcessCmdlineReader, ProcfsCmdlineReader,
+    is_thumbnailer_cmdline, is_thumbnailer_pid, parse_proc_cmdline, parse_proc_status_ppid,
+    ProcessCmdlineReader, ProcfsCmdlineReader,
 };
 pub use error::{FuseError, Result};
 #[cfg(target_os = "linux")]
@@ -59,6 +61,10 @@ pub use stale::{
     is_mountpoint_enotconn, parse_fusermount3_version, parse_mountinfo, read_proc_mountinfo,
     supports_unprivileged_auto_unmount, unmount_with_fusermount, MountInfoEntry, StaleMountCleanup,
     MIN_AUTO_UNMOUNT_VERSION,
+};
+pub use status::{
+    build_directory_status_json, is_status_metadata_name, STATUS_METADATA_FILENAME,
+    STATUS_SCHEMA_VERSION,
 };
 pub use thumbnailer::{
     file_uri_for_path, is_past_block_zero, is_thumbnail_eligible_item, thumbnail_hash_for_uri,

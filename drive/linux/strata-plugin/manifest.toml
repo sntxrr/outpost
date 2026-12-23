@@ -1,0 +1,43 @@
+id = "com.tumbleweedlabs.outpost-drive"
+name = "Outpost Drive"
+version = "0.1.0"
+api_version = 2
+description = "Shows Outpost Drive sync status badges, dimmed online-only files, a sortable Sync Status column, and header sync/conflict indicators."
+entry = "init.luau"
+kinds = ["annotations"]
+capabilities = ["fs"]
+
+[annotations]
+priority = 90
+ancestor_markers = [".outpost-drive-status.json"]
+exclude_paths_setting = "exclude_paths"
+
+[[annotations.columns]]
+id = "sync_status"
+title = "Sync Status"
+width = 132
+min_width = 88
+align = "start"
+sortable = true
+default_sort_dir = "desc"
+default_sort_rank = 10
+auto_show = true
+default_after = "name"
+
+[defaults]
+show_header_badge = true
+exclude_paths = []
+
+[[settings_schema]]
+key = "show_header_badge"
+label = "Show header status badge"
+description = "Show an Outpost Drive badge in the header bar while syncing, paused, offline, locked, in error, or when Sync Conflicts exist."
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "exclude_paths"
+label = "Excluded paths"
+description = "Directories where Outpost Drive annotations should not run (supports ~/ prefixes)."
+section = "Performance"
+type = "string_list"

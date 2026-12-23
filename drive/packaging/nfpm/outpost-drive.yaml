@@ -7,7 +7,7 @@ section: "net"
 priority: "optional"
 maintainer: "Tumbleweed Labs <hello@tumbleweedlabs.com>"
 description: |
-  Outpost Drive virtual cloud drive (CLI, FUSE3 daemon, systemd user service, icons, and Folio plugin)
+  Outpost Drive virtual cloud drive (CLI, FUSE3 daemon, systemd user service, icons, Folio plugin, and Strata plugin/actions)
   Mounts your Outpost Drive workspace as a native user-space FUSE3 folder
   (~/Outpost Drive) with on-demand Range caching, Available Offline folders,
   Pending Changes, first-class Sync Conflicts, and Share Links.
