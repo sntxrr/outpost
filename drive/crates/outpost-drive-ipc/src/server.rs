@@ -594,7 +594,7 @@ async fn process_request_line<H: IpcHandler>(
                     result: Some(val),
                     error: None,
                 },
-                Err(err) => ResponseEnvelope::err(envelope.id, err.wire_code(), err.to_string()),
+                Err(err) => ResponseEnvelope::err(envelope.id, err.wire_code(), err.wire_message()),
             }
         }
         other => match handler.handle_request(ctx, other).await {
@@ -605,7 +605,7 @@ async fn process_request_line<H: IpcHandler>(
                 result: Some(val),
                 error: None,
             },
-            Err(err) => ResponseEnvelope::err(envelope.id, err.wire_code(), err.to_string()),
+            Err(err) => ResponseEnvelope::err(envelope.id, err.wire_code(), err.wire_message()),
         },
     };
 
@@ -644,6 +644,21 @@ fn validate_request(req: &IpcRequest) -> Result<()> {
                 p.paths.len(),
                 MAX_BATCH_PATHS
             )))
+        }
+        IpcRequest::SetAvailableOffline(p) => {
+            if p.paths.is_empty() {
+                return Err(IpcError::InvalidRequest(
+                    "set_available_offline requires at least one path".to_string(),
+                ));
+            }
+            if p.paths.len() > MAX_BATCH_PATHS {
+                return Err(IpcError::InvalidRequest(format!(
+                    "set_available_offline paths count {} exceeds max {}",
+                    p.paths.len(),
+                    MAX_BATCH_PATHS
+                )));
+            }
+            Ok(())
         }
         IpcRequest::RegisterRoots(p) => {
             if p.client_id.trim().is_empty() {
