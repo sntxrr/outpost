@@ -102,6 +102,14 @@ pub enum DriveError {
     #[error("Drive item not found: {item_id}")]
     ItemNotFound { item_id: String },
 
+    /// Requested Drive `Share Link` does not exist or is no longer accessible.
+    #[error("Share Link not found: {share_id}")]
+    ShareLinkNotFound { share_id: String },
+
+    /// Instance Admin has paused `Share Link` creation (`403 sharing_paused`).
+    #[error("sharing is currently paused by an Instance Admin: {message}")]
+    SharingPaused { message: String },
+
     /// Conditional `If-Match` / `ETag` check failed (HTTP `412 Precondition Failed`).
     #[error(
         "remote Drive item {item_id} changed during read (412 precondition failed): {message}"

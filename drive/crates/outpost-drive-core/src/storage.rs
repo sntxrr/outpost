@@ -105,6 +105,12 @@ impl StorageRoots {
         Ok(Self::from_xdg_dirs(cache_base, data_base))
     }
 
+    /// Computes the canonical cache-tier path for persisted passive update-check state
+    /// (`$XDG_CACHE_HOME/outpost-drive/update_check.json`).
+    pub fn update_check_state_path(&self) -> PathBuf {
+        self.cache_root.join("update_check.json")
+    }
+
     /// Computes all per-account paths keyed by `(instance_url, user_id)`.
     pub fn account_paths(&self, key: &AccountKey) -> AccountStoragePaths {
         let dir_key = key.dir_key();
