@@ -7,8 +7,9 @@
 #
 # Headless / minimal Linux hosts without Secret Service / KWallet may opt in to
 # the encrypted 0600 file keystore sealed with systemd-creds (requires
-# systemd >= 250 for user-service LoadCredentialEncrypted=/ImportCredential=)
-# by adding a drop-in (`systemctl --user edit outpost-drive.service`):
+# systemd >= 256 for unprivileged user `systemd-creds --user` and
+# `LoadCredentialEncrypted=`) by adding a drop-in
+# (`systemctl --user edit outpost-drive.service`):
 #   [Service]
 #   LoadCredentialEncrypted=outpost-drive-keystore-key:%E/outpost-drive/keystore.cred
 #   ExecStart=
@@ -16,7 +17,7 @@
 
 [Unit]
 Description=Outpost Drive virtual filesystem daemon
-Documentation=https://github.com/tumbleweedlabs/outpost
+Documentation=https://github.com/tumbleweedlabs/outpost/blob/main/docs/outpost-drive-install.md
 After=xdg-desktop-portal.service
 
 [Service]
@@ -27,6 +28,9 @@ NotifyAccess=main
 ExecStartPre=-/usr/bin/outpost-drive unmount --stale-only
 ExecStart=/usr/bin/outpost-drive daemon
 ImportCredential=outpost-drive-keystore-key
+# Send stop/restart signals only to the daemon process so file managers,
+# browsers, or Offline Manager windows launched via xdg-open/open-ui stay alive.
+KillMode=process
 KillSignal=SIGTERM
 TimeoutStopSec=15s
 Restart=on-failure

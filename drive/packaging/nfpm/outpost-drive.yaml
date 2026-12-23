@@ -1,0 +1,63 @@
+name: "outpost-drive"
+arch: "${OUTPOST_DRIVE_ARCH}"
+platform: "linux"
+version: "${OUTPOST_DRIVE_VERSION}"
+release: "${OUTPOST_DRIVE_RELEASE}"
+section: "net"
+priority: "optional"
+maintainer: "Tumbleweed Labs <hello@tumbleweedlabs.com>"
+description: |
+  Outpost Drive virtual cloud drive (CLI, FUSE3 daemon, systemd user service, icons, and Folio plugin)
+  Mounts your Outpost Drive workspace as a native user-space FUSE3 folder
+  (~/Outpost Drive) with on-demand Range caching, Available Offline folders,
+  Pending Changes, first-class Sync Conflicts, and Share Links.
+  Intentionally ships with zero Qt, GTK, or WebKit runtime dependencies.
+homepage: "https://github.com/tumbleweedlabs/outpost"
+license: "Apache-2.0"
+
+contents:
+  - src: "${OUTPOST_DRIVE_STAGE_DIR}/outpost-drive/usr"
+    dst: /usr
+    type: tree
+
+overrides:
+  deb:
+    depends:
+      - fuse3
+      - ca-certificates
+      - libdbus-1-3
+      - libgcc-s1
+      - "libc6 (>= ${OUTPOST_DRIVE_MIN_GLIBC})"
+    recommends:
+      - python3
+      - hicolor-icon-theme
+      - xdg-utils
+    suggests:
+      - outpost-drive-tray
+      - outpost-drive-nautilus
+      - outpost-drive-dolphin
+      - outpost-drive-nemo
+      - outpost-drive-caja
+    scripts:
+      postinstall: ./scripts/postinstall-core.sh
+      postremove: ./scripts/postremove-core.sh
+  rpm:
+    depends:
+      - fuse3
+      - ca-certificates
+      - dbus-libs
+      - libgcc
+      - "glibc >= ${OUTPOST_DRIVE_MIN_GLIBC}"
+    recommends:
+      - python3
+      - hicolor-icon-theme
+      - xdg-utils
+    suggests:
+      - outpost-drive-tray
+      - outpost-drive-nautilus
+      - outpost-drive-dolphin
+      - outpost-drive-nemo
+      - outpost-drive-caja
+    scripts:
+      postinstall: ./scripts/postinstall-core.sh
+      postremove: ./scripts/postremove-core.sh

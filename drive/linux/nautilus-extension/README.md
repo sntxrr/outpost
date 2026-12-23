@@ -8,12 +8,13 @@ Shared, non-blocking Python `InfoProvider` + `MenuProvider` extension for:
 
 ## Files & Split Packaging Layout (#1304)
 
-| File | Install destination |
+Each split package installs the shared `outpost_drive_fm.py` helper alongside its namespace shim inside its own file-manager extension directory so users can install multiple file-manager packages simultaneously without package file conflicts (while keeping `outpost-drive` core free of Python/PyGObject files):
+
+| Package | Installed files |
 | --- | --- |
-| `outpost_drive_fm.py` | `/usr/share/outpost-drive/python/outpost_drive_fm.py` (or Python `site-packages`) |
-| `outpost_drive_nautilus.py` | `/usr/share/nautilus-python/extensions/outpost_drive_nautilus.py` (`outpost-drive-nautilus`) |
-| `outpost_drive_nemo.py` | `/usr/share/nemo-python/extensions/outpost_drive_nemo.py` (`outpost-drive-nemo`) |
-| `outpost_drive_caja.py` | `/usr/share/caja-python/extensions/outpost_drive_caja.py` (`outpost-drive-caja`) |
+| `outpost-drive-nautilus` | `/usr/share/nautilus-python/extensions/outpost_drive_nautilus.py` + `outpost_drive_fm.py` |
+| `outpost-drive-nemo` | `/usr/share/nemo-python/extensions/outpost_drive_nemo.py` + `outpost_drive_fm.py` |
+| `outpost-drive-caja` | `/usr/share/caja-python/extensions/outpost_drive_caja.py` + `outpost_drive_fm.py` |
 
 ## Compatibility Guarantees
 
