@@ -37,6 +37,7 @@ export const MOBILE_CAPABILITIES = {
   // Spec #1276 additive server capabilities
   ADDRESS_BOOK_TRASH: 'address_book_trash',
   CALENDAR_TRASH: 'calendar_trash',
+  POP3_TRASH_USAGE: 'pop3_trash_usage',
 } as const;
 
 export type KnownMobileCapability =
@@ -75,6 +76,7 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND]: '1.0.5',
   [MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]: '1.0.5',
   [MOBILE_CAPABILITIES.CALENDAR_TRASH]: '1.0.5',
+  [MOBILE_CAPABILITIES.POP3_TRASH_USAGE]: '1.0.5',
 } as const;
 
 /**

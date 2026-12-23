@@ -419,6 +419,9 @@ func (s *Service) createAccountWithIdempotency(
 			}
 		}
 		resource = accountFromRow(row)
+		if resource.POP3 != nil {
+			resource.POP3.TrashUsage = newPOP3TrashUsage(0, 0, 0)
+		}
 
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,
@@ -528,6 +531,10 @@ func (s *Service) ListAccounts(ctx context.Context, workspaceID, after string, l
 	for _, af := range authFilters {
 		authFilterByAcct[af.MailAccountID] = af
 	}
+	pop3UsageByAcct, err := pop3TrashUsageByAccountTx(ctx, s.store.Queries(), workspaceID)
+	if err != nil {
+		return pagination.Page[MailAccountResource]{}, err
+	}
 
 	items := make([]MailAccountResource, 0, len(page.Items))
 	for _, r := range page.Items {
@@ -540,6 +547,7 @@ func (s *Service) ListAccounts(ctx context.Context, workspaceID, after string, l
 		} else {
 			res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 		}
+		applyPOP3TrashUsage(&res, pop3UsageByAcct)
 		items = append(items, res)
 	}
 	return pagination.Page[MailAccountResource]{
@@ -629,6 +637,10 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 		for _, af := range authFilters {
 			authFilterByAcct[af.MailAccountID] = af
 		}
+		pop3UsageByAcct, err := pop3TrashUsageByAccountTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
 
 		nowStr := db.FormatTime(s.clock.Now().UTC())
 		resources = make([]MailAccountResource, 0, len(accountIDs))
@@ -644,6 +656,7 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 				} else {
 					res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 				}
+				applyPOP3TrashUsage(&res, pop3UsageByAcct)
 				resources = append(resources, res)
 				continue
 			}
@@ -665,6 +678,7 @@ func (s *Service) ReorderAccounts(ctx context.Context, workspaceID, userID strin
 			} else {
 				res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 			}
+			applyPOP3TrashUsage(&res, pop3UsageByAcct)
 			resources = append(resources, res)
 			ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 				WorkspaceID:  workspaceID,
@@ -728,6 +742,9 @@ func (s *Service) GetAccount(ctx context.Context, workspaceID, accountID string)
 	} else if errors.Is(err, sql.ErrNoRows) {
 		res.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 	} else {
+		return MailAccountResource{}, err
+	}
+	if err := attachPOP3TrashUsageTx(ctx, s.store.Queries(), workspaceID, &res); err != nil {
 		return MailAccountResource{}, err
 	}
 	return res, nil
@@ -887,6 +904,9 @@ func (s *Service) UpdateAccount(ctx context.Context, workspaceID, userID, accoun
 			resource.AuthFilter = &MailAccountAuthFilter{Status: AuthFilterStatusNone}
 		} else {
 			return ferr
+		}
+		if err := attachPOP3TrashUsageTx(ctx, q, workspaceID, &resource); err != nil {
+			return err
 		}
 		ch, err := wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
 			WorkspaceID:  workspaceID,

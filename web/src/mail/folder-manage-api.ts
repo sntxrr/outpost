@@ -3,6 +3,7 @@ import { apiClient } from '../api/client';
 import { checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { newIdempotencyKey } from '../api/idempotency';
+import { mailAccountsKey, type MailAccount } from './accounts-query';
 import { mailFoldersKey, type MailFolder } from './api';
 import { beginDiscardOpenDrafts, closeDiscardedCompose } from './compose/store';
 import { clearCachedMoveSuggestions } from './move-suggestions-api';
@@ -30,7 +31,7 @@ export type FolderDialogState =
   | { kind: 'create'; accountID: string; parent?: MailFolder }
   | { kind: 'rename'; folder: MailFolder }
   | { kind: 'delete'; folder: MailFolder }
-  | { kind: 'empty'; folder: MailFolder };
+  | { kind: 'empty'; folder: MailFolder; accountName?: string };
 
 export interface CreateFolderRequest {
   accountID: string;
@@ -100,8 +101,27 @@ export function useEmptyMailFolder(userID: string, onEmptied?: (folder: MailFold
     },
     onSuccess: (result) => {
       queryClient.setQueryData<MailFolder[]>(mailFoldersKey(userID), (folders) =>
-        folders?.map((f) => (f.id === result.folder.id ? result.folder : f)),
+        folders?.map((f) => {
+          if (f.id === result.folder.id) return result.folder;
+          if (
+            result.folder.pop3_trash_usage &&
+            f.account_id === result.folder.account_id &&
+            (f.role === 'trash' || f.role === 'spam')
+          ) {
+            return { ...f, pop3_trash_usage: result.folder.pop3_trash_usage };
+          }
+          return f;
+        }),
       );
+      if (result.folder.pop3_trash_usage) {
+        queryClient.setQueryData<MailAccount[]>(mailAccountsKey(userID), (accounts) =>
+          accounts?.map((a) =>
+            a.id === result.folder.account_id && a.pop3
+              ? { ...a, pop3: { ...a.pop3, trash_usage: result.folder.pop3_trash_usage } }
+              : a,
+          ),
+        );
+      }
       onEmptied?.(result.folder);
     },
     onSettled: () => {
@@ -112,6 +132,7 @@ export function useEmptyMailFolder(userID: string, onEmptied?: (folder: MailFold
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'drafts-view'] });
       void queryClient.invalidateQueries({ queryKey: ['mail', userID, 'search'] });
       void queryClient.invalidateQueries({ queryKey: mailFoldersKey(userID) });
+      void queryClient.invalidateQueries({ queryKey: mailAccountsKey(userID) });
     },
   });
 }

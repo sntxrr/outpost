@@ -424,6 +424,98 @@
     color: var(--status-err);
   }
 
+  .mail-pop3-usage-banner {
+    @apply flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs;
+    background: color-mix(in oklch, var(--status-warn) 11%, var(--bg-canvas));
+    border-block-end: 1px solid color-mix(in oklch, var(--status-warn) 32%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+    color: var(--text-primary);
+  }
+
+  .mail-pop3-usage-banner[data-severity="exceeded"] {
+    background: color-mix(in oklch, var(--status-err) 14%, var(--bg-canvas));
+    border-block-end: 1px solid color-mix(in oklch, var(--status-err) 45%, var(--border-hairline));
+    border-inline-start: 4px solid var(--status-err);
+  }
+
+  .mail-pop3-usage-copy {
+    @apply flex items-start gap-2;
+    flex: 1 1 16rem;
+    min-inline-size: 0;
+  }
+
+  .mail-pop3-usage-icon {
+    @apply mt-0.5 shrink-0;
+    color: var(--status-warn);
+  }
+
+  .mail-pop3-usage-banner[data-severity="exceeded"] .mail-pop3-usage-icon {
+    color: var(--status-err);
+  }
+
+  .mail-pop3-usage-text {
+    @apply flex min-w-0 flex-col gap-0.5;
+  }
+
+  .mail-pop3-usage-title {
+    @apply font-medium tabular-nums;
+    color: var(--text-primary);
+  }
+
+  .mail-pop3-usage-banner[data-severity="exceeded"] .mail-pop3-usage-title {
+    @apply font-semibold;
+  }
+
+  .mail-pop3-usage-detail {
+    color: var(--text-secondary);
+  }
+
+  .mail-pop3-usage-actions {
+    @apply flex shrink-0 flex-wrap items-center gap-1.5;
+  }
+
+  .mail-pop3-usage-empty-button {
+    @apply shrink-0 px-2.5 py-1 text-xs font-semibold;
+  }
+
+  /* Distinct Surface styles for desktop/tablet POP3 Trash & Spam banners:
+     Inset & Cards uses an inset rounded card with soft elevation;
+     Inset & Flat uses a crisp flat inset container;
+     Flat Architectural uses a full-bleed architectural strip. */
+  :root[data-surface="inset"] .mail-pop3-usage-banner {
+    margin: 0.5rem 0.75rem;
+    border-radius: var(--radius-md);
+    border: 1px solid color-mix(in oklch, var(--status-warn) 34%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+    box-shadow: var(--shadow-xs, 0 1px 2px color-mix(in oklch, var(--text-primary) 6%, transparent));
+  }
+
+  :root[data-surface="inset"] .mail-pop3-usage-banner[data-severity="exceeded"] {
+    border-color: color-mix(in oklch, var(--status-err) 45%, var(--border-hairline));
+    border-inline-start: 4px solid var(--status-err);
+    box-shadow: var(--shadow-sm, 0 2px 6px color-mix(in oklch, var(--status-err) 14%, transparent));
+  }
+
+  :root[data-surface="hybrid"] .mail-pop3-usage-banner {
+    margin: 0.375rem 0.5rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in oklch, var(--status-warn) 32%, var(--border-hairline));
+    border-inline-start: 3px solid var(--status-warn);
+    box-shadow: none;
+  }
+
+  :root[data-surface="hybrid"] .mail-pop3-usage-banner[data-severity="exceeded"] {
+    border-color: color-mix(in oklch, var(--status-err) 42%, var(--border-hairline));
+    border-inline-start: 4px solid var(--status-err);
+    box-shadow: none;
+  }
+
+  :root[data-surface="flat"] .mail-pop3-usage-banner {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
   .mail-sync-banner a {
     color: var(--accent-text);
     text-decoration: underline;
@@ -1214,8 +1306,25 @@
   }
 
   :root[data-surface="phone"] .mail-sync-banner,
-  :root[data-surface="phone"] .mail-empty-folder-bar {
+  :root[data-surface="phone"] .mail-empty-folder-bar,
+  :root[data-surface="phone"] .mail-pop3-usage-banner {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
     padding-inline: var(--phone-gutter);
+  }
+
+  :root[data-surface="phone"] .mail-pop3-usage-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  :root[data-surface="phone"] .mail-pop3-usage-banner .mail-pop3-usage-copy {
+    flex: 0 0 auto;
+  }
+
+  :root[data-surface="phone"] .mail-pop3-usage-actions > button {
+    min-block-size: 36px;
   }
 
   /* The list header: Mailboxes, the folder's name, then Filter, Density,

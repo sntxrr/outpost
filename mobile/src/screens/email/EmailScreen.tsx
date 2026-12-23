@@ -83,6 +83,7 @@ import {
   showToast,
   showTrashToast,
 } from '@/surfaces';
+import type { CapabilitySource } from '@/auth/capabilities';
 import { useTheme } from '@/theme';
 
 import { APPEARANCE_PREFERENCES_QUERY_KEY } from '../settings/appearance-sync';
@@ -207,6 +208,8 @@ export interface EmailScreenProps {
   readonly onPrint?: (html: string) => Promise<void> | void;
   /** Optional clock override for deterministic tests. */
   readonly now?: Date;
+  /** Optional server capabilities override (defaults to signed-in session capabilities). */
+  readonly capabilities?: CapabilitySource;
 }
 
 interface OptimisticRowPatch {
@@ -226,6 +229,7 @@ function EmailScreenInner({
   renderDetailPane,
   onPrint,
   now,
+  capabilities: explicitCapabilities,
 }: EmailScreenProps & { readonly queryClient: QueryClient }) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -250,6 +254,12 @@ function EmailScreenInner({
 
   const authState = coreRuntime?.authSession.state;
   const authSession = coreRuntime?.authSession;
+  const capabilities =
+    explicitCapabilities !== undefined
+      ? explicitCapabilities
+      : authState?.status === 'signed_in'
+        ? authState.capabilities
+        : undefined;
   const instanceUrl =
     explicitInstanceUrl !== undefined
       ? explicitInstanceUrl
@@ -1866,6 +1876,17 @@ function EmailScreenInner({
     openBrowser: openWebBrowser,
   });
 
+  const handleEmptyFolder = useCallback(
+    async (folderId: string) => {
+      if (!apiClient) {
+        throw new Error('Not connected to Outpost server.');
+      }
+      await emptyTrashOrSpamFolder(apiClient, folderId, isOffline);
+      await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
   const drawerContent = (
     <EmailDrawerContent
       selection={activeSelection}
@@ -1906,13 +1927,7 @@ function EmailScreenInner({
         await deleteCustomMailFolder(apiClient, folderId);
         await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
       }}
-      onEmptyFolder={async (folderId) => {
-        if (!apiClient) {
-          return;
-        }
-        await emptyTrashOrSpamFolder(apiClient, folderId, isOffline);
-        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-      }}
+      onEmptyFolder={handleEmptyFolder}
       onOpenWebReconnect={(url) => {
         void handleOpenExternalUrl(url);
       }}
@@ -2185,6 +2200,8 @@ function EmailScreenInner({
       onCompleteFollowUp={handleCompleteFollowUp}
       onCancelFollowUp={handleCancelFollowUp}
       onOpenWebReconnect={handleOpenWebReconnect}
+      capabilities={capabilities}
+      onEmptyFolder={handleEmptyFolder}
     />
   );
 

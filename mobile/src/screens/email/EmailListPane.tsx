@@ -35,6 +35,7 @@ import {
 
 import {
   ActionSheet,
+  ConfirmSheet,
   HairlineDivider,
   SwipeableRow,
   SwipeDismissSheet,
@@ -42,6 +43,7 @@ import {
   type ActionSheetAction,
   type SwipeableRowAction,
 } from '@/surfaces';
+import type { CapabilitySource } from '@/auth/capabilities';
 import { useTheme } from '@/theme';
 
 import {
@@ -51,6 +53,11 @@ import {
 import { EmailBulkBar } from './EmailBulkBar';
 import { EmailRow } from './EmailRow';
 import type { MailRowDensity } from './mail-preferences';
+import {
+  formatPop3StorageBytes,
+  resolveAccountPop3TrashUsage,
+  selectPop3TrashWarningBanners,
+} from './pop3-trash-usage';
 import {
   buildOwnMailAddressSet,
   buildSnoozePresets,
@@ -166,6 +173,10 @@ export interface EmailListPaneProps {
   readonly onCompleteFollowUp?: (followUpId: string) => void;
   readonly onCancelFollowUp?: (followUpId: string) => void;
   readonly onOpenWebReconnect?: (url: string) => void;
+  /** Server capabilities used for ADR-0037 POP3 Trash/Spam usage banner gating. */
+  readonly capabilities?: CapabilitySource;
+  /** Empties a Trash or Spam folder permanently (online only). */
+  readonly onEmptyFolder?: (folderId: string) => Promise<void>;
 }
 
 type FollowUpSection = {
@@ -407,6 +418,8 @@ export function EmailListPane({
   onCompleteFollowUp,
   onCancelFollowUp,
   onOpenWebReconnect,
+  capabilities,
+  onEmptyFolder,
 }: EmailListPaneProps) {
   const { theme, colorScheme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -434,6 +447,9 @@ export function EmailListPane({
     | null
   >(null);
   const [viewsModalOpen, setViewsModalOpen] = useState(false);
+  const [emptyConfirmFolder, setEmptyConfirmFolder] = useState<MailFolderResource | null>(null);
+  const [emptyBusy, setEmptyBusy] = useState(false);
+  const [emptyError, setEmptyError] = useState<string | null>(null);
 
   const openSwipe = useMemo(() => {
     if (!scopedOpenSwipe || scopedOpenSwipe.scopeKey !== selectionKey) {
@@ -833,14 +849,111 @@ export function EmailListPane({
     [waitingToSendItems],
   );
 
+  const selectedFolder = useMemo(
+    () =>
+      selection.kind === 'folder'
+        ? folders.find((f) => f.id === selection.id)
+        : undefined,
+    [folders, selection],
+  );
+
+  const pop3TrashBanners = useMemo(
+    () =>
+      selectPop3TrashWarningBanners({
+        selection,
+        selectedFolder,
+        accounts,
+        folders,
+        capabilities,
+      }),
+    [accounts, capabilities, folders, selectedFolder, selection],
+  );
+
+  const selectedFolderPop3Usage = useMemo(() => {
+    if (
+      !selectedFolder ||
+      (selectedFolder.role !== 'trash' && selectedFolder.role !== 'spam')
+    ) {
+      return null;
+    }
+    const account = accounts.find((a) => a.id === selectedFolder.account_id);
+    const accountFolders = folders.filter(
+      (f) => f.account_id === selectedFolder.account_id,
+    );
+    return resolveAccountPop3TrashUsage(
+      account,
+      accountFolders,
+      capabilities,
+      selectedFolder,
+    );
+  }, [accounts, capabilities, folders, selectedFolder]);
+
+  const canEmptySelectedFolder = Boolean(
+    selectedFolder &&
+      selectedFolder.selectable &&
+      (selectedFolder.role === 'trash' || selectedFolder.role === 'spam') &&
+      selectedFolder.total_count > 0,
+  );
+
+  const selectedFolderCoveredByPop3Banner = Boolean(
+    selectedFolder &&
+      pop3TrashBanners.some(
+        (banner) =>
+          banner.account.id === selectedFolder.account_id &&
+          ((selectedFolder.role === 'trash' && banner.canEmptyTrash) ||
+            (selectedFolder.role === 'spam' && banner.canEmptySpam)),
+      ),
+  );
+
+  const showInlineEmptyFolderBar =
+    canEmptySelectedFolder && !selectedFolderCoveredByPop3Banner;
+
+  const requestEmptyFolder = useCallback(
+    (folder: MailFolderResource) => {
+      if (isOffline || !onEmptyFolder) {
+        return;
+      }
+      setEmptyError(null);
+      setEmptyConfirmFolder(folder);
+    },
+    [isOffline, onEmptyFolder],
+  );
+
+  const submitEmptyFolder = useCallback(async () => {
+    if (!emptyConfirmFolder || !onEmptyFolder) {
+      return;
+    }
+    setEmptyBusy(true);
+    setEmptyError(null);
+    try {
+      await onEmptyFolder(emptyConfirmFolder.id);
+      setEmptyConfirmFolder(null);
+    } catch (err) {
+      setEmptyError(
+        err instanceof Error
+          ? err.message
+          : 'Could not empty folder. Try again when online.',
+      );
+    } finally {
+      setEmptyBusy(false);
+    }
+  }, [emptyConfirmFolder, onEmptyFolder]);
+
   const hasWaitingBanner =
     waitingToSendItems.length > 0 && selection.kind !== 'waiting_to_send';
   const hasErrorBanner = errorAccounts.length > 0;
+  const hasPop3Banners = pop3TrashBanners.length > 0;
 
   const listHeaderBanners = useMemo(() => {
-    if (!hasWaitingBanner && !hasErrorBanner) {
+    if (
+      !hasWaitingBanner &&
+      !hasErrorBanner &&
+      !hasPop3Banners &&
+      !showInlineEmptyFolderBar
+    ) {
       return undefined;
     }
+    const showAccountPrefix = selection.kind !== 'folder' && accounts.length > 1;
     return (
       <View collapsable={false}>
         {hasWaitingBanner ? (
@@ -920,14 +1033,254 @@ export function EmailListPane({
             <ExternalLink size={14} color={colors.accentText} strokeWidth={2} />
           </Pressable>
         ) : null}
+
+        {pop3TrashBanners.map((banner) => {
+          const isExceeded = banner.level === 'exceeded';
+          const isStrictlyOver = banner.usage.used_bytes > banner.usage.cap_bytes;
+          const usedLabel = formatPop3StorageBytes(
+            banner.usage.used_bytes,
+            banner.usage.cap_bytes,
+          );
+          const capLabel = formatPop3StorageBytes(banner.usage.cap_bytes);
+          const prefix = showAccountPrefix ? `${banner.account.name}: ` : '';
+          const title = isExceeded
+            ? isStrictlyOver
+              ? `${prefix}POP3 Trash & Spam over ${capLabel} (${usedLabel}, ${banner.percent}%)`
+              : `${prefix}POP3 Trash & Spam limit reached (${usedLabel} of ${capLabel}, ${banner.percent}%)`
+            : `${prefix}POP3 Trash & Spam using ${usedLabel} of ${capLabel} (${banner.percent}%)`;
+          const detail = isExceeded
+            ? 'Outpost never auto-deletes POP3 mail or blocks moves. Empty Trash or Spam to free local space.'
+            : 'Outpost never auto-deletes POP3 mail. Empty Trash or Spam to free local space.';
+          const accentColor = isExceeded ? colors.statusErr : colors.statusWarn;
+          const emptyDisabled = isOffline || !onEmptyFolder;
+          const trashLabelSuffix = showAccountPrefix ? ` for ${banner.account.name}` : '';
+          const emptyTrashTestID =
+            pop3TrashBanners.length === 1
+              ? 'email-pop3-empty-trash'
+              : `email-pop3-empty-trash-${banner.account.id}`;
+          const emptySpamTestID =
+            pop3TrashBanners.length === 1
+              ? 'email-pop3-empty-spam'
+              : `email-pop3-empty-spam-${banner.account.id}`;
+
+          return (
+            <View
+              key={banner.account.id}
+              testID={
+                pop3TrashBanners.length === 1
+                  ? 'email-pop3-trash-usage-banner'
+                  : `email-pop3-trash-usage-banner-${banner.account.id}`
+              }
+              accessibilityRole={isExceeded ? 'alert' : 'summary'}
+              accessibilityLabel={`${title}. ${detail}`}
+              style={[
+                styles.pop3UsageBanner,
+                {
+                  backgroundColor: isExceeded ? colors.bgElevated : colors.bgSubtle,
+                  borderBottomColor: accentColor,
+                  borderLeftColor: accentColor,
+                  borderLeftWidth: isExceeded ? 4 : 3,
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                },
+              ]}
+            >
+              <View style={styles.pop3UsageHeader}>
+                <AlertTriangle
+                  size={isExceeded ? 16 : 15}
+                  color={accentColor}
+                  strokeWidth={2}
+                />
+                <View style={styles.bannerCopy}>
+                  <Text
+                    style={[
+                      typography.caption,
+                      styles.tabular,
+                      {
+                        color: colors.textPrimary,
+                        fontWeight: isExceeded ? '700' : '600',
+                      },
+                    ]}
+                  >
+                    {title}
+                  </Text>
+                  <Text style={[typography.micro, { color: colors.textSecondary }]}>
+                    {detail}
+                  </Text>
+                </View>
+              </View>
+              {banner.canEmptyTrash || banner.canEmptySpam ? (
+                <View style={styles.pop3UsageActions}>
+                  {banner.canEmptyTrash && banner.trashFolder ? (
+                    <Pressable
+                      testID={emptyTrashTestID}
+                      disabled={emptyDisabled}
+                      onPress={() => requestEmptyFolder(banner.trashFolder!)}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        isOffline
+                          ? `Empty Trash${trashLabelSuffix} (online only)`
+                          : `Empty Trash${trashLabelSuffix}`
+                      }
+                      accessibilityState={{ disabled: emptyDisabled }}
+                      style={({ pressed }) => [
+                        styles.pop3UsageButton,
+                        {
+                          borderRadius: radii.xs,
+                          backgroundColor: isExceeded
+                            ? colors.statusErr
+                            : pressed
+                              ? colors.bgHover
+                              : colors.bgCanvas,
+                          borderColor: isExceeded
+                            ? colors.statusErr
+                            : colors.borderStrong,
+                          borderWidth: 1,
+                          opacity: emptyDisabled ? 0.55 : pressed ? 0.85 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: isExceeded ? colors.bgCanvas : colors.statusErr,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {isOffline ? 'Empty Trash (online only)' : 'Empty Trash'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {banner.canEmptySpam && banner.spamFolder ? (
+                    <Pressable
+                      testID={emptySpamTestID}
+                      disabled={emptyDisabled}
+                      onPress={() => requestEmptyFolder(banner.spamFolder!)}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        isOffline
+                          ? `Empty Spam${trashLabelSuffix} (online only)`
+                          : `Empty Spam${trashLabelSuffix}`
+                      }
+                      accessibilityState={{ disabled: emptyDisabled }}
+                      style={({ pressed }) => [
+                        styles.pop3UsageButton,
+                        {
+                          borderRadius: radii.xs,
+                          backgroundColor: isExceeded
+                            ? colors.statusErr
+                            : pressed
+                              ? colors.bgHover
+                              : colors.bgCanvas,
+                          borderColor: isExceeded
+                            ? colors.statusErr
+                            : colors.borderStrong,
+                          borderWidth: 1,
+                          opacity: emptyDisabled ? 0.55 : pressed ? 0.85 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: isExceeded ? colors.bgCanvas : colors.statusErr,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {isOffline ? 'Empty Spam (online only)' : 'Empty Spam'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+
+        {showInlineEmptyFolderBar && selectedFolder ? (
+          <View
+            testID="email-empty-folder-bar"
+            style={[
+              styles.emptyFolderBar,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderBottomColor: colors.borderHairline,
+                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={2}
+              style={[
+                typography.caption,
+                styles.tabular,
+                { color: colors.textSecondary, flex: 1 },
+              ]}
+            >
+              {selectedFolder.total_count === 1
+                ? `1 message in ${selectedFolder.role === 'spam' ? 'Spam' : 'Trash'}`
+                : `${selectedFolder.total_count} messages in ${selectedFolder.role === 'spam' ? 'Spam' : 'Trash'}`}
+              {selectedFolderPop3Usage
+                ? ` · ${formatPop3StorageBytes(selectedFolderPop3Usage.used_bytes, selectedFolderPop3Usage.cap_bytes)} of ${formatPop3StorageBytes(selectedFolderPop3Usage.cap_bytes)}`
+                : ''}
+            </Text>
+            <Pressable
+              testID="email-empty-folder-button"
+              disabled={isOffline || !onEmptyFolder}
+              onPress={() => requestEmptyFolder(selectedFolder)}
+              accessibilityRole="button"
+              accessibilityLabel={
+                selectedFolder.role === 'spam'
+                  ? isOffline
+                    ? 'Empty Spam (online only)'
+                    : 'Empty Spam'
+                  : isOffline
+                    ? 'Empty Trash (online only)'
+                    : 'Empty Trash'
+              }
+              accessibilityState={{ disabled: isOffline || !onEmptyFolder }}
+              style={({ pressed }) => [
+                styles.pop3UsageButton,
+                {
+                  borderRadius: radii.xs,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                  borderColor: colors.borderStrong,
+                  borderWidth: 1,
+                  opacity: isOffline || !onEmptyFolder ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  typography.caption,
+                  { color: colors.statusErr, fontWeight: '600' },
+                ]}
+              >
+                {selectedFolder.role === 'spam'
+                  ? isOffline
+                    ? 'Empty Spam (online only)'
+                    : 'Empty Spam'
+                  : isOffline
+                    ? 'Empty Trash (online only)'
+                    : 'Empty Trash'}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
     );
   }, [
+    accounts.length,
     colors.accentText,
+    colors.bgCanvas,
     colors.bgElevated,
     colors.bgHover,
     colors.bgSubtle,
     colors.borderHairline,
+    colors.borderStrong,
     colors.statusErr,
     colors.statusWarn,
     colors.textMuted,
@@ -936,10 +1289,20 @@ export function EmailListPane({
     errorAccounts,
     expiredWaitingCount,
     hasErrorBanner,
+    hasPop3Banners,
     hasWaitingBanner,
+    isOffline,
+    onEmptyFolder,
     onOpenWaitingToSend,
     onOpenWebReconnect,
+    pop3TrashBanners,
+    radii.xs,
     reconnectUrl,
+    requestEmptyFolder,
+    selectedFolder,
+    selectedFolderPop3Usage,
+    selection.kind,
+    showInlineEmptyFolderBar,
     surfaceMetrics.contentPaddingHorizontal,
     typography.caption,
     typography.micro,
@@ -1861,6 +2224,37 @@ export function EmailListPane({
           })}
         </SwipeDismissSheetScrollView>
       </SwipeDismissSheet>
+
+      {/* Inline Empty Trash / Empty Spam confirmation sheet */}
+      {(() => {
+        const emptyConfirmAccount =
+          accounts.length > 1 && emptyConfirmFolder
+            ? accounts.find((a) => a.id === emptyConfirmFolder.account_id)
+            : undefined;
+        const folderRoleLabel = emptyConfirmFolder?.role === 'spam' ? 'Spam' : 'Trash';
+        const accountSuffix = emptyConfirmAccount ? ` for ${emptyConfirmAccount.name}` : '';
+        return (
+          <ConfirmSheet
+            visible={emptyConfirmFolder !== null}
+            title={`Empty ${folderRoleLabel}${accountSuffix}?`}
+            message={
+              emptyConfirmAccount
+                ? `All messages in ${folderRoleLabel} for ${emptyConfirmAccount.name} will be permanently deleted. This cannot be undone.`
+                : 'All messages in this folder will be permanently deleted. This cannot be undone.'
+            }
+            confirmLabel={`Empty ${folderRoleLabel}`}
+            destructive
+            busy={emptyBusy}
+            error={emptyError}
+            onConfirm={() => void submitEmptyFolder()}
+            onDismiss={() => setEmptyConfirmFolder(null)}
+            testID="email-list-empty-folder-confirm"
+            sheetTestID="email-list-empty-folder-confirm-dialog"
+            backdropAccessibilityLabel="Close empty folder confirmation"
+            tabletMaxWidth={360}
+          />
+        );
+      })()}
     </View>
   );
 }
@@ -1902,6 +2296,37 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     gap: 1,
+  },
+  pop3UsageBanner: {
+    borderBottomWidth: 1,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  pop3UsageHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  pop3UsageActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    paddingLeft: 24,
+  },
+  pop3UsageButton: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyFolderBar: {
+    minHeight: 44,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingVertical: 8,
   },
   specialHeader: {
     minHeight: 38,

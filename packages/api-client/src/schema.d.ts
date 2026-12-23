@@ -10141,6 +10141,8 @@ export interface components {
              * @description Days mail stays on the server when retention is days.
              */
             retention_days: number;
+            /** @description Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap. */
+            readonly trash_usage?: components["schemas"]["MailPOP3TrashUsage"];
         };
         MailAccountRemovalPreview: {
             /**
@@ -10565,6 +10567,8 @@ export interface components {
             last_synced_at?: string;
             /** @description Parent folder (mfl_...) in the account's folder tree, if any. */
             parent_id?: string;
+            /** @description Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap, set on Trash and Spam folders of POP3 Mail Accounts. */
+            readonly pop3_trash_usage?: components["schemas"]["MailPOP3TrashUsage"];
             role?: string;
             /** @description False for folders that only hold other folders (\Noselect). */
             selectable: boolean;
@@ -11106,6 +11110,33 @@ export interface components {
             /** @description To recipients of the outgoing message. */
             to?: components["schemas"]["MailAddress"][] | null;
             updated_at: string;
+        };
+        MailPOP3TrashUsage: {
+            /**
+             * Format: int64
+             * @description Combined Trash and Spam warning threshold in bytes (500 MiB default). Reaching or exceeding this cap never auto-deletes mail or blocks moves.
+             */
+            cap_bytes: number;
+            /**
+             * @description normal below 75% of cap_bytes, warning from 75% to under 100% (375 MiB+), exceeded at 100% or above (500 MiB+).
+             * @enum {string}
+             */
+            level: "normal" | "warning" | "exceeded";
+            /**
+             * Format: int64
+             * @description Size in bytes of messages currently in the local Spam folder.
+             */
+            spam_bytes: number;
+            /**
+             * Format: int64
+             * @description Size in bytes of messages currently in the local Trash folder.
+             */
+            trash_bytes: number;
+            /**
+             * Format: int64
+             * @description Combined size in bytes of messages currently in local Trash and Spam folders for this POP3 Mail Account.
+             */
+            used_bytes: number;
         };
         MailPurchaseSenderFeedbackPreviousState: {
             /**
