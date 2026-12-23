@@ -15,18 +15,12 @@ class OutpostDocumentsUploadWorker(
   params: WorkerParameters
 ) : Worker(context, params) {
   override fun doWork(): Result {
-    val writeId = inputData.getString(EXTRA_WRITE_ID)?.trim().orEmpty()
-    if (writeId.isEmpty()) {
-      return Result.failure()
-    }
     val service = OutpostDocumentsProviderRuntime.get(applicationContext)
-    return when (service.processPendingWrite(writeId)) {
-      is PendingWriteProcessResult.Succeeded,
-      is PendingWriteProcessResult.MatchedRemoteNoDuplicate,
-      is PendingWriteProcessResult.UploadedConflictCopy,
-      is PendingWriteProcessResult.Discarded -> Result.success()
-      is PendingWriteProcessResult.RetryOffline -> Result.retry()
-      is PendingWriteProcessResult.Unauthenticated -> Result.failure()
+    val drain = service.processPendingQueue()
+    return when {
+      drain.unauthenticated -> Result.failure()
+      drain.shouldRetry -> Result.retry()
+      else -> Result.success()
     }
   }
 

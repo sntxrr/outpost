@@ -218,6 +218,31 @@ impl DeviceMetadata {
     }
 }
 
+/// Local user configuration for passive Outpost Drive update checks (ADR-0039).
+///
+/// Opt-out by default (`check_enabled = true`). Even when enabled locally, automatic
+/// checks are strictly suppressed whenever the client is signed out, before
+/// `GET /api/v1/me/capabilities` has been fetched, or when the `Instance` disables
+/// external lookups / optional outside calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Whether the passive once-daily GitHub Releases check is enabled locally.
+    #[serde(default = "default_true")]
+    pub check_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check_enabled: true,
+        }
+    }
+}
+
 /// Core configuration for connecting to an Outpost Instance.
 ///
 /// Notice there is intentionally NO "ignore TLS errors" toggle: TLS always
