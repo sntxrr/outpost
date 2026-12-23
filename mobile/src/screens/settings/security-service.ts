@@ -2,11 +2,13 @@ import type { OutpostApiClient, SignedInDevice } from '@outpost/api-client';
 
 export {
   deviceName,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceLocation,
   formatDeviceName,
   formatDevicePlatform,
   isCurrentDevice,
+  isLockedDevice,
   placeName,
   sortDevices,
   sortDevicesWithCurrentFirst,
@@ -131,6 +133,55 @@ export async function revokeSignedInDevice(
       status: 'error',
       statusCode: result.response.status,
       message: `Could not sign out device (${result.response.status}).`,
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: error instanceof Error ? error.message : 'Could not reach Instance.',
+    };
+  }
+}
+
+export async function wipeLockedDriveDevice(
+  apiClient: OutpostApiClient,
+  deviceId: string,
+): Promise<RevokeSignedInDeviceResult> {
+  const trimmedId = deviceId.trim();
+  if (!trimmedId) {
+    return { status: 'error', message: 'Device ID is required.' };
+  }
+  try {
+    const result = await apiClient.POST('/api/v1/me/devices/{id}/wipe', {
+      params: { path: { id: trimmedId } },
+    });
+    if (result.response.status === 204 || result.response.ok) {
+      return { status: 'ok', statusCode: result.response.status };
+    }
+    return {
+      status: 'error',
+      statusCode: result.response.status,
+      message: `Could not queue remote wipe (${result.response.status}).`,
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: error instanceof Error ? error.message : 'Could not reach Instance.',
+    };
+  }
+}
+
+export async function signOutOtherDevices(
+  apiClient: OutpostApiClient,
+): Promise<RevokeSignedInDeviceResult> {
+  try {
+    const result = await apiClient.POST('/api/v1/me/devices/sign-out-others');
+    if (result.response.status === 204 || result.response.ok) {
+      return { status: 'ok', statusCode: result.response.status };
+    }
+    return {
+      status: 'error',
+      statusCode: result.response.status,
+      message: `Could not sign out of other devices (${result.response.status}).`,
     };
   } catch (error) {
     return {

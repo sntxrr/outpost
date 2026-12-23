@@ -17,11 +17,13 @@ export {
 } from './result';
 export {
   deviceName,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceLocation,
   formatDeviceName,
   formatDevicePlatform,
   isCurrentDevice,
+  isLockedDevice,
   placeName,
   sortDevices,
   sortDevicesWithCurrentFirst,

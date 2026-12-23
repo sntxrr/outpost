@@ -494,12 +494,13 @@ describe('named capability gating (ADR-0037)', () => {
       'Needs Outpost server 1.0.4 or later',
     );
 
-    const wave5Capabilities = new Set<string>([
+    const postWave4Capabilities = new Set<string>([
       MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
       MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
+      MOBILE_CAPABILITIES.DRIVE_OAUTH,
     ]);
     for (const cap of Object.values(MOBILE_CAPABILITIES)) {
-      if (wave5Capabilities.has(cap)) {
+      if (postWave4Capabilities.has(cap)) {
         continue;
       }
       expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.4');
@@ -535,5 +536,14 @@ describe('named capability gating (ADR-0037)', () => {
     ]);
     expect(onFloorServer.has(MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG)).toBe(false);
     expect(onFloorServer.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(false);
+  });
+
+  it('registers Outpost Drive Wave 1 drive_oauth mapped to Outpost 1.1.0', () => {
+    expect(MOBILE_CAPABILITIES.DRIVE_OAUTH).toBe('drive_oauth');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.DRIVE_OAUTH]).toBe('1.1.0');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.DRIVE_OAUTH)).toBe('1.1.0');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.DRIVE_OAUTH)).toBe(
+      'Needs Outpost server 1.1.0 or later',
+    );
   });
 });
