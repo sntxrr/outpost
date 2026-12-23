@@ -32,6 +32,9 @@ const DEFAULT_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-read idle timeout for SSE streams (server sends `: ping` every 25s, so
 /// 75s catches dead/half-open connections after sleep or network changes).
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
+/// Maximum allowed byte size for a single `/api/v1/drive/items/{id}/thumbnail` response
+/// (matches the server's 16 MiB derived preview cap so a faulty server cannot OOM the daemon).
+const MAX_THUMBNAIL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// OAuth discovery endpoints advertised in `GET /api/v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1088,7 +1091,27 @@ impl DriveHttpClient {
             .and_then(|ct| ct.split(';').next().map(|s| s.trim().to_ascii_lowercase()))
             .unwrap_or_default();
         let etag = header_string(&resp, ETAG);
-        let bytes = resp.bytes().await?.to_vec();
+
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_THUMBNAIL_RESPONSE_BYTES as u64 {
+                return Err(DriveError::InvalidResponse(format!(
+                    "thumbnail response Content-Length ({cl} bytes) exceeds {} byte limit",
+                    MAX_THUMBNAIL_RESPONSE_BYTES
+                )));
+            }
+        }
+
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_RESPONSE_BYTES {
+                return Err(DriveError::InvalidResponse(format!(
+                    "thumbnail response body exceeds {} byte limit",
+                    MAX_THUMBNAIL_RESPONSE_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         Ok(ThumbnailFetchResponse::Ready {
             bytes,
             media_type,
@@ -2553,5 +2576,22 @@ mod tests {
             .await
             .expect_err("404 not_found must map to ItemNotFound");
         assert!(matches!(err5, DriveError::ItemNotFound { .. }));
+
+        // Oversized thumbnail Content-Length must be rejected before buffering into memory.
+        let (addr6, _) = spawn_raw_http_server(
+            "200 OK",
+            vec![("Content-Type", "image/png")],
+            vec![0u8; MAX_THUMBNAIL_RESPONSE_BYTES + 1],
+        )
+        .await;
+        let client6 = DriveHttpClient::new(DriveClientConfig::new(
+            InstanceUrl::parse(&format!("http://{addr6}")).unwrap(),
+        ))
+        .unwrap();
+        let err6 = client6
+            .fetch_item_thumbnail("tok", "itm_huge", false, None)
+            .await
+            .expect_err("oversized thumbnail response must fail");
+        assert!(matches!(err6, DriveError::InvalidResponse(_)));
     }
 }

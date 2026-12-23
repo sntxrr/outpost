@@ -91,13 +91,25 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
 
     // 3. `env` wrapper (commonly used inside desktop sandboxes): unwrap to target command.
     if base == "env" {
+        if let Some(split_cmd) = extract_env_split_string(&argv[1..]) {
+            return classify_argv(&split_cmd, depth + 1, inside_bwrap);
+        }
         let Some(wrapped) = extract_env_wrapped_argv(&argv[1..]) else {
             return false;
         };
         return classify_argv(wrapped, depth + 1, inside_bwrap);
     }
 
-    // 4. Glycin image/thumbnail loaders (GNOME 47+ / Nautilus / Loupe sandboxed loaders).
+    // 4. Script interpreters running an explicit thumbnailer script
+    //    (e.g. `python3 /usr/bin/foo-thumbnailer ...` or `sh /usr/libexec/foo-thumbnailer ...`).
+    if is_script_interpreter(base) {
+        if let Some(script_argv) = extract_interpreter_script_argv(&argv[1..]) {
+            return classify_argv(script_argv, depth + 1, inside_bwrap);
+        }
+        return false;
+    }
+
+    // 5. Glycin image/thumbnail loaders (GNOME 47+ / Nautilus / Loupe sandboxed loaders).
     if base == "glycin-loaders"
         || base.starts_with("glycin-")
         || exe.split('/').any(|seg| seg == "glycin-loaders")
@@ -105,12 +117,12 @@ fn classify_argv(argv: &[String], depth: usize, inside_bwrap: bool) -> bool {
         return true;
     }
 
-    // 5. Ghostscript specifically when sandboxed inside `bwrap` (GNOME PostScript thumbnailer).
+    // 6. Ghostscript specifically when sandboxed inside `bwrap` (GNOME PostScript thumbnailer).
     if inside_bwrap && base == "gs" {
         return true;
     }
 
-    // 6. Dedicated thumbnailer binaries (still verified from full /proc/<pid>/cmdline).
+    // 7. Dedicated thumbnailer binaries (still verified from full /proc/<pid>/cmdline).
     matches!(
         base,
         "ffmpegthumbnailer"
@@ -174,16 +186,91 @@ fn extract_bwrap_wrapped_argv(args: &[String]) -> Option<&[String]> {
             | "--ro-bind-try" | "--bind-fd" | "--ro-bind-fd" | "--bind-data" | "--ro-bind-data"
             | "--file" | "--symlink" | "--setenv" | "--chmod" => 2,
             // 1-argument bwrap options
-            "--chdir" | "--uid" | "--gid" | "--hostname" | "--unsetenv" | "--lock-file"
-            | "--sync-fd" | "--block-fd" | "--userns-block-fd" | "--userns" | "--userns2"
-            | "--pidns" | "--info-fd" | "--json-status-fd" | "--seccomp" | "--add-seccomp-fd"
-            | "--exec-label" | "--file-label" | "--cap-add" | "--cap-drop" | "--perms"
-            | "--size" | "--proc" | "--dev" | "--tmpfs" | "--mqueue" | "--dir" | "--remount-ro"
-            | "--overlay-src" | "--tmp-overlay" | "--ro-overlay" | "--args" => 1,
+            "--argv0" | "--chdir" | "--uid" | "--gid" | "--hostname" | "--unsetenv"
+            | "--lock-file" | "--sync-fd" | "--block-fd" | "--userns-block-fd" | "--userns"
+            | "--userns2" | "--pidns" | "--info-fd" | "--json-status-fd" | "--seccomp"
+            | "--add-seccomp-fd" | "--exec-label" | "--file-label" | "--cap-add" | "--cap-drop"
+            | "--perms" | "--size" | "--proc" | "--dev" | "--tmpfs" | "--mqueue" | "--dir"
+            | "--remount-ro" | "--overlay-src" | "--tmp-overlay" | "--ro-overlay" | "--args" => 1,
             // 0-argument flags (--unshare-all, --new-session, --die-with-parent, --clearenv, etc.)
             _ => 0,
         };
         i = i.saturating_add(1 + extra);
+    }
+    None
+}
+
+/// Handles `env -S "FOO=1 /usr/bin/foo-thumbnailer ..."` split-string invocations.
+fn extract_env_split_string(args: &[String]) -> Option<Vec<String>> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return None;
+        }
+        let split_val = if matches!(arg, "-S" | "--split-string") {
+            args.get(i + 1).map(String::as_str)
+        } else if let Some(rest) = arg.strip_prefix("--split-string=") {
+            Some(rest)
+        } else if let Some(rest) = arg.strip_prefix("-S") {
+            (!rest.is_empty()).then_some(rest)
+        } else {
+            None
+        };
+        if let Some(raw) = split_val {
+            let tokens: Vec<String> = raw
+                .split_whitespace()
+                .filter(|t| !t.is_empty() && !t.contains('='))
+                .map(ToOwned::to_owned)
+                .collect();
+            if !tokens.is_empty() {
+                return Some(tokens);
+            }
+            return None;
+        }
+        if matches!(arg, "-u" | "--unset" | "-C" | "--chdir") {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if arg.starts_with('-') || arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn is_script_interpreter(base: &str) -> bool {
+    matches!(
+        base,
+        "python" | "python3" | "sh" | "bash" | "dash" | "perl" | "ruby"
+    ) || base
+        .strip_prefix("python3.")
+        .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Skips interpreter flags to locate the executed script path (returning `None` for
+/// inline `-c`/`-m`/`-e` invocations so user shell commands never false-positive).
+fn extract_interpreter_script_argv(args: &[String]) -> Option<&[String]> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return args.get(i + 1..).filter(|s| !s.is_empty());
+        }
+        if matches!(arg, "-c" | "-m" | "-e" | "-E") {
+            return None;
+        }
+        if matches!(arg, "-W" | "-X" | "-o" | "-I") {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(&args[i..]);
     }
     None
 }
@@ -344,6 +431,42 @@ mod tests {
             "/bin/bash",
             "-c",
             "cat /home/alice/Outpost Drive/movie.mkv",
+        ])));
+        // GNOME bwrap with --argv0 + gdk-pixbuf-thumbnailer
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "bwrap",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--argv0",
+            "thumbnail-sandbox",
+            "/usr/bin/gdk-pixbuf-thumbnailer",
+            "in.png",
+            "out.png",
+        ])));
+        // Scripted thumbnailer via python3 and env -S
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/python3",
+            "-u",
+            "/usr/bin/ebook-thumbnailer",
+            "book.epub",
+            "out.png",
+        ])));
+        assert!(is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/env",
+            "-S",
+            "FOO=1 /usr/bin/ffmpegthumbnailer -i video.mp4",
+        ])));
+        // Normal python3 script or `python3 -c` referencing a filename must NEVER match
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/python3",
+            "/home/alice/backup.py",
+            "ffmpegthumbnailer.mp4",
+        ])));
+        assert!(!is_thumbnailer_cmdline(&s(&[
+            "/usr/bin/python3",
+            "-c",
+            "print('ffmpegthumbnailer')",
         ])));
         // Standalone gs outside bwrap -> NOT matched
         assert!(!is_thumbnailer_cmdline(&s(&["/usr/bin/gs", "doc.ps"])));

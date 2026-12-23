@@ -43,9 +43,11 @@ pub use mount::{
 };
 pub use png::{
     adler32, crc32, encode_rgb_png, encode_rgba_png, inject_thumbnail_text_chunks, md5_hex,
-    parse_png_summary, render_fallback_icon_png, server_thumbnail_to_xdg_png, FallbackIconCategory,
-    ParsedPngSummary, ThumbnailMetadata, PNG_SIGNATURE, THUMB_TEXT_MTIME, THUMB_TEXT_SIZE,
-    THUMB_TEXT_URI,
+    parse_png_summary, probe_png_header_metadata, render_fallback_icon_png,
+    server_thumbnail_to_xdg_png, server_thumbnail_to_xdg_png_pair, FallbackIconCategory,
+    ParsedPngSummary, RenderedXdgThumbnails, ThumbnailMetadata, FREEDESKTOP_LARGE_MAX_EDGE,
+    FREEDESKTOP_NORMAL_MAX_EDGE, MAX_THUMBNAIL_PNG_DIM, OUTPOST_FALLBACK_TEXT_KEY, PNG_SIGNATURE,
+    THUMB_TEXT_MTIME, THUMB_TEXT_SIZE, THUMB_TEXT_URI,
 };
 #[cfg(target_os = "linux")]
 pub use sleep::{run_prepare_for_sleep_loop, spawn_login1_sleep_listener};
@@ -62,8 +64,10 @@ pub use thumbnailer::{
     file_uri_for_path, is_past_block_zero, is_thumbnail_eligible_item, thumbnail_hash_for_uri,
     GuardClock, HttpThumbnailFetcher, ManualGuardClock, ThumbnailFetcher, ThumbnailGuardConfig,
     ThumbnailJobState, ThumbnailReadGuard, ThumbnailVersionKey, TokioGuardClock, XdgThumbnailCache,
-    DEFAULT_COLD_THUMBNAIL_WAIT, DEFAULT_MAX_CONCURRENT_THUMBNAIL_FETCHES,
-    DEFAULT_MAX_TRACKED_JOBS, LARGE_FILE_THUMBNAIL_GUARD_THRESHOLD, THUMBNAIL_GUARD_ERRNO_EIO,
+    DEFAULT_COLD_THUMBNAIL_WAIT, DEFAULT_FAILED_RETRY_COOLDOWN,
+    DEFAULT_MAX_CONCURRENT_THUMBNAIL_FETCHES, DEFAULT_MAX_PENDING_RETRIES,
+    DEFAULT_MAX_QUEUED_BACKGROUND_FETCHES, DEFAULT_MAX_TRACKED_JOBS,
+    LARGE_FILE_THUMBNAIL_GUARD_THRESHOLD, THUMBNAIL_GUARD_ERRNO_EIO,
 };
 pub use trash::{
     classify_trash_path, is_trash_files_entry, is_trash_path, is_trash_root_name, TrashPathKind,
