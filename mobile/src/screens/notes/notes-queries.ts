@@ -684,7 +684,7 @@ export async function fetchNotesTrash(
     if (!result.response.ok || !result.data) {
       throw new NotesRequestError(
         result.response.status,
-        notesProblemMessage(result.error, 'Could not load Recently deleted.'),
+        notesProblemMessage(result.error, 'Could not load Trash.'),
       );
     }
     retentionDays = result.data.retention_days;

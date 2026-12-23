@@ -34,8 +34,8 @@ function daysLeft(expiresAt: string, now: number = Date.now()): number | null {
 }
 
 /**
- * Notes Recently deleted (online only, like web): Restore and Delete forever per
- * entry, with a two-step confirm for Delete forever and `"Needs connection"` offline.
+ * Notes Trash (online only, like web): Restore and Delete permanently per
+ * entry, with a two-step confirm for Delete permanently and `"Needs connection"` offline.
  */
 export function NotesTrashView({
   items,
@@ -114,7 +114,7 @@ export function NotesTrashView({
               disabled={busy || isOffline}
               onPress={() => setPendingDelete(item)}
               accessibilityRole="button"
-              accessibilityLabel={`Delete ${name} forever`}
+              accessibilityLabel={`Delete ${name} permanently`}
               accessibilityState={{ disabled: busy || isOffline }}
               style={({ pressed }) => [
                 styles.iconButton,
@@ -138,7 +138,7 @@ export function NotesTrashView({
           {NEEDS_CONNECTION_LABEL}
         </Text>
         <Text style={[typography.secondary, styles.centerText, { color: colors.textSecondary }]}>
-          Recently deleted notes show when you are back online.
+          Trashed notes show when you are back online.
         </Text>
       </View>
     );
@@ -167,7 +167,7 @@ export function NotesTrashView({
             testID={error ? 'notes-trash-error' : 'notes-trash-empty'}
             style={[typography.secondary, styles.centerText, { color: error ? colors.statusErr : colors.textSecondary }]}
           >
-            {isLoading ? 'Loading…' : error ?? 'Nothing recently deleted'}
+            {isLoading ? 'Loading…' : error ?? 'Trash is empty.'}
           </Text>
         </ScrollView>
       </View>
@@ -191,9 +191,9 @@ export function NotesTrashView({
       />
       <ConfirmSheet
         visible={pendingDelete !== null}
-        title={pendingName ? `Delete “${pendingName}” forever?` : 'Delete forever?'}
+        title={pendingName ? `Delete “${pendingName}” permanently?` : 'Delete permanently?'}
         message="This item will be permanently removed and cannot be restored."
-        confirmLabel="Delete forever"
+        confirmLabel="Delete permanently"
         cancelLabel="Cancel"
         tone="danger"
         busy={pendingDelete !== null && busyId === pendingDelete.id}

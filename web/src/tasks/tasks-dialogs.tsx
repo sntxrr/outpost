@@ -170,7 +170,7 @@ export function DeleteColumnDialog({
 
   return (
     <Dialog
-      title={`Delete “${column.name}”?`}
+      title={`Delete “${column.name}” permanently?`}
       testID="tasks-delete-column-dialog"
       dirty={pending ? true : undefined}
       close={() => {
@@ -234,7 +234,7 @@ export function DeleteColumnDialog({
             disabled={pending || !transferToID}
             aria-busy={pending || undefined}
           >
-            Delete stage
+            Delete stage permanently
           </button>
         </div>
       </form>

@@ -71,7 +71,7 @@ export const folderMenuActions = defineContextMenuActions<FolderMenuTarget>([
   },
   {
     id: 'delete',
-    label: 'Delete',
+    label: 'Move to Trash',
     scope: 'single',
     tone: 'danger',
     separatorBefore: true,

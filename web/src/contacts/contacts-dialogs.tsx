@@ -101,7 +101,7 @@ export function ContactsDialogs({
       )}
       {followingDeleteChoice && (
         <Dialog
-          title={`Delete ${followingDeleteChoice.contact.name}?`}
+          title={`Move ${followingDeleteChoice.contact.name} to Trash?`}
           testID="contact-delete-following-dialog"
           close={() => setFollowingDeleteChoice(undefined)}
         >
@@ -130,7 +130,7 @@ export function ContactsDialogs({
                   finishDeleteContacts([choice.contact], choice.bookID, 'keep');
                 }}
               >
-                Delete contact only
+                Move contact only
               </button>
               <button
                 type="button"

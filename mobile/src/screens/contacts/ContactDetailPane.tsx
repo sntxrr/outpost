@@ -1191,7 +1191,7 @@ export function ContactDetailPane({
               disabled={(isOffline && !canDeleteOffline) || busy}
               onPress={() => onDelete(resolvedDetail, resolvedEtag, resolvedBook)}
               accessibilityRole="button"
-              accessibilityLabel="Delete contact"
+              accessibilityLabel="Move to Trash"
               accessibilityState={{ disabled: (isOffline && !canDeleteOffline) || busy }}
               style={({ pressed }) => [
                 styles.actionPill,
@@ -1204,7 +1204,7 @@ export function ContactDetailPane({
               ]}
             >
               <Trash2 size={13} color={colors.statusErr} strokeWidth={1.9} />
-              <Text style={[typography.caption, { color: colors.statusErr }]}>Delete</Text>
+              <Text style={[typography.caption, { color: colors.statusErr }]}>Move to Trash</Text>
             </Pressable>
           ) : null}
         </View>

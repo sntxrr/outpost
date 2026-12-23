@@ -1940,7 +1940,7 @@ export function ContactsScreen({
         visible={deletePrompt?.kind === 'following_tasks'}
         title={
           deletePrompt
-            ? `Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`
+            ? `Move ${formatContactDisplayName(deletePrompt.contact, 'first')} to Trash?`
             : undefined
         }
         subtitle={
@@ -1967,7 +1967,7 @@ export function ContactsScreen({
                 {
                   id: 'keep',
                   testID: 'contact-delete-following-keep',
-                  label: 'Delete contact only',
+                  label: 'Move contact only',
                   disabled: mutationBusy,
                   onPress: () => {
                     void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'keep');
@@ -1978,8 +1978,8 @@ export function ContactsScreen({
                   testID: 'contact-delete-following-delete',
                   label:
                     deletePrompt.followingTaskCount === 1
-                      ? 'Delete contact & task'
-                      : `Delete contact & ${deletePrompt.followingTaskCount} tasks`,
+                      ? 'Move contact and task to Trash'
+                      : `Move contact and ${deletePrompt.followingTaskCount} tasks to Trash`,
                   icon: Trash2,
                   destructive: true,
                   disabled: mutationBusy,
@@ -1998,11 +1998,11 @@ export function ContactsScreen({
         destructive
         title={
           deletePrompt
-            ? `Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`
-            : 'Delete contact?'
+            ? `Move ${formatContactDisplayName(deletePrompt.contact, 'first')} to Trash?`
+            : 'Move contact to Trash?'
         }
-        message="This contact is in a synced Address Book. Deleting it here will also delete it from the connected provider on the next sync."
-        confirmLabel="Delete"
+        message="This contact is in a synced Address Book. Moving it to Trash here will also delete it from the connected provider on the next sync."
+        confirmLabel="Move to Trash"
         cancelLabel="Cancel"
         busy={mutationBusy}
         onConfirm={() => {
@@ -2021,11 +2021,11 @@ export function ContactsScreen({
         destructive
         title={
           bulkSyncedDeleteTargets && bulkSyncedDeleteTargets.length === 1
-            ? `Delete ${bulkSyncedDeleteTargets[0]!.displayName}?`
-            : `Delete ${bulkSyncedDeleteTargets?.length ?? 0} contacts?`
+            ? `Move ${bulkSyncedDeleteTargets[0]!.displayName} to Trash?`
+            : `Move ${bulkSyncedDeleteTargets?.length ?? 0} contacts to Trash?`
         }
-        message="Your selection includes contacts in a synced Address Book. Deleting them here will also delete them from the connected provider on the next sync."
-        confirmLabel="Delete"
+        message="Your selection includes contacts in a synced Address Book. Moving them to Trash here will also delete them from the connected provider on the next sync."
+        confirmLabel="Move to Trash"
         cancelLabel="Cancel"
         busy={mutationBusy}
         onConfirm={() => {

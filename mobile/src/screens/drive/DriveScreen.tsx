@@ -1158,12 +1158,12 @@ export function DriveScreen({
     async (item: DriveTrashItem) => {
       const name = item.original_path.split('/').filter(Boolean).at(-1) ?? item.original_path;
       const ok = await runConfirmDestructive({
-        title: `Delete “${name}” forever?`,
+        title: `Delete “${name}” permanently?`,
         message: 'This can’t be undone.',
-        confirmLabel: 'Delete forever',
+        confirmLabel: 'Delete permanently',
       });
       if (ok) {
-        await runTrashAction(item.id, (client) => deleteDriveTrashItem(client, item.id), `Deleted “${name}” forever`);
+        await runTrashAction(item.id, (client) => deleteDriveTrashItem(client, item.id), `Deleted “${name}” permanently`);
       }
     },
     [runConfirmDestructive, runTrashAction],

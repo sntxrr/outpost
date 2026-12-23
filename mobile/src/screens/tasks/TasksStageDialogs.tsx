@@ -289,7 +289,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
         : mode?.kind === 'rename'
           ? 'Rename Stage'
           : mode?.kind === 'delete'
-            ? `Delete “${mode.stage.name}” Stage?`
+            ? `Delete “${mode.stage.name}” Stage permanently?`
             : mode?.kind === 'reorder'
               ? 'Reorder Stages'
               : '';
@@ -440,7 +440,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                       disabled={isOffline || busy}
                       onPress={() => onChangeMode({ kind: 'delete', stage: mode.stage })}
                       accessibilityRole="button"
-                      accessibilityLabel="Delete Stage"
+                      accessibilityLabel="Delete Stage permanently"
                       accessibilityState={{ disabled: isOffline || busy }}
                       style={({ pressed }) => [
                         styles.menuRow,
@@ -454,7 +454,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                     >
                       <Trash2 size={16} color={colors.statusErr} strokeWidth={2} />
                       <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
-                        Delete Stage
+                        Delete Stage permanently
                       </Text>
                     </Pressable>
                   ) : (
@@ -625,7 +625,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                       disabled={isOffline || busy || !transferToStageId}
                       onPress={() => void handleConfirmDelete()}
                       accessibilityRole="button"
-                      accessibilityLabel="Delete Stage"
+                      accessibilityLabel="Delete Stage permanently"
                       accessibilityState={{ disabled: isOffline || busy || !transferToStageId }}
                       style={[
                         styles.primaryBtn,
@@ -640,7 +640,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                         <ActivityIndicator size="small" color={colors.accentFg} />
                       ) : (
                         <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                          Delete Stage
+                          Delete Stage permanently
                         </Text>
                       )}
                     </Pressable>

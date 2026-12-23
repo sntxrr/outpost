@@ -236,7 +236,7 @@ export function ContactsBulkBar({
         id: 'delete',
         scope: 'both',
         placement: single ? 'overflow' : 'primary',
-        label: 'Delete',
+        label: 'Move to Trash',
         icon: Trash2,
         tone: 'danger',
         destructive: true,
@@ -246,7 +246,7 @@ export function ContactsBulkBar({
           : isOffline && !canDeleteOffline
             ? offlineDetail
             : undefined,
-        accessibilityLabel: 'Delete selected contacts',
+        accessibilityLabel: 'Move selected contacts to Trash',
         accessibilityHint: guards.deleteDisabledReason ?? undefined,
         testID: 'contacts-bulk-delete',
         onPress: () => {

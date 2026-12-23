@@ -2796,7 +2796,7 @@ function CalendarScreenInner({
     if (!ev.readOnly) {
       actions.push({
         id: 'delete',
-        label: 'Delete',
+        label: 'Move to Trash',
         icon: Trash2,
         tone: 'danger',
         onPress: () => void handleAgendaDeleteEvent(ev),

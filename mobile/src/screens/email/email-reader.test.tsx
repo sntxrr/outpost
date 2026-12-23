@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
@@ -2702,6 +2702,8 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       expect(conversationQueries).toContainEqual({ include_trash: true });
 
       const deleteBtn = screen.getByTestId('email-reader-slot-trash');
+      expect(deleteBtn.props.accessibilityLabel).toBe('Delete permanently');
+      expect(within(deleteBtn).getByText('Delete permanently')).toBeTruthy();
       await fireEvent.press(deleteBtn);
 
       expect(await screen.findByTestId('email-reader-permanent-delete-confirm')).toBeTruthy();

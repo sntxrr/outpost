@@ -1162,7 +1162,7 @@ export function EmailThreadView({
     readonly onlineOnly: boolean;
   } =
     resolvedFolderRole === 'trash' || resolvedFolderRole === 'spam'
-      ? { kind: 'delete', label: 'Delete forever', onlineOnly: true }
+      ? { kind: 'delete', label: 'Delete permanently', onlineOnly: true }
       : { kind: 'trash', label: 'Trash', onlineOnly: false };
 
   const snoozePresets = useMemo(() => buildSnoozePresets(now), [now]);
@@ -1241,7 +1241,7 @@ export function EmailThreadView({
           >
             <Trash2 size={19} color={colors.textSecondary} strokeWidth={1.8} />
             <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-              {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
+              {primaryTrashAction.kind === 'delete' ? 'Delete permanently' : 'Trash'}
             </Text>
           </Pressable>
 

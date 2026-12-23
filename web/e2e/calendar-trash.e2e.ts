@@ -44,18 +44,18 @@ test('moves Calendar events and recurring series to Trash, searches in:trash, re
 
   // Trash standalone event -> disappears from grid and shows Undo toast.
   await page.getByRole('button', { name: 'Dentist Visit', exact: true }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByRole('button', { name: 'Dentist Visit', exact: true })).toHaveCount(0);
   await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Dentist Visit" to Trash' })).toBeVisible();
 
   // Trash second standalone event.
   await page.getByRole('button', { name: 'Design Review', exact: true }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByRole('button', { name: 'Design Review', exact: true })).toHaveCount(0);
 
   // Delete entire recurring series -> moves to Trash.
   await page.getByRole('button', { name: 'Daily Sync', exact: true }).first().click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   const confirmSeries = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirmSeries.getByRole('radio', { name: 'Entire series' }).check();
   await confirmSeries.getByRole('button', { name: 'Move to Trash', exact: true }).click();
@@ -573,7 +573,7 @@ test('moves recurring occurrence and following deletes to Calendar Trash, search
 
   // 1. Delete "This occurrence" (Tue Mar 16) -> dialog says Move to Trash with zero permanent caveats, Undo restores it.
   await standup.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   const dialog = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByTestId('calendar-delete-trash-note')).toHaveText('This moves this occurrence to Trash for 30 days.');
@@ -587,7 +587,7 @@ test('moves recurring occurrence and following deletes to Calendar Trash, search
 
   // 2. Delete "This and following occurrences" (Thu Mar 18..Fri Mar 19) -> verify in Trash & in:trash search -> restore re-attaches.
   await standup.nth(3).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(dialog).toBeVisible();
   await dialog.getByRole('radio', { name: 'This and following occurrences' }).check();
   await expect(dialog.getByTestId('calendar-delete-trash-note')).toHaveText('This moves this and all following occurrences to Trash for 30 days.');
@@ -613,7 +613,7 @@ test('moves recurring occurrence and following deletes to Calendar Trash, search
 
   // 3. Delete "This occurrence", edit parent series title, then restore -> falls back to standalone Event alongside renamed series!
   await standup.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(standup).toHaveCount(4);
 
@@ -680,7 +680,7 @@ test('chains ETags when two occurrences of one recurring series are deleted back
 
   // Delete Tuesday's occurrence (first DELETE is held in flight; Tuesday hides optimistically immediately!).
   await standup.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   const dialog = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await firstDeleteStarted;
@@ -688,7 +688,7 @@ test('chains ETags when two occurrences of one recurring series are deleted back
 
   // Immediately delete Wednesday's occurrence while Tuesday's DELETE is still in flight.
   await standup.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(standup).toHaveCount(2);
 

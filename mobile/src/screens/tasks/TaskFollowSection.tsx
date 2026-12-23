@@ -247,7 +247,7 @@ export function TaskFollowSection({
               disabled={disabled || deletingTask}
               onPress={() => void onDeleteTask()}
               accessibilityRole="button"
-              accessibilityLabel="Delete task"
+              accessibilityLabel="Move to Trash"
               style={({ pressed }) => [
                 styles.deletedBtn,
                 {
@@ -259,7 +259,7 @@ export function TaskFollowSection({
             >
               <Trash2 size={13} color={colors.statusErr} strokeWidth={2} />
               <Text style={[typography.caption, { color: colors.statusErr }]}>
-                Delete
+                Move to Trash
               </Text>
             </Pressable>
           </View>

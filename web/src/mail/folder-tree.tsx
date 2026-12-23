@@ -168,7 +168,7 @@ export const mailFolderMenuActions = defineContextMenuActions<MailFolderMenuTarg
   },
   {
     id: 'delete',
-    label: 'Delete',
+    label: 'Delete permanently',
     scope: 'any',
     tone: 'danger',
     separatorBefore: true,

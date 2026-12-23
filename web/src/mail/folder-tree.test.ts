@@ -34,7 +34,7 @@ function makeTarget(overrides: Partial<MailFolderMenuTarget> = {}): MailFolderMe
 }
 
 describe('mailFolderMenuActions', () => {
-  it('offers New folder inside, Rename, and a separated danger Delete for custom folders', () => {
+  it('offers New folder inside, Rename, and a separated danger Delete permanently for custom folders', () => {
     const entries = resolveContextMenuEntries(mailFolderMenuActions, {
       target: makeTarget(),
       count: 1,
@@ -43,7 +43,7 @@ describe('mailFolderMenuActions', () => {
       'New folder inside',
       'Rename',
       '---',
-      'Delete',
+      'Delete permanently',
     ]);
     const deleteEntry = entries.find((entry) => entry.kind === 'item' && entry.id === 'delete');
     expect(deleteEntry?.kind === 'item' && deleteEntry.tone).toBe('danger');
@@ -71,7 +71,7 @@ describe('mailFolderMenuActions', () => {
       'New folder inside',
       'Rename',
       '---',
-      'Delete',
+      'Delete permanently',
     ]);
     const moveEntry = entries[0];
     expect(moveEntry?.kind).toBe('item');

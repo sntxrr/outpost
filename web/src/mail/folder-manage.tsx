@@ -172,7 +172,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
       role="alertdialog"
     >
       <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
-      <h1 id={titleID}>Delete “{folderLabel(folder)}”?</h1>
+      <h1 id={titleID}>Delete “{folderLabel(folder)}” permanently?</h1>
       {hasMail ? (
         <p>
           This folder has {count === 1 ? '1 message' : `${count} messages`}. Move {count === 1 ? 'it' : 'them'} to
@@ -197,7 +197,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
             disabled={del.isPending}
             onClick={() => del.mutate(folder.id, { onSuccess: () => modal.closeDialog() })}
           >
-            {del.isPending ? 'Deleting…' : 'Delete folder'}
+            {del.isPending ? 'Deleting…' : 'Delete folder permanently'}
           </button>
         )}
       </div>

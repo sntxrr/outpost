@@ -39,7 +39,7 @@ export interface NotesDrawerContentProps {
   readonly activeScopeId: string;
   readonly tags: readonly NotesTagCount[];
   readonly activeTags: readonly string[];
-  /** Folder management and Recently deleted need a connection. */
+  /** Folder management and Trash need a connection. */
   readonly isOffline?: boolean;
   readonly onSelectScope: (scopeId: string) => void;
   readonly onToggleTag: (tag: string) => void;
@@ -57,9 +57,9 @@ type FolderEdit =
 
 /**
  * Notes App Drawer (opened from the header title caret), matching web's folders pane:
- * All notes, Pinned (live count badge), Scratchpad, the folders inside the Notes
- * folder with note counts, New folder, `#tag`s (multi-select, OR), and Recently
- * deleted. Long-press a folder to rename or delete it.
+ * All notes, Recent, Pinned (plain muted count), Scratchpad, the folders inside the Notes
+ * folder with note counts, New folder, `#tag`s (multi-select, OR), and Trash.
+ * Long-press a folder to rename or move it to Trash.
  */
 export function NotesDrawerContent({
   folders,
@@ -110,7 +110,6 @@ export function NotesDrawerContent({
     id,
     label,
     count,
-    badge = false,
     icon: Icon,
     rowTestID,
     depth = 0,
@@ -120,8 +119,6 @@ export function NotesDrawerContent({
     readonly id: string;
     readonly label: string;
     readonly count?: number;
-    /** Shows the count as an accent badge (Pinned) rather than a muted number. */
-    readonly badge?: boolean;
     readonly icon: React.ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
     readonly rowTestID: string;
     readonly depth?: number;
@@ -174,27 +171,16 @@ export function NotesDrawerContent({
             {label}
           </Text>
           {count !== undefined && count > 0 ? (
-            badge ? (
-              <View
-                testID={`${rowTestID}-badge`}
-                style={[styles.badge, { backgroundColor: colors.accent, borderRadius: radii.pill }]}
-              >
-                <Text style={[typography.micro, styles.tabular, { color: colors.accentFg }]}>
-                  {count > 999 ? '999+' : count}
-                </Text>
-              </View>
-            ) : (
-              <Text
-                testID={`${rowTestID}-count`}
-                style={[
-                  typography.monoSmall,
-                  styles.tabular,
-                  { color: selected ? colors.accentText : colors.textMuted },
-                ]}
-              >
-                {count}
-              </Text>
-            )
+            <Text
+              testID={`${rowTestID}-count`}
+              style={[
+                typography.monoSmall,
+                styles.tabular,
+                { color: selected ? colors.accentText : colors.textMuted },
+              ]}
+            >
+              {count}
+            </Text>
           ) : null}
         </Pressable>
       </View>
@@ -263,14 +249,14 @@ export function NotesDrawerContent({
             void onDeleteFolder?.(folder);
           }}
           accessibilityRole="button"
-          accessibilityLabel={`Delete ${folder.name}`}
+          accessibilityLabel={`Move ${folder.name} to Trash`}
           style={({ pressed }) => [
             styles.actionChip,
             { borderRadius: radii.sm, borderColor: colors.borderHairline, backgroundColor: pressed ? colors.bgHover : colors.bgSubtle },
           ]}
         >
           <Trash2 size={13} color={colors.statusErr} strokeWidth={2} />
-          <Text style={[typography.caption, { color: colors.statusErr }]}>Delete</Text>
+          <Text style={[typography.caption, { color: colors.statusErr }]}>Move to Trash</Text>
         </Pressable>
       </View>
     );
@@ -342,7 +328,6 @@ export function NotesDrawerContent({
         id: PINNED_NOTES_SCOPE,
         label: 'Pinned',
         count: counts.pinned,
-        badge: true,
         icon: Pin,
         rowTestID: 'notes-view-pinned',
       })}
@@ -466,7 +451,7 @@ export function NotesDrawerContent({
         <View style={styles.deletedWrap}>
           {renderRow({
             id: RECENTLY_DELETED_SCOPE,
-            label: 'Recently deleted',
+            label: 'Trash',
             icon: Trash2,
             rowTestID: 'notes-view-deleted',
           })}
@@ -516,13 +501,6 @@ const styles = StyleSheet.create({
   },
   tabular: {
     fontVariant: ['tabular-nums'],
-  },
-  badge: {
-    minWidth: 20,
-    height: 20,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   editRow: {
     paddingRight: 6,

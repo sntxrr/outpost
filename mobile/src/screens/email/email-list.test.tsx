@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
 import { Animated, Dimensions, PanResponder, StyleSheet } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
@@ -1318,6 +1318,7 @@ describe('EmailDrawerContent (unified views, distinct Outbox vs Waiting to send,
     await fireEvent.press(screen.getByTestId('email-drawer-folder-menu-mfl_trash_1'));
     await fireEvent.press(screen.getByTestId('email-folder-action-empty'));
     expect(screen.getByTestId('email-folder-confirm-grab-handle')).toBeTruthy();
+    expect(within(screen.getByTestId('email-folder-confirm-confirm')).getByText('Empty Trash')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('email-folder-confirm-confirm'));
     expect(onEmptyFolder).toHaveBeenCalledWith('mfl_trash_1');
 
@@ -5462,9 +5463,10 @@ describe('Mobile Email delete-safety and unowned remote draft Discard (#1330)', 
         });
       });
 
-      // 2. Opening a Trash conversation and tapping Delete in the reader also requires ConfirmSheet (single confirmation)
+      // 2. Opening a Trash conversation and tapping Delete permanently in the reader also requires ConfirmSheet (single confirmation)
       await fireEvent.press(screen.getByTestId('email-row-thr_trash_2'));
       const readerDeleteBtn = await screen.findByTestId('email-reader-slot-trash');
+      expect(within(readerDeleteBtn).getByText('Delete permanently')).toBeTruthy();
       await fireEvent.press(readerDeleteBtn);
       expect(await screen.findByTestId('email-permanent-delete-confirm')).toBeTruthy();
       expect(actionPosts).toHaveLength(2);

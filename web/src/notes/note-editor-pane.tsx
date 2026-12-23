@@ -571,7 +571,7 @@ export function NoteEditorPane({
               </Tip>
             </div>
             {menu && <>
-              {canDelete && menu(doc).remove && <IconButton icon={Trash2} label="Delete note" className="notes-delete-button"
+              {canDelete && menu(doc).remove && <IconButton icon={Trash2} label="Move to Trash" className="notes-delete-button"
                 disabled={working || session.offline} onClick={() => menu(doc).remove?.()} />}
               <NoteMenuButton title={doc.title} className="notes-editor-menu"
                 actions={{

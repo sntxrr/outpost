@@ -2736,7 +2736,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
 
       // Move local Address Book to Trash -> Undo toast appears and atomically restores it under a fresh ID.
       await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_projects'));
-      expect(screen.getByText('Move to Trash')).toBeTruthy();
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).getByText('Move to Trash')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_projects'));
       expect(screen.getByText('Move "Projects" to Trash?')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
@@ -2828,8 +2828,8 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
       });
 
       await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_projects'));
-      expect(screen.queryByText('Move to Trash')).toBeNull();
-      expect(screen.getByText('Delete permanently')).toBeTruthy();
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).queryByText('Move to Trash')).toBeNull();
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).getByText('Delete permanently')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_projects'));
       expect(screen.getByText('Delete "Projects" permanently?')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));

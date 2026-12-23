@@ -492,15 +492,15 @@ test('Right-click context menu on Cards (single & multi-selection) and shared Ta
   await expect(card1).toHaveAttribute('data-selected', 'true');
   await expect(menu.getByRole('menuitem', { name: 'Open' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Check off' })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: 'Move to' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Move to', exact: true })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Due date' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Priority' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Copy link' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: 'Copy T-01' })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Move to Trash' })).toBeVisible();
 
   // Move to -> To Do via context submenu.
-  await menu.getByRole('menuitem', { name: 'Move to' }).hover();
+  await menu.getByRole('menuitem', { name: 'Move to', exact: true }).hover();
   const moveSubmenu = page.getByRole('menu', { name: 'Move to stage' });
   await expect(moveSubmenu).toBeVisible();
   await moveSubmenu.getByRole('menuitem', { name: 'To Do' }).click();
@@ -539,9 +539,9 @@ test('Right-click context menu on Cards (single & multi-selection) and shared Ta
   await dialog.getByTestId('task-dialog-close').click();
   await expect(dialog).toBeHidden();
 
-  // Right-click Delete moves T-02 to Trash.
+  // Right-click Move to Trash moves T-02 to Trash.
   await card2.click({ button: 'right' });
-  await page.getByRole('menu', { name: 'Actions for T-02' }).getByRole('menuitem', { name: 'Delete' }).click();
+  await page.getByRole('menu', { name: 'Actions for T-02' }).getByRole('menuitem', { name: 'Move to Trash' }).click();
   await expect(page.getByTestId('task-card-T-02')).toHaveCount(0);
 });
 

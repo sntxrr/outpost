@@ -320,12 +320,13 @@ const NoteListRow = memo(function NoteListRow({
     () => [
       {
         key: 'delete',
-        label: 'Delete',
+        label: 'Move to Trash',
+        shortLabel: 'Trash',
         tone: 'danger',
         kind: 'removing',
         testID: `note-swipe-delete-${note.id}`,
         commitTestID: `note-swipe-delete-commit-${note.id}`,
-        accessibilityLabel: `Delete ${title}`,
+        accessibilityLabel: `Move ${title} to Trash`,
         icon: (fg) => <Trash2 size={18} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(note),
       },

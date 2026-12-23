@@ -748,15 +748,15 @@ function makeResolvedAction(
     case 'delete':
       return {
         actionKind,
-        label: 'Delete forever',
-        shortLabel: 'Delete',
+        label: 'Delete permanently',
+        shortLabel: 'Delete permanently',
         tone: 'danger',
         onlineOnly: true,
       };
     case 'trash':
       return {
         actionKind,
-        label: 'Trash',
+        label: 'Move to Trash',
         shortLabel: 'Trash',
         tone: 'danger',
         onlineOnly: false,
@@ -2483,7 +2483,7 @@ export async function executeMailTriageAction(
     if (input.isOffline) {
       return {
         status: 'offline_blocked',
-        message: 'Delete forever is only available when online.',
+        message: 'Delete permanently is only available when online.',
       };
     }
     if (!input.apiClient) {
