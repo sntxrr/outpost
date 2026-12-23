@@ -138,11 +138,35 @@ function parseNonNegativeSeq(value: unknown): bigint | undefined {
   return undefined;
 }
 
-async function readJsonSafe(response: Response): Promise<unknown> {
+async function readJsonSafe(response: Response, signal?: AbortSignal): Promise<unknown> {
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  if (!signal) {
+    try {
+      return await response.json();
+    } catch {
+      return undefined;
+    }
+  }
+  let onAbort: (() => void) | null = null;
   try {
-    return await response.json();
+    const abortRace = new Promise<undefined>((resolve) => {
+      onAbort = () => {
+        void response.body?.cancel().catch(() => undefined);
+        resolve(undefined);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    const jsonPromise = response.json().catch(() => undefined);
+    return await Promise.race([jsonPromise, abortRace]);
   } catch {
     return undefined;
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 
@@ -158,6 +182,40 @@ function buildTerminalWipeEvent(
     instanceUrl,
     ...(familyId ? { familyId } : {}),
   };
+}
+
+export async function persistSyncCursorMonotonic(
+  cacheStore: CacheStore,
+  candidateSeq: bigint,
+  timestamp: string,
+): Promise<bigint> {
+  if (typeof cacheStore.withDatabase === 'function') {
+    return cacheStore.withDatabase(async (db) => {
+      const row = await db.getFirst<{ last_seq: string }>(
+        'SELECT last_seq FROM sync_cursor WHERE id = 1',
+      );
+      const existingSeq = row ? parseLatestSeq(row.last_seq) : undefined;
+      if (existingSeq !== undefined && existingSeq > candidateSeq) {
+        return existingSeq;
+      }
+      await db.run(
+        `INSERT INTO sync_cursor (id, last_seq, updated_at)
+         VALUES (1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           last_seq = excluded.last_seq,
+           updated_at = excluded.updated_at`,
+        [candidateSeq.toString(), timestamp],
+      );
+      return candidateSeq;
+    });
+  }
+  const existing = await cacheStore.getSyncCursor();
+  const existingSeq = existing ? parseLatestSeq(existing.lastSeq) : undefined;
+  if (existingSeq !== undefined && existingSeq > candidateSeq) {
+    return existingSeq;
+  }
+  await cacheStore.setSyncCursor(candidateSeq, timestamp);
+  return candidateSeq;
 }
 
 function buildSyncChangesUrl(
@@ -291,15 +349,46 @@ export async function runDeltaCatchUp(
     let refreshedThisPage = false;
     let response: Response;
     let activeLease: HostSlotLease | null = null;
+    let activeReqController: AbortController | null = null;
+    let activeTimedOut = false;
+    let clearRequestGuard: (() => void) | null = null;
 
     const releaseActiveLease = () => {
       activeLease?.release();
       activeLease = null;
     };
 
+    const cleanupRequestGuard = () => {
+      clearRequestGuard?.();
+      clearRequestGuard = null;
+    };
+
+    const handleRequestTimeout = (): DeltaCatchUpResult => {
+      const effectiveError = new Error('Sync catch-up request timed out');
+      if (reachability?.getOsNetworkConnected() === false) {
+        reachability.recordFailure('network_offline');
+      } else if (options.onTimeoutProbe) {
+        void Promise.resolve(options.onTimeoutProbe()).catch(() => undefined);
+      } else {
+        const reason = classifyReachabilityFailure({
+          error: effectiveError,
+          osNetworkConnected: reachability?.getOsNetworkConnected(),
+        });
+        if (reason) {
+          reachability?.recordFailure(reason);
+        }
+      }
+      return {
+        status: 'error',
+        retryable: true,
+        error: effectiveError,
+      };
+    };
+
     try {
       for (;;) {
         const url = buildSyncChangesUrl(baseUrl, currentCursor, pageLimit, options.pillars);
+        cleanupRequestGuard();
         releaseActiveLease();
         if (scheduler) {
           try {
@@ -313,7 +402,8 @@ export async function runDeltaCatchUp(
         }
 
         const reqController = new AbortController();
-        let timedOut = false;
+        activeReqController = reqController;
+        activeTimedOut = false;
         const onOuterAbort = () => reqController.abort();
         if (signal?.aborted) {
           reqController.abort();
@@ -323,10 +413,16 @@ export async function runDeltaCatchUp(
         const timeoutHandle =
           requestTimeoutMs > 0 && !reqController.signal.aborted
             ? clock.setTimeout(() => {
-                timedOut = true;
+                activeTimedOut = true;
                 reqController.abort();
               }, requestTimeoutMs)
             : null;
+        clearRequestGuard = () => {
+          if (timeoutHandle !== null) {
+            clock.clearTimeout(timeoutHandle);
+          }
+          signal?.removeEventListener('abort', onOuterAbort);
+        };
 
         try {
           response = await fetchImpl(url, {
@@ -340,49 +436,30 @@ export async function runDeltaCatchUp(
             cache: 'no-store',
           });
         } catch (error) {
+          cleanupRequestGuard();
           releaseActiveLease();
-          if (signal?.aborted || (!timedOut && isAbortError(error))) {
+          if (signal?.aborted || (!activeTimedOut && isAbortError(error))) {
             return { status: 'aborted' };
           }
-          const effectiveError = timedOut
-            ? new Error('Sync catch-up request timed out')
-            : error;
-          if (timedOut) {
-            if (reachability?.getOsNetworkConnected() === false) {
-              reachability.recordFailure('network_offline');
-            } else if (options.onTimeoutProbe) {
-              void Promise.resolve(options.onTimeoutProbe()).catch(() => undefined);
-            } else {
-              const reason = classifyReachabilityFailure({
-                error: effectiveError,
-                osNetworkConnected: reachability?.getOsNetworkConnected(),
-              });
-              if (reason) {
-                reachability?.recordFailure(reason);
-              }
-            }
-          } else {
-            const reason = classifyReachabilityFailure({
-              error: effectiveError,
-              osNetworkConnected: reachability?.getOsNetworkConnected(),
-            });
-            if (reason) {
-              reachability?.recordFailure(reason);
-            }
+          if (activeTimedOut) {
+            return handleRequestTimeout();
+          }
+          const reason = classifyReachabilityFailure({
+            error,
+            osNetworkConnected: reachability?.getOsNetworkConnected(),
+          });
+          if (reason) {
+            reachability?.recordFailure(reason);
           }
           return {
             status: 'error',
             retryable: true,
-            error: effectiveError,
+            error,
           };
-        } finally {
-          if (timeoutHandle !== null) {
-            clock.clearTimeout(timeoutHandle);
-          }
-          signal?.removeEventListener('abort', onOuterAbort);
         }
 
         if (signal?.aborted) {
+          cleanupRequestGuard();
           void response.body?.cancel().catch(() => undefined);
           return { status: 'aborted' };
         }
@@ -390,6 +467,7 @@ export async function runDeltaCatchUp(
         // Any non-5xx HTTP response proves the Instance answered over TLS.
         const httpFailureReason = classifyReachabilityFailure({ status: response.status });
         if (httpFailureReason) {
+          cleanupRequestGuard();
           void response.body?.cancel().catch(() => undefined);
           reachability?.recordFailure(httpFailureReason);
           return {
@@ -402,7 +480,14 @@ export async function runDeltaCatchUp(
         reachability?.recordSuccess(nowIso());
 
         if (response.status === 426) {
-          const body = await readJsonSafe(response);
+          const body = await readJsonSafe(response, reqController.signal);
+          cleanupRequestGuard();
+          if (signal?.aborted) {
+            return { status: 'aborted' };
+          }
+          if (activeTimedOut) {
+            return handleRequestTimeout();
+          }
           const problem = parseProblemDetails(body);
           const details = parseAppTooOld(problem);
           onAppTooOld?.(details);
@@ -413,6 +498,7 @@ export async function runDeltaCatchUp(
         }
 
         if (response.status === 401) {
+          cleanupRequestGuard();
           void response.body?.cancel().catch(() => undefined);
           releaseActiveLease();
           if (refreshedThisPage) {
@@ -474,8 +560,15 @@ export async function runDeltaCatchUp(
       }
 
       if (response.status === 410) {
-        const body = await readJsonSafe(response);
+        const body = await readJsonSafe(response, activeReqController?.signal);
+        cleanupRequestGuard();
         releaseActiveLease();
+        if (signal?.aborted) {
+          return { status: 'aborted' };
+        }
+        if (activeTimedOut) {
+          return handleRequestTimeout();
+        }
         const problem = parseProblemDetails(body);
         const prunedBeforeSeq = parseNonNegativeSeq(problem?.pruned_before_seq);
         const latestSeq = parseNonNegativeSeq(problem?.latest_seq);
@@ -483,8 +576,15 @@ export async function runDeltaCatchUp(
       }
 
       if (!response.ok) {
-        const body = await readJsonSafe(response);
+        const body = await readJsonSafe(response, activeReqController?.signal);
+        cleanupRequestGuard();
         releaseActiveLease();
+        if (signal?.aborted) {
+          return { status: 'aborted' };
+        }
+        if (activeTimedOut) {
+          return handleRequestTimeout();
+        }
         const problem = parseProblemDetails(body);
         if (problem?.code === 'app_too_old') {
           const details = parseAppTooOld(problem);
@@ -502,8 +602,17 @@ export async function runDeltaCatchUp(
         };
       }
 
-      const rawBody = (await readJsonSafe(response)) as RawSyncChangesPayload | undefined;
+      const rawBody = (await readJsonSafe(response, activeReqController?.signal)) as
+        | RawSyncChangesPayload
+        | undefined;
+      cleanupRequestGuard();
       releaseActiveLease();
+      if (signal?.aborted) {
+        return { status: 'aborted' };
+      }
+      if (activeTimedOut) {
+        return handleRequestTimeout();
+      }
       if (!rawBody || typeof rawBody !== 'object') {
         return {
           status: 'error',
@@ -543,24 +652,25 @@ export async function runDeltaCatchUp(
           return rebuildCacheOnly('non_advancing_page', { latestSeq: latestSeq ?? currentCursor });
         }
         currentCursor = maxItemSeq;
-        await cacheStore.setSyncCursor(currentCursor, nowIso());
+        await persistSyncCursorMonotonic(cacheStore, currentCursor, nowIso());
         continue;
       }
 
       const finalSeq =
         latestSeq !== undefined && latestSeq > maxItemSeq ? latestSeq : maxItemSeq;
-      currentCursor = finalSeq;
-      await cacheStore.setSyncCursor(currentCursor, nowIso());
+      const persistedSeq = await persistSyncCursorMonotonic(cacheStore, finalSeq, nowIso());
+      currentCursor = persistedSeq;
 
       return {
         status: 'caught_up',
         previousCursor,
-        cursor: currentCursor.toString(),
+        cursor: persistedSeq.toString(),
         changesApplied: allChanges.length,
         pagesFetched,
         changes: allChanges,
       };
     } finally {
+      cleanupRequestGuard();
       releaseActiveLease();
     }
   }

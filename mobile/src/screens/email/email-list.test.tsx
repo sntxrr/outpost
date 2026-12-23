@@ -7,8 +7,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
   clearAuthorizedImageCache,
+  MobileRuntimeProvider,
   RootProviders,
   type AuthSessionState,
+  type MobileRuntimeContextValue,
 } from '@/core';
 import { AppShell, resetComposerBus, subscribeComposerRequests, type ComposerLaunchRequest } from '@/navigation';
 import { BottomChromeInsetProvider } from '@/layout';
@@ -31,7 +33,12 @@ import {
   createNodeBinaryFileStore,
   createNodeSqliteDriver,
 } from '@/storage/node-sqlite-adapter';
-import { createInstanceReachabilityTracker } from '@/sync';
+import {
+  createInstanceReachabilityTracker,
+  type SyncEngineEvent,
+  type SyncEngineEventListener,
+  type SyncEngineListener,
+} from '@/sync';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 import type { OutpostApiClient, components } from '@outpost/api-client';
 
@@ -3939,5 +3946,481 @@ describe('Android Fabric view-tree stability in EmailListPane & EmailScreen (#13
       timestampSpy.mockRestore();
       await view.unmount();
     }
+  });
+});
+
+describe('Email pull-to-refresh upstream sync and SSE job.updated sequencing (#1312)', () => {
+  function createMailAccount(
+    id: string,
+    state: components['schemas']['MailAccountResource']['state'],
+  ): components['schemas']['MailAccountResource'] {
+    return {
+      id,
+      name: `Account ${id}`,
+      email: `${id}@example.com`,
+      color: '#3b82f6',
+      provider: 'fastmail',
+      protocol: 'imap',
+      auth_kind: 'password',
+      imap_host: 'imap.example.com',
+      imap_port: 993,
+      imap_security: 'tls',
+      imap_username: `${id}@example.com`,
+      has_smtp: true,
+      has_pinned_cert: false,
+      include_in_all_inboxes: true,
+      local_copy_window: '90d',
+      plain_text_default: false,
+      saves_sent_mail: false,
+      search_all_mail: false,
+      smtp_max_message_bytes: 25_000_000,
+      state,
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-19T00:00:00Z',
+      etag: `"${id}-1"`,
+    };
+  }
+
+  function createFolder(
+    id: string,
+    accountId: string,
+    role: components['schemas']['MailFolderResource']['role'] = 'inbox',
+  ): components['schemas']['MailFolderResource'] {
+    const label = role === 'inbox' ? 'INBOX' : 'Projects';
+    return {
+      id,
+      account_id: accountId,
+      delimiter: '/',
+      display_name: label,
+      imap_name: label,
+      role,
+      selectable: true,
+      unread_count: 1,
+      total_count: 5,
+    };
+  }
+
+  it('selects active account in single-account folder view and all non-reauthorization_required accounts (including error) in Unified/Mail Views', () => {
+    const accounts = [
+      createMailAccount('mac_ok', 'ready'),
+      createMailAccount('mac_err', 'error'),
+      createMailAccount('mac_reauth', 'reauthorization_required'),
+    ];
+    const folders = [
+      createFolder('mfl_ok_inbox', 'mac_ok', 'inbox'),
+      createFolder('mfl_err_inbox', 'mac_err', 'inbox'),
+      createFolder('mfl_reauth_inbox', 'mac_reauth', 'inbox'),
+    ];
+
+    expect(
+      mailQueries.resolveMailPullToRefreshAccountIds(
+        { kind: 'folder', id: 'mfl_ok_inbox' },
+        accounts,
+        folders,
+      ),
+    ).toEqual(['mac_ok']);
+
+    // Error account in single-account view still retries sync.
+    expect(
+      mailQueries.resolveMailPullToRefreshAccountIds(
+        { kind: 'folder', id: 'mfl_err_inbox' },
+        accounts,
+        folders,
+      ),
+    ).toEqual(['mac_err']);
+
+    // Paused reauthorization_required account is skipped.
+    expect(
+      mailQueries.resolveMailPullToRefreshAccountIds(
+        { kind: 'folder', id: 'mfl_reauth_inbox' },
+        accounts,
+        folders,
+      ),
+    ).toEqual([]);
+
+    // Unified view and Mail View sync all non-reauthorization_required accounts (retrying error).
+    expect(
+      mailQueries.resolveMailPullToRefreshAccountIds(
+        { kind: 'unified', id: 'all_inboxes' },
+        accounts,
+        folders,
+      ),
+    ).toEqual(['mac_ok', 'mac_err']);
+    expect(
+      mailQueries.resolveMailPullToRefreshAccountIds(
+        { kind: 'mail_view', id: 'vip' },
+        accounts,
+        folders,
+      ),
+    ).toEqual(['mac_ok', 'mac_err']);
+  });
+
+  it('EmailScreen pull-to-refresh sequences flush -> subscribe SSE job.updated -> POST /api/v1/mail/accounts/{id}/sync -> catchUpNow -> mail refetch across Unified and single-account views', async () => {
+    const accounts = [
+      createMailAccount('mac_ok', 'ready'),
+      createMailAccount('mac_err', 'error'),
+      createMailAccount('mac_reauth', 'reauthorization_required'),
+    ];
+    const folders = [
+      createFolder('mfl_ok_inbox', 'mac_ok', 'inbox'),
+      createFolder('mfl_err_inbox', 'mac_err', 'inbox'),
+      createFolder('mfl_reauth_inbox', 'mac_reauth', 'inbox'),
+    ];
+
+    const order: string[] = [];
+    const syncedAccountIds: string[] = [];
+    let listFetches = 0;
+
+    const eventListeners = new Set<SyncEngineEventListener>();
+    const stateListeners = new Set<SyncEngineListener>();
+    const emitJobUpdated = (jobId: string, status: string) => {
+      const payload = { job_id: jobId, kind: 'mail.sync', status };
+      const event: SyncEngineEvent = {
+        event: 'job.updated',
+        data: JSON.stringify(payload),
+        payload,
+      };
+      for (const listener of [...eventListeners]) {
+        listener(event);
+      }
+    };
+
+    const syncEngine = {
+      getSnapshot: jest.fn(() => ({
+        cursor: '10',
+        sseState: 'connected' as const,
+        lastSyncAt: null,
+        reachability: { status: 'online' as const, lastReachableAt: null, reason: null },
+        retryAttempt: 0,
+        lastError: null,
+      })),
+      subscribe: jest.fn((listener: SyncEngineListener) => {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+        };
+      }),
+      subscribeEvents: jest.fn((listener: SyncEngineEventListener) => {
+        order.push('2a:subscribe_events');
+        eventListeners.add(listener);
+        return () => {
+          eventListeners.delete(listener);
+        };
+      }),
+      triggerSyncNow: jest.fn(),
+      catchUpNow: jest.fn(async () => {
+        order.push('3:catch_up');
+        return {
+          status: 'caught_up' as const,
+          previousCursor: '10',
+          cursor: '11',
+          changesApplied: 1,
+          pagesFetched: 1,
+          changes: [],
+        };
+      }),
+    };
+
+    const emptyQueueSnapshot = {
+      items: [],
+      counts: {
+        total: 0,
+        pending: 0,
+        inFlight: 0,
+        conflict: 0,
+        failed: 0,
+        waitingUser: 0,
+        stuck: 0,
+      },
+    };
+    const queueEngine = {
+      getSnapshot: jest.fn(() => emptyQueueSnapshot),
+      subscribe: jest.fn(() => () => undefined),
+      flush: jest.fn(async () => {
+        order.push('1:flush');
+        return emptyQueueSnapshot;
+      }),
+    };
+
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/preferences') {
+          return { data: {}, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return { data: { items: accounts }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/folders') {
+          return { data: { items: folders }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/views') {
+          return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/follow-ups/counts') {
+          return {
+            data: { due_count: 0, waiting_count: 0 },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/mail/snoozes/counts') {
+          return {
+            data: { conversation_count: 0, message_count: 0 },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/mail/drafts/view' || path === '/api/v1/mail/scheduled') {
+          return {
+            data: { items: [], has_more: false, next_cursor: null, total_count: 0 },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/mail/outbox') {
+          return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/vips') {
+          return {
+            data: { items: [], resolved_emails: [] },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/conversations' || path === '/api/v1/mail/messages') {
+          listFetches += 1;
+          if (order.length > 0) {
+            order.push('4:refetch');
+          }
+          return {
+            data: {
+              items: [
+                makeConversation({
+                  id: 'thr_ptr_1',
+                  latest_message_id: 'msg_ptr_1',
+                  subject: 'Pull to Refresh Subject',
+                }),
+              ],
+              has_more: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { data: {}, response: new Response(null, { status: 200 }) };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/mail/accounts/{id}/sync') {
+          const accountId = opts?.params?.path?.id ?? '';
+          expect(eventListeners.size).toBeGreaterThan(0);
+          syncedAccountIds.push(accountId);
+          order.push(`2b:post_${accountId}`);
+          return {
+            data: { job_id: `job_${accountId}` },
+            response: new Response(null, { status: 202 }),
+          };
+        }
+        if (path === '/api/v1/mail/sender-photos') {
+          return { data: { photos: {} }, response: new Response(null, { status: 200 }) };
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    const mobileRuntime = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController: null,
+      storage: null,
+      syncEngine: syncEngine as unknown as MobileRuntimeContextValue['syncEngine'],
+      queueEngine: queueEngine as unknown as MobileRuntimeContextValue['queueEngine'],
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: jest.fn(async () => true),
+      retryCredentialUnlock: jest.fn(async () => undefined),
+    } satisfies MobileRuntimeContextValue;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <MobileRuntimeProvider value={mobileRuntime}>
+              <AppShell activeRoute="email" onNavigate={jest.fn()}>
+                <EmailScreen
+                  apiClient={apiClient}
+                  queueEngine={queueEngine as never}
+                  queryClient={queryClient}
+                />
+              </AppShell>
+            </MobileRuntimeProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-row-thr_ptr_1')).toBeTruthy();
+      });
+      const fetchesBeforePull = listFetches;
+      order.length = 0;
+
+      const list = screen.getByTestId('email-section-list');
+      const refreshControl = list.props.refreshControl as React.ReactElement<{
+        refreshing: boolean;
+        onRefresh: () => void;
+      }>;
+      expect(refreshControl.props.refreshing).toBe(false);
+
+      // Pull to refresh in Unified All Inboxes: flushes queue -> subscribes SSE -> POSTs mac_ok + mac_err (skips mac_reauth).
+      await act(async () => {
+        refreshControl.props.onRefresh();
+      });
+
+      await waitFor(() => {
+        expect(syncedAccountIds).toEqual(['mac_ok', 'mac_err']);
+      });
+      // Still waiting for SSE job.updated -> catchUpNow has NOT started yet!
+      expect(syncEngine.catchUpNow).not.toHaveBeenCalled();
+      expect(syncEngine.triggerSyncNow).not.toHaveBeenCalled();
+
+      // Complete both upstream jobs via SSE job.updated -> catchUpNow & refetch finish!
+      await act(async () => {
+        emitJobUpdated('job_mac_ok', 'running');
+        emitJobUpdated('job_mac_ok', 'succeeded');
+        emitJobUpdated('job_mac_err', 'succeeded');
+      });
+
+      await waitFor(() => {
+        expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(1);
+        expect(listFetches).toBeGreaterThan(fetchesBeforePull);
+        const rc = screen.getByTestId('email-section-list').props.refreshControl as React.ReactElement<{
+          refreshing: boolean;
+        }>;
+        expect(rc.props.refreshing).toBe(false);
+      });
+
+      // Verify strict 4-step sequence.
+      expect(order.indexOf('1:flush')).toBe(0);
+      expect(order.indexOf('2a:subscribe_events')).toBe(1);
+      expect(order.indexOf('2b:post_mac_ok')).toBeGreaterThan(1);
+      expect(order.indexOf('2b:post_mac_err')).toBeGreaterThan(1);
+      expect(order.indexOf('3:catch_up')).toBeGreaterThan(order.indexOf('2b:post_mac_ok'));
+      expect(order.indexOf('3:catch_up')).toBeGreaterThan(order.indexOf('2b:post_mac_err'));
+      expect(order.indexOf('4:refetch')).toBeGreaterThan(order.indexOf('3:catch_up'));
+      expect(eventListeners.size).toBe(0);
+
+      // Now switch to single-account folder view (`mfl_ok_inbox`) and pull to refresh:
+      // only the active account (`mac_ok`) must be synced.
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await fireEvent.press(await screen.findByTestId('email-drawer-account-toggle-mac_ok'));
+      await fireEvent.press(await screen.findByTestId('email-drawer-folder-mfl_ok_inbox'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-row-thr_ptr_1')).toBeTruthy();
+      });
+
+      syncedAccountIds.length = 0;
+      const folderRefreshControl = screen.getByTestId('email-section-list').props
+        .refreshControl as React.ReactElement<{ onRefresh: () => void }>;
+      await act(async () => {
+        folderRefreshControl.props.onRefresh();
+      });
+      await waitFor(() => {
+        expect(syncedAccountIds).toEqual(['mac_ok']);
+      });
+      await act(async () => {
+        emitJobUpdated('job_mac_ok', 'succeeded');
+      });
+      await waitFor(() => {
+        expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(2);
+        const rc = screen.getByTestId('email-section-list').props.refreshControl as React.ReactElement<{
+          refreshing: boolean;
+        }>;
+        expect(rc.props.refreshing).toBe(false);
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('triggerMailUpstreamSync degrades non-fatally when offline or when one account POST fails', async () => {
+    const accounts = [
+      createMailAccount('mac_ok', 'ready'),
+      createMailAccount('mac_err', 'error'),
+    ];
+    const folders = [
+      createFolder('mfl_ok_inbox', 'mac_ok', 'inbox'),
+      createFolder('mfl_err_inbox', 'mac_err', 'inbox'),
+    ];
+
+    const offlinePost = jest.fn();
+    const offlineResult = await mailQueries.triggerMailUpstreamSync({
+      apiClient: { POST: offlinePost } as unknown as OutpostApiClient,
+      isOffline: true,
+      selection: { kind: 'unified', id: 'all_inboxes' },
+      accounts,
+      folders,
+      syncEngine: null,
+      maxWaitMs: 7_000,
+    });
+    expect(offlineResult).toEqual({ enqueuedJobIds: [], completedJobIds: [], timedOut: false });
+    expect(offlinePost).not.toHaveBeenCalled();
+
+    const eventListeners = new Set<SyncEngineEventListener>();
+    const syncEngine = {
+      getSnapshot: () => ({
+        cursor: '1',
+        sseState: 'connected' as const,
+        lastSyncAt: null,
+        reachability: { status: 'online' as const, lastReachableAt: null, reason: null },
+        retryAttempt: 0,
+        lastError: null,
+      }),
+      subscribe: () => () => undefined,
+      subscribeEvents: (listener: SyncEngineEventListener) => {
+        eventListeners.add(listener);
+        return () => eventListeners.delete(listener);
+      },
+    };
+    const apiClient = {
+      POST: jest.fn(async (_path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id;
+        if (id === 'mac_err') {
+          throw new Error('upstream timeout');
+        }
+        // Fast completion before POST resolves proves subscribe-before-POST ordering.
+        const payload = { job_id: 'job_ok_fast', kind: 'mail.sync', status: 'succeeded' };
+        for (const listener of [...eventListeners]) {
+          listener({ event: 'job.updated', data: JSON.stringify(payload), payload });
+        }
+        return { data: { job_id: 'job_ok_fast' }, response: new Response(null, { status: 202 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const partialResult = await mailQueries.triggerMailUpstreamSync({
+      apiClient,
+      isOffline: false,
+      selection: { kind: 'unified', id: 'all_inboxes' },
+      accounts,
+      folders,
+      syncEngine,
+      maxWaitMs: 7_000,
+    });
+    expect(partialResult).toEqual({
+      enqueuedJobIds: ['job_ok_fast'],
+      completedJobIds: ['job_ok_fast'],
+      timedOut: false,
+    });
+    expect(eventListeners.size).toBe(0);
   });
 });

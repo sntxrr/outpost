@@ -5,7 +5,9 @@ import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { CalendarResource } from '@/calendar-primitives';
+import { MobileRuntimeProvider, type MobileRuntimeContextValue } from '@/core';
 import { AppShell } from '@/navigation';
+import type { SyncEngineEvent, SyncEngineEventListener, SyncEngineListener } from '@/sync';
 import {
   ThemeProvider,
   getPaletteTokens,
@@ -44,6 +46,8 @@ import {
   fetchCalendarTrashPage,
   resetCalendarViewPreferences,
   restoreCalendarTrashItem,
+  selectRefreshableCalendarConnections,
+  triggerCalendarUpstreamSync,
   updateCalendar,
 } from './calendar-queries';
 
@@ -1544,5 +1548,457 @@ describe('Slice 6: CalendarScreen Part 2 integration', () => {
     expect(screen.getByText('Page One Event')).toBeTruthy();
     expect(trashCalls).toBe(2);
     expect(screen.queryByTestId('calendar-trash-load-more')).toBeNull();
+  });
+});
+
+describe('Calendar pull-to-refresh upstream sync and SSE job.updated sequencing (#1312)', () => {
+  it('selects only refreshable calendar-bearing connections (ical_feed, caldav, google) excluding reauthorization_required, non-refreshable, and contacts-only connections', () => {
+    const connections: CalendarSyncConnection[] = [
+      {
+        id: 'con_feed',
+        name: 'Team Holidays',
+        kind: 'ical_feed',
+        origin: 'https://example.com/holidays.ics',
+        calendar_id: 'cal_feed',
+        state: 'ready',
+        refreshable: true,
+      },
+      {
+        id: 'con_feed_unrefreshable',
+        name: 'Broken Feed',
+        kind: 'ical_feed',
+        origin: 'https://example.com/broken.ics',
+        calendar_id: 'cal_broken_feed',
+        state: 'ready',
+        refreshable: false,
+      },
+      {
+        id: 'con_caldav_err',
+        name: 'Fastmail',
+        kind: 'caldav',
+        origin: 'https://caldav.fastmail.com',
+        calendar_id: '',
+        state: 'error',
+        refreshable: true,
+        collections: [
+          {
+            id: 'col_1',
+            name: 'Work',
+            pillar: 'calendar',
+            calendar_id: 'cal_fm',
+            followed: true,
+            available: true,
+            read_only: false,
+            remote_writable: true,
+            writable: true,
+            dav_exposed: false,
+          },
+        ],
+      },
+      {
+        id: 'con_google_ok',
+        name: 'Google',
+        kind: 'google',
+        origin: 'https://www.googleapis.com',
+        calendar_id: '',
+        state: 'empty_guard',
+        refreshable: true,
+      },
+      {
+        id: 'con_google_reauth',
+        name: 'Expired Google',
+        kind: 'google',
+        origin: 'https://www.googleapis.com',
+        calendar_id: '',
+        state: 'reauthorization_required',
+        refreshable: true,
+      },
+      {
+        id: 'con_contacts_only',
+        name: 'CardDAV Only',
+        kind: 'caldav',
+        origin: 'https://carddav.example.com',
+        calendar_id: '',
+        state: 'ready',
+        refreshable: true,
+        collections: [
+          {
+            id: 'col_contacts',
+            name: 'Contacts',
+            pillar: 'contacts',
+            address_book_id: 'ab_1',
+            followed: true,
+            available: true,
+            read_only: false,
+            remote_writable: true,
+            writable: true,
+            dav_exposed: false,
+          },
+        ],
+      },
+    ];
+
+    const selected = selectRefreshableCalendarConnections(connections);
+    expect(selected.map((c) => c.id)).toEqual(['con_feed', 'con_caldav_err', 'con_google_ok']);
+  });
+
+  it('degrades non-fatally on offline mode without issuing any refresh POSTs', async () => {
+    const postSpy = jest.fn();
+    const apiClient = { POST: postSpy } as unknown as OutpostApiClient;
+    const result = await triggerCalendarUpstreamSync({
+      apiClient,
+      isOffline: true,
+      connections: [
+        {
+          id: 'con_feed',
+          name: 'Holidays',
+          kind: 'ical_feed',
+          origin: 'https://example.com/holidays.ics',
+          calendar_id: 'cal_feed',
+          state: 'ready',
+          refreshable: true,
+        },
+      ],
+      syncEngine: null,
+      maxWaitMs: 7_000,
+    });
+    expect(result).toEqual({ enqueuedJobIds: [], completedJobIds: [], timedOut: false });
+    expect(postSpy).not.toHaveBeenCalled();
+  });
+
+  it('CalendarScreen pull-to-refresh subscribes to SSE job.updated before POSTing /api/v1/sync/connections/{id}/refresh, degrades non-fatally on 409, and sequences catchUpNow -> refetch', async () => {
+    const connections: CalendarSyncConnection[] = [
+      {
+        id: 'con_feed',
+        name: 'Holidays',
+        kind: 'ical_feed',
+        origin: 'https://example.com/holidays.ics',
+        calendar_id: 'cal_feed',
+        state: 'ready',
+        refreshable: true,
+      },
+      {
+        id: 'con_caldav_409',
+        name: 'Fastmail',
+        kind: 'caldav',
+        origin: 'https://caldav.fastmail.com',
+        calendar_id: '',
+        state: 'error',
+        refreshable: true,
+      },
+      {
+        id: 'con_google',
+        name: 'Google',
+        kind: 'google',
+        origin: 'https://www.googleapis.com',
+        calendar_id: '',
+        state: 'ready',
+        refreshable: true,
+      },
+      {
+        id: 'con_reauth',
+        name: 'Paused Google',
+        kind: 'google',
+        origin: 'https://www.googleapis.com',
+        calendar_id: '',
+        state: 'reauthorization_required',
+        refreshable: true,
+      },
+      {
+        id: 'con_not_refreshable',
+        name: 'Unrecoverable Feed',
+        kind: 'ical_feed',
+        origin: 'https://example.com/lost.ics',
+        calendar_id: 'cal_lost',
+        state: 'ready',
+        refreshable: false,
+      },
+    ];
+
+    const order: string[] = [];
+    const refreshedConnIds: string[] = [];
+    let occurrenceFetches = 0;
+
+    const eventListeners = new Set<SyncEngineEventListener>();
+    const stateListeners = new Set<SyncEngineListener>();
+    const emitJobUpdated = (jobId: string, status: string) => {
+      const payload = { job_id: jobId, kind: 'sync.dav', status };
+      const event: SyncEngineEvent = {
+        event: 'job.updated',
+        data: JSON.stringify(payload),
+        payload,
+      };
+      for (const listener of [...eventListeners]) {
+        listener(event);
+      }
+    };
+
+    const syncEngine = {
+      getSnapshot: jest.fn(() => ({
+        cursor: '20',
+        sseState: 'connected' as const,
+        lastSyncAt: null,
+        reachability: { status: 'online' as const, lastReachableAt: null, reason: null },
+        retryAttempt: 0,
+        lastError: null,
+      })),
+      subscribe: jest.fn((listener: SyncEngineListener) => {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+        };
+      }),
+      subscribeEvents: jest.fn((listener: SyncEngineEventListener) => {
+        order.push('2a:subscribe_events');
+        eventListeners.add(listener);
+        return () => {
+          eventListeners.delete(listener);
+        };
+      }),
+      triggerSyncNow: jest.fn(),
+      catchUpNow: jest.fn(async () => {
+        order.push('3:catch_up');
+        return {
+          status: 'caught_up' as const,
+          previousCursor: '20',
+          cursor: '21',
+          changesApplied: 1,
+          pagesFetched: 1,
+          changes: [],
+        };
+      }),
+    };
+
+    const emptyQueueSnapshot = {
+      items: [],
+      counts: {
+        total: 0,
+        pending: 0,
+        inFlight: 0,
+        conflict: 0,
+        failed: 0,
+        waitingUser: 0,
+        stuck: 0,
+      },
+    };
+    const queueEngine = {
+      getSnapshot: jest.fn(() => emptyQueueSnapshot),
+      subscribe: jest.fn(() => () => undefined),
+      flush: jest.fn(async () => {
+        order.push('1:flush');
+        return emptyQueueSnapshot;
+      }),
+    };
+
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/sync/connections') {
+          return {
+            data: { items: connections, has_more: false, next_cursor: null },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/occurrences') {
+          occurrenceFetches += 1;
+          if (order.length > 0) {
+            order.push('4:refetch');
+          }
+          return {
+            data: {
+              items: [makeEvent({ id: 'evt_ptr', summary: 'Standup Refresh' })],
+              incomplete: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/birthdays') {
+          return { data: { items: [], next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/tasks') {
+          return { data: { items: [], has_more: false, next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return { data: { calendar_timezone: 'UTC' }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return { data: { items: [] }, response: new Response(null, { status: 200 }) };
+        }
+        return { data: {}, response: new Response(null, { status: 200 }) };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/sync/connections/{id}/refresh') {
+          const connId = opts?.params?.path?.id ?? '';
+          expect(eventListeners.size).toBeGreaterThan(0);
+          refreshedConnIds.push(connId);
+          order.push(`2b:post_${connId}`);
+          if (connId === 'con_caldav_409') {
+            return {
+              error: { status: 409, code: 'reauthorization_required', detail: 'Reauthorize first' },
+              response: new Response(null, { status: 409 }),
+            };
+          }
+          return {
+            data: { job_id: `job_${connId}` },
+            response: new Response(null, { status: 202 }),
+          };
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    const mobileRuntime = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController: null,
+      storage: null,
+      syncEngine: syncEngine as unknown as MobileRuntimeContextValue['syncEngine'],
+      queueEngine: queueEngine as unknown as MobileRuntimeContextValue['queueEngine'],
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: jest.fn(async () => true),
+      retryCredentialUnlock: jest.fn(async () => undefined),
+    } satisfies MobileRuntimeContextValue;
+
+    resetCalendarViewPreferences();
+    await renderCalendarUi(
+      <MobileRuntimeProvider value={mobileRuntime}>
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T10:30:00Z')}
+          deviceTimeZone="UTC"
+        />
+      </MobileRuntimeProvider>,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(await screen.findByText('Standup Refresh')).toBeTruthy();
+    const fetchesBeforePull = occurrenceFetches;
+    order.length = 0;
+
+    const getAgendaRefreshControl = () =>
+      screen.getByTestId('calendar-agenda-view').props.refreshControl as React.ReactElement<{
+        refreshing: boolean;
+        onRefresh: () => void;
+      }>;
+    expect(getAgendaRefreshControl().props.refreshing).toBe(false);
+
+    await act(async () => {
+      getAgendaRefreshControl().props.onRefresh();
+    });
+
+    await waitFor(() => {
+      expect(refreshedConnIds).toEqual(['con_feed', 'con_caldav_409', 'con_google']);
+    });
+    // Still waiting for job_con_feed & job_con_google via SSE job.updated (409 degraded non-fatally).
+    expect(syncEngine.catchUpNow).not.toHaveBeenCalled();
+    expect(syncEngine.triggerSyncNow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      emitJobUpdated('job_con_feed', 'succeeded');
+      emitJobUpdated('job_con_google', 'failed');
+    });
+
+    await waitFor(() => {
+      expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(1);
+      expect(occurrenceFetches).toBeGreaterThan(fetchesBeforePull);
+      expect(getAgendaRefreshControl().props.refreshing).toBe(false);
+    });
+
+    expect(order.indexOf('1:flush')).toBe(0);
+    expect(order.indexOf('2a:subscribe_events')).toBe(1);
+    expect(order.indexOf('2b:post_con_feed')).toBeGreaterThan(1);
+    expect(order.indexOf('2b:post_con_caldav_409')).toBeGreaterThan(1);
+    expect(order.indexOf('2b:post_con_google')).toBeGreaterThan(1);
+    expect(order.indexOf('3:catch_up')).toBeGreaterThan(order.indexOf('2b:post_con_feed'));
+    expect(order.indexOf('3:catch_up')).toBeGreaterThan(order.indexOf('2b:post_con_google'));
+    expect(order.indexOf('4:refetch')).toBeGreaterThan(order.indexOf('3:catch_up'));
+    expect(eventListeners.size).toBe(0);
+  });
+
+  it('triggerCalendarUpstreamSync degrades non-fatally on per-connection errors and bounds slow jobs to maxWaitMs', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      const eventListeners = new Set<SyncEngineEventListener>();
+      const stateListeners = new Set<SyncEngineListener>();
+      let resolveSubscribed!: () => void;
+      const stateSubscribed = new Promise<void>((resolve) => {
+        resolveSubscribed = resolve;
+      });
+      const syncEngine = {
+        getSnapshot: () => ({
+          cursor: '1',
+          sseState: 'connected' as const,
+          lastSyncAt: null,
+          reachability: { status: 'online' as const, lastReachableAt: null, reason: null },
+          retryAttempt: 0,
+          lastError: null,
+        }),
+        subscribe: (listener: SyncEngineListener) => {
+          stateListeners.add(listener);
+          resolveSubscribed();
+          return () => stateListeners.delete(listener);
+        },
+        subscribeEvents: (listener: SyncEngineEventListener) => {
+          eventListeners.add(listener);
+          return () => eventListeners.delete(listener);
+        },
+      };
+
+      const apiClient = {
+        POST: jest.fn(async (_path: string, opts?: { params?: { path?: { id?: string } } }) => {
+          const id = opts?.params?.path?.id;
+          if (id === 'con_throw') {
+            throw new Error('network error');
+          }
+          return { data: { job_id: 'job_slow_cal' }, response: new Response(null, { status: 202 }) };
+        }),
+      } as unknown as OutpostApiClient;
+
+      const promise = triggerCalendarUpstreamSync({
+        apiClient,
+        isOffline: false,
+        connections: [
+          {
+            id: 'con_throw',
+            name: 'Flaky CalDAV',
+            kind: 'caldav',
+            origin: 'https://dav.example.com',
+            calendar_id: '',
+            state: 'ready',
+            refreshable: true,
+          },
+          {
+            id: 'con_slow',
+            name: 'Slow Feed',
+            kind: 'ical_feed',
+            origin: 'https://slow.example.com/cal.ics',
+            calendar_id: 'cal_slow',
+            state: 'ready',
+            refreshable: true,
+          },
+        ],
+        syncEngine,
+        maxWaitMs: 6_000,
+      });
+
+      await stateSubscribed;
+      jest.advanceTimersByTime(6_000);
+      const result = await promise;
+      expect(result).toEqual({
+        enqueuedJobIds: ['job_slow_cal'],
+        completedJobIds: [],
+        timedOut: true,
+      });
+      expect(eventListeners.size).toBe(0);
+      expect(stateListeners.size).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

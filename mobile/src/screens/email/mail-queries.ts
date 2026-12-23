@@ -28,6 +28,11 @@ import {
   type PendingChangeRecord,
 } from '../../storage';
 import {
+  runUpstreamSyncAndWaitForJobs,
+  type MobileSyncEngine,
+  type UpstreamSyncJobsResult,
+} from '../../sync';
+import {
   BUILT_IN_MAIL_VIEWS,
   type MailSwipeAction,
 } from '../settings/mail-settings-service';
@@ -2339,4 +2344,104 @@ export function doesTriageActionRemoveFromSelection(
     actionKind === 'move' ||
     actionKind === 'snooze'
   );
+}
+
+/**
+ * Selects which Mail Account IDs pull-to-refresh should trigger upstream IMAP
+ * sync for (`POST /api/v1/mail/accounts/{id}/sync`):
+ * - Single-account folder view: only that folder's account (retrying `error`,
+ *   skipping `reauthorization_required`).
+ * - Unified views and Mail Views: every account whose state is not
+ *   `reauthorization_required` (retrying `error`, matching Web `handleSyncAll`).
+ */
+export function resolveMailPullToRefreshAccountIds(
+  selection: MailSelection,
+  accounts: readonly MailAccountResource[],
+  folders: readonly MailFolderResource[],
+): readonly string[] {
+  if (selection.kind === 'folder') {
+    const folder = folders.find((f) => f.id === selection.id);
+    if (folder) {
+      const account = accounts.find((a) => a.id === folder.account_id);
+      if (account && account.state === 'reauthorization_required') {
+        return [];
+      }
+      return [folder.account_id];
+    }
+  }
+
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const account of accounts) {
+    if (account.state === 'reauthorization_required') {
+      continue;
+    }
+    if (!seen.has(account.id)) {
+      seen.add(account.id);
+      ids.push(account.id);
+    }
+  }
+  return ids;
+}
+
+export interface TriggerMailUpstreamSyncOptions {
+  readonly apiClient: OutpostApiClient | null;
+  readonly isOffline: boolean;
+  readonly selection: MailSelection;
+  readonly accounts: readonly MailAccountResource[];
+  readonly folders: readonly MailFolderResource[];
+  readonly syncEngine: Pick<
+    MobileSyncEngine,
+    'getSnapshot' | 'subscribe' | 'subscribeEvents'
+  > | null;
+  readonly maxWaitMs: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Triggers upstream Mail Account sync (`POST /api/v1/mail/accounts/{id}/sync`,
+ * `202 Accepted` `{ job_id }`), subscribing to SSE `job.updated` strictly before
+ * issuing any POST and waiting up to `maxWaitMs` for enqueued jobs to settle.
+ * Degrades non-fatally on offline mode and per-account errors.
+ */
+export async function triggerMailUpstreamSync(
+  options: TriggerMailUpstreamSyncOptions,
+): Promise<UpstreamSyncJobsResult> {
+  const { apiClient, isOffline, selection, accounts, folders, syncEngine, maxWaitMs, signal } =
+    options;
+  if (isOffline || !apiClient || signal?.aborted) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  const accountIds = resolveMailPullToRefreshAccountIds(selection, accounts, folders);
+  if (accountIds.length === 0) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  return runUpstreamSyncAndWaitForJobs({
+    syncEngine,
+    maxWaitMs,
+    signal,
+    enqueue: async (enqueueSignal) => {
+      const settled = await Promise.allSettled(
+        accountIds.map(async (accountId) => {
+          const res = await apiClient.POST('/api/v1/mail/accounts/{id}/sync', {
+            params: { path: { id: accountId } },
+            signal: enqueueSignal,
+          });
+          if (res.response.ok && typeof res.data?.job_id === 'string' && res.data.job_id.trim()) {
+            return res.data.job_id.trim();
+          }
+          return null;
+        }),
+      );
+      const jobIds: string[] = [];
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value) {
+          jobIds.push(entry.value);
+        }
+      }
+      return jobIds;
+    },
+  });
 }

@@ -37,6 +37,7 @@ import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
   usePullToRefresh,
+  type PullToRefreshUpstreamSyncContext,
 } from '@/core';
 import {
   createMailHtmlOfflineCache,
@@ -113,6 +114,7 @@ import {
   fetchMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
+  triggerMailUpstreamSync,
   normalizeSenderEmail,
   normalizeSenderPhotoRecord,
   MAIL_QUERY_KEYS,
@@ -867,12 +869,29 @@ function EmailScreenInner({
 
   useShellHeaderSlot('email', headerSlot);
 
+  const handleUpstreamMailSync = useCallback(
+    async ({ signal, maxWaitMs, syncEngine }: PullToRefreshUpstreamSyncContext) => {
+      await triggerMailUpstreamSync({
+        apiClient,
+        isOffline,
+        selection: activeSelection,
+        accounts,
+        folders,
+        syncEngine,
+        maxWaitMs,
+        signal,
+      });
+    },
+    [accounts, activeSelection, apiClient, folders, isOffline],
+  );
+
   const handleRefreshMail = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
   }, [queryClient]);
 
   const { refreshing, onRefresh } = usePullToRefresh({
     testID: 'email-refresh-control',
+    onUpstreamSync: handleUpstreamMailSync,
     onRefresh: handleRefreshMail,
   });
 

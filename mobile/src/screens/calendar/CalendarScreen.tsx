@@ -63,6 +63,7 @@ import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
   usePullToRefresh,
+  type PullToRefreshUpstreamSyncContext,
 } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
@@ -199,6 +200,7 @@ import {
   restoreCalendarTrashItem,
   snoozeCalendarTask,
   toggleCalendarTaskCompletion,
+  triggerCalendarUpstreamSync,
   updateCalendar,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
@@ -2800,6 +2802,21 @@ function CalendarScreenInner({
   // Universal Create (long-press `+ New` in any App) → New Event opens Quick Create here.
   useAppCreateRequest('calendar', handlePressNew);
 
+  const handleUpstreamCalendarSync = useCallback(
+    async ({ signal, maxWaitMs, syncEngine }: PullToRefreshUpstreamSyncContext) => {
+      await triggerCalendarUpstreamSync({
+        apiClient,
+        isOffline,
+        connections: syncConnections,
+        calendars,
+        syncEngine,
+        maxWaitMs,
+        signal,
+      });
+    },
+    [apiClient, calendars, isOffline, syncConnections],
+  );
+
   const handleRefreshCalendar = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
@@ -2810,6 +2827,7 @@ function CalendarScreenInner({
 
   const { refreshControl } = usePullToRefresh({
     testID: 'calendar-refresh-control',
+    onUpstreamSync: handleUpstreamCalendarSync,
     onRefresh: handleRefreshCalendar,
   });
 

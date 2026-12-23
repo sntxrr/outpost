@@ -1080,27 +1080,33 @@ describe('DriveScreen (live Drive browser)', () => {
     }
   });
 
-  it('wires Drive pull-to-refresh through usePullToRefresh: reflects live refreshing state, invokes syncEngine.triggerSyncNow(), flushes queue, and invalidates Drive queries', async () => {
+  it('wires Drive pull-to-refresh through usePullToRefresh: reflects live refreshing state, sequences queue flush -> syncEngine.catchUpNow() -> Drive query refetch', async () => {
     const server = createFakeDriveServer();
-    let listeners: ((snapshot: { sseState: string }) => void)[] = [];
-    let currentState = 'connected';
-    const emitSyncState = (next: string) => {
-      currentState = next;
-      for (const listener of [...listeners]) {
-        listener({ sseState: next });
-      }
-    };
+    let resolveCatchUp!: () => void;
+    const catchUpPending = new Promise<{
+      status: 'caught_up';
+      previousCursor: string | null;
+      cursor: string;
+      changesApplied: number;
+      pagesFetched: number;
+      changes: readonly [];
+    }>((resolve) => {
+      resolveCatchUp = () =>
+        resolve({
+          status: 'caught_up',
+          previousCursor: '1',
+          cursor: '2',
+          changesApplied: 0,
+          pagesFetched: 1,
+          changes: [],
+        });
+    });
     const syncEngine = {
-      getSnapshot: jest.fn(() => ({ sseState: currentState })),
-      subscribe: jest.fn((listener: (snapshot: { sseState: string }) => void) => {
-        listeners.push(listener);
-        return () => {
-          listeners = listeners.filter((entry) => entry !== listener);
-        };
-      }),
-      triggerSyncNow: jest.fn(() => {
-        emitSyncState('catching_up');
-      }),
+      getSnapshot: jest.fn(() => ({ sseState: 'connected' })),
+      subscribe: jest.fn(() => () => undefined),
+      subscribeEvents: jest.fn(() => () => undefined),
+      triggerSyncNow: jest.fn(),
+      catchUpNow: jest.fn(() => catchUpPending),
     };
     const emptyQueueSnapshot = {
       items: [],
@@ -1142,20 +1148,21 @@ describe('DriveScreen (live Drive browser)', () => {
     }>;
     expect(refreshControl.props.refreshing).toBe(false);
 
-    // Pull-to-refresh enters refreshing=true while catch-up is in flight.
+    // Pull-to-refresh enters refreshing=true while sequential flush -> catchUpNow is in flight.
     await act(async () => {
       refreshControl.props.onRefresh();
     });
-    expect(syncEngine.triggerSyncNow).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(1));
+    expect(syncEngine.triggerSyncNow).not.toHaveBeenCalled();
     expect(queueEngine.flush).toHaveBeenCalledWith({ ignoreBackoff: true });
     expect(
       (screen.getByTestId('drive-list').props.refreshControl as React.ReactElement<{ refreshing: boolean }>).props
         .refreshing,
     ).toBe(true);
 
-    // Completing sync catch-up settles refreshing=false and invalidates Drive queries.
+    // Completing catchUpNow proceeds to Drive query refetch and settles refreshing=false.
     await act(async () => {
-      emitSyncState('connected');
+      resolveCatchUp();
     });
     await waitFor(() =>
       expect(
