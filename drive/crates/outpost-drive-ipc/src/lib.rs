@@ -29,7 +29,7 @@ pub use protocol::{
     RevokeShareResult, SetAvailableOfflineParams, SetAvailableOfflineResult, SetCacheLimitParams,
     StatusBatchParams, StatusBatchResult, SubscribeParams, SubscribeResult, SyncControlCommand,
     SyncControlParams, SyncControlResult, TrayModeName, TrayModeSnapshot, UiTab,
-    IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES,
+    CONFLICT_KIND_TRASH_IMPACT_HOLD, IPC_PROTOCOL_VERSION, MAX_BATCH_PATHS, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 pub use server::{

@@ -1721,10 +1721,12 @@ impl AccountStorage {
                             local_sha256 = ?3,
                             local_size_bytes = ?4,
                             idempotency_key = ?5,
+                            state = 'queued',
                             tus_upload_id = NULL,
                             tus_offset = 0,
+                            active_job_id = NULL,
                             last_error = NULL
-                         WHERE id = ?1 AND state = 'queued'",
+                         WHERE id = ?1 AND state IN ('queued', 'failed')",
                         params![
                             final_rec.id,
                             final_rec.payload_path,

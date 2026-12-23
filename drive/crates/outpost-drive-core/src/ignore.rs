@@ -1,9 +1,9 @@
 //! Built-in safe ignore matcher for Outpost Drive (ADR-0039).
 //!
 //! Filters OS/app junk, temp, lock, and swap files (`.DS_Store`, `desktop.ini`,
-//! `Thumbs.db`, `.directory`, `.~lock.*#`, `*.swp`, `*.swo`, `*~`, `#*#`) and
-//! `.git/` at any depth while syncing all other hidden files and folders
-//! (including `.obsidian/` and dotfiles inside `.obsidian/`).
+//! `Thumbs.db`, `.directory`, `.stfolder`, `.outpost-drive-status.json`, `.~lock.*#`,
+//! `*.swp`, `*.swo`, `*~`, `#*#`) and `.git/` at any depth while syncing all other
+//! hidden files and folders (including `.obsidian/` and dotfiles inside `.obsidian/`).
 
 /// Stateless built-in safe ignore matcher shared across Outpost Drive sync,
 /// offline hydration, FUSE3, and offline write queueing.
@@ -33,7 +33,12 @@ pub fn is_ignored_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if name == ".git" || name == ".DS_Store" || name == ".directory" {
+    if name == ".git"
+        || name == ".stfolder"
+        || name == ".outpost-drive-status.json"
+        || name == ".DS_Store"
+        || name == ".directory"
+    {
         return true;
     }
     if name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db") {
@@ -86,6 +91,13 @@ mod tests {
             "Photos/Thumbs.db",
             ".directory",
             "Projects/.directory",
+            ".stfolder",
+            ".stfolder/marker",
+            "SyncRoot/.stfolder",
+            "SyncRoot/.stfolder/sub/file.txt",
+            ".outpost-drive-status.json",
+            "Notes/.outpost-drive-status.json",
+            "Notes/Sub/.outpost-drive-status.json",
             ".~lock.Budget.ods#",
             "Finance/.~lock.Budget.ods#",
             ".~lock.#",
@@ -177,11 +189,15 @@ mod tests {
     fn matcher_struct_matches_single_names_and_paths() {
         let matcher = IgnoreMatcher::new();
         assert!(matcher.is_ignored_name(".git"));
+        assert!(matcher.is_ignored_name(".stfolder"));
+        assert!(matcher.is_ignored_name(".outpost-drive-status.json"));
         assert!(matcher.is_ignored_name(".DS_Store"));
         assert!(matcher.is_ignored_name(".~lock.file.docx#"));
         assert!(!matcher.is_ignored_name(".obsidian"));
         assert!(!matcher.is_ignored_name(".gitignore"));
         assert!(matcher.is_ignored_path("Vault/.git/HEAD"));
+        assert!(matcher.is_ignored_path("Vault/.stfolder/syncthing"));
+        assert!(matcher.is_ignored_path("Vault/.outpost-drive-status.json"));
         assert!(!matcher.is_ignored_path("Vault/.obsidian/app.json"));
     }
 }

@@ -85,8 +85,10 @@ impl InstanceMeta {
 }
 
 /// Subset of `GET /api/v1/me/capabilities` relevant to Outpost Drive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitiesResponse {
+    #[serde(default)]
+    pub user_id: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -2593,5 +2595,22 @@ mod tests {
             .await
             .expect_err("oversized thumbnail response must fail");
         assert!(matches!(err6, DriveError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn capabilities_response_deserializes_optional_user_id() {
+        let with_uid: CapabilitiesResponse = serde_json::from_str(
+            r#"{"user_id":"usr_alice_123","capabilities":["drive_oauth"],"features":{},"drive":{},"limits":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_uid.user_id.as_deref(), Some("usr_alice_123"));
+        assert!(with_uid.has_capability("drive_oauth"));
+
+        let legacy: CapabilitiesResponse = serde_json::from_str(
+            r#"{"capabilities":["drive_oauth"],"features":{},"drive":{},"limits":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.user_id, None);
+        assert!(legacy.has_capability("drive_oauth"));
     }
 }

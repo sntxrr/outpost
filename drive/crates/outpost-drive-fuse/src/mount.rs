@@ -110,6 +110,12 @@ impl FuseMountHandle {
         self.notifier.clone()
     }
 
+    /// Sets or clears an optional mount-status override (such as `"paused"`) exposed in
+    /// the virtual `.outpost-drive-status.json` metadata file.
+    pub fn set_mount_status_override(&self, status: Option<&str>) {
+        self.sync_bridge.set_mount_status_override(status);
+    }
+
     /// Creates an [`OsSyncAdapter`] wired to this live mount's kernel [`Notifier`],
     /// tree cache invalidation, remote folder rename local-ignored relocation, and
     /// immediate idempotent unmount on revocation (`lock` / `wipe`).

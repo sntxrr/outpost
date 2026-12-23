@@ -509,19 +509,25 @@ impl OfflineWriteEngine {
             .rev()
             .find(|op| op.item_id.as_deref() == Some(item_id.as_str()));
 
-        // Coalesce ONLY when the latest op for this item is still strictly `queued`
+        // Coalesce when the latest op for this item is `queued` or `failed`
         // (never touching an `in_progress` upload) and is a `create_file` or `edit`.
+        // Requeueing a `failed` op with updated bytes and a fresh `Idempotency-Key`
+        // ensures subsequent saves are never deadlocked behind an earlier failed op.
         if let Some(prev) = latest_for_item {
-            if prev.state == STATE_QUEUED && (prev.op == OP_CREATE_FILE || prev.op == OP_EDIT) {
+            if matches!(prev.state.as_str(), STATE_QUEUED | STATE_FAILED)
+                && (prev.op == OP_CREATE_FILE || prev.op == OP_EDIT)
+            {
                 let (rel_staged, sha256_hex) = self.stage_payload_bytes(&prev.id, bytes)?;
                 let old_payload = prev.payload_path.clone();
                 let mut updated = prev.clone();
+                updated.state = STATE_QUEUED.to_string();
                 updated.payload_path = Some(rel_staged);
                 updated.local_sha256 = Some(sha256_hex);
                 updated.local_size_bytes = Some(bytes.len() as u64);
                 updated.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
                 updated.tus_upload_id = None;
                 updated.tus_offset = 0;
+                updated.active_job_id = None;
                 updated.last_error = None;
                 let (stored, _dropped) = self.storage.atomic_commit_edit_and_drop_queued_temp(
                     &updated,
@@ -534,9 +540,16 @@ impl OfflineWriteEngine {
                         let _ = self.remove_durable_rel_file(old_rel);
                     }
                 }
+                // Requeue any earlier failed ops for this same item so this coalesced op
+                // is never blocked behind an earlier failed create/rename/move.
+                self.requeue_failed_ops_for_item_locked(&item_id, Some(&stored.id))?;
                 return Ok(stored);
             }
         }
+
+        // Requeue any earlier failed ops for this item before appending a new edit so
+        // the new edit cannot deadlock behind a failed preceding op.
+        self.requeue_failed_ops_for_item_locked(&item_id, None)?;
 
         let ItemContext {
             parent_id,
@@ -569,6 +582,26 @@ impl OfflineWriteEngine {
             drop_queued_temp_op_id,
         )?;
         Ok(stored)
+    }
+
+    fn requeue_failed_ops_for_item_locked(
+        &self,
+        item_id: &str,
+        skip_op_id: Option<&str>,
+    ) -> Result<()> {
+        for mut op in self.storage.list_pending_changes()? {
+            if op.state == STATE_FAILED
+                && op.item_id.as_deref() == Some(item_id)
+                && skip_op_id != Some(op.id.as_str())
+            {
+                op.state = STATE_QUEUED.to_string();
+                op.last_error = None;
+                op.active_job_id = None;
+                op.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
+                self.storage.upsert_pending_change(&op)?;
+            }
+        }
+        Ok(())
     }
 
     /// Coalesces an atomic editor save (`write temp file -> rename temp onto existing target`)
@@ -5850,5 +5883,88 @@ mod tests {
             remaining[0].expected_write_etag.as_deref(),
             Some("\"etag-v2\"")
         );
+    }
+
+    #[test]
+    fn queue_edit_file_coalesces_and_requeues_failed_pending_change() {
+        let (_tmp, engine) = make_engine("http://127.0.0.1:9", 1_797_984_000);
+        engine
+            .storage()
+            .replace_remote_tree(
+                &[RemoteDriveItem {
+                    id: "itm_fail".to_string(),
+                    parent_id: String::new(),
+                    name: "draft.md".to_string(),
+                    kind: "file".to_string(),
+                    size_bytes: 5,
+                    modified_at: None,
+                    path: "draft.md".to_string(),
+                    mime_type: None,
+                    write_etag: Some("\"etag-1\"".to_string()),
+                    content_sha256: None,
+                    last_modified_device_name: None,
+                    last_modified_source: None,
+                    starred: false,
+                    hidden: false,
+                }],
+                1,
+            )
+            .unwrap();
+
+        let mut failed_edit = engine.queue_edit_file("itm_fail", b"bad payload").unwrap();
+        let old_key = failed_edit.idempotency_key.clone();
+        failed_edit.state = STATE_FAILED.to_string();
+        failed_edit.last_error = Some("413 payload_too_large".to_string());
+        engine
+            .storage()
+            .upsert_pending_change(&failed_edit)
+            .unwrap();
+
+        // Next runnable op is None while failed.
+        assert!(engine.next_runnable_op().unwrap().is_none());
+
+        // A subsequent local save coalesces into the failed op and transitions it back to queued
+        // with a fresh Idempotency-Key and updated payload bytes.
+        let requeued = engine.queue_edit_file("itm_fail", b"fixed bytes").unwrap();
+        assert_eq!(requeued.id, failed_edit.id);
+        assert_eq!(requeued.state, STATE_QUEUED);
+        assert_eq!(requeued.last_error, None);
+        assert_ne!(requeued.idempotency_key, old_key);
+        assert_eq!(requeued.local_size_bytes, Some(11));
+
+        let ops = engine.storage().list_pending_changes().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, STATE_QUEUED);
+
+        let runnable = engine
+            .next_runnable_op()
+            .unwrap()
+            .expect("requeued edit must now be runnable");
+        assert_eq!(runnable.id, failed_edit.id);
+    }
+
+    #[test]
+    fn queue_edit_file_requeues_earlier_failed_op_before_appending_edit() {
+        let (_tmp, engine) = make_engine("http://127.0.0.1:9", 1_797_984_000);
+        let mut created = engine
+            .queue_create_file(None, "new-doc.md", b"initial")
+            .unwrap();
+        let temp_id = created.item_id.clone().unwrap();
+        created.state = STATE_FAILED.to_string();
+        created.last_error = Some("422 invalid".to_string());
+        engine.storage().upsert_pending_change(&created).unwrap();
+
+        let _rename = engine.queue_rename(&temp_id, "renamed-doc.md").unwrap();
+        assert!(engine.next_runnable_op().unwrap().is_none());
+
+        let new_edit = engine.queue_edit_file(&temp_id, b"updated").unwrap();
+        assert_eq!(new_edit.state, STATE_QUEUED);
+
+        let first = engine
+            .next_runnable_op()
+            .unwrap()
+            .expect("earlier failed create must be requeued so subsequent edit is not deadlocked");
+        assert_eq!(first.id, created.id);
+        assert_eq!(first.state, STATE_QUEUED);
     }
 }

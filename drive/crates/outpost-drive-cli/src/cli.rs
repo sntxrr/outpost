@@ -282,7 +282,7 @@ pub struct ConflictOpenArgs {
     pub server: bool,
 }
 
-/// Arguments for `outpost-drive conflicts resolve [<id> | --all] --keep-mine|--keep-server|--keep-both`.
+/// Arguments for `outpost-drive conflicts resolve [<id> | --all] --keep-mine|--keep-server|--keep-both|--confirm-trash|--keep-file`.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("target")
@@ -294,7 +294,13 @@ pub struct ConflictOpenArgs {
     ArgGroup::new("strategy")
         .required(true)
         .multiple(false)
-        .args(["keep_mine", "keep_server", "keep_both"])
+        .args([
+            "keep_mine",
+            "keep_server",
+            "keep_both",
+            "confirm_trash",
+            "keep_file",
+        ])
 ))]
 pub struct ConflictResolveArgs {
     /// Conflict ID to resolve (mutually exclusive with `--all`).
@@ -315,6 +321,16 @@ pub struct ConflictResolveArgs {
     /// Restore the server's version and save your local version as a conflict copy.
     #[arg(long)]
     pub keep_both: bool,
+
+    /// Confirm moving a shared item to Trash and revoking its active Share Links
+    /// (for `trash_impact_hold` conflicts).
+    #[arg(long)]
+    pub confirm_trash: bool,
+
+    /// Cancel a queued Trash operation and keep the file and its Share Links intact
+    /// (for `trash_impact_hold` conflicts).
+    #[arg(long)]
+    pub keep_file: bool,
 }
 
 /// Subcommands for `outpost-drive share`.
@@ -810,6 +826,40 @@ mod tests {
             "cnf_1",
             "--keep-mine",
             "--keep-server"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_trash",
+            "--confirm-trash"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_trash",
+            "--keep-file"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_trash",
+            "--confirm-trash",
+            "--keep-file"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "outpost-drive",
+            "conflicts",
+            "resolve",
+            "cnf_trash",
+            "--confirm-trash",
+            "--keep-mine"
         ])
         .is_err());
 

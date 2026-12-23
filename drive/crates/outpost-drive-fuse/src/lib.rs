@@ -25,7 +25,7 @@ pub use cmdline::{
 };
 pub use error::{FuseError, Result};
 #[cfg(target_os = "linux")]
-pub use fs::{FuseFsOptions, OutpostFuseFs};
+pub use fs::{FuseFsOptions, LocalMutationHook, OutpostFuseFs};
 pub use hooks::{
     AccessProvider, AccessState, AllowAllReadGuard, NoopVirtualEntryProvider, ReadGuard,
     ReadGuardContext, ReadGuardDecision, StaticAccessProvider, VirtualEntryProvider,

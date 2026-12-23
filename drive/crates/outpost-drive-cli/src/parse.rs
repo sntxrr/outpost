@@ -268,6 +268,17 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a conflict timestamp string (which the daemon emits as Unix epoch seconds,
+/// or may already be an RFC 3339 timestamp) into a human-readable UTC RFC 3339 string.
+pub fn format_conflict_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        format_unix_secs_rfc3339(secs)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Normalizes `.` and `..` segments lexically without touching the filesystem.
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -453,5 +464,21 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+    }
+
+    #[test]
+    fn format_conflict_timestamp_renders_unix_seconds_as_rfc3339() {
+        assert_eq!(
+            format_conflict_timestamp("1767225600"),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_conflict_timestamp(" 1798013100 "),
+            "2026-12-23T08:05:00Z"
+        );
+        assert_eq!(
+            format_conflict_timestamp("2026-12-23T08:05:00Z"),
+            "2026-12-23T08:05:00Z"
+        );
     }
 }
