@@ -2640,6 +2640,7 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
               textFileStore,
               fetchImpl: offlineFetch,
               enableNetworkListener: false,
+              profileRetryInitialDelayMs: 60_000,
             }}
           >
             <AuthStoreProbe />
@@ -2651,6 +2652,14 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
         () => {
           expect(screen.getByTestId('probe-auth-status').props.children).toBe('signed_in');
           expect(capturedAuthStore).not.toBeNull();
+          // Wait for RootProviders' mount-time refreshUserProfile() and its
+          // trailing syncServerAppearance() (/api/v1/me/preferences) request to
+          // reach fetch so their getAccessToken() calls don't run after
+          // emit('background') clears the in-memory token cache.
+          const fetchedUrls = (offlineFetch as jest.Mock).mock.calls.map(([input]: [unknown]) =>
+            input instanceof Request ? input.url : String(input),
+          );
+          expect(fetchedUrls.some((url) => url.endsWith('/api/v1/me/preferences'))).toBe(true);
         },
         { timeout: 5000 },
       );
