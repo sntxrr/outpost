@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { admin, blockExternalRequests, expect, expireStepUp, newTestContext, openAdminUser, post, regularUser, test } from './instance';
@@ -138,7 +138,7 @@ test.describe('Users & invites at desktop size', () => {
 
   test('assigns Local and S3 storage on invites, handles step-up, renews without losing storage, and redeems onto pre-populated files', async ({ page, context, browser, origin, dataDir }) => {
     await post(context, origin, '/auth/setup', admin);
-    const localDir = await mkdtemp(join(tmpdir(), 'outpost-invite-local-'));
+    const localDir = await realpath(await mkdtemp(join(tmpdir(), 'outpost-invite-local-')));
     const s3 = new FakeS3Fixture();
     await s3.start();
     const localUserContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });

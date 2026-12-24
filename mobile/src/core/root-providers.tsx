@@ -473,11 +473,12 @@ if (
 
 function createForegroundLifecycleBridge(
   source: ForegroundLifecycleSource,
-  onBeforeNotify?: (next: ForegroundAppState) => void,
+  initialOnBeforeNotify?: (next: ForegroundAppState) => void,
 ) {
   const subscribers = new Set<ForegroundLifecycleListener>();
   let unsubscribeSource: (() => void) | null = null;
   let lastEmitted = source.getState();
+  let onBeforeNotify = initialOnBeforeNotify;
 
   const ensureSubscribed = () => {
     if (unsubscribeSource) {
@@ -498,6 +499,9 @@ function createForegroundLifecycleBridge(
 
   return {
     getSnapshot: () => source.getState(),
+    setOnBeforeNotify: (nextHandler: ((next: ForegroundAppState) => void) | undefined) => {
+      onBeforeNotify = nextHandler;
+    },
     subscribe: (listener: ForegroundLifecycleListener) => {
       subscribers.add(listener);
       ensureSubscribed();
@@ -509,6 +513,24 @@ function createForegroundLifecycleBridge(
         }
       };
     },
+  };
+}
+
+const EMPTY_STARTUP_STORAGE_ERRORS: readonly StartupStorageError[] = [];
+
+function createStartupErrorOfflineIndicatorRenderer(
+  error: StartupStorageError,
+  retrying: boolean,
+  onRetry: () => void,
+  baseRenderer: OfflineIndicatorRenderer,
+): OfflineIndicatorRenderer {
+  return function renderOfflineIndicatorWithStartupError(state) {
+    return (
+      <>
+        <StorageStartupErrorBanner error={error} retrying={retrying} onRetry={onRetry} />
+        {baseRenderer(state)}
+      </>
+    );
   };
 }
 
@@ -1128,12 +1150,18 @@ export function RootProviders({
   // access-token cache BEFORE notifying any subscriber (and on backgrounding too,
   // so direct AppState listeners on resume never observe a pre-background token).
   const foregroundBridge = useMemo(
-    () =>
-      createForegroundLifecycleBridge(foregroundLifecycleSource, () => {
-        liveAuthStoreRef.current?.clearAccessTokenCache();
-      }),
+    () => createForegroundLifecycleBridge(foregroundLifecycleSource),
     [foregroundLifecycleSource],
   );
+
+  useEffect(() => {
+    foregroundBridge.setOnBeforeNotify(() => {
+      liveAuthStoreRef.current?.clearAccessTokenCache();
+    });
+    return () => {
+      foregroundBridge.setOnBeforeNotify(undefined);
+    };
+  }, [foregroundBridge]);
 
   const foregroundState = useSyncExternalStore(
     foregroundBridge.subscribe,
@@ -1214,6 +1242,11 @@ export function RootProviders({
     setLiveRetryingStartupStorage(true);
     setSessionStartRetryNonce((n) => n + 1);
   }, []);
+
+  const liveRuntimeConfigRef = useRef<LiveMobileRuntimeConfig | undefined>(liveRuntime);
+  useEffect(() => {
+    liveRuntimeConfigRef.current = liveRuntime;
+  }, [liveRuntime]);
 
   const clearColdLaunchTimer = useCallback(() => {
     if (coldLaunchTimerRef.current !== null) {
@@ -1304,11 +1337,6 @@ export function RootProviders({
   const liveSqliteDriverRef = useRef<SqliteDatabaseDriver | null>(null);
   const liveFilesystemRef = useRef<StorageFilesystem | null>(null);
   const liveBinaryFileStoreRef = useRef<BinaryFileStore | null>(null);
-  const liveRuntimeConfigRef = useRef<LiveMobileRuntimeConfig | undefined>(liveRuntime);
-
-  useEffect(() => {
-    liveRuntimeConfigRef.current = liveRuntime;
-  }, [liveRuntime]);
 
   // Initialize App Lock controller before boot() so cold-launch priming from
   // SharedMetadataStorage can lock immediately before splash hides (#1239).
@@ -2657,15 +2685,21 @@ export function RootProviders({
     syncServerAppearance,
   ]);
 
-  // Clear startup/storage failure state whenever the signed-in scope disappears.
+  // Reset startup/storage attempt counter whenever the signed-in scope disappears.
   useEffect(() => {
     if (!signedInInstanceUrl || !signedInUserId) {
       startupStorageAttemptRef.current = 0;
-      setLiveStartupStorageError(null);
-      setLiveStartupStorageErrors([]);
-      setLiveRetryingStartupStorage(false);
     }
   }, [signedInInstanceUrl, signedInUserId]);
+
+  const hasSignedInStorageScope = Boolean(signedInInstanceUrl && signedInUserId);
+  const visibleStartupStorageError = hasSignedInStorageScope ? liveStartupStorageError : null;
+  const visibleStartupStorageErrors = hasSignedInStorageScope
+    ? liveStartupStorageErrors
+    : EMPTY_STARTUP_STORAGE_ERRORS;
+  const visibleRetryingStartupStorage = hasSignedInStorageScope
+    ? liveRetryingStartupStorage
+    : false;
 
   // Safety net: if boot completed and we are no longer in a known-user signed-in
   // scope while the splash gate is still held, release immediately so launch never hangs.
@@ -4173,18 +4207,14 @@ export function RootProviders({
       notesStagingStore: liveNotesStagingStore,
       driveStagingStore: liveDriveStagingStore,
     });
-    if (!liveStartupStorageError) {
+    if (!visibleStartupStorageError) {
       return baseRenderer;
     }
-    return (state) => (
-      <>
-        <StorageStartupErrorBanner
-          error={liveStartupStorageError}
-          retrying={liveRetryingStartupStorage}
-          onRetry={retryStartupStorage}
-        />
-        {baseRenderer(state)}
-      </>
+    return createStartupErrorOfflineIndicatorRenderer(
+      visibleStartupStorageError,
+      visibleRetryingStartupStorage,
+      retryStartupStorage,
+      baseRenderer,
     );
   }, [
     isLiveMode,
@@ -4193,8 +4223,8 @@ export function RootProviders({
     liveWave2StagingStore,
     liveNotesStagingStore,
     liveDriveStagingStore,
-    liveStartupStorageError,
-    liveRetryingStartupStorage,
+    visibleStartupStorageError,
+    visibleRetryingStartupStorage,
     retryStartupStorage,
   ]);
 
@@ -4473,9 +4503,9 @@ export function RootProviders({
       userProfile: liveUserProfile,
       refreshUserProfile,
       retryCredentialUnlock,
-      startupStorageError: liveStartupStorageError,
-      startupStorageErrors: liveStartupStorageErrors,
-      retryingStartupStorage: liveRetryingStartupStorage,
+      startupStorageError: visibleStartupStorageError,
+      startupStorageErrors: visibleStartupStorageErrors,
+      retryingStartupStorage: visibleRetryingStartupStorage,
       retryStartupStorage,
     }),
     [
@@ -4510,9 +4540,9 @@ export function RootProviders({
       liveUserProfile,
       refreshUserProfile,
       retryCredentialUnlock,
-      liveStartupStorageError,
-      liveStartupStorageErrors,
-      liveRetryingStartupStorage,
+      visibleStartupStorageError,
+      visibleStartupStorageErrors,
+      visibleRetryingStartupStorage,
       retryStartupStorage,
     ],
   );

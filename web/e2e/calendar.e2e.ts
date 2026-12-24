@@ -1298,7 +1298,7 @@ test.describe('on a phone', () => {
     const first = page.locator('.calendar-agenda .calendar-event').first();
     await expect(first).toBeVisible();
     await expect(first).toContainText('Team standup');
-    expect((await first.boundingBox())!.y).toBeLessThan(844 / 4 + 16);
+    await expect.poll(async () => (await first.boundingBox())?.y ?? Number.POSITIVE_INFINITY).toBeLessThan(844 / 4 + 16);
 
     // Month, Today and the view button share one row.
     const month = page.getByRole('button', { name: /show month and calendars$/ });
@@ -1516,9 +1516,12 @@ test.describe('on a phone', () => {
     await expect(monthAgenda.getByRole('button', { name: 'March Finale' })).toBeVisible();
 
     // Split layout keeps .calendar-month-agenda below <MonthGrid>.
-    const [gridBox, agendaBox] = await Promise.all([monthGrid.boundingBox(), monthAgenda.boundingBox()]);
-    expect(gridBox).not.toBeNull();
-    expect(agendaBox).not.toBeNull();
+    let gridBox: Awaited<ReturnType<typeof monthGrid.boundingBox>> = null;
+    let agendaBox: Awaited<ReturnType<typeof monthAgenda.boundingBox>> = null;
+    await expect.poll(async () => {
+      [gridBox, agendaBox] = await Promise.all([monthGrid.boundingBox(), monthAgenda.boundingBox()]);
+      return Boolean(gridBox && agendaBox);
+    }).toBe(true);
     expect(agendaBox!.y).toBeGreaterThanOrEqual(gridBox!.y + gridBox!.height - 1);
 
     // Horizontal swipe LEFT inside .calendar-month-agenda steps +1 day across March -> April.

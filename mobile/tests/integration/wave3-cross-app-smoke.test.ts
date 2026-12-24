@@ -378,15 +378,15 @@ describe('Wave 3 cross-App smoke against a live outpost (#1158)', () => {
         },
       });
 
-      assert.deepEqual(ran, ['delta_catch_up', 'read_prefetch', 'pending_flush']);
+      assert.deepEqual(ran, ['delta_catch_up', 'pending_flush', 'read_prefetch']);
       assert.equal(result.skippedReason, null);
       assert.deepEqual(
         result.steps.map((step) => [step.name, step.status]),
         [
           ['delta_catch_up', 'completed'],
-          ['read_prefetch', 'completed'],
           ['pending_flush', 'completed'],
           ['mail_send', 'completed'],
+          ['read_prefetch', 'completed'],
         ],
       );
       assert.equal(result.taskResult, 'success');

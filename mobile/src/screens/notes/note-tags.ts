@@ -2,7 +2,7 @@ import {
   frontmatterRange,
   normalizeCanonicalTag,
   tokenizeInlineTags,
-} from '@outpost/notes-editor-core/text';
+} from '@outpost/notes-editor-core/tags';
 
 function normalizeTagPath(tag: string): string {
   return tag.trim().replace(/^#/, '').toLowerCase();

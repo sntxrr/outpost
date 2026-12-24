@@ -614,10 +614,19 @@ test('moves recurring occurrence and following deletes to Calendar Trash, search
   // 3. Delete "This occurrence", edit parent series title, then restore -> falls back to standalone Event alongside renamed series!
   await standup.nth(1).click();
   await page.getByRole('button', { name: 'Move to Trash' }).click();
+  const occDeleteDone = page.waitForResponse(
+    (res) => res.request().method() === 'DELETE' && res.url().includes('/api/v1/calendar/events/'),
+  );
+  const eventsRefetched = page.waitForResponse(
+    (res) => res.request().method() === 'GET' && new URL(res.url()).pathname === '/api/v1/calendar/occurrences',
+  );
   await dialog.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  expect((await occDeleteDone).ok()).toBe(true);
+  expect((await eventsRefetched).ok()).toBe(true);
   await expect(standup).toHaveCount(4);
 
   await standup.nth(0).click();
+  await expect(page.getByRole('button', { name: 'Edit event' })).toBeEnabled();
   await page.getByRole('button', { name: 'Edit event' }).click();
   const editScope = page.getByRole('dialog', { name: 'Edit recurring event' });
   await editScope.getByRole('radio', { name: 'Entire series' }).check();

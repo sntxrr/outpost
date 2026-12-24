@@ -1309,7 +1309,11 @@ export const MarkdownEditorSheet = forwardRef<
       if (localRevision > lastLocalRevisionRef.current) {
         lastLocalRevisionRef.current = localRevision;
       }
-      onChangeMarkdown?.(doc, sourceRevision);
+      if (sourceRevision !== undefined) {
+        onChangeMarkdown?.(doc, sourceRevision);
+      } else {
+        onChangeMarkdown?.(doc);
+      }
     },
     [onChangeMarkdown],
   );
