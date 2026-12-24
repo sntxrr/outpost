@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Folio ("folio": 1) `poll` command for Outpost Drive.
+
+Marks the Outpost Drive sidebar row (`places`) with a calm monochrome 24x24 SVG
+icon, dynamically switches to the warning-triangle icon with `tone: "warning"`
+and a short status when conflicts exist, advertises available context-menu
+actions, and emits a monotonic `"state"` token (including daemon PID, sync
+state token, and cache byte/item counters) so Folio invalidates its Columns
+`details` cache promptly on sync transitions, download completions, and daemon
+restarts.
+
+Deliberately emits NO `items` (no Conflicts & Pending Changes sidebar section).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+
+from ipc_client import (  # noqa: E402
+    IpcClientError,
+    IpcRemoteError,
+    format_place_path,
+    ipc_request,
+    resolve_fallback_mountpoint,
+)
+
+POLL_IPC_TIMEOUT_SECS = 2.5
+ICON_NORMAL = "outpost-drive.svg"
+ICON_CONFLICT = "outpost-drive-conflict.svg"
+
+
+def _build_stopped_output() -> dict[str, object]:
+    # Always include `"actions": []` explicitly: omitting `actions` makes Folio
+    # offer every manifest action even when the daemon is stopped.
+    base: dict[str, object] = {
+        "actions": [],
+        "state": "0:0:stopped:0:0:0:0:0:0:0",
+    }
+    mountpoint = resolve_fallback_mountpoint()
+    if mountpoint and os.path.isdir(mountpoint):
+        base["places"] = [
+            {
+                "path": format_place_path(mountpoint),
+                "icon": ICON_NORMAL,
+            }
+        ]
+    return base
+
+
+def _build_live_output(status: dict[str, object]) -> dict[str, object]:
+    daemon_pid = int(status.get("daemon_pid") or 0)
+    mountpoint = str(status.get("mountpoint") or "") or resolve_fallback_mountpoint() or ""
+    mounted = bool(status.get("mounted", False))
+    account = status.get("account") if isinstance(status.get("account"), dict) else {}
+    sync = status.get("sync") if isinstance(status.get("sync"), dict) else {}
+    cache = status.get("cache") if isinstance(status.get("cache"), dict) else {}
+
+    signed_in = bool(account.get("signed_in", False))
+    locked = bool(account.get("locked", False))
+    sync_state = str(sync.get("state") or "idle")
+    pending_count = int(sync.get("pending_changes_count") or 0)
+    active_transfers = int(sync.get("active_transfers") or 0)
+    conflicts_count = int(sync.get("conflicts_count") or 0)
+    state_token = int(sync.get("state_token") or 0)
+
+    # Include cache byte/item counters and daemon_pid so Folio invalidates its
+    # details cache on download/auto-cache completions and across daemon restarts.
+    auto_cache_bytes = int(cache.get("auto_cache_bytes") or 0)
+    available_offline_bytes = int(cache.get("available_offline_bytes") or 0)
+    offline_items_count = int(cache.get("offline_items_count") or 0)
+
+    state_str = (
+        f"{daemon_pid}:{state_token}:{sync_state}:{int(mounted)}:"
+        f"{pending_count}:{active_transfers}:{conflicts_count}:"
+        f"{auto_cache_bytes}:{available_offline_bytes}:{offline_items_count}"
+    )
+
+    actions: list[str] = []
+    if signed_in and mounted and not locked:
+        actions = [
+            "make-available-offline",
+            "free-up-space",
+            "copy-share-link",
+        ]
+        if conflicts_count > 0:
+            actions.append("resolve-conflicts")
+
+    output: dict[str, object] = {
+        "actions": actions,
+        "state": state_str,
+    }
+
+    if mountpoint and (mounted or os.path.isdir(mountpoint)):
+        place: dict[str, object] = {
+            "path": format_place_path(mountpoint),
+            "icon": ICON_NORMAL,
+        }
+
+        if conflicts_count > 0:
+            place["icon"] = ICON_CONFLICT
+            place["tone"] = "warning"
+            place["status"] = (
+                "1 conflict" if conflicts_count == 1 else ["%1 conflicts", conflicts_count]
+            )
+        elif locked or sync_state == "locked":
+            place["status"] = "locked"
+            place["tone"] = "warning"
+        elif sync_state == "error":
+            place["status"] = "error"
+            place["tone"] = "error"
+        elif sync_state == "syncing" or active_transfers > 0:
+            place["status"] = "syncing"
+            place["tone"] = "quiet"
+        elif sync_state == "offline":
+            place["status"] = "offline"
+            place["tone"] = "quiet"
+        elif sync_state == "paused":
+            place["status"] = "paused"
+            place["tone"] = "quiet"
+        elif sync_state == "signed_out" or not signed_in:
+            place["status"] = "signed out"
+            place["tone"] = "quiet"
+        elif pending_count > 0:
+            place["status"] = "pending"
+            place["tone"] = "quiet"
+        # Normal up-to-date idle state omits status & tone to keep the sidebar calm.
+
+        output["places"] = [place]
+
+    return output
+
+
+def main() -> int:
+    try:
+        status = ipc_request("get_status", timeout=POLL_IPC_TIMEOUT_SECS)
+        payload = _build_live_output(status)
+    except (IpcClientError, IpcRemoteError):
+        payload = _build_stopped_output()
+
+    print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

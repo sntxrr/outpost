@@ -1,10 +1,12 @@
 import {
   DEFAULT_DOCUMENTS_ROOT_DOCUMENT_ID,
+  type HeldDocumentsTrashShareHold,
   type NativeDocumentsProviderBridge,
 } from './types';
 
 export interface MemoryDocumentsProviderBridgeOptions {
   readonly initialEnabled?: boolean;
+  readonly initialHeldTrashShareHolds?: readonly HeldDocumentsTrashShareHold[];
 }
 
 export interface MemoryDocumentsProviderBridge extends NativeDocumentsProviderBridge {
@@ -29,6 +31,9 @@ export function createMemoryDocumentsProviderBridge(
   let rootsNotificationCount = 0;
   const documentNotifications: string[] = [];
   let clearStateCount = 0;
+  const heldTrashHolds = new Map<string, HeldDocumentsTrashShareHold>(
+    (options.initialHeldTrashShareHolds ?? []).map((h) => [h.mutationId, h]),
+  );
 
   return {
     async setEnabled(nextEnabled: boolean): Promise<boolean> {
@@ -54,8 +59,21 @@ export function createMemoryDocumentsProviderBridge(
 
     async clearState(): Promise<void> {
       enabled = false;
+      heldTrashHolds.clear();
       clearStateCount += 1;
       rootsNotificationCount += 1;
+    },
+
+    async listHeldTrashShareHolds(): Promise<readonly HeldDocumentsTrashShareHold[]> {
+      return [...heldTrashHolds.values()];
+    },
+
+    async confirmPendingTrashShareHold(mutationId: string): Promise<boolean> {
+      return heldTrashHolds.delete(mutationId);
+    },
+
+    async cancelPendingTrashShareHold(mutationId: string): Promise<boolean> {
+      return heldTrashHolds.delete(mutationId);
     },
 
     getRootsNotificationCount(): number {
@@ -72,6 +90,7 @@ export function createMemoryDocumentsProviderBridge(
 
     reset(): void {
       enabled = false;
+      heldTrashHolds.clear();
       rootsNotificationCount = 0;
       documentNotifications.length = 0;
       clearStateCount = 0;

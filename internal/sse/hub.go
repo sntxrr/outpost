@@ -146,20 +146,26 @@ type outboundMessage struct {
 }
 
 type subscriber struct {
-	workspaceID string
-	tokenID     string
-	pillars     map[string]struct{} // empty => all pillars
-	send        chan outboundMessage
-	done        <-chan struct{}
-	cancel      context.CancelFunc
-	revoked     atomic.Bool
+	workspaceID  string
+	tokenID      string
+	pillars      map[string]struct{} // empty => all pillars
+	driveOnly    bool
+	send         chan outboundMessage
+	done         <-chan struct{}
+	cancel       context.CancelFunc
+	revoked      atomic.Bool
+	revokeReason atomic.Pointer[string]
 }
 
 func (s *subscriber) disconnect() {
 	s.cancel()
 }
 
-func (s *subscriber) revoke() {
+func (s *subscriber) revoke(reason string) {
+	if reason == "" {
+		reason = "token_revoked"
+	}
+	s.revokeReason.Store(&reason)
 	s.revoked.Store(true)
 	s.cancel()
 }
@@ -241,7 +247,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	driveOnly := principal.IsDriveScoped()
 	pillarsList, pillarSet := parsePillarsQuery(r.URL.Query().Get("pillars"))
+	if driveOnly {
+		pillarsList = wsync.EnforceDrivePillars(pillarsList, true)
+		pillarSet = map[string]struct{}{wsync.PillarDrive: {}}
+	}
 
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -253,6 +264,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		workspaceID: principal.WorkspaceID,
 		tokenID:     revocationID,
 		pillars:     pillarSet,
+		driveOnly:   driveOnly,
 		send:        make(chan outboundMessage, h.bufferSize),
 		done:        streamCtx.Done(),
 		cancel:      cancel,
@@ -348,7 +360,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	emitRevokedIfNeeded := func() {
 		if sub.revoked.Load() {
-			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: "token_revoked"}))
+			reason := "token_revoked"
+			if ptr := sub.revokeReason.Load(); ptr != nil && *ptr != "" {
+				reason = *ptr
+			}
+			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: reason}))
 		}
 	}
 	wroteAnyFrame := false
@@ -496,7 +512,7 @@ func (h *Hub) PublishChange(ch wsync.Change) {
 		seq:   ch.Seq,
 		frame: formatItemChanged(ch),
 	}
-	h.deliver(ch.WorkspaceID, ch.Pillar, msg)
+	h.deliver(ch.WorkspaceID, ch.Pillar, ch.Pillar == wsync.PillarDrive, msg)
 }
 
 // PublishJobUpdated fans out a job status/progress change to the owning Workspace.
@@ -511,7 +527,7 @@ func (h *Hub) PublishJobUpdated(job jobs.Job) {
 		Progress:  job.Progress,
 		LastError: job.LastError,
 	}
-	h.deliver(job.WorkspaceID, "", outboundMessage{
+	h.deliver(job.WorkspaceID, "", jobs.IsDriveJobKind(job.Kind), outboundMessage{
 		frame: formatEvent("", EventJobUpdated, ev),
 	})
 }
@@ -521,7 +537,7 @@ func (h *Hub) PublishSyncStatus(workspaceID string, ev SyncStatusEvent) {
 	if workspaceID == "" {
 		return
 	}
-	h.deliver(workspaceID, "", outboundMessage{
+	h.deliver(workspaceID, "", ev.Pillar == wsync.PillarDrive, outboundMessage{
 		frame: formatEvent("", EventSyncStatus, ev),
 	})
 }
@@ -536,7 +552,7 @@ func (h *Hub) PublishMailCountsUpdated(workspaceID string, ev MailCountsUpdatedE
 		ev.Folders = []MailFolderCounts{}
 	}
 	ev.Pillar = "mail"
-	h.deliver(workspaceID, "mail", outboundMessage{
+	h.deliver(workspaceID, "mail", false, outboundMessage{
 		frame: formatEvent("", EventMailCountsUpdated, ev),
 	})
 }
@@ -546,7 +562,7 @@ func (h *Hub) PublishPreviewReady(workspaceID, itemID, variant string) {
 	if workspaceID == "" {
 		return
 	}
-	h.deliver(workspaceID, "drive", outboundMessage{
+	h.deliver(workspaceID, wsync.PillarDrive, true, outboundMessage{
 		frame: formatEvent("", EventPreviewReady, PreviewReadyEvent{ItemID: itemID, Variant: "thumb", DisplayPreview: variant == "preview"}),
 	})
 }
@@ -577,8 +593,8 @@ func (h *Hub) DisconnectWorkspace(workspaceID string) {
 
 // DisconnectToken immediately terminates all active SSE streams authenticated
 // with tokenID (session ID or OAuth family ID), emitting a terminal auth.revoked
-// frame before closing.
-func (h *Hub) DisconnectToken(tokenID string) {
+// frame carrying reason (defaulting to "token_revoked" when empty) before closing.
+func (h *Hub) DisconnectToken(tokenID, reason string) {
 	if tokenID == "" {
 		return
 	}
@@ -597,7 +613,7 @@ func (h *Hub) DisconnectToken(tokenID string) {
 	h.mu.Unlock()
 
 	for _, sub := range toDisconnect {
-		sub.revoke()
+		sub.revoke(reason)
 	}
 	h.notifyPresence(emptied...)
 }
@@ -761,7 +777,7 @@ func (h *Hub) removeLocked(sub *subscriber) (emptied bool) {
 	return emptied
 }
 
-func (h *Hub) deliver(workspaceID, pillar string, msg outboundMessage) {
+func (h *Hub) deliver(workspaceID, pillar string, driveAllowed bool, msg outboundMessage) {
 	h.mu.Lock()
 	wsSet := h.byWorkspace[workspaceID]
 	if len(wsSet) == 0 {
@@ -771,6 +787,9 @@ func (h *Hub) deliver(workspaceID, pillar string, msg outboundMessage) {
 
 	var stalled []*subscriber
 	for sub := range wsSet {
+		if sub.driveOnly && !driveAllowed {
+			continue
+		}
 		if pillar != "" && !sub.matchesPillar(pillar) {
 			continue
 		}

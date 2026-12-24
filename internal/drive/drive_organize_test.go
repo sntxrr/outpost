@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
@@ -284,7 +286,7 @@ func TestDriveCopyReportsSkippedEntriesAndRecoversIndexWithoutRestart(t *testing
 	music := driveItemNamed(t, folders, "Music")
 	source := driveCreateFolder(t, f, files.ID, "Project", nil)
 	sourcePath := filepath.Join(root, "Files", "Project")
-	apiclient.WriteFixtureFile(t, filepath.Join(sourcePath, ".obsidian", "settings.json"), []byte("{}"))
+	apiclient.WriteFixtureFile(t, filepath.Join(sourcePath, ".git", "config"), []byte("[core]\n"))
 	apiclient.WriteFixtureFile(t, filepath.Join(sourcePath, "Notes.txt"), []byte("keep these bytes"))
 	if err := os.Symlink("Notes.txt", filepath.Join(sourcePath, "Link.txt")); err != nil {
 		t.Fatal(err)
@@ -306,7 +308,7 @@ func TestDriveCopyReportsSkippedEntriesAndRecoversIndexWithoutRestart(t *testing
 	if result := apiclient.Decode[drive.TransferResult](t, raw); len(result.Items) != 1 || result.SkippedEntries != 2 {
 		t.Fatalf("copy must report ignored entries: %+v", result)
 	}
-	apiclient.AssertFileBytes(t, filepath.Join(sourcePath, ".obsidian", "settings.json"), []byte("{}"))
+	apiclient.AssertFileBytes(t, filepath.Join(sourcePath, ".git", "config"), []byte("[core]\n"))
 	apiclient.AssertFileBytes(t, filepath.Join(root, "Photos", "Project", "Notes.txt"), []byte("keep these bytes"))
 
 	if _, err := f.TI.DB.Writer().ExecContext(ctx, `CREATE TRIGGER fail_drive_copy
@@ -391,4 +393,116 @@ func TestDriveStartupReapsOnlyOwnedCopyStages(t *testing.T) {
 		t.Fatalf("startup did not remove abandoned stage: %v", err)
 	}
 	apiclient.AssertFileBytes(t, filepath.Join(unrelated, "Staged.txt"), []byte("incomplete copy"))
+}
+
+func TestDriveHiddenAndObsidianWriteLifecycleAndReservedNames(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserDriveFixture(t)
+	root := f.TI.WorkspaceStoragePath(t, f.Alice.WorkspaceID)
+	notes := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Notes")
+
+	// 1. Creating .obsidian inside Notes succeeds and is classified as hidden (excluded from default list).
+	obsidian := driveCreateFolder(t, f, notes.ID, ".obsidian", nil)
+	if !obsidian.Hidden || obsidian.Path != "Notes/.obsidian" {
+		t.Fatalf("created .obsidian = %+v, want hidden at Notes/.obsidian", obsidian)
+	}
+	defaultNotesList := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+notes.ID)
+	for _, item := range defaultNotesList.Items {
+		if item.Name == ".obsidian" {
+			t.Fatalf("default show_hidden=false listing leaked .obsidian: %+v", item)
+		}
+	}
+	hiddenNotesList := listDrive(t, f.TI, f.AliceCookie, "?parent_id="+notes.ID+"&show_hidden=true")
+	driveItemNamed(t, hiddenNotesList.Items, ".obsidian")
+
+	// 2. Creating a nested folder and uploading a file inside .obsidian both succeed and inherit hidden.
+	plugins := driveCreateFolder(t, f, obsidian.ID, "plugins", nil)
+	if !plugins.Hidden || plugins.Path != "Notes/.obsidian/plugins" {
+		t.Fatalf("created nested folder = %+v, want hidden at Notes/.obsidian/plugins", plugins)
+	}
+	uploaded := successfulUpload(t, f, obsidian.ID, "app.json", []byte(`{"livePreview":true}`), nil)
+	if !uploaded.Hidden || uploaded.Path != "Notes/.obsidian/app.json" {
+		t.Fatalf("uploaded inside .obsidian = %+v, want hidden at Notes/.obsidian/app.json", uploaded)
+	}
+
+	// 3. Editing/replacing the file inside .obsidian with If-Match succeeds and preserves hidden classification.
+	editHeaders := apiclient.SameOriginHeaders(f.TI)
+	editHeaders["If-Match"] = uploaded.ETag
+	edited := successfulUpload(t, f, obsidian.ID, "app.json", []byte(`{"livePreview":false}`), editHeaders)
+	if edited.ID != uploaded.ID || !edited.Hidden || edited.Path != "Notes/.obsidian/app.json" {
+		t.Fatalf("edited inside .obsidian = %+v, want same ID %s hidden", edited, uploaded.ID)
+	}
+	apiclient.AssertFileBytes(t, filepath.Join(root, "Notes", ".obsidian", "app.json"), []byte(`{"livePreview":false}`))
+
+	// 4. Renaming the file inside .obsidian succeeds and stays hidden.
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+edited.ID,
+		map[string]string{"name": "workspace.json"}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	renamed := apiclient.Decode[drive.RenameResult](t, raw)
+	if !renamed.Hidden || renamed.Path != "Notes/.obsidian/workspace.json" {
+		t.Fatalf("renamed inside .obsidian = %+v, want hidden at Notes/.obsidian/workspace.json", renamed)
+	}
+
+	// 5. Moving the file into .obsidian/plugins succeeds and stays hidden.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/transfer",
+		transferBody(plugins.ID, "move", []string{renamed.ID}), f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	moved := apiclient.Decode[drive.TransferResult](t, raw)
+	if len(moved.Items) != 1 || !moved.Items[0].Hidden || moved.Items[0].Path != "Notes/.obsidian/plugins/workspace.json" {
+		t.Fatalf("moved inside .obsidian = %+v, want hidden at Notes/.obsidian/plugins/workspace.json", moved)
+	}
+
+	// 6. Trash impact and Trash succeed on hidden files and .obsidian folders.
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/drive/trash/impact",
+		map[string]any{"item_ids": []string{moved.Items[0].ID}}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/drive/trash",
+		map[string]any{"item_ids": []string{moved.Items[0].ID}}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNoContent, "")
+
+	// A trashed hidden item must not be accepted by subsequent write paths (GetActiveDriveItem excludes .trash/).
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPatch, driveItemsPath+"/"+moved.Items[0].ID,
+		map[string]string{"name": "should-fail.json"}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNotFound, "not_found")
+
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/drive/trash",
+		map[string]any{"item_ids": []string{obsidian.ID}}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNoContent, "")
+
+	// 7. Reserved tool, internal, and transient names (including .outpost-drive-status.json) are still refused.
+	for _, forbidden := range []string{
+		".git", ".trash", ".outpost", ".stfolder",
+		".outpost-drive-status.json", ".OUTPOST-DRIVE-STATUS.JSON",
+	} {
+		res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/folders",
+			map[string]string{"name": forbidden}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+		apiclient.AssertStatus(t, res, raw, http.StatusUnprocessableEntity, "invalid_name")
+
+		upReq := newUploadRequest(t, f.TI, "/api/v1/drive/items/upload?name="+url.QueryEscape(forbidden),
+			strings.NewReader("blocked"), f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+		upResp := doUploadRequest(f.TI, upReq)
+		if upResp.err != nil {
+			t.Fatalf("upload %q error: %v", forbidden, upResp.err)
+		}
+		apiclient.AssertStatus(t, upResp.response, upResp.body, http.StatusUnprocessableEntity, "invalid_name")
+	}
+
+	// 8. Externally discovered external_tool (.git) remains unwritable via Drive write endpoints (404).
+	apiclient.WriteFixtureFile(t, filepath.Join(root, ".git", "HEAD"), []byte("ref: refs/heads/main\n"))
+	if err := f.TI.Instance.Drive().ScanExisting(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gitRow, err := f.TI.DB.Queries().GetDriveItemByPath(t.Context(), sqlcgen.GetDriveItemByPathParams{
+		WorkspaceID: f.Alice.WorkspaceID, RelPath: ".git",
+	})
+	if err != nil || gitRow.Classification != "external_tool" {
+		t.Fatalf("expected .git external_tool row, got (%+v, %v)", gitRow, err)
+	}
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/folders",
+		map[string]string{"parent_id": gitRow.ID, "name": "hooks"}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNotFound, "not_found")
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, "/api/v1/drive/trash",
+		map[string]any{"item_ids": []string{gitRow.ID}}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusNotFound, "not_found")
 }

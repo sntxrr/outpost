@@ -1,0 +1,23 @@
+# See https://github.com/lgse/strata/blob/main/docs/custom-actions.md
+
+schema_version = 1
+id = "outpost-copy-share-link"
+name = "Copy Share Link"
+description = "Create a read-only Outpost Drive Share Link and copy it to the clipboard."
+icon = "external-link"
+enabled = true
+menu = "submenu"
+
+[when]
+kinds = ["file", "folder"]
+min_items = 1
+max_items = 1
+
+[run]
+runtime = "bash"
+entrypoint = "run.sh"
+mode = "whole-selection"
+on_error = "continue"
+jobs_panel = "on-error"
+working_directory = "parent"
+confirm = false

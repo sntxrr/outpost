@@ -54,6 +54,11 @@ const (
 	notifyReadTimeout = 5 * time.Second
 )
 
+// IsDriveJobKind reports whether kind belongs to the Drive pillar (drive.*).
+func IsDriveJobKind(kind string) bool {
+	return strings.HasPrefix(kind, "drive.")
+}
+
 var (
 	// ErrJobNotFound is returned when a job does not exist or is not accessible
 	// to the requesting Workspace.

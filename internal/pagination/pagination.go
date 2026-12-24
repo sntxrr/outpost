@@ -46,11 +46,17 @@ type Page[T any] struct {
 
 // NormalizeLimit returns DefaultLimit when limit == 0, or validates 1 <= limit <= MaxLimit.
 func NormalizeLimit(limit int) (int, error) {
+	return NormalizeLimitBounds(limit, DefaultLimit, MaxLimit)
+}
+
+// NormalizeLimitBounds returns defaultLimit when limit == 0, or validates
+// 1 <= limit <= maxLimit.
+func NormalizeLimitBounds(limit, defaultLimit, maxLimit int) (int, error) {
 	if limit == 0 {
-		return DefaultLimit, nil
+		return defaultLimit, nil
 	}
-	if limit < 0 || limit > MaxLimit {
-		return 0, fmt.Errorf("%w: must be between 1 and %d", ErrInvalidLimit, MaxLimit)
+	if limit < 0 || limit > maxLimit {
+		return 0, fmt.Errorf("%w: must be between 1 and %d", ErrInvalidLimit, maxLimit)
 	}
 	return limit, nil
 }
@@ -98,7 +104,13 @@ func DecodeCursor(encoded string) (Cursor, error) {
 // It trims the extra lookahead row when present, sets has_more and next_cursor,
 // and guarantees Items is always a non-nil slice.
 func BuildPage[T any](rows []T, limit int, keyFn func(T) Cursor) (Page[T], error) {
-	normLimit, err := NormalizeLimit(limit)
+	return BuildPageWithLimit(rows, limit, DefaultLimit, MaxLimit, keyFn)
+}
+
+// BuildPageWithLimit converts a slice fetched with SQL LIMIT (limit + 1) into a
+// Page[T] using custom default and maximum page-size bounds.
+func BuildPageWithLimit[T any](rows []T, limit, defaultLimit, maxLimit int, keyFn func(T) Cursor) (Page[T], error) {
+	normLimit, err := NormalizeLimitBounds(limit, defaultLimit, maxLimit)
 	if err != nil {
 		return Page[T]{}, err
 	}

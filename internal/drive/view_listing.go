@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,13 @@ import (
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
+const (
+	// RecursiveDefaultLimit is the default page size for recursive flat Drive snapshots.
+	RecursiveDefaultLimit = 500
+	// RecursiveMaxLimit is the maximum page size for recursive flat Drive snapshots.
+	RecursiveMaxLimit = 1000
+)
+
 type ListOptions struct {
 	ParentID           string
 	View               string
@@ -21,12 +29,17 @@ type ListOptions struct {
 	Order              string
 	ShowHidden         bool
 	FoldersOnly        bool
+	Recursive          bool
 	ExcludeNoteFolders bool
 	Cursor             string
 	Limit              int
 }
 
-var ErrInvalidView = errors.New("drive: invalid listing options")
+var (
+	ErrInvalidView             = errors.New("drive: invalid listing options")
+	ErrInvalidRecursiveOptions = fmt.Errorf("drive: recursive listing does not support parent_id, non-folder views, folders_only, or custom sort/order: %w", ErrInvalidView)
+	ErrInvalidRecursiveCursor  = fmt.Errorf("drive: invalid recursive cursor: %w", pagination.ErrInvalidCursor)
+)
 
 func (s *Service) List(ctx context.Context, workspaceID, parentID string, foldersOnly bool, rawCursor string, limit int) (Listing, error) {
 	return s.ListView(ctx, workspaceID, ListOptions{ParentID: parentID, FoldersOnly: foldersOnly, Cursor: rawCursor, Limit: limit})
@@ -38,6 +51,9 @@ func (s *Service) ListView(ctx context.Context, workspaceID string, options List
 		return listing, err
 	}
 	s.TouchWorkspace(workspaceID)
+	if options.Recursive {
+		return s.listRecursive(ctx, workspaceID, options)
+	}
 	params, err := options.query(workspaceID)
 	if err != nil {
 		return listing, err
@@ -143,7 +159,7 @@ func queryDriveView(ctx context.Context, q *sqlcgen.Queries, params sqlcgen.List
 }
 
 const listVisibleDriveViewChildrenExcludeNotesSQL = `
-SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write,
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write, di.content_sha256, di.last_modified_device_name, di.last_modified_source,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
     CAST(CASE di.kind WHEN 'folder' THEN (
         SELECT COUNT(*) FROM drive_items AS child
@@ -232,7 +248,7 @@ WITH candidates AS (
         END AS TEXT) AS sort_value
     FROM summarized AS s
 )
-SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write,
+SELECT di.id, di.workspace_id, di.rel_path, di.parent_id, di.name, di.kind, di.size_bytes, di.modified_ns, di.classification, di.sort_key, di.local_version, di.self_write, di.content_sha256, di.last_modified_device_name, di.last_modified_source,
     ranked.folder_rank, ranked.sort_value, ranked.sort_name,
     EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = di.workspace_id AND item_id = di.id) AS starred,
     CAST(ranked.child_count AS INTEGER) AS child_count,
@@ -280,6 +296,7 @@ func queryDriveViewExcludingNoteFolders(ctx context.Context, q *sqlcgen.Queries,
 			if err := sqlRows.Scan(
 				&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
 				&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey, &row.LocalVersion, &row.SelfWrite,
+				&row.ContentSha256, &row.LastModifiedDeviceName, &row.LastModifiedSource,
 				&starred, &childCount, &hasSubfolders, &childModifiedNs,
 			); err != nil {
 				return nil, err
@@ -316,6 +333,7 @@ func queryDriveViewExcludingNoteFolders(ctx context.Context, q *sqlcgen.Queries,
 		if err := sqlRows.Scan(
 			&row.ID, &row.WorkspaceID, &row.RelPath, &row.ParentID, &row.Name, &row.Kind,
 			&row.SizeBytes, &row.ModifiedNs, &row.Classification, &row.SortKey, &row.LocalVersion, &row.SelfWrite,
+			&row.ContentSha256, &row.LastModifiedDeviceName, &row.LastModifiedSource,
 			&folderRank, &sortValue, &sortName, &starred, &childCount, &hasSubfolders, &childModifiedNs,
 		); err != nil {
 			return nil, err
@@ -387,6 +405,9 @@ func (options ListOptions) query(workspaceID string) (sqlcgen.ListDriveViewItems
 	if err != nil {
 		return params, err
 	}
+	if strings.HasPrefix(cursor.Timestamp, "recursive:") {
+		return params, ErrInvalidRecursiveCursor
+	}
 	key, ok := strings.CutPrefix(cursor.Timestamp, options.scope(params))
 	if !ok || key == "" || key[0] != '0' && key[0] != '1' {
 		return params, pagination.ErrInvalidCursor
@@ -404,6 +425,76 @@ func (options ListOptions) query(workspaceID string) (sqlcgen.ListDriveViewItems
 		}
 	}
 	return params, nil
+}
+
+func (options ListOptions) recursiveScope(workspaceID string) string {
+	scope := "recursive:" + workspaceID + ":" + strconv.FormatBool(options.ShowHidden)
+	if options.ExcludeNoteFolders {
+		scope += ":no_notes"
+	}
+	return scope
+}
+
+func (s *Service) listRecursive(ctx context.Context, workspaceID string, options ListOptions) (Listing, error) {
+	var listing Listing
+	if options.ParentID != "" ||
+		(options.View != "" && options.View != "folder") ||
+		options.FoldersOnly ||
+		options.Sort != "" ||
+		options.Order != "" {
+		return listing, ErrInvalidRecursiveOptions
+	}
+	limit, err := pagination.NormalizeLimitBounds(options.Limit, RecursiveDefaultLimit, RecursiveMaxLimit)
+	if err != nil {
+		return listing, err
+	}
+	scope := options.recursiveScope(workspaceID)
+	var afterID string
+	if options.Cursor != "" {
+		cursor, err := pagination.DecodeCursor(options.Cursor)
+		if err != nil || cursor.Timestamp != scope {
+			return listing, ErrInvalidRecursiveCursor
+		}
+		if _, err := id.Parse(id.PrefixItem, cursor.ID); err != nil {
+			return listing, ErrInvalidRecursiveCursor
+		}
+		afterID = cursor.ID
+	}
+
+	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		listing.Breadcrumbs = make([]Breadcrumb, 0)
+		rows, err := q.ListDriveRecursiveItems(ctx, sqlcgen.ListDriveRecursiveItemsParams{
+			WorkspaceID:        workspaceID,
+			AfterID:            afterID,
+			ShowHidden:         boolInt(options.ShowHidden),
+			ExcludeNoteFolders: boolInt(options.ExcludeNoteFolders),
+			PageSize:           int64(limit + 1),
+		})
+		if err != nil {
+			return err
+		}
+		items := make([]Item, 0, len(rows))
+		for _, row := range rows {
+			item := itemView(row.DriveItem)
+			item.Starred = row.Starred
+			items = append(items, item)
+		}
+		page, err := pagination.BuildPageWithLimit(items, limit, RecursiveDefaultLimit, RecursiveMaxLimit, func(item Item) pagination.Cursor {
+			return pagination.Cursor{Timestamp: scope, ID: item.ID}
+		})
+		if err != nil {
+			return err
+		}
+		if err := s.attachDriveItemTagsTx(ctx, q, workspaceID, page.Items); err != nil {
+			return err
+		}
+		listing.Items = page.Items
+		listing.NextCursor = page.NextCursor
+		listing.HasMore = page.HasMore
+		listing.LatestSeq, err = wsync.LatestSeqTx(ctx, q, workspaceID)
+		return err
+	})
+	return listing, err
 }
 
 func boolInt(value bool) int64 {

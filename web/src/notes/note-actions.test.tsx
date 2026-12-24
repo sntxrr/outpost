@@ -34,6 +34,7 @@ function createClientWithCapabilities(userID: string, shareLinksEnabled: boolean
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   const capabilities: components['schemas']['CapabilityOutputBody'] = {
+    user_id: userID,
     capabilities: [],
     features: {
       app_passwords: false,

@@ -370,7 +370,7 @@ func (h *Hub) PublishLog(entry logging.LogEntry) {
 
 // DisconnectToken immediately terminates all active Admin SSE streams bound to
 // tokenID (web session ID or OAuth token family ID).
-func (h *Hub) DisconnectToken(tokenID string) {
+func (h *Hub) DisconnectToken(tokenID, _ string) {
 	if h == nil || tokenID == "" {
 		return
 	}

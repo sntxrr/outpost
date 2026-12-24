@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // AuthKind identifies how an authenticated Principal proved its identity.
@@ -54,6 +58,8 @@ type Principal struct {
 	AuthKind               AuthKind
 	TokenID                string
 	OAuthFamilyID          string
+	OAuthClientID          string
+	DeviceName             string
 	MCPCredentialKind      MCPCredentialKind
 	MCPCredentialID        string
 	MCPRequired            MCPPermissionRequirement
@@ -85,6 +91,23 @@ func (p *Principal) HasScope(scope string) bool {
 	}
 	for _, s := range p.Scopes {
 		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDriveScoped reports whether the Principal is an OAuth Bearer credential
+// bound to the least-privilege Outpost Drive client or any drive:* scope.
+func (p *Principal) IsDriveScoped() bool {
+	if p == nil || p.AuthKind != AuthKindOAuthBearer {
+		return false
+	}
+	if p.OAuthClientID == "outpost-drive" {
+		return true
+	}
+	for _, s := range p.Scopes {
+		if strings.HasPrefix(s, "drive:") {
 			return true
 		}
 	}
@@ -129,4 +152,102 @@ func FromContext(ctx context.Context) (*Principal, bool) {
 		return nil, false
 	}
 	return p, true
+}
+
+const maxDeviceNameBytes = 128
+
+// SanitizeDeviceName strips Unicode format/control characters, collapses
+// whitespace, trims, and bounds the result to at most 128 valid UTF-8 bytes.
+func SanitizeDeviceName(raw string) string {
+	if !utf8.ValidString(raw) {
+		return ""
+	}
+	var b strings.Builder
+	pendingSpace := false
+	for _, r := range raw {
+		if unicode.In(r, unicode.Cf) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		runeLen := utf8.RuneLen(r)
+		needed := runeLen
+		if pendingSpace {
+			needed++
+		}
+		if b.Len()+needed > maxDeviceNameBytes {
+			break
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+type uaRule struct {
+	pattern *regexp.Regexp
+	name    string
+}
+
+var browserUARules = []uaRule{
+	{regexp.MustCompile(`\bEdg(e|A|iOS)?/`), "Edge"},
+	{regexp.MustCompile(`\b(OPR|Opera)/`), "Opera"},
+	{regexp.MustCompile(`\bVivaldi/`), "Vivaldi"},
+	{regexp.MustCompile(`\bSamsungBrowser/`), "Samsung Internet"},
+	{regexp.MustCompile(`\b(Firefox|FxiOS)/`), "Firefox"},
+	{regexp.MustCompile(`\b(HeadlessChrome|Chrome|Chromium|CriOS)/`), "Chrome"},
+	{regexp.MustCompile(`\bVersion/[\d.]+.*Safari/`), "Safari"},
+}
+
+var systemUARules = []uaRule{
+	{regexp.MustCompile(`\biPhone\b`), "iPhone"},
+	{regexp.MustCompile(`\biPad\b`), "iPad"},
+	{regexp.MustCompile(`\bAndroid\b`), "Android"},
+	{regexp.MustCompile(`\bCrOS\b`), "ChromeOS"},
+	{regexp.MustCompile(`\bWindows\b`), "Windows"},
+	{regexp.MustCompile(`\bMac OS X\b|\bMacintosh\b`), "Mac"},
+	{regexp.MustCompile(`\bLinux\b`), "Linux"},
+}
+
+// FormatBrowserDeviceLabel formats a browser User-Agent string into a concise,
+// human-readable browser/OS label (e.g. "Chrome on Linux", "Safari on Mac"),
+// defaulting to "Web browser" when the User-Agent is empty or unrecognized.
+func FormatBrowserDeviceLabel(userAgent string) string {
+	ua := strings.TrimSpace(userAgent)
+	if ua == "" {
+		return "Web browser"
+	}
+	var browser, system string
+	for _, r := range browserUARules {
+		if r.pattern.MatchString(ua) {
+			browser = r.name
+			break
+		}
+	}
+	for _, r := range systemUARules {
+		if r.pattern.MatchString(ua) {
+			system = r.name
+			break
+		}
+	}
+	if browser != "" && system != "" {
+		return browser + " on " + system
+	}
+	if browser != "" {
+		return browser
+	}
+	if system != "" {
+		return system
+	}
+	return "Web browser"
 }

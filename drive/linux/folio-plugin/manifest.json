@@ -1,0 +1,47 @@
+{
+  "folio": 1,
+  "requires": ["outpost-drive", "python3"],
+  "poll": {
+    "command": ["./poll"],
+    "every": 5
+  },
+  "actions": [
+    {
+      "id": "make-available-offline",
+      "label": "Make Available Offline",
+      "menu": "main",
+      "command": ["./action", "make-available-offline"],
+      "under": ["~/Outpost Drive/"],
+      "busy": "Making %1 available offline…"
+    },
+    {
+      "id": "free-up-space",
+      "label": "Free Up Space",
+      "menu": "main",
+      "command": ["./action", "free-up-space"],
+      "under": ["~/Outpost Drive/"],
+      "busy": "Freeing up space for %1…"
+    },
+    {
+      "id": "resolve-conflicts",
+      "label": "Resolve conflicts",
+      "menu": "main",
+      "command": ["./action", "resolve-conflicts"],
+      "under": ["~/Outpost Drive/"],
+      "busy": "Opening Outpost Drive conflicts…"
+    },
+    {
+      "id": "copy-share-link",
+      "label": "Copy Share Link",
+      "menu": "share",
+      "command": ["./action", "copy-share-link"],
+      "under": ["~/Outpost Drive/"],
+      "single": true,
+      "busy": "Creating Share Link for %1…"
+    }
+  ],
+  "details": {
+    "command": ["./details"],
+    "under": ["~/Outpost Drive/"]
+  }
+}

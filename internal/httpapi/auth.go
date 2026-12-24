@@ -23,7 +23,13 @@ func authenticateRequest(r *http.Request, authFn func() authctx.Authenticator, c
 	if prob := enforceHTTPSProblem(r, cfg); prob != nil {
 		return nil, prob
 	}
+	if prob := checkDualProtocolHeadersProblem(r); prob != nil {
+		return nil, prob
+	}
 	if prob := checkOptionalMobileProtocolHeaderProblem(r); prob != nil {
+		return nil, prob
+	}
+	if prob := checkOptionalDriveProtocolHeaderProblem(r); prob != nil {
 		return nil, prob
 	}
 
@@ -42,16 +48,18 @@ func authenticateRequest(r *http.Request, authFn func() authctx.Authenticator, c
 			p.WithHeader("WWW-Authenticate", `Bearer error="invalid_token"`)
 			return nil, p
 		}
+		if principal.AuthKind == authctx.AuthKindOAuthBearer && principal.OAuthClientID == auth.ClientIDDrive {
+			if prob := checkRequiredDriveProtocolHeaderProblem(r); prob != nil {
+				return nil, prob
+			}
+		}
 		if principal.AuthKind == authctx.AuthKindSession {
 			if csrfProb := verifyCookieCSRF(r, cfgFn); csrfProb != nil {
 				return nil, csrfProb
 			}
 		}
-		if scope := requiredBearerScope(r); principal.AuthKind == authctx.AuthKindOAuthBearer && scope != "" && !principal.HasScope(scope) {
-			p := NewProblem(http.StatusForbidden, "insufficient_scope", "the OAuth token lacks the required scope").
-				WithHeader("WWW-Authenticate", `Bearer error="insufficient_scope", scope="`+scope+`"`)
-			p.RequestID = logging.RequestIDFromContext(r.Context())
-			return nil, p
+		if prob := checkBearerScope(r, principal); prob != nil {
+			return nil, prob
 		}
 		return principal, nil
 	}

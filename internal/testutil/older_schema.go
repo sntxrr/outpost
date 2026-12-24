@@ -220,6 +220,13 @@ var startupColumns = []startupColumn{
 		tableFrom: "oidc_oauth", columnFrom: "mobile_refresh_retry"},
 	{table: "oauth_tokens", column: "parent_refresh_hash", definition: "TEXT",
 		tableFrom: "oidc_oauth", columnFrom: "mobile_refresh_retry"},
+	// Drive content SHA-256 and last-modified attribution columns on drive_items read/written during startup and Drive ops.
+	{table: "drive_items", column: "content_sha256", definition: "TEXT",
+		tableFrom: "local_drive", columnFrom: "drive_content_sha256_and_attribution"},
+	{table: "drive_items", column: "last_modified_device_name", definition: "TEXT",
+		tableFrom: "local_drive", columnFrom: "drive_content_sha256_and_attribution"},
+	{table: "drive_items", column: "last_modified_source", definition: "TEXT CHECK (last_modified_source IS NULL OR last_modified_source IN ('drive', 'mobile', 'desktop', 'web', 'mcp', 'server', 'external'))",
+		tableFrom: "local_drive", columnFrom: "drive_content_sha256_and_attribution"},
 }
 
 // startupTables is the same loan for whole tables. Creating an account gives
@@ -291,6 +298,14 @@ type colVersion struct {
 type tableVersion struct {
 	table   startupTable
 	version int64
+}
+
+// LendStartupColumns prepares an older-schema SQLite database in dataDir for
+// today's code to run against fsys, lending columns/tables added by later
+// migrations and taking them back once fsys includes those migrations.
+func LendStartupColumns(t testing.TB, dataDir string, fsys fs.FS, clk clock.Clock) {
+	t.Helper()
+	lendStartupColumns(t, dataDir, fsys, clk)
 }
 
 // lendStartupColumns makes the database in dataDir fit for today's Instance

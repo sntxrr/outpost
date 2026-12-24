@@ -123,6 +123,9 @@ type Options struct {
 	// MobileProtocol overrides the compiled-in mobile protocol revision policy
 	// (primarily for tests). Nil uses version.DefaultMobileProtocolPolicy.
 	MobileProtocol func() version.MobileProtocolPolicy
+	// DriveProtocol overrides the compiled-in Outpost Drive protocol revision
+	// policy (primarily for tests). Nil uses version.DefaultDriveProtocolPolicy.
+	DriveProtocol func() version.DriveProtocolPolicy
 }
 
 type authHolder struct {
@@ -284,6 +287,7 @@ func New(opts Options) (*Instance, error) {
 		StaticFS:        opts.StaticFS,
 		ProviderNetwork: opts.ProviderNetwork,
 		MobileProtocol:  opts.MobileProtocol,
+		DriveProtocol:   opts.DriveProtocol,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init http router: %w", err)

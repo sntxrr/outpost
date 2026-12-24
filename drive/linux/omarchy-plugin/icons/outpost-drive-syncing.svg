@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" color="#000" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3.5 7L9 3.5L14.5 7"/>
+  <path d="M5.5 7V11H12.5V7"/>
+  <path d="M3.5 11H14.5"/>
+  <path d="M6.8 11L4.5 19.5"/>
+  <path d="M11.2 11L11.8 13"/>
+  <path d="M5.7 15.5H9.5"/>
+  <g id="sync-badge">
+    <path d="M14.2 15.2A3.6 3.6 0 0 1 20.5 14.2"/>
+    <path d="M20.5 12.2V14.4H18.3"/>
+    <path d="M20.2 18.8A3.6 3.6 0 0 1 13.9 19.8"/>
+    <path d="M13.9 21.8V19.6H16.1"/>
+  </g>
+</svg>

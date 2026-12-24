@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Outpost Drive
+GenericName=Virtual Cloud Drive
+Comment=Access and manage your Outpost Drive files, offline folders, and sync status
+Exec=outpost-drive open-ui
+Icon=outpost-drive
+Terminal=false
+Categories=Network;FileTools;Utility;
+Keywords=Outpost;Drive;Cloud;Sync;Offline;Files;
+StartupNotify=true
+SingleMainWindow=true

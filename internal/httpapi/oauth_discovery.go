@@ -89,6 +89,8 @@ func registerOAuthDiscoveryRoutes(root chi.Router, deps Dependencies) {
 		scopes := []string{
 			auth.ScopeRead,
 			auth.ScopeWrite,
+			auth.ScopeDriveRead,
+			auth.ScopeDriveWrite,
 			auth.ScopeDAV,
 			auth.ScopeAdmin,
 			"offline_access",

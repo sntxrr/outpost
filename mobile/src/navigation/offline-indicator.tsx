@@ -40,6 +40,7 @@ import {
 import { SyncIssuesSheet, listSyncIssueRecords } from '../queue/SyncIssuesSheet';
 import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { PendingChangeRecord } from '../storage/durable-db';
+import type { DurableDriveStagingStore } from '../storage/durable-drive-staging';
 import type { DurableNotesStagingStore } from '../storage/durable-notes-staging';
 import type {
   DurableWave2StagingStore,
@@ -115,6 +116,8 @@ export interface OfflineIndicatorProps {
   readonly stagingStore?: DurableWave2StagingStore | null;
   /** Optional explicit Notes staging store (defaults to `useOptionalMobileRuntime()?.notesStagingStore`). */
   readonly notesStagingStore?: DurableNotesStagingStore | null;
+  /** Optional explicit Drive staging store (defaults to `useOptionalMobileRuntime()?.driveStagingStore`). */
+  readonly driveStagingStore?: DurableDriveStagingStore | null;
   /** Optional explicit queue snapshot override (primarily for tests). */
   readonly queueSnapshot?: PendingChangesSnapshot;
   /** Optional explicit foreground app state (defaults to `useOptionalCoreRuntime()?.foregroundLifecycle.state`). */
@@ -252,6 +255,7 @@ export function OfflineIndicator({
   queueEngine: explicitQueueEngine,
   stagingStore: explicitStagingStore,
   notesStagingStore: explicitNotesStagingStore,
+  driveStagingStore: explicitDriveStagingStore,
   queueSnapshot: explicitQueueSnapshot,
   appState: explicitAppState,
 }: OfflineIndicatorProps) {
@@ -274,6 +278,10 @@ export function OfflineIndicator({
     explicitNotesStagingStore !== undefined
       ? explicitNotesStagingStore
       : (mobileRuntime?.notesStagingStore ?? null);
+  const driveStagingStore =
+    explicitDriveStagingStore !== undefined
+      ? explicitDriveStagingStore
+      : (mobileRuntime?.driveStagingStore ?? null);
 
   const subscribe = useCallback(
     (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
@@ -635,6 +643,7 @@ export function OfflineIndicator({
         engine={queueEngine}
         stagingStore={stagingStore}
         notesStagingStore={notesStagingStore}
+        driveStagingStore={driveStagingStore}
         snapshot={explicitQueueSnapshot}
         appState={appState}
         onOpenDescriptionConflict={handleOpenDescriptionConflict}
@@ -662,6 +671,7 @@ export interface CreateOfflineIndicatorRendererOptions {
   readonly queueEngine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableWave2StagingStore | null;
   readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly driveStagingStore?: DurableDriveStagingStore | null;
   readonly queueSnapshot?: PendingChangesSnapshot;
 }
 
@@ -695,6 +705,7 @@ export function createOfflineIndicatorRenderer(
         queueEngine={options.queueEngine}
         stagingStore={options.stagingStore}
         notesStagingStore={options.notesStagingStore}
+        driveStagingStore={options.driveStagingStore}
         queueSnapshot={options.queueSnapshot}
       />
     );

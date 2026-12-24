@@ -320,8 +320,22 @@ func TestNormalizeOAuthScopesForClient(t *testing.T) {
 		{name: "mobile rejects empty token", clientID: ClientIDMobile, purpose: "api", raw: "workspace:read  workspace:write", wantErr: true},
 		{name: "desktop still allows admin and dav", clientID: ClientIDDesktop, purpose: "api", raw: "workspace:read workspace:write dav admin offline_access", want: "workspace:read workspace:write dav admin offline_access"},
 		{name: "desktop still rejects mcp", clientID: ClientIDDesktop, purpose: "api", raw: "mcp", wantErr: true},
+		{name: "desktop rejects drive:read", clientID: ClientIDDesktop, purpose: "api", raw: ScopeDriveRead, wantErr: true},
+		{name: "desktop rejects drive:write", clientID: ClientIDDesktop, purpose: "api", raw: ScopeDriveWrite, wantErr: true},
+		{name: "mobile rejects drive:read", clientID: ClientIDMobile, purpose: "api", raw: ScopeDriveRead, wantErr: true},
+		{name: "mobile rejects drive:write", clientID: ClientIDMobile, purpose: "api", raw: ScopeDriveWrite, wantErr: true},
 		{name: "mcp client enforces mcp scope", clientID: "https://claude.ai/oauth/client-metadata.json", purpose: "mcp", raw: "mcp offline_access", want: ScopeMCP},
 		{name: "mcp client rejects workspace:read", clientID: "https://claude.ai/oauth/client-metadata.json", purpose: "mcp", raw: "workspace:read", wantErr: true},
+		{name: "mcp client rejects drive:read", clientID: "https://claude.ai/oauth/client-metadata.json", purpose: "mcp", raw: ScopeDriveRead, wantErr: true},
+		{name: "drive omitted defaults to drive:read", clientID: ClientIDDrive, purpose: "api", raw: "", want: ScopeDriveRead},
+		{name: "drive allows read write offline_access", clientID: ClientIDDrive, purpose: "api", raw: "drive:read drive:write offline_access", want: "drive:read drive:write offline_access"},
+		{name: "drive deduplicates allowed scopes", clientID: ClientIDDrive, purpose: "api", raw: "drive:read offline_access drive:read", want: "drive:read offline_access"},
+		{name: "drive rejects workspace:read", clientID: ClientIDDrive, purpose: "api", raw: ScopeRead, wantErr: true},
+		{name: "drive rejects workspace:write", clientID: ClientIDDrive, purpose: "api", raw: ScopeWrite, wantErr: true},
+		{name: "drive rejects admin", clientID: ClientIDDrive, purpose: "api", raw: "drive:read admin", wantErr: true},
+		{name: "drive rejects dav", clientID: ClientIDDrive, purpose: "api", raw: "drive:read dav", wantErr: true},
+		{name: "drive rejects mcp", clientID: ClientIDDrive, purpose: "api", raw: ScopeMCP, wantErr: true},
+		{name: "drive rejects empty token", clientID: ClientIDDrive, purpose: "api", raw: "drive:read  drive:write", wantErr: true},
 	}
 
 	for _, tc := range cases {
@@ -434,11 +448,30 @@ func TestValidOAuthAttemptID(t *testing.T) {
 	}
 }
 
+func TestIsLongLivedDeviceClient(t *testing.T) {
+	t.Parallel()
+
+	if !IsLongLivedDeviceClient(ClientIDMobile) {
+		t.Fatal("IsLongLivedDeviceClient(outpost-mobile) = false, want true")
+	}
+	if !IsLongLivedDeviceClient(ClientIDDrive) {
+		t.Fatal("IsLongLivedDeviceClient(outpost-drive) = false, want true")
+	}
+	for _, other := range []string{"", ClientIDDesktop, "https://claude.ai/oauth/client-metadata.json"} {
+		if IsLongLivedDeviceClient(other) {
+			t.Fatalf("IsLongLivedDeviceClient(%q) = true, want false", other)
+		}
+	}
+}
+
 func TestRetryGraceForClient(t *testing.T) {
 	t.Parallel()
 
 	if got := retryGraceForClient(ClientIDMobile); got != 72*time.Hour {
 		t.Fatalf("retryGraceForClient(mobile) = %v, want 72h", got)
+	}
+	if got := retryGraceForClient(ClientIDDrive); got != 72*time.Hour {
+		t.Fatalf("retryGraceForClient(drive) = %v, want 72h", got)
 	}
 	if got := retryGraceForClient(ClientIDDesktop); got != 20*time.Second {
 		t.Fatalf("retryGraceForClient(desktop) = %v, want 20s", got)

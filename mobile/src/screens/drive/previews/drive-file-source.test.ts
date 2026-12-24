@@ -190,7 +190,7 @@ describe('Drive preview file source', () => {
     const disk = new Map([['file:///durable/available-offline/a.txt', new TextEncoder().encode('abcdef')]]);
     const { env, fetchImpl } = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_txt', 'a.txt')] });
     const result = await loadDriveText(env, driveFile('itm_txt', 'a.txt'), { isOffline: true, maxPreviewBytes: 4 });
-    expect(result).toEqual({ text: 'abcd', truncated: true, shownBytes: 4 });
+    expect(result).toEqual({ text: 'abcd', truncated: true, shownBytes: 4, contentEtag: 'etag-offline' });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 

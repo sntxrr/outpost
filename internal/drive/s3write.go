@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/config"
@@ -306,12 +305,7 @@ func s3FileObservation(rel, class string, meta s3ObjectMeta) foundItem {
 }
 
 func s3Class(rel string, folder bool) string {
-	class := visible
-	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		class = classify(part, i < len(parts)-1 || folder, class)
-	}
-	return class
+	return classifyPath(rel, folder)
 }
 
 func s3FolderObservation(rel string) foundItem {

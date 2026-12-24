@@ -68,6 +68,7 @@ type storageMutation struct {
 	root                 *os.Root
 	s3                   *s3StorageBackend
 	workspaceID          string
+	attribution          WriteAttribution
 	enforceShareLinkWall bool
 	noteProjections      noteProjectionOptions
 	driveTagsEnabled     bool
@@ -79,6 +80,7 @@ type storageMutation struct {
 	linkResultItemID     string
 	linkReport           *moveLinkReport
 	finalize             func(context.Context, *sqlcgen.Queries, []Item) error
+	afterLinks           func(context.Context, *sqlcgen.Queries, []Item) error
 }
 
 type appliedMutation struct {
@@ -140,6 +142,13 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 		if err != nil && s.logger != nil {
 			s.logger.WarnContext(indexCtx, "could not resolve incoming links after a Drive move", "workspace_id", workspaceID, "error", err)
 		}
+		if applyErr == nil && m.afterLinks != nil && m.linkReport.result() != nil {
+			if updateErr := s.store.WriteTx(indexCtx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				return m.afterLinks(ctx, q, items)
+			}); updateErr != nil && s.logger != nil {
+				s.logger.WarnContext(indexCtx, "could not update Drive idempotency response with link updates", "workspace_id", workspaceID, "error", updateErr)
+			}
+		}
 	}
 	if applyErr != nil {
 		if m.needsScan {
@@ -152,8 +161,11 @@ func (s *Service) mutate(ctx context.Context, workspaceID string, apply func(*st
 
 func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Item, error) {
 	// Capture hashes from the committed version before entering SQLite's
-	// writer. If an external editor won the race, the original fingerprint
-	// still lets the next scan report that edit.
+	// writer. Staged creates/copies reuse their streaming digest only when
+	// the post-rename stat still matches the staged file's size and mtime;
+	// otherwise (and for moves) hashObservation re-hashes and checks the
+	// fingerprint before and after reading so an external in-place edit race
+	// can never pair a stale SHA-256 with a newer version.
 	var folders []sqlcgen.DriveItem
 	if s.noteMetadataEnabled || s.driveTagsEnabled {
 		var err error
@@ -169,7 +181,15 @@ func (s *Service) commitMutation(ctx context.Context, m *storageMutation) ([]Ite
 		for i := range op.entries {
 			found := &op.entries[i]
 			if found.info != nil && !found.info.IsDir() {
-				found.contentHash, _ = hashObservation(ctx, m.root, *found)
+				if op.move == nil && NormalizeContentSHA256(found.contentSHA256).Valid {
+					found.contentHash = NormalizeContentSHA256(found.contentSHA256).String
+					found.contentSHA256 = found.contentHash
+				} else {
+					found.contentHash, _ = hashObservation(ctx, m.root, *found)
+					if sha := NormalizeContentSHA256(found.contentHash); sha.Valid {
+						found.contentSHA256 = sha.String
+					}
+				}
 				if op.move == nil {
 					s.prepareNoteMetadata(m.root, found, folders)
 					s.prepareLocalDriveContentTags(m.root, found, folders)
@@ -259,6 +279,7 @@ func (s *Service) openMutation(ctx context.Context, q *sqlcgen.Queries, workspac
 			return nil, err
 		}
 		m := s.newS3Mutation(workspaceID, target, q)
+		m.attribution = WriteAttributionFromContext(ctx)
 		m.enforceShareLinkWall = HasShareLinkWriteWall(ctx)
 		return m, nil
 	}
@@ -274,6 +295,7 @@ func (s *Service) openMutation(ctx context.Context, q *sqlcgen.Queries, workspac
 		backend:              newLocalStorageBackend(root, workspaceID, true),
 		root:                 root,
 		workspaceID:          workspaceID,
+		attribution:          WriteAttributionFromContext(ctx),
 		enforceShareLinkWall: HasShareLinkWriteWall(ctx),
 		driveTagsEnabled:     s.driveTagsEnabled,
 		queries:              q,
@@ -422,6 +444,7 @@ func (m *storageMutation) commitStagedAt(ctx context.Context, staging *os.Root, 
 		IfMatch:          options.IfMatch,
 		ExactName:        options.exactName,
 		PreserveMode:     options.preserveMode,
+		ContentSHA256:    options.contentSHA256,
 		NoteProjection:   projection,
 		DriveContentTags: driveContentTags,
 	})
@@ -511,7 +534,7 @@ func (m *storageMutation) folderPath(ctx context.Context, folderID string) (stri
 	if folderID == "" {
 		return ".", nil
 	}
-	parent, err := findVisibleItem(ctx, m.queries, m.workspaceID, folderID)
+	parent, err := findActiveItem(ctx, m.queries, m.workspaceID, folderID)
 	if err != nil {
 		return "", err
 	}
@@ -533,6 +556,9 @@ func (m *storageMutation) openFolder(rel string) (*os.Root, error) {
 }
 
 func (s *Service) indexMutation(ctx context.Context, q *sqlcgen.Queries, m *storageMutation) ([]Item, []wsync.Change, bool, error) {
+	if m.attribution.Source != "" {
+		ctx = WithWriteAttribution(ctx, m.attribution)
+	}
 	items := make([]Item, 0, len(m.applied))
 	var changes []wsync.Change
 	var embeddingsDirty bool
@@ -735,12 +761,17 @@ func (s *Service) relocateSubtree(ctx context.Context, q *sqlcgen.Queries, works
 			if !remoteEntry {
 				found = target
 			}
-			if err := setDriveObservation(ctx, q, workspaceID, row.ID, found); err != nil {
+			existingRow := row
+			obs, err := applyDriveObservation(ctx, q, workspaceID, row.ID, found, &existingRow, WriteAttributionFromContext(ctx), i > 0)
+			if err != nil {
 				return old, nil, false, err
 			}
 			row.LocalIdentity = found.localID
 			row.LocalVersion = found.version()
 			row.ContentHash = found.contentHash
+			row.ContentSha256 = obs.contentSHA256
+			row.LastModifiedDeviceName = obs.lastModifiedDeviceName
+			row.LastModifiedSource = obs.lastModifiedSource
 		}
 		if toTrash {
 			if i == 0 {

@@ -25,8 +25,10 @@ type listDriveTrashOutput struct {
 }
 
 type trashDriveItemsInput struct {
-	Body struct {
-		ItemIDs []string `json:"item_ids" minItems:"1" maxItems:"100" doc:"Drive item IDs in the current Workspace."`
+	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Optional UUID retry key, retained for 24 hours."`
+	Body           struct {
+		ItemIDs           []string          `json:"item_ids" minItems:"1" maxItems:"100" doc:"Drive item IDs in the current Workspace."`
+		ExpectedWriteETag map[string]string `json:"expected_write_etag,omitempty" doc:"Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage."`
 	}
 }
 
@@ -54,15 +56,36 @@ func registerDriveTrash(api huma.API, deps Dependencies) {
 	})
 
 	trash := driveWriteOperation("trashDriveItems", http.MethodPost, driveTrashPath, "Move a Drive selection to Trash")
-	trash.Description = "Selected descendants move with their selected ancestor folders. S3 operations return a durable job."
+	trash.Description = "Selected descendants move with their selected ancestor folders. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 204 or S3 202 response for 24 hours. S3 operations return a durable job."
+	trash.Errors = append(trash.Errors, http.StatusPreconditionFailed)
 	trash.DefaultStatus = http.StatusNoContent
 	trash.Responses = driveMutationResponses[struct{}](api, http.StatusNoContent, "")
+	trash.Middlewares = huma.Middlewares{driveMutationHeadersMiddleware(api, false)}
 	huma.Register(api, trash, func(ctx context.Context, input *trashDriveItemsInput) (*driveMutationOutput, error) {
 		svc, principal, err := driveRequest(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
-		outcome, err := svc.Trash(ctx, principal.WorkspaceID, input.Body.ItemIDs)
+		if prob := validateExpectedWriteETags(ctx, input.Body.ItemIDs, input.Body.ExpectedWriteETag); prob != nil {
+			return nil, prob
+		}
+		opts, err := driveMutationIdempotencyOptions[struct{}](
+			ctx, deps, principal, http.MethodPost, driveTrashPath, input.IdempotencyKey,
+			struct {
+				ItemIDs           []string          `json:"item_ids"`
+				ExpectedWriteETag map[string]string `json:"expected_write_etag,omitempty"`
+			}{
+				ItemIDs:           input.Body.ItemIDs,
+				ExpectedWriteETag: nonEmptyStringMap(input.Body.ExpectedWriteETag),
+			},
+			http.StatusNoContent,
+			"Idempotency-Key was already used with a different Drive Trash request.",
+		)
+		if err != nil {
+			return nil, err
+		}
+		opts.ExpectedWriteETags = input.Body.ExpectedWriteETag
+		outcome, err := svc.TrashWithOptions(ctx, principal.WorkspaceID, input.Body.ItemIDs, opts)
 		return driveMutationResult(ctx, deps, outcome, err, http.StatusNoContent)
 	})
 

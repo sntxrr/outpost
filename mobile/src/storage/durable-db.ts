@@ -23,6 +23,8 @@ export interface PendingChangeRecord {
   readonly payload: unknown;
   readonly idempotencyKey: string;
   readonly ifMatch: string | null;
+  /** Optional causal dependency IDs (`pending_changes.id`) that must succeed before this row replays. */
+  readonly dependsOnIds: readonly string[];
   readonly status: PendingChangeStatus;
   readonly attemptCount: number;
   readonly lastError: string | null;
@@ -43,6 +45,7 @@ export interface EnqueuePendingChangeInput {
   readonly payload: unknown;
   readonly idempotencyKey: string;
   readonly ifMatch?: string | null;
+  readonly dependsOnIds?: readonly string[];
   readonly status?: PendingChangeStatus;
   readonly displayLabel?: string | null;
   readonly createdAt?: string;
@@ -51,7 +54,9 @@ export interface EnqueuePendingChangeInput {
 export interface UpdatePendingChangePatch {
   readonly status?: PendingChangeStatus;
   readonly payload?: unknown;
+  readonly idempotencyKey?: string;
   readonly ifMatch?: string | null;
+  readonly dependsOnIds?: readonly string[];
   readonly attemptCount?: number;
   readonly lastError?: string | null;
   readonly lastErrorCode?: string | null;
@@ -103,6 +108,7 @@ interface RawPendingChangeRow {
   readonly payload_json: string;
   readonly idempotency_key: string;
   readonly if_match: string | null;
+  readonly depends_on_json?: string | null;
   readonly status: PendingChangeStatus;
   readonly attempt_count: number;
   readonly last_error: string | null;
@@ -115,7 +121,7 @@ interface RawPendingChangeRow {
   readonly [key: string]: unknown;
 }
 
-const PENDING_CHANGE_COLUMNS = `
+const PENDING_CHANGE_COLUMNS_LEGACY = `
   seq,
   id,
   item_key,
@@ -136,6 +142,62 @@ const PENDING_CHANGE_COLUMNS = `
   updated_at
 `;
 
+const PENDING_CHANGE_COLUMNS_V7 = `
+  seq,
+  id,
+  item_key,
+  entity_type,
+  entity_id,
+  action,
+  payload_json,
+  idempotency_key,
+  if_match,
+  depends_on_json,
+  status,
+  attempt_count,
+  last_error,
+  last_error_code,
+  last_attempt_at,
+  next_retry_at,
+  display_label,
+  created_at,
+  updated_at
+`;
+
+function normalizeDependsOnIds(raw: readonly string[] | undefined): readonly string[] {
+  if (!raw || raw.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const id of raw) {
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+function decodeDependsOnIds(raw: string | null | undefined): readonly string[] {
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return normalizeDependsOnIds(
+      parsed.filter((entry): entry is string => typeof entry === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
 function decodePendingChangeRow(row: RawPendingChangeRow): PendingChangeRecord {
   return {
     seq: Number(row.seq),
@@ -147,6 +209,7 @@ function decodePendingChangeRow(row: RawPendingChangeRow): PendingChangeRecord {
     payload: JSON.parse(row.payload_json) as unknown,
     idempotencyKey: row.idempotency_key,
     ifMatch: row.if_match ?? null,
+    dependsOnIds: decodeDependsOnIds(row.depends_on_json),
     status: row.status,
     attemptCount: Number(row.attempt_count),
     lastError: row.last_error ?? null,
@@ -172,58 +235,105 @@ class SqliteDurableStore implements DurableStore {
   readonly schemaVersion: number;
   readonly db: SqliteDatabase;
   private readonly now: () => string;
+  private readonly supportsDependsOn: boolean;
+  private readonly pendingChangeColumns: string;
 
   constructor(dbPath: string, schemaVersion: number, db: SqliteDatabase, now: () => string) {
     this.dbPath = dbPath;
     this.schemaVersion = schemaVersion;
     this.db = db;
     this.now = now;
+    this.supportsDependsOn = schemaVersion >= 7;
+    this.pendingChangeColumns = this.supportsDependsOn
+      ? PENDING_CHANGE_COLUMNS_V7
+      : PENDING_CHANGE_COLUMNS_LEGACY;
   }
 
   async enqueuePendingChange(input: EnqueuePendingChangeInput): Promise<PendingChangeRecord> {
     const timestamp = input.createdAt ?? this.now();
     const payloadJson = serializePayload(input.payload);
+    const dependsOnJson = JSON.stringify(normalizeDependsOnIds(input.dependsOnIds));
     const status: PendingChangeStatus = input.status ?? 'pending';
 
     return this.db.transaction(async (tx) => {
-      await tx.run(
-        `INSERT INTO pending_changes (
-          id,
-          item_key,
-          entity_type,
-          entity_id,
-          action,
-          payload_json,
-          idempotency_key,
-          if_match,
-          status,
-          attempt_count,
-          last_error,
-          last_error_code,
-          last_attempt_at,
-          next_retry_at,
-          display_label,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?, ?)`,
-        [
-          input.id,
-          input.itemKey,
-          input.entityType,
-          input.entityId,
-          input.action,
-          payloadJson,
-          input.idempotencyKey,
-          input.ifMatch ?? null,
-          status,
-          input.displayLabel ?? null,
-          timestamp,
-          timestamp,
-        ],
-      );
+      if (this.supportsDependsOn) {
+        await tx.run(
+          `INSERT INTO pending_changes (
+            id,
+            item_key,
+            entity_type,
+            entity_id,
+            action,
+            payload_json,
+            idempotency_key,
+            if_match,
+            depends_on_json,
+            status,
+            attempt_count,
+            last_error,
+            last_error_code,
+            last_attempt_at,
+            next_retry_at,
+            display_label,
+            created_at,
+            updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+          [
+            input.id,
+            input.itemKey,
+            input.entityType,
+            input.entityId,
+            input.action,
+            payloadJson,
+            input.idempotencyKey,
+            input.ifMatch ?? null,
+            dependsOnJson,
+            status,
+            input.displayLabel ?? null,
+            timestamp,
+            timestamp,
+          ],
+        );
+      } else {
+        await tx.run(
+          `INSERT INTO pending_changes (
+            id,
+            item_key,
+            entity_type,
+            entity_id,
+            action,
+            payload_json,
+            idempotency_key,
+            if_match,
+            status,
+            attempt_count,
+            last_error,
+            last_error_code,
+            last_attempt_at,
+            next_retry_at,
+            display_label,
+            created_at,
+            updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+          [
+            input.id,
+            input.itemKey,
+            input.entityType,
+            input.entityId,
+            input.action,
+            payloadJson,
+            input.idempotencyKey,
+            input.ifMatch ?? null,
+            status,
+            input.displayLabel ?? null,
+            timestamp,
+            timestamp,
+          ],
+        );
+      }
 
       const inserted = await tx.getFirst<RawPendingChangeRow>(
-        `SELECT ${PENDING_CHANGE_COLUMNS} FROM pending_changes WHERE id = ?`,
+        `SELECT ${this.pendingChangeColumns} FROM pending_changes WHERE id = ?`,
         [input.id],
       );
       if (!inserted) {
@@ -235,7 +345,7 @@ class SqliteDurableStore implements DurableStore {
 
   async getPendingChangeById(id: string): Promise<PendingChangeRecord | null> {
     const row = await this.db.getFirst<RawPendingChangeRow>(
-      `SELECT ${PENDING_CHANGE_COLUMNS} FROM pending_changes WHERE id = ?`,
+      `SELECT ${this.pendingChangeColumns} FROM pending_changes WHERE id = ?`,
       [id],
     );
     return row ? decodePendingChangeRow(row) : null;
@@ -279,7 +389,7 @@ class SqliteDurableStore implements DurableStore {
     }
 
     const rows = await this.db.getAll<RawPendingChangeRow>(
-      `SELECT ${PENDING_CHANGE_COLUMNS}
+      `SELECT ${this.pendingChangeColumns}
        FROM pending_changes
        ${whereClause}
        ORDER BY seq ASC${limitClause}`,
@@ -307,9 +417,17 @@ class SqliteDurableStore implements DurableStore {
       assignments.push('payload_json = ?');
       params.push(serializePayload(patch.payload));
     }
+    if (patch.idempotencyKey !== undefined) {
+      assignments.push('idempotency_key = ?');
+      params.push(patch.idempotencyKey);
+    }
     if (patch.ifMatch !== undefined) {
       assignments.push('if_match = ?');
       params.push(patch.ifMatch);
+    }
+    if (patch.dependsOnIds !== undefined && this.supportsDependsOn) {
+      assignments.push('depends_on_json = ?');
+      params.push(JSON.stringify(normalizeDependsOnIds(patch.dependsOnIds)));
     }
     if (patch.attemptCount !== undefined) {
       assignments.push('attempt_count = ?');
@@ -349,7 +467,7 @@ class SqliteDurableStore implements DurableStore {
         return null;
       }
       const updated = await tx.getFirst<RawPendingChangeRow>(
-        `SELECT ${PENDING_CHANGE_COLUMNS} FROM pending_changes WHERE id = ?`,
+        `SELECT ${this.pendingChangeColumns} FROM pending_changes WHERE id = ?`,
         [id],
       );
       return updated ? decodePendingChangeRow(updated) : null;

@@ -140,3 +140,21 @@ ORDER BY ranked.folder_rank,
     CASE WHEN ranked.sort_desc = 1 THEN ranked.sort_value END DESC,
     ranked.sort_name, ranked.id
 LIMIT sqlc.arg(page_size);
+
+-- name: ListDriveRecursiveItems :many
+SELECT sqlc.embed(drive_items),
+    EXISTS (SELECT 1 FROM drive_stars WHERE workspace_id = drive_items.workspace_id AND item_id = drive_items.id) AS starred
+FROM drive_items
+WHERE drive_items.workspace_id = sqlc.arg(workspace_id)
+  AND drive_items.id > sqlc.arg(after_id)
+  AND drive_items.missing_since = 0
+  AND drive_items.rel_path <> '.trash'
+  AND (drive_items.rel_path < '.trash/' OR drive_items.rel_path >= '.trash0')
+  AND (drive_items.classification = 'visible'
+       OR (CAST(sqlc.arg(show_hidden) AS INTEGER) = 1
+           AND drive_items.classification IN ('hidden', 'external_tool')))
+  AND (CAST(sqlc.arg(exclude_note_folders) AS INTEGER) = 0
+       OR (drive_items.rel_path <> 'Notes'
+           AND (drive_items.rel_path < 'Notes/' OR drive_items.rel_path >= 'Notes0')))
+ORDER BY drive_items.id ASC
+LIMIT sqlc.arg(page_size);

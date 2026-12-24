@@ -2914,9 +2914,14 @@
           },
           "limits": {
             "$ref": "#/components/schemas/LimitsStruct"
+          },
+          "user_id": {
+            "description": "Stable User ID of the authenticated principal.",
+            "type": "string"
           }
         },
         "required": [
+          "user_id",
           "limits",
           "features",
           "drive",
@@ -5633,7 +5638,7 @@
         "additionalProperties": false,
         "properties": {
           "absolute_expires_at": {
-            "description": "Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "description": "Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.",
             "format": "date-time",
             "type": [
               "string",
@@ -5641,24 +5646,24 @@
             ]
           },
           "app_version": {
-            "description": "Optional mobile application version string.",
+            "description": "Optional mobile or Outpost Drive application version string.",
             "type": "string"
           },
           "client_ip": {
-            "description": "Last observed trusted client IP.",
+            "description": "Last observed trusted client IP (empty for locked Outpost Drive entries).",
             "type": "string"
           },
           "created_at": {
-            "description": "Sign-in creation timestamp (UTC RFC 3339).",
+            "description": "Sign-in creation timestamp (or lock timestamp for locked Outpost Drive entries) in UTC RFC 3339.",
             "format": "date-time",
             "type": "string"
           },
           "id": {
-            "description": "Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile devices).",
+            "description": "Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile and Outpost Drive devices).",
             "type": "string"
           },
           "idle_expires_at": {
-            "description": "Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.",
+            "description": "Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.",
             "format": "date-time",
             "type": [
               "string",
@@ -5666,14 +5671,15 @@
             ]
           },
           "is_current": {
-            "description": "True when this device matches the caller's active browser session or mobile OAuth token family.",
+            "description": "True when this device matches the caller's active browser session or long-lived OAuth token family.",
             "type": "boolean"
           },
           "kind": {
-            "description": "Device credential kind (browser session or mobile app sign-in).",
+            "description": "Device credential kind (browser session, mobile app sign-in, or Outpost Drive sign-in).",
             "enum": [
               "browser",
-              "mobile"
+              "mobile",
+              "drive"
             ],
             "type": "string"
           },
@@ -5683,11 +5689,19 @@
             "type": "string"
           },
           "name": {
-            "description": "Human-readable device label (User-Agent for browsers, sanitized device_name for mobile devices).",
+            "description": "Human-readable device label (User-Agent for browsers, sanitized device_name for mobile and Outpost Drive devices).",
             "type": "string"
           },
           "platform": {
-            "description": "Device platform identifier (e.g. ios, android; empty for browser sessions).",
+            "description": "Device platform identifier (e.g. ios, android, linux, macos, windows; empty for browser sessions).",
+            "type": "string"
+          },
+          "status": {
+            "description": "Device lifecycle status (active for signed-in devices, locked for recently locked Outpost Drive devices pending re-sign-in or remote wipe).",
+            "enum": [
+              "active",
+              "locked"
+            ],
             "type": "string"
           }
         },
@@ -6165,6 +6179,11 @@
           "existing_name": {
             "type": "string"
           },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
             "format": "int64",
@@ -6203,6 +6222,10 @@
       "DriveUploadResult": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -6247,6 +6270,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -7549,6 +7589,10 @@
       "Item": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -7590,6 +7634,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -13552,6 +13613,11 @@
             },
             "type": "array"
           },
+          "drive_protocol_revision": {
+            "description": "Current whole-number Outpost Drive protocol revision supported by this Instance.",
+            "format": "int64",
+            "type": "integer"
+          },
           "forgot_password_enabled": {
             "description": "True when signed-out Users can request a password reset email from /login.",
             "type": "boolean"
@@ -13585,6 +13651,11 @@
           "min_client_api_version": {
             "description": "Minimum client API version supported by this Instance.",
             "type": "string"
+          },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision this Instance accepts before returning app_too_old.",
+            "format": "int64",
+            "type": "integer"
           },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision this Instance accepts before returning app_too_old.",
@@ -13625,6 +13696,11 @@
             ],
             "type": "string"
           },
+          "warn_drive_protocol_revision": {
+            "description": "Outpost Drive protocol revision below which Outpost Drive clients show an update-soon warning.",
+            "format": "int64",
+            "type": "integer"
+          },
           "warn_mobile_protocol_revision": {
             "description": "Mobile protocol revision below which apps show an update-soon warning.",
             "format": "int64",
@@ -13639,6 +13715,9 @@
           "mobile_protocol_revision",
           "min_mobile_protocol_revision",
           "warn_mobile_protocol_revision",
+          "drive_protocol_revision",
+          "min_drive_protocol_revision",
+          "warn_drive_protocol_revision",
           "capabilities",
           "initialized",
           "login_modes",
@@ -13852,6 +13931,10 @@
       "NoteAttachment": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -13893,6 +13976,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -17279,6 +17379,11 @@
               "null"
             ]
           },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
             "format": "int64",
@@ -18177,6 +18282,10 @@
       "RenameResult": {
         "additionalProperties": false,
         "properties": {
+          "content_sha256": {
+            "description": "Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag).",
+            "type": "string"
+          },
           "content_tags": {
             "description": "Read-only tags parsed from standalone Markdown document content without a leading hash.",
             "items": {
@@ -18218,6 +18327,23 @@
             "enum": [
               "folder",
               "file"
+            ],
+            "type": "string"
+          },
+          "last_modified_device_name": {
+            "description": "Sanitized device or client name that last modified this item, when available.",
+            "type": "string"
+          },
+          "last_modified_source": {
+            "description": "Source category of the last modification to this item.",
+            "enum": [
+              "drive",
+              "mobile",
+              "desktop",
+              "web",
+              "mcp",
+              "server",
+              "external"
             ],
             "type": "string"
           },
@@ -21181,6 +21307,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "min_drive_protocol_revision": {
+            "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+            "format": "int64",
+            "type": "integer"
+          },
           "min_mobile_protocol_revision": {
             "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
             "format": "int64",
@@ -22968,6 +23099,13 @@
             "description": "Omit for the Workspace root.",
             "type": "string"
           },
+          "expected_write_etag": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage.",
+            "type": "object"
+          },
           "item_ids": {
             "items": {
               "type": "string"
@@ -23047,6 +23185,13 @@
       "TrashDriveItemsInputBody": {
         "additionalProperties": false,
         "properties": {
+          "expected_write_etag": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage.",
+            "type": "object"
+          },
           "item_ids": {
             "description": "Drive item IDs in the current Workspace.",
             "items": {
@@ -40701,6 +40846,16 @@
             }
           },
           {
+            "description": "Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID.",
+            "explode": false,
+            "in": "query",
+            "name": "recursive",
+            "schema": {
+              "description": "Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID.",
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Opaque cursor returned by this listing.",
             "explode": false,
             "in": "query",
@@ -40712,13 +40867,14 @@
             }
           },
           {
+            "description": "Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true.",
             "explode": false,
             "in": "query",
             "name": "limit",
             "schema": {
-              "default": 50,
+              "description": "Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true.",
               "format": "int64",
-              "maximum": 200,
+              "maximum": 1000,
               "minimum": 1,
               "type": "integer"
             }
@@ -40747,6 +40903,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
           },
           "404": {
             "content": {
@@ -40800,7 +40966,7 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List a folder in the authenticated Workspace",
+        "summary": "List Drive items in the authenticated Workspace",
         "tags": [
           "Drive"
         ]
@@ -41156,8 +41322,19 @@
     },
     "/api/v1/drive/items/transfer": {
       "post": {
-        "description": "Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.",
+        "description": "Validates the selection and destination. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 200 or S3 202 response for 24 hours. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.",
         "operationId": "transferDriveItems",
+        "parameters": [
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -41242,6 +41419,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {
@@ -41648,6 +41835,7 @@
         ]
       },
       "patch": {
+        "description": "Renames a Drive item inside its current parent. Send If-Match with the file's write_etag to fail with 412 version_conflict if the file changed remotely, and an optional UUID Idempotency-Key to replay the 200 or S3 202 response safely for 24 hours.",
         "operationId": "renameDriveItem",
         "parameters": [
           {
@@ -41657,6 +41845,24 @@
             "required": true,
             "schema": {
               "description": "Type-prefixed Drive item ID.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "description": "Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage.",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
               "type": "string"
             }
           }
@@ -41745,6 +41951,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {
@@ -44681,8 +44897,19 @@
         ]
       },
       "post": {
-        "description": "Selected descendants move with their selected ancestor folders. S3 operations return a durable job.",
+        "description": "Selected descendants move with their selected ancestor folders. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 204 or S3 202 response for 24 hours. S3 operations return a durable job.",
         "operationId": "trashDriveItems",
+        "parameters": [
+          {
+            "description": "Optional UUID retry key, retained for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key, retained for 24 hours.",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -44765,6 +44992,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Failed"
           },
           "422": {
             "content": {
@@ -64649,7 +64886,7 @@
     },
     "/api/v1/me/devices": {
       "get": {
-        "description": "Returns opaque keyset-paginated active browser sessions (ses_...) and mobile app sign-ins (oaf_...) ordered by creation time descending, marking the caller's current device.",
+        "description": "Returns opaque keyset-paginated active browser sessions (ses_...), mobile and Outpost Drive sign-ins (oaf_...), and recently locked Outpost Drive devices (up to 90 days) ordered by creation time descending, marking the caller's current device.",
         "operationId": "listMyDevices",
         "parameters": [
           {
@@ -64717,7 +64954,43 @@
             "oauthBearer": []
           }
         ],
-        "summary": "List active browser and mobile devices for the authenticated User",
+        "summary": "List active browser, mobile, and Outpost Drive devices (plus recently locked Drive devices) for the authenticated User",
+        "tags": [
+          "Security"
+        ]
+      }
+    },
+    "/api/v1/me/devices/sign-out-others": {
+      "post": {
+        "description": "Revokes every active browser session and non-MCP API OAuth family except the caller's own credential with reason bulk_devices_revoked. Outpost Drive computers transition to locked (preserving unsent edits until re-sign-in or explicit Remote wipe) while other browsers and mobile devices sign out immediately.",
+        "operationId": "signOutOtherDevices",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Sign out all other devices for the authenticated User (locking Outpost Drive computers)",
         "tags": [
           "Security"
         ]
@@ -64725,16 +64998,16 @@
     },
     "/api/v1/me/devices/{id}": {
       "delete": {
-        "description": "Revokes the specified browser session (ses_...) or mobile OAuth token family (oaf_...) through unified teardown, writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, or cross-User device IDs return 404.",
+        "description": "Revokes the specified browser session (ses_...) or mobile/Outpost Drive OAuth token family (oaf_...) through unified teardown (triggering terminal remote wipe for Outpost Drive), writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, locked, or cross-User device IDs return 404.",
         "operationId": "revokeMyDevice",
         "parameters": [
           {
-            "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+            "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile or Outpost Drive device).",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device).",
+              "description": "Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile or Outpost Drive device).",
               "type": "string"
             }
           }
@@ -64766,6 +65039,54 @@
           }
         ],
         "summary": "Sign out one of the authenticated User's active devices",
+        "tags": [
+          "Security"
+        ]
+      }
+    },
+    "/api/v1/me/devices/{id}/wipe": {
+      "post": {
+        "description": "Upgrades a recently locked Outpost Drive device (status: locked, within the 90-day revocation window) from lock to wipe and clears it from Signed-in devices so it executes a full terminal wipe on reconnect. Unknown, active, already-wiped, expired, or cross-User device IDs return 404.",
+        "operationId": "wipeLockedDriveDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed OAuth family identifier (oaf_...) of a recently locked Outpost Drive device.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed OAuth family identifier (oaf_...) of a recently locked Outpost Drive device.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Upgrade a recently locked Outpost Drive device to remote wipe",
         "tags": [
           "Security"
         ]
@@ -69610,7 +69931,7 @@
             }
           },
           {
-            "description": "Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients.",
+            "description": "Space-separated scopes. Defaults to workspace:read for desktop/mobile apps, drive:read for outpost-drive, or mcp for MCP clients.",
             "in": "query",
             "name": "scope",
             "schema": {
@@ -69672,6 +69993,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol); checked pre-auth when present.",
+            "in": "query",
+            "name": "drive_protocol_revision",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive.",
+            "in": "header",
+            "name": "X-Outpost-Drive-Protocol",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -69706,8 +70043,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69730,8 +70078,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69754,8 +70113,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69778,8 +70148,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69802,8 +70183,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69868,8 +70260,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69912,8 +70315,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -69936,8 +70350,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70354,8 +70779,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70378,8 +70814,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70412,8 +70859,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70436,8 +70894,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70460,8 +70929,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70524,8 +71004,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70548,8 +71039,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70572,8 +71074,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70603,6 +71116,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive before token validation (unless supplied via drive_protocol_revision).",
+            "in": "header",
+            "name": "X-Outpost-Drive-Protocol",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -70614,7 +71135,7 @@
                     "type": "string"
                   },
                   "attempt_id": {
-                    "description": "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window.",
+                    "description": "Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile and outpost-drive refresh_token grants to bind the 72-hour retry window.",
                     "maxLength": 128,
                     "type": "string"
                   },
@@ -70631,6 +71152,10 @@
                     "type": "string"
                   },
                   "device_platform": {
+                    "type": "string"
+                  },
+                  "drive_protocol_revision": {
+                    "description": "Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol) and checked before token validation.",
                     "type": "string"
                   },
                   "grant_type": {
@@ -70685,8 +71210,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70709,8 +71245,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70733,8 +71280,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -70757,8 +71315,19 @@
                     "error_description": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "type": "integer"
+                    },
+                    "revocation_action": {
+                      "description": "Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.",
+                      "enum": [
+                        "wipe",
+                        "lock"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -85620,6 +86189,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
                       "format": "int64",
@@ -85697,6 +86271,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
@@ -85905,6 +86484,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
@@ -86265,6 +86849,11 @@
                     "existing_name": {
                       "type": "string"
                     },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
+                    },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",
                       "format": "int64",
@@ -86342,6 +86931,11 @@
                     },
                     "existing_name": {
                       "type": "string"
+                    },
+                    "min_drive_protocol_revision": {
+                      "description": "Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.",
+                      "format": "int64",
+                      "type": "integer"
                     },
                     "min_mobile_protocol_revision": {
                       "description": "Lowest mobile protocol revision accepted by this Instance when code is app_too_old.",

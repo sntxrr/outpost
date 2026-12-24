@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Folio ("folio": 1) right-click context menu `action` command for Outpost Drive.
+
+Dispatches:
+  - make-available-offline <paths...>
+  - free-up-space <paths...>
+  - copy-share-link <path>
+  - resolve-conflicts [paths...]
+
+Zero shell interpolation of file paths: paths pass strictly via argv -> JSON
+over the daemon's 0600 NDJSON Unix-domain socket (chunked by both count and
+UTF-8 byte budget so large multi-selects stay well inside the 1 MiB NDJSON
+frame limit), and `resolve-conflicts` invokes `outpost-drive open-ui --tab
+conflicts` with a fixed argv array in an isolated session
+(`start_new_session=True`) so spawned UI windows survive Folio's post-command
+process-group cleanup.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+from ipc_client import (  # noqa: E402
+    IpcClientError,
+    IpcEncodingError,
+    IpcFrameTooLargeError,
+    IpcProtocolError,
+    IpcRemoteError,
+    IpcTimeoutError,
+    IpcUnreachableError,
+    ipc_request,
+    validate_utf8_text,
+)
+
+MAX_BATCH_PATHS = 2048
+# Conservative per-request UTF-8 JSON byte budgets so both request and daemon
+# response (which repeats every path + metadata fields) stay well under 1 MiB.
+STATUS_BATCH_MAX_BYTES = 200 * 1024
+ACTION_BATCH_MAX_BYTES = 450 * 1024
+# Per-entry response overhead allowance for get_status_batch (metadata + rel_path).
+STATUS_ENTRY_OVERHEAD_BYTES = 320
+
+LOCAL_ACTION_TIMEOUT_SECS = 15.0
+SHARE_ACTION_TIMEOUT_SECS = 30.0
+OPEN_UI_TIMEOUT_SECS = 10.0
+
+
+def _emit(payload: dict[str, Any], exit_code: int = 0) -> int:
+    print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    return exit_code
+
+
+def _display_name(path: str) -> str:
+    stripped = path.rstrip("/")
+    return os.path.basename(stripped) if stripped else path
+
+
+def _validate_paths(paths: list[str]) -> list[str]:
+    return [validate_utf8_text(p) for p in paths]
+
+
+def _chunk_paths(
+    paths: list[str],
+    *,
+    max_items: int,
+    max_bytes: int,
+    per_item_overhead: int = 0,
+) -> list[list[str]]:
+    """Splits `paths` into batches bounded by item count and encoded byte size."""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 256  # JSON envelope overhead
+
+    for path in paths:
+        # JSON string length + comma + optional response metadata headroom.
+        item_cost = len(json.dumps(path, ensure_ascii=False).encode("utf-8")) + 1 + per_item_overhead
+        if current and (len(current) >= max_items or current_bytes + item_cost > max_bytes):
+            chunks.append(current)
+            current = []
+            current_bytes = 256
+        current.append(path)
+        current_bytes += item_cost
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _fetch_statuses(paths: list[str]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for chunk in _chunk_paths(
+        paths,
+        max_items=MAX_BATCH_PATHS,
+        max_bytes=STATUS_BATCH_MAX_BYTES,
+        per_item_overhead=STATUS_ENTRY_OVERHEAD_BYTES,
+    ):
+        res = ipc_request("get_status_batch", {"paths": chunk}, timeout=LOCAL_ACTION_TIMEOUT_SECS)
+        items = res.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    entries.append(item)
+    return entries
+
+
+def _perform_batched(action_id: str, paths: list[str], timeout: float) -> int:
+    affected_total = 0
+    for chunk in _chunk_paths(
+        paths,
+        max_items=MAX_BATCH_PATHS,
+        max_bytes=ACTION_BATCH_MAX_BYTES,
+    ):
+        res = ipc_request(
+            "perform_action",
+            {"action": action_id, "paths": chunk},
+            timeout=timeout,
+        )
+        affected_total += int(res.get("affected") or 0)
+    return affected_total
+
+
+def _handle_make_available_offline(paths: list[str]) -> int:
+    if not paths:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    paths = _validate_paths(paths)
+    statuses = _fetch_statuses(paths)
+    in_mount = [
+        e for e in statuses if str(e.get("sync_state") or "") not in ("outside_mount", "ignored")
+    ]
+    if not in_mount:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    eligible = [
+        str(e["path"])
+        for e in in_mount
+        if not bool(e.get("available_offline", False)) and isinstance(e.get("path"), str)
+    ]
+    if not eligible:
+        return _emit({"notice": "Already Available Offline."}, 0)
+
+    requested = len(eligible)
+    affected = _perform_batched("make_available_offline", eligible, LOCAL_ACTION_TIMEOUT_SECS)
+    if affected == 0:
+        if len(paths) == 1:
+            return _emit(
+                {"error": ["Couldn't mark %1 Available Offline.", _display_name(paths[0])]},
+                1,
+            )
+        return _emit({"error": "Couldn't mark selected items Available Offline."}, 1)
+
+    if affected < requested:
+        return _emit(
+            {"notice": ["Marked %1 of %2 items Available Offline.", affected, requested]},
+            0,
+        )
+    if affected == 1 and len(paths) == 1:
+        return _emit({"notice": ["%1 marked Available Offline.", _display_name(paths[0])]}, 0)
+    if affected == 1:
+        return _emit({"notice": "1 item marked Available Offline."}, 0)
+    return _emit({"notice": ["%1 items marked Available Offline.", affected]}, 0)
+
+
+def _handle_free_up_space(paths: list[str]) -> int:
+    if not paths:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    paths = _validate_paths(paths)
+    statuses = _fetch_statuses(paths)
+    in_mount = [
+        e for e in statuses if str(e.get("sync_state") or "") not in ("outside_mount", "ignored")
+    ]
+    if not in_mount:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    pending: list[str] = []
+    conflicted: list[str] = []
+    evictable: list[str] = []
+    for e in in_mount:
+        p = e.get("path")
+        if not isinstance(p, str):
+            continue
+        sync_state = str(e.get("sync_state") or "")
+        kind = str(e.get("kind") or "")
+        has_conflict = bool(e.get("has_conflict", False)) or sync_state == "conflict"
+        has_pending = bool(e.get("has_pending_changes", False)) or sync_state == "pending_changes"
+
+        if has_conflict:
+            conflicted.append(p)
+        elif has_pending:
+            pending.append(p)
+        elif (
+            kind == "folder"
+            or bool(e.get("available_offline", False))
+            or sync_state in ("cached", "downloading", "available_offline")
+        ):
+            # Folders may report `online_only` even when descendants are auto-cached,
+            # so always forward folders to the daemon to free their subtree.
+            evictable.append(p)
+
+    if not evictable:
+        if conflicted:
+            return _emit(
+                {"error": "Resolve Sync Conflicts before freeing up space."},
+                1,
+            )
+        if pending:
+            return _emit(
+                {"error": "Wait for Pending Changes to finish syncing before freeing up space."},
+                1,
+            )
+        return _emit({"notice": "Already Online only."}, 0)
+
+    requested = len(evictable)
+    affected = _perform_batched("free_up_space", evictable, LOCAL_ACTION_TIMEOUT_SECS)
+    if affected == 0:
+        if len(paths) == 1:
+            return _emit(
+                {"error": ["Couldn't free up space for %1.", _display_name(paths[0])]},
+                1,
+            )
+        return _emit({"error": "Couldn't free up space for selected items."}, 1)
+
+    skipped_count = len(pending) + len(conflicted)
+    if pending and not conflicted and affected == requested:
+        return _emit(
+            {
+                "notice": [
+                    "Freed space for %1 items (%2 skipped with Pending Changes).",
+                    affected,
+                    len(pending),
+                ]
+            },
+            0,
+        )
+    if affected < requested or skipped_count > 0:
+        total_targeted = requested + skipped_count
+        return _emit(
+            {"notice": ["Freed up space for %1 of %2 items.", affected, total_targeted]},
+            0,
+        )
+    if affected == 1 and len(paths) == 1:
+        return _emit({"notice": ["Freed up space for %1.", _display_name(paths[0])]}, 0)
+    if affected == 1:
+        return _emit({"notice": "Freed up space for 1 item."}, 0)
+    return _emit({"notice": ["Freed up space for %1 items.", affected]}, 0)
+
+
+def _handle_copy_share_link(paths: list[str]) -> int:
+    if len(paths) != 1 or not paths[0]:
+        return _emit({"error": "Select one item to copy a Share Link."}, 1)
+
+    target = validate_utf8_text(paths[0])
+    name = _display_name(target)
+    try:
+        res = ipc_request(
+            "perform_action",
+            {"action": "copy_share_link", "paths": [target]},
+            timeout=SHARE_ACTION_TIMEOUT_SECS,
+        )
+    except IpcRemoteError as exc:
+        return _emit({"error": ["Couldn't get a Share Link for %1: %2", name, exc.message]}, 1)
+
+    share_url = res.get("share_url")
+    if not isinstance(share_url, str) or not share_url:
+        return _emit({"error": ["Couldn't get a Share Link for %1.", name]}, 1)
+
+    return _emit(
+        {
+            "copy": share_url,
+            "notice": ["Share Link for %1 copied.", name],
+        },
+        0,
+    )
+
+
+def _handle_resolve_conflicts() -> int:
+    try:
+        proc = subprocess.run(
+            ["outpost-drive", "open-ui", "--tab", "conflicts"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=OPEN_UI_TIMEOUT_SECS,
+            start_new_session=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return _emit(
+            {"error": ["Couldn't open Outpost Drive conflicts: %1", "outpost-drive not found"]},
+            1,
+        )
+    except subprocess.TimeoutExpired:
+        return _emit(
+            {"error": ["Couldn't open Outpost Drive conflicts: %1", "timed out"]},
+            1,
+        )
+
+    if proc.returncode != 0:
+        lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+        reason = lines[-1] if lines else f"exit code {proc.returncode}"
+        return _emit({"error": ["Couldn't open Outpost Drive conflicts: %1", reason]}, 1)
+
+    return _emit({"notice": "Opened Outpost Drive conflicts."}, 0)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+
+    action = argv[1]
+    paths = argv[2:]
+
+    if action == "resolve-conflicts":
+        return _handle_resolve_conflicts()
+
+    try:
+        if action == "make-available-offline":
+            return _handle_make_available_offline(paths)
+        if action == "free-up-space":
+            return _handle_free_up_space(paths)
+        if action == "copy-share-link":
+            return _handle_copy_share_link(paths)
+    except IpcEncodingError:
+        return _emit({"error": "File name isn't valid UTF-8."}, 1)
+    except IpcUnreachableError:
+        return _emit({"error": "Outpost Drive daemon is not running."}, 1)
+    except IpcTimeoutError:
+        return _emit({"error": "Outpost Drive daemon timed out."}, 1)
+    except IpcFrameTooLargeError:
+        return _emit({"error": "Too many items selected for one Outpost Drive request."}, 1)
+    except (IpcProtocolError, IpcClientError):
+        return _emit({"error": "Outpost Drive daemon returned an invalid response."}, 1)
+    except IpcRemoteError as exc:
+        if action == "make-available-offline":
+            return _emit(
+                {"error": ["Couldn't mark items Available Offline: %1", exc.message]}, 1
+            )
+        if action == "free-up-space":
+            return _emit({"error": ["Couldn't free up space: %1", exc.message]}, 1)
+        return _emit({"error": exc.message}, 1)
+
+    return _emit({"error": ["Unknown action: %1", action]}, 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

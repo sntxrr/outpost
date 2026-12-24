@@ -281,7 +281,7 @@ func (s *Service) ExchangeMobilePairingCode(ctx context.Context, in ExchangeMobi
 			return err
 		}
 
-		tokens, err = mintOAuthTokens(ctx, q, now, familyID, MobilePairingScopes, mobileRefreshNeverExpiresAt, "", true, true)
+		tokens, err = mintOAuthTokens(ctx, q, now, familyID, MobilePairingScopes, longLivedRefreshNeverExpiresAt, "", true, true)
 		if err != nil {
 			return err
 		}

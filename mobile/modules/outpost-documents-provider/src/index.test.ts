@@ -60,8 +60,40 @@ describe('outpost-documents-provider TypeScript bridge', () => {
     expect(await bridge.isEnabled()).toBe(false);
     expect(await bridge.notifyRootsChanged()).toBe(false);
     expect(await bridge.notifyDocumentsChanged('itm_folder_1')).toBe(false);
+    expect(await bridge.listHeldTrashShareHolds?.()).toEqual([]);
+    expect(await bridge.confirmPendingTrashShareHold?.('mut_1')).toBe(false);
+    expect(await bridge.cancelPendingTrashShareHold?.('mut_1')).toBe(false);
     await expect(bridge.clearState()).resolves.toBeUndefined();
     await expect(bridge.setEnabled(true)).rejects.toThrow(/OutpostDocumentsProvider native module/);
     expect(await bridge.setEnabled(false)).toBe(false);
+  });
+
+  it('lists, confirms, and cancels held Trash Share Link items in memory bridge', async () => {
+    const bridge = createMemoryDocumentsProviderBridge({
+      initialEnabled: true,
+      initialHeldTrashShareHolds: [
+        {
+          mutationId: 'mut_hold_1',
+          documentId: 'itm_shared_1',
+          fileName: 'shared.pdf',
+          itemKind: 'file',
+          observedActiveShareCount: 2,
+          createdAtMs: 1_797_930_000_000,
+        },
+        {
+          mutationId: 'mut_hold_2',
+          documentId: 'itm_shared_2',
+          fileName: 'deck.pdf',
+          itemKind: 'file',
+          observedActiveShareCount: 1,
+          createdAtMs: 1_797_930_001_000,
+        },
+      ],
+    });
+    expect(await bridge.listHeldTrashShareHolds?.()).toHaveLength(2);
+    expect(await bridge.confirmPendingTrashShareHold?.('mut_hold_1')).toBe(true);
+    expect(await bridge.confirmPendingTrashShareHold?.('mut_hold_1')).toBe(false);
+    expect(await bridge.cancelPendingTrashShareHold?.('mut_hold_2')).toBe(true);
+    expect(await bridge.listHeldTrashShareHolds?.()).toEqual([]);
   });
 });

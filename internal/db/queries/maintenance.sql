@@ -13,6 +13,11 @@ INSERT INTO idempotency_keys (
     ?, ?
 );
 
+-- name: UpdateIdempotencyKeyResponse :exec
+UPDATE idempotency_keys
+SET response_status = ?, response_headers_json = ?, response_body = ?
+WHERE workspace_id = ? AND method = ? AND path = ? AND key = ?;
+
 -- name: GetIdempotencyKey :one
 SELECT workspace_id, method, path, key, request_hash,
     response_status, response_headers_json, response_body,

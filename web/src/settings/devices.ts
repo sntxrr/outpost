@@ -9,11 +9,13 @@ import type { components } from '../api/schema';
 
 export {
   deviceName,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceLocation,
   formatDeviceName,
   formatDevicePlatform,
   isCurrentDevice,
+  isLockedDevice,
   placeName,
   sortDevices,
   type SignedInDevice,

@@ -1184,6 +1184,17 @@ func TestMobilePushTeardownOutboxAllReasons(t *testing.T) {
 				}
 			},
 		},
+		{
+			reason:   auth.OAuthTeardownReasonBulkDevicesRevoked,
+			platform: wire.PlatformIOS,
+			trigger: func(t *testing.T, rawToken string) {
+				adminCookie = loginAccount(t, ti, "admin", "offline reset password 1")
+				mob, _ := exchangeMobileOAuthWithMeta(t, ti, adminCookie, "Bulk Revoke Phone", "ios")
+				seedMobilePushDeviceRow(t, ti, admin.ID, admin.WorkspaceID, mob.FamilyID, wire.PlatformIOS, rawToken, "Bulk Revoke Phone", pub, mobilepush.RegistrationStateActive)
+				r, b := doJSONReq(t, ti, http.MethodPost, "/api/v1/me/devices/sign-out-others", nil, adminCookie, headers)
+				assertAccountStatus(t, r, b, http.StatusNoContent, "")
+			},
+		},
 	}
 
 	// Guard against missing or duplicating any OAuthTeardownReason constant.
@@ -1201,6 +1212,7 @@ func TestMobilePushTeardownOutboxAllReasons(t *testing.T) {
 		auth.OAuthTeardownReasonCodeReplayed,
 		auth.OAuthTeardownReasonRefreshReused,
 		auth.OAuthTeardownReasonSessionRevoked,
+		auth.OAuthTeardownReasonBulkDevicesRevoked,
 	}
 	seenReasons := make(map[auth.OAuthTeardownReason]bool, len(cases))
 	for _, tc := range cases {

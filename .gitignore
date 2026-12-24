@@ -31,6 +31,9 @@ mobile/dist/
 mobile/expo-env.d.ts
 mobile/modules/*/ios/.build/
 
+# Outpost Drive Rust build artifacts
+/drive/target/
+
 .DS_Store
 
 # TypeScript incremental build cache

@@ -39,8 +39,14 @@ export interface DrivePreviewItemActions {
   readonly onTrash?: (item: DriveItem) => void | boolean | Promise<void | boolean>;
   /** Whether Outpost Share Links are enabled for this workspace. */
   readonly sharingAvailable?: boolean;
-  /** Whether Trash can be queued while offline (when `queueEngine` is wired). */
+  /** Whether Trash can be queued while offline (when `queueEngine` & capability are present). */
   readonly canTrashOffline?: boolean;
+  /** Whether Rename can be queued while offline. */
+  readonly canRenameOffline?: boolean;
+  /** Whether Move can be queued while offline. */
+  readonly canMoveOffline?: boolean;
+  /** Optional hint shown on disabled structural offline actions (e.g. `"Needs Outpost server 1.1.0 or later"`). */
+  readonly structuralOfflineHint?: string | null;
   /**
    * Optional inline confirmation overlay (e.g. `ConfirmSheet` with `useModal={false}`)
    * mounted inside `PreviewFrame`'s full-screen `<Modal>` so confirmations never

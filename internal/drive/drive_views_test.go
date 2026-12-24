@@ -30,8 +30,9 @@ func TestDriveViewsSortAndRespectDiscoveryClassifications(t *testing.T) {
 		{"Files/Zulu.md", "zzzzz", old.Add(time.Hour)},
 		{"Music/Latest.txt", "music", old.Add(2 * time.Hour)},
 		{"Files/.Dot/nested", "private", old.Add(3 * time.Hour)},
-		{"Files/.obsidian/config", "tool config", old},
+		{"Files/.git/config", "tool config", old},
 		{"Files/.DS_Store", "junk", old},
+		{"Files/.outpost-drive-status.json", "status", old},
 		{"Files/.syncthing.transfer.tmp", "junk", old},
 		{"Files/.outpost.upload.tmp", "junk", old},
 		{"Files/~$Office.txt", "junk", old},
@@ -83,12 +84,12 @@ func TestDriveViewsSortAndRespectDiscoveryClassifications(t *testing.T) {
 	checkPages(parent+"&sort=type&order=asc", []string{"Folder", "Other", "Zulu.md", "Alpha.txt", "Echo.txt"})
 	checkPages(parent+"&sort=modified&order=asc", []string{"Folder", "Other", "Alpha.txt", "Echo.txt", "Zulu.md"})
 	checkPages("?view=recent", []string{"Latest.txt", "Zulu.md", "Alpha.txt", "Echo.txt"})
-	checkPages(parent+"&show_hidden=true", []string{".Dot", ".obsidian", "Folder", "Other", "Alpha.txt", "Echo.txt", "Zulu.md"})
+	checkPages(parent+"&show_hidden=true", []string{".Dot", ".git", "Folder", "Other", "Alpha.txt", "Echo.txt", "Zulu.md"})
 	checkPages("?view=recent&show_hidden=true", []string{"nested", "Latest.txt", "Zulu.md", "Alpha.txt", "Echo.txt"})
 
 	visible := listDrive(t, f.TI, f.AliceCookie, parent+"&show_hidden=true")
 	dot := driveItemNamed(t, visible.Items, ".Dot")
-	tool := driveItemNamed(t, visible.Items, ".obsidian")
+	tool := driveItemNamed(t, visible.Items, ".git")
 	for _, hidden := range []struct {
 		folder drive.Item
 		child  string
@@ -381,7 +382,7 @@ func TestDriveListingFolderHasSubfolders(t *testing.T) {
 		"Files/WithVisibleSub/Child/leaf.txt",
 		"Files/WithHiddenSub/note.txt",
 		"Files/WithHiddenSub/.hidden-sub/inside.txt",
-		"Files/WithToolSub/.obsidian/workspace.json",
+		"Files/WithToolSub/.git/config",
 	} {
 		apiclient.WriteFixtureFile(t, filepath.Join(root, file), []byte("data"))
 	}
