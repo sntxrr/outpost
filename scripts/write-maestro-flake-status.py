@@ -62,9 +62,12 @@ def main() -> int:
         payload["reason"] = reason
 
     if status != "success":
-        log_candidates = ["outpost-server.log"]
-        if args.build_log:
-            log_candidates.append(args.build_log)
+        if build_outcome == "failure":
+            log_candidates = [args.build_log] if args.build_log else []
+        else:
+            log_candidates = ["e2e-runner.log", "outpost-server.log"]
+            if args.build_log and build_outcome != "success":
+                log_candidates.append(args.build_log)
         for log_name in log_candidates:
             log_path = os.path.join(args.artifacts_dir, log_name)
             if os.path.isfile(log_path):

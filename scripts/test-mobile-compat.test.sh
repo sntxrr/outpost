@@ -778,6 +778,11 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_contains "$android_job" "scripts/write-maestro-flake-status.py"
     assert_contains "$android_job" "retention-days: 7"
     assert_contains "$android_job" "failure()"
+    # reactivecircus/android-emulator-runner@v2 splits multiline `script` inputs
+    # line-by-line and executes each line with `/usr/bin/sh -c`, so the workflow
+    # must pass a single-line command rather than a YAML block scalar.
+    assert_not_contains "$android_job" "script: |"
+    assert_contains "$android_job" "script: bash -euo pipefail \"\${RUNNER_TEMP}/run-android-e2e.sh\""
 
     assert_contains "$ios_job" "runs-on: macos-15"
     assert_contains "$ios_job" "ref: \${{ inputs.ref }}"
@@ -819,6 +824,38 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_contains "$status_body" '"status": "failure"'
     assert_contains "$status_body" 'Android APK build failed before Maestro ran'
     assert_contains "$status_body" 'gradle error line'
+    rm -rf "$tmp_art" "$tmp_flake"
+
+    # When the build succeeded and the test step failed, write-maestro-flake-status.py
+    # must prefer e2e-runner.log and never attach the successful build log as failure output.
+    tmp_art=$(mktemp -d)
+    tmp_flake=$(mktemp -d)
+    printf 'successful gradle build output\n' >"$tmp_art/android-gradle.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-android \
+        --platform android \
+        --job-status failure \
+        --build-outcome success \
+        --test-outcome failure \
+        --build-log android-gradle.log
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_not_contains "$status_body" 'successful gradle build output'
+
+    printf 'maestro runner failure line\n' >"$tmp_art/e2e-runner.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-android \
+        --platform android \
+        --job-status failure \
+        --build-outcome success \
+        --test-outcome failure \
+        --build-log android-gradle.log
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_contains "$status_body" 'maestro runner failure line'
+    assert_not_contains "$status_body" 'successful gradle build output'
     rm -rf "$tmp_art" "$tmp_flake"
 
     # ci.yml mobile-checks prebuilds outpost-fakes3 and exports OUTPOST_FAKES3_BIN.

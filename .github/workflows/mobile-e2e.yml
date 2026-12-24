@@ -148,6 +148,46 @@ jobs:
           apk="mobile/android/app/build/outputs/apk/release/app-release.apk"
           test -f "$apk"
           cp "$apk" "${RUNNER_TEMP}/OutpostDev.apk"
+      - name: Prepare Android Maestro E2E runner script
+        run: |
+          cat > "${RUNNER_TEMP}/run-android-e2e.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/mobile-e2e-artifacts"
+          args=(
+            --platform android
+            --outpost-bin "${RUNNER_TEMP}/outpost"
+            --seed-bin "${RUNNER_TEMP}/outpost-seed"
+            --app-path "${RUNNER_TEMP}/OutpostDev.apk"
+            --artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts"
+            --junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/maestro-junit.xml"
+            --test-suite-name mobile-e2e-android
+          )
+          if [[ -n "${ANDROID_SERIAL:-}" ]]; then
+            args+=(--device "$ANDROID_SERIAL")
+          fi
+          if [[ -n "${INCLUDE_TAGS:-}" ]]; then
+            args+=(--include-tags "$INCLUDE_TAGS")
+          fi
+          {
+            scripts/run-mobile-e2e.sh "${args[@]}"
+            if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
+              compat_args=(
+                --edge app
+                --maestro-platform android
+                --maestro-only
+                --maestro-app-path "${RUNNER_TEMP}/OutpostDev.apk"
+                --maestro-artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke"
+                --maestro-junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke-junit.xml"
+              )
+              if [[ -n "${ANDROID_SERIAL:-}" ]]; then
+                compat_args+=(--maestro-device "$ANDROID_SERIAL")
+              fi
+              scripts/test-mobile-compat.sh "${compat_args[@]}"
+            fi
+          } 2>&1 | tee "${RUNNER_TEMP}/mobile-e2e-artifacts/e2e-runner.log"
+          EOF
+          chmod +x "${RUNNER_TEMP}/run-android-e2e.sh"
       - name: Run Showcase Maestro E2E on Android KVM emulator
         id: test
         uses: reactivecircus/android-emulator-runner@v2
@@ -158,31 +198,9 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: |
-            set -euo pipefail
-            mkdir -p "${RUNNER_TEMP}/mobile-e2e-artifacts"
-            args=(
-              --platform android
-              --outpost-bin "${RUNNER_TEMP}/outpost"
-              --seed-bin "${RUNNER_TEMP}/outpost-seed"
-              --app-path "${RUNNER_TEMP}/OutpostDev.apk"
-              --artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts"
-              --junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/maestro-junit.xml"
-              --test-suite-name mobile-e2e-android
-            )
-            if [[ -n "${INCLUDE_TAGS:-}" ]]; then
-              args+=(--include-tags "$INCLUDE_TAGS")
-            fi
-            scripts/run-mobile-e2e.sh "${args[@]}"
-            if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
-              scripts/test-mobile-compat.sh \
-                --edge app \
-                --maestro-platform android \
-                --maestro-only \
-                --maestro-app-path "${RUNNER_TEMP}/OutpostDev.apk" \
-                --maestro-artifacts-dir "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke" \
-                --maestro-junit-out "${RUNNER_TEMP}/mobile-e2e-artifacts/compat-smoke-junit.xml"
-            fi
+          # reactivecircus/android-emulator-runner@v2 splits `script` by line and runs
+          # each line via `/usr/bin/sh -c`, so keep this strictly a single command.
+          script: bash -euo pipefail "${RUNNER_TEMP}/run-android-e2e.sh"
         env:
           INCLUDE_TAGS: ${{ inputs.include_tags }}
           RUN_COMPAT_SMOKE: ${{ inputs.run_compat_smoke }}
