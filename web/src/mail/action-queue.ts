@@ -326,17 +326,14 @@ export class MailActionQueue {
     const result = entry.result;
     const token = entry.claimToken;
     if (!result || result.moved.length === 0 || token === undefined) {
-      if (entry.hidden || entry.state === 'settling') {
-        entry.hidden = false;
-        if (entry.state === 'settling') entry.state = 'succeeded';
-        this.rebuildAndEmit();
-      }
+      this.settleHiddenEntry(entry);
       callbacks.onRestored(entry.before);
       return;
     }
 
     const moved = this.deps.stillUndoable(token, result.moved);
     if (moved.length === 0) {
+      this.settleHiddenEntry(entry);
       callbacks.onAlreadySuperseded();
       return;
     }
@@ -344,16 +341,23 @@ export class MailActionQueue {
     try {
       await this.deps.undoMoves(moved);
     } catch (error) {
+      this.settleHiddenEntry(entry);
       callbacks.onError(error);
       return;
     }
 
-    if (entry.hidden || entry.state === 'settling') {
-      entry.hidden = false;
-      if (entry.state === 'settling') entry.state = 'succeeded';
-      this.rebuildAndEmit();
-    }
+    this.settleHiddenEntry(entry);
     callbacks.onRestored(entry.before);
+  }
+
+  private settleHiddenEntry(entry: QueuedMailActionEntry) {
+    if (!entry.hidden && entry.state !== 'settling') return;
+    entry.hidden = false;
+    if (entry.state === 'settling') {
+      entry.state = 'succeeded';
+      this.recordSettled(entry.id);
+    }
+    this.rebuildAndEmit();
   }
 
   private async drain(): Promise<void> {

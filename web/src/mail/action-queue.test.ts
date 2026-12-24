@@ -463,6 +463,103 @@ describe('MailActionQueue', () => {
     expect(onAlreadySuperseded).toHaveBeenCalledTimes(1);
     expect(undoMovesSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('unhides a running/settling row and settles the entry when Undo fails or is superseded', async () => {
+    const firstExec = deferred<MailActionResult>();
+    const secondExec = deferred<MailActionResult>();
+    let latestToken = 0;
+    const undoError = new Error('Server rejected undo');
+    const undoMovesSpy = vi.fn(async () => {
+      throw undoError;
+    });
+
+    const queue = new MailActionQueue({
+      execute: () => firstExec.promise,
+      undoMoves: undoMovesSpy,
+      claimMoves: () => ++latestToken,
+      stillUndoable: (token, moved) => (token === latestToken ? moved : []),
+    });
+
+    // Case 1: Undo requested while move is still running, then server Undo fails.
+    const e1 = queue.enqueue({
+      action: 'trash',
+      rows: [makeRow('msg_1')],
+      request: { action: 'trash', rowIDs: ['msg_1'], folderID: 'mfl_inbox' },
+      keepInActiveList: false,
+      removesFromViews: true,
+      sourceScopeKey: inboxScope.scopeKey,
+      before: makeUndoPoint('msg_1'),
+      toastID: 'toast-1',
+    });
+    expect(e1.state).toBe('running');
+    expect(queue.isRowHiddenInScope('msg_1', inboxScope)).toBe(true);
+
+    const onError = vi.fn();
+    const onRestored = vi.fn();
+    const undo1 = queue.undo(e1.id, {
+      onRestored,
+      onError,
+      onAlreadySuperseded: vi.fn(),
+    });
+
+    firstExec.resolve({
+      message_ids: ['msg_1'],
+      moved: [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }],
+    });
+    await undo1;
+    await flushMicrotasks();
+
+    expect(onError).toHaveBeenCalledWith(undoError);
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(e1.state).toBe('succeeded');
+    expect(queue.isRowHiddenInScope('msg_1', inboxScope)).toBe(false);
+    expect(queue.getHiddenEntries()).toHaveLength(0);
+
+    // Case 2: Undo requested while move is settling, then superseded before server Undo runs.
+    const drainHold = deferred<void>();
+    const settlingQueue = new MailActionQueue({
+      execute: () => secondExec.promise,
+      undoMoves: undoMovesSpy,
+      claimMoves: () => ++latestToken,
+      stillUndoable: (token, moved) => (token === latestToken ? moved : []),
+      onDrain: () => drainHold.promise,
+    });
+    const e2 = settlingQueue.enqueue({
+      action: 'trash',
+      rows: [makeRow('msg_2')],
+      request: { action: 'trash', rowIDs: ['msg_2'], folderID: 'mfl_inbox' },
+      keepInActiveList: false,
+      removesFromViews: true,
+      sourceScopeKey: inboxScope.scopeKey,
+      before: makeUndoPoint('msg_2'),
+      toastID: 'toast-2',
+    });
+
+    secondExec.resolve({
+      message_ids: ['msg_2'],
+      moved: [{ message_id: 'msg_2', from_folder_id: 'mfl_inbox', was_unread: true }],
+    });
+    await e2.donePromise;
+    expect(e2.state).toBe('settling');
+    expect(settlingQueue.isRowHiddenInScope('msg_2', inboxScope)).toBe(true);
+
+    // Supersede the move's claim token while the entry is still settling.
+    latestToken += 1;
+
+    const onAlreadySuperseded = vi.fn();
+    await settlingQueue.undo(e2.id, {
+      onRestored: vi.fn(),
+      onError: vi.fn(),
+      onAlreadySuperseded,
+    });
+    drainHold.resolve();
+    await flushMicrotasks();
+
+    expect(onAlreadySuperseded).toHaveBeenCalledTimes(1);
+    expect(e2.state).toBe('succeeded');
+    expect(settlingQueue.isRowHiddenInScope('msg_2', inboxScope)).toBe(false);
+    expect(settlingQueue.getHiddenEntries()).toHaveLength(0);
+  });
 });
 
 describe('isEntryHiddenInScope & isRowHiddenBySet', () => {
