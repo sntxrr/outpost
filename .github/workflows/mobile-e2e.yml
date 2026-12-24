@@ -96,21 +96,21 @@ jobs:
     # the full Maestro suite plus optional ADR-0037 compat-smoke.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
           fetch-tags: ${{ inputs.run_compat_smoke || false }}
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
@@ -192,7 +192,7 @@ jobs:
           chmod +x "${RUNNER_TEMP}/run-android-e2e.sh"
       - name: Run Showcase Maestro E2E on Android KVM emulator
         id: test
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 34
           target: google_apis
@@ -226,7 +226,7 @@ jobs:
             --build-log android-gradle.log
       - name: Upload Android flake report metadata (nightly / dispatch)
         if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-mobile-e2e-android
           path: ${{ runner.temp }}/flake-artifacts/
@@ -234,7 +234,7 @@ jobs:
           retention-days: 7
       - name: Upload Android failure screenshots and logs
         if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mobile-e2e-android-failure-artifacts
           path: ${{ runner.temp }}/mobile-e2e-artifacts/
@@ -249,21 +249,21 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: ${{ inputs.run_compat_smoke && 0 || 1 }}
           fetch-tags: ${{ inputs.run_compat_smoke || false }}
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
@@ -363,7 +363,7 @@ jobs:
             --build-log ios-xcodebuild.log
       - name: Upload iOS flake report metadata (nightly / dispatch)
         if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-mobile-e2e-ios
           path: ${{ runner.temp }}/flake-artifacts/
@@ -371,7 +371,7 @@ jobs:
           retention-days: 7
       - name: Upload iOS failure screenshots and logs
         if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mobile-e2e-ios-failure-artifacts
           path: ${{ runner.temp }}/mobile-e2e-artifacts/
@@ -392,9 +392,9 @@ jobs:
       issues: write
       actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download Maestro flake artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: flake-mobile-e2e-*
           path: ${{ runner.temp }}/flake-artifacts

@@ -57,8 +57,8 @@ jobs:
             echo "Invalid go_count '$GO_COUNT': must be a positive integer" >&2
             exit 2
           fi
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
       - name: Run Go app shard
@@ -144,7 +144,7 @@ jobs:
           PY
       - name: Upload shard artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-go-app-${{ matrix.slice }}
           path: ${{ runner.temp }}/flake-artifacts/
@@ -173,8 +173,8 @@ jobs:
             echo "Invalid go_count '$GO_COUNT': must be a positive integer" >&2
             exit 2
           fi
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
       - name: Run Go drive shard
@@ -260,7 +260,7 @@ jobs:
           PY
       - name: Upload shard artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-go-drive-${{ matrix.slice }}
           path: ${{ runner.temp }}/flake-artifacts/
@@ -288,8 +288,8 @@ jobs:
             echo "Invalid go_count '$GO_COUNT': must be a positive integer" >&2
             exit 2
           fi
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
       - name: Run Go rest shard
@@ -375,7 +375,7 @@ jobs:
           PY
       - name: Upload shard artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-go-rest-${{ matrix.slice }}
           path: ${{ runner.temp }}/flake-artifacts/
@@ -403,16 +403,16 @@ jobs:
             echo "Invalid e2e_repeat '$E2E_REPEAT': must be a positive integer" >&2
             exit 2
           fi
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
@@ -501,7 +501,7 @@ jobs:
           PY
       - name: Upload shard artifacts
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-e2e-${{ matrix.slice }}
           path: ${{ runner.temp }}/flake-artifacts/
@@ -509,7 +509,7 @@ jobs:
           retention-days: 7
       - name: Upload browser diagnostics and traces
         if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nightly-e2e-diagnostics-${{ matrix.slice }}
           path: web/test-results/
@@ -530,9 +530,9 @@ jobs:
       issues: write
       actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shard artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: flake-*
           path: ${{ runner.temp }}/flake-artifacts
