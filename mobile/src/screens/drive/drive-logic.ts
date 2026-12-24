@@ -230,6 +230,9 @@ export function planDriveBulkActions(
     readonly isOffline: boolean;
     readonly markedOfflineIds?: ReadonlySet<string>;
     readonly canQueueOfflineTrash?: boolean;
+    readonly canQueueOfflineMove?: boolean;
+    readonly canQueueOfflineRename?: boolean;
+    readonly structuralOfflineReason?: string | null;
   },
 ): DriveBulkPlan {
   const count = items.length;
@@ -244,17 +247,18 @@ export function planDriveBulkActions(
       : true;
   return {
     count,
-    canMove: writable,
+    canMove: some && (online || Boolean(options.canQueueOfflineMove)),
     canCopy: writable,
     canTrash: some && (online || Boolean(options.canQueueOfflineTrash)),
     canTag: writable && count <= 100,
-    canRename: online && single !== null,
+    canRename: single !== null && (online || Boolean(options.canQueueOfflineRename)),
     canShareFile: single !== null && single.kind === 'file',
     canStar: writable,
     starTarget: items.some((item) => !item.starred),
     offlineTarget,
     canAddToTasks: online && single !== null && canAddToTasks(single),
-    disabledReason: some && !online ? NEEDS_CONNECTION : null,
+    disabledReason:
+      some && !online ? (options.structuralOfflineReason ?? NEEDS_CONNECTION) : null,
   };
 }
 

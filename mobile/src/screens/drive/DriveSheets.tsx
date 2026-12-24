@@ -13,11 +13,16 @@ import {
   LayoutGrid,
   List,
 } from 'lucide-react-native';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import type { CacheStore } from '@/storage';
+import {
+  enqueueDriveFolderCreate,
+  type PendingChangesEngine,
+  type PendingChangesSnapshot,
+} from '@/queue';
+import type { CacheStore, DurableStore } from '@/storage';
 import {
   ActionSheet,
   SwipeDismissSheet,
@@ -42,6 +47,11 @@ import {
   loadRememberedDriveFolder,
   setRememberedDriveFolder,
 } from './drive-picker-memory';
+import {
+  getPendingOfflineFolderChildren,
+  listCachedDriveFolders,
+  projectPendingDriveChanges,
+} from './drive-offline';
 import {
   createDriveFolder,
   driveErrorMessage,
@@ -405,6 +415,12 @@ export interface DriveFolderPickerSheetProps {
   readonly memoryKey?: string;
   /** Optional `cache.db` override for persisted last-folder memory (defaults to `MobileRuntime.storage.cache`). */
   readonly cacheStore?: CacheStore | null;
+  /** Optional `PendingChangesEngine` for offline folder creation & pending folder browsing. */
+  readonly queueEngine?: PendingChangesEngine | null;
+  /** Optional `DurableStore` for offline folder creation inside the picker. */
+  readonly durableStore?: DurableStore | null;
+  /** Optional explicit offline state override (defaults to `CoreRuntime.reachability`). */
+  readonly isOffline?: boolean;
   /** Items being moved: they can't be picked as their own destination. */
   readonly excludeIds?: readonly string[];
   readonly busy?: boolean;
@@ -441,6 +457,9 @@ function DriveFolderPickerBody({
   rememberLastDestination = false,
   memoryKey,
   cacheStore: cacheStoreProp,
+  queueEngine: queueEngineProp,
+  durableStore: durableStoreProp,
+  isOffline: isOfflineProp,
   excludeIds = [],
   busy = false,
   errorMessage,
@@ -453,10 +472,20 @@ function DriveFolderPickerBody({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
   const cacheStore = cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
-  const isOffline = coreRuntime?.reachability.status === 'offline';
-  const canCreateFolder = !isOffline && apiClient !== null;
+  const queueEngine = queueEngineProp !== undefined ? queueEngineProp : (mobileRuntime?.queueEngine ?? null);
+  const durableStore = durableStoreProp !== undefined ? durableStoreProp : (mobileRuntime?.storage?.durable ?? null);
+  const isOffline =
+    isOfflineProp !== undefined ? isOfflineProp : coreRuntime?.reachability.status === 'offline';
+  const canCreateFolderOffline = queueEngine !== null && durableStore !== null;
+  const canCreateFolder = (!isOffline && apiClient !== null) || canCreateFolderOffline;
   const shouldRemember = rememberLastDestination || Boolean(memoryKey);
   const resolvedMemoryKey = memoryKey ?? 'default';
+
+  const queueSnapshot = useSyncExternalStore(
+    (listener) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
+    (): PendingChangesSnapshot | null => (queueEngine ? queueEngine.getSnapshot() : null),
+    (): PendingChangesSnapshot | null => (queueEngine ? queueEngine.getSnapshot() : null),
+  );
 
   const mountedRef = useRef(true);
   const userNavigatedRef = useRef(false);
@@ -507,9 +536,48 @@ function DriveFolderPickerBody({
     showHidden,
     cacheStore,
     isOffline,
+    enabled: !isOffline,
   });
-  const excluded = new Set(excludeIds);
-  const folders = (children.data ?? []).filter((folder) => !excluded.has(folder.id));
+  const [cachedOfflineFolders, setCachedOfflineFolders] = useState<readonly DriveItem[]>([]);
+  useEffect(() => {
+    if (!isOffline) {
+      return;
+    }
+    let cancelled = false;
+    void listCachedDriveFolders(cacheStore, current?.id ?? null, showHidden).then((loaded) => {
+      if (!cancelled) {
+        setCachedOfflineFolders(loaded);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheStore, current?.id, isOffline, showHidden]);
+
+  const folders = useMemo(() => {
+    const excluded = new Set(excludeIds);
+    const base = isOffline ? cachedOfflineFolders : (children.data ?? []);
+    const projected = queueSnapshot
+      ? projectPendingDriveChanges(
+          base,
+          { kind: 'folder', folderId: current?.id ?? null },
+          queueSnapshot.items,
+        ).filter((item) => item.kind === 'folder')
+      : base;
+    const pending = queueSnapshot
+      ? getPendingOfflineFolderChildren(current?.id ?? null, queueSnapshot.items)
+      : [];
+    const seen = new Set<string>();
+    const merged: DriveItem[] = [];
+    for (const folder of [...projected, ...pending]) {
+      if (excluded.has(folder.id) || seen.has(folder.id)) {
+        continue;
+      }
+      seen.add(folder.id);
+      merged.push(folder);
+    }
+    return merged;
+  }, [cachedOfflineFolders, children.data, current?.id, excludeIds, isOffline, queueSnapshot]);
 
   const closeNewFolderForm = () => {
     setNewFolderOpen(false);
@@ -527,7 +595,38 @@ function DriveFolderPickerBody({
       return;
     }
     if (isOffline || !apiClient) {
-      setNewFolderError(`${NEEDS_CONNECTION}. Try again when you’re back online.`);
+      if (!queueEngine || !durableStore) {
+        setNewFolderError(`${NEEDS_CONNECTION}. Try again when you’re back online.`);
+        return;
+      }
+      setCreatingFolder(true);
+      setNewFolderError(null);
+      try {
+        const created = await enqueueDriveFolderCreate(
+          queueEngine,
+          durableStore,
+          {
+            name: newFolderName.trim(),
+            parentId: current?.id ?? null,
+          },
+          mobileRuntime?.driveStagingStore ?? undefined,
+        );
+        if (!mountedRef.current) {
+          return;
+        }
+        userNavigatedRef.current = true;
+        setTrail((prev) => [...prev, { id: created.localFolderId, name: newFolderName.trim() }]);
+        closeNewFolderForm();
+      } catch (error) {
+        if (!mountedRef.current) {
+          return;
+        }
+        setNewFolderError(driveErrorMessage(error, 'Could not queue the folder.'));
+      } finally {
+        if (mountedRef.current) {
+          setCreatingFolder(false);
+        }
+      }
       return;
     }
     setCreatingFolder(true);

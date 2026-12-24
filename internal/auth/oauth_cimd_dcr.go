@@ -146,11 +146,14 @@ type OAuthConsentDecisionResult struct {
 var builtinOAuthClientLabels = map[string]string{
 	ClientIDDesktop: "Outpost Desktop",
 	ClientIDMobile:  "Outpost Mobile",
+	ClientIDDrive:   "Outpost Drive",
 }
 
 var oauthConsentScopeLabels = map[string]string{
 	ScopeRead:        "Read your Workspace",
 	ScopeWrite:       "Make changes to your Workspace",
+	ScopeDriveRead:   "Read your Drive files, folders, and Share Links",
+	ScopeDriveWrite:  "Create, edit, organize, share, and move Drive files to Trash",
 	ScopeAdmin:       "Act on your behalf as an Instance Admin",
 	ScopeDAV:         "Access your calendars and contacts through DAV",
 	"offline_access": "Keep access after you close the browser",
@@ -663,7 +666,7 @@ func (s *Service) SubmitOAuthConsent(ctx context.Context, p *authctx.Principal, 
 				return err
 			}
 			var meta OAuthDeviceMetadata
-			if approval.ClientID == ClientIDMobile {
+			if IsLongLivedDeviceClient(approval.ClientID) {
 				meta = sanitizeOAuthDeviceMetadata(OAuthDeviceMetadata{
 					DeviceName:     approval.DeviceName,
 					DevicePlatform: approval.DevicePlatform,

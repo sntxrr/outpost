@@ -119,9 +119,9 @@ func (i *Instance) startCoreServices(
 			KeyLength:   i.argon2.KeyLength,
 		},
 		RateLimit: i.opts.LoginRateLimit,
-		OnSessionRevoked: func(tokenID string) {
-			sseHub.DisconnectToken(tokenID)
-			adminStream.DisconnectToken(tokenID)
+		OnSessionRevoked: func(tokenID string, reason auth.OAuthTeardownReason) {
+			sseHub.DisconnectToken(tokenID, string(reason))
+			adminStream.DisconnectToken(tokenID, string(reason))
 			i.MCP().DisconnectOAuthFamily(tokenID)
 		},
 		OnWorkspaceRevoked: func(workspaceID string) {

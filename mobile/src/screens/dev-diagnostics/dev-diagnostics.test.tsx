@@ -54,6 +54,7 @@ function makePendingItem(overrides?: Partial<PendingChangeRecord>): PendingChang
     payload: { done: true },
     idempotencyKey: 'a1b2c3d4-e5f6-4789-8012-3456789abcde',
     ifMatch: '"etag-v3"',
+    dependsOnIds: [],
     status: 'conflict',
     attemptCount: 2,
     lastError: 'Server version changed',

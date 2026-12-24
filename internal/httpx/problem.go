@@ -31,8 +31,9 @@ type Problem struct {
 	Detail    string `json:"detail,omitempty" doc:"Human-readable explanation without internal stack/SQL leaks."`
 	RequestID string `json:"request_id,omitempty" doc:"Correlation ID for the failing request."`
 	Code      string `json:"code" doc:"Stable snake_case machine-readable error code."`
-	// Typed field (rather than WithExtension) so Huma emits it in api/openapi.json.
+	// Typed fields (rather than WithExtension) so Huma emits them in api/openapi.json.
 	MinMobileProtocolRevision int            `json:"min_mobile_protocol_revision,omitempty" doc:"Lowest mobile protocol revision accepted by this Instance when code is app_too_old."`
+	MinDriveProtocolRevision  int            `json:"min_drive_protocol_revision,omitempty" doc:"Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old."`
 	Errors                    []FieldError   `json:"errors,omitempty" doc:"Field-level validation errors for 422 responses."`
 	Extensions                map[string]any `json:"-"`
 	Headers                   http.Header    `json:"-"`
@@ -94,6 +95,9 @@ func (p Problem) MarshalJSON() ([]byte, error) {
 	obj["code"] = p.Code
 	if p.MinMobileProtocolRevision > 0 {
 		obj["min_mobile_protocol_revision"] = p.MinMobileProtocolRevision
+	}
+	if p.MinDriveProtocolRevision > 0 {
+		obj["min_drive_protocol_revision"] = p.MinDriveProtocolRevision
 	}
 	if len(p.Errors) > 0 {
 		obj["errors"] = p.Errors

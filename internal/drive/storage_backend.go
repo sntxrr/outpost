@@ -88,6 +88,7 @@ type storageStagedWrite struct {
 	IfMatch          string
 	ExactName        bool
 	PreserveMode     bool
+	ContentSHA256    string
 	NoteProjection   *noteProjection
 	DriveContentTags *[]string
 }

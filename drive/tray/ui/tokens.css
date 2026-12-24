@@ -1,0 +1,134 @@
+/* Outpost Drive Offline Manager design tokens.
+ * Mirrors Outpost's default Graphite palette from web/src/appearance/palettes.css
+ * and packages/design-tokens/src/ in both Light and Dark themes.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-full: 9999px;
+
+  --control-size: 2rem;
+
+  /* Light theme (Graphite) */
+  --overlay-scrim: rgb(0 0 0 / 35%);
+  --bg-chrome: #f1f2f4;
+  --bg-rail: #f1f2f4;
+  --bg-sidebar: #f5f6f8;
+  --bg-canvas: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f5f6f8;
+  --waiting-surface: #e9ecf1;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(15, 23, 42, 0.08);
+  --bg-code: #f6f7f9;
+  --border-hairline: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text-primary: #111318;
+  --text-secondary: #4b5162;
+  --text-muted: #5d6270;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-text: #1d4ed8;
+  --accent-fg: #ffffff;
+  --selection-bg: rgba(37, 99, 235, 0.075);
+  --selection-border: rgba(37, 99, 235, 0.24);
+  --badge-bg: rgba(15, 23, 42, 0.075);
+  --badge-text: #323746;
+  --status-ok: #0f7234;
+  --status-warn: #965204;
+  --status-err: #bf2121;
+  --status-ok-soft: rgba(15, 114, 52, 0.1);
+  --status-warn-soft: rgba(150, 82, 4, 0.12);
+  --status-err-soft: rgba(191, 33, 33, 0.1);
+  --shadow-sheet: 0 2px 6px rgba(15, 23, 42, 0.045), 0 0 0 1px rgba(15, 23, 42, 0.075);
+  --shadow-overlay: 0 24px 60px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.09);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode="light"]) {
+    --overlay-scrim: rgb(0 0 0 / 50%);
+    --bg-chrome: #0b0c0f;
+    --bg-rail: #0b0c0f;
+    --bg-sidebar: #101217;
+    --bg-canvas: #14161b;
+    --bg-elevated: #1a1d24;
+    --bg-subtle: #1c1f27;
+    --waiting-surface: #12151b;
+    --bg-hover: rgba(255, 255, 255, 0.05);
+    --bg-active: rgba(255, 255, 255, 0.095);
+    --bg-code: #0f1116;
+    --border-hairline: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text-primary: #f1f3f7;
+    --text-secondary: #a2a8b8;
+    --text-muted: #9a9eab;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.15);
+    --accent-text: #60a5fa;
+    --accent-fg: #000000;
+    --selection-bg: rgba(59, 130, 246, 0.12);
+    --selection-border: rgba(59, 130, 246, 0.3);
+    --badge-bg: rgba(255, 255, 255, 0.085);
+    --badge-text: #d5d9e4;
+    --status-ok: #22c55e;
+    --status-warn: #f59e0b;
+    --status-err: #f37878;
+    --status-ok-soft: rgba(34, 197, 94, 0.14);
+    --status-warn-soft: rgba(245, 158, 11, 0.16);
+    --status-err-soft: rgba(243, 120, 120, 0.14);
+    --shadow-sheet: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.11);
+  }
+}
+
+:root[data-mode="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+:root[data-mode="dark"],
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --overlay-scrim: rgb(0 0 0 / 50%);
+  --bg-chrome: #0b0c0f;
+  --bg-rail: #0b0c0f;
+  --bg-sidebar: #101217;
+  --bg-canvas: #14161b;
+  --bg-elevated: #1a1d24;
+  --bg-subtle: #1c1f27;
+  --waiting-surface: #12151b;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active: rgba(255, 255, 255, 0.095);
+  --bg-code: #0f1116;
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #f1f3f7;
+  --text-secondary: #a2a8b8;
+  --text-muted: #9a9eab;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.15);
+  --accent-text: #60a5fa;
+  --accent-fg: #000000;
+  --selection-bg: rgba(59, 130, 246, 0.12);
+  --selection-border: rgba(59, 130, 246, 0.3);
+  --badge-bg: rgba(255, 255, 255, 0.085);
+  --badge-text: #d5d9e4;
+  --status-ok: #22c55e;
+  --status-warn: #f59e0b;
+  --status-err: #f37878;
+  --status-ok-soft: rgba(34, 197, 94, 0.14);
+  --status-warn-soft: rgba(245, 158, 11, 0.16);
+  --status-err-soft: rgba(243, 120, 120, 0.14);
+  --shadow-sheet: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.11);
+}

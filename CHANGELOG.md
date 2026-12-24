@@ -2,6 +2,51 @@
 
 ## [Unreleased]
 
+## v1.0.5-beta.2
+
+Second beta release for `v1.0.5`, shipping **Outpost Drive Wave 1** (#1277,
+PR #1340): Go server protocol and device-security additions for native virtual
+drives, Web and Mobile **Signed-in devices** Drive support, unified offline
+Drive writes and first-class conflict resolution across Mobile and Files-app
+providers, and the native Linux FUSE3 client (`outpost-drive`), desktop plugins
+(Omarchy 4.6+, Folio, Strata, KDE Dolphin, GNOME Nautilus/Nemo/Caja), optional
+Tauri v2 Offline Manager UI, split Linux packaging recipes, and install docs.
+Applies 3 additive migrations (`135 → 138`) when upgrading from `v1.0.4` or
+`v1.0.5-beta.1`. See the
+[v1.0.5-beta.2 release notes](docs/releases/v1.0.5-beta.2.md) for full details
+and upgrade steps.
+
+- **Drive Server Protocol, Device Security & Sync Prep (#1278, #1280, #1282, #1284, #1285, PR #1340):**
+  Seeds the deny-by-default `outpost-drive` OAuth client (`drive:read`,
+  `drive:write`), advertises `drive_protocol_revision` and stable `user_id` on
+  `/api/v1/me/capabilities`, adds `oauth_drive_revocations` lock-vs-wipe
+  revocations, real SSE `auth.revoked` teardown reasons, atomic
+  `POST /api/v1/me/devices/sign-out-others`, and locked-device
+  `POST /api/v1/me/devices/{id}/wipe`; adds `drive_items.content_sha256` and
+  last-modified device attribution (omitted from public Share Links), SQLite-only
+  `GET /api/v1/drive/items?recursive=true` with `X-Outpost-Latest-Seq`,
+  `.obsidian/` and hidden-dotfile write support, and per-item
+  `If-Match` / `expected_write_etag` + `Idempotency-Key` on rename, transfer,
+  and soft Trash.
+- **Web & Mobile Drive Parity (#1283, #1287, #1289, #1290, PR #1340):**
+  Adds `kind: "drive"` support, atomic bulk lock, and locked-device **Remote
+  wipe** to Web and Mobile **Signed-in devices**, and migrates mobile in-app
+  Drive, iOS `OutpostFileProvider`, and Android `OutpostDocumentsProvider` to
+  unified offline writes (`Pending Changes`), active Share Link Trash holds,
+  `content_sha256` conflict self-healing, first-class **Sync Issues**, and the
+  shared Files-provider conflict hand-off contract.
+- **Linux Outpost Drive Client, Desktop Plugins & Packaging (#1281, #1286, #1288, #1291–#1304, #1306 AC 1, #1339, PR #1340):**
+  Ships the Rust `drive/` workspace (`outpost-drive-core`, `outpost-drive-fuse`,
+  `outpost-drive-ipc`, `outpost-drive-tray`, `outpost-drive-cli`) with FUSE3
+  mount, 256 KiB Range cache, durable **Available Offline**, causal offline
+  replay + `tus` v1.0, full-cmdline thumbnailer guard + XDG thumbnail
+  pre-population, `systemd --user` service, `tray_mode` auto-suppression,
+  optional lazy Tauri v2 Offline Manager UI, native Omarchy 4.6+ QML plugin,
+  Folio plugin, first-class Strata Luau plugin + Custom Actions, GNOME
+  Nautilus/Nemo/Caja extension, KDE Dolphin Qt6/KF6 plugins, split AUR / `.deb`
+  / `.rpm` / Type 2 AppImage packaging recipes, `docs/outpost-drive-install.md`,
+  ADR-0039 two-edge compatibility CI, and desktop QA harness + runbook.
+
 ## v1.0.5-beta.1
 
 First beta release for `v1.0.5`, shipping **Mobile Wave 5** (OS integration,

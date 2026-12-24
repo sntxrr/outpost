@@ -1,0 +1,36 @@
+name: "outpost-drive-tray"
+arch: "${OUTPOST_DRIVE_ARCH}"
+platform: "linux"
+version: "${OUTPOST_DRIVE_VERSION}"
+release: "${OUTPOST_DRIVE_RELEASE}"
+section: "net"
+priority: "optional"
+maintainer: "Tumbleweed Labs <hello@tumbleweedlabs.com>"
+description: |
+  Outpost Drive lazy-spawned Offline Manager UI window
+  Optional Tauri v2 Offline Manager utility window spawned on demand by the
+  Outpost Drive tray icon and launcher, and destroyed when closed. Split into
+  a separate package so Omarchy and headless Linux installs stay WebKit-free.
+homepage: "https://github.com/tumbleweedlabs/outpost"
+license: "Apache-2.0"
+
+contents:
+  - src: "${OUTPOST_DRIVE_STAGE_DIR}/outpost-drive-tray/usr"
+    dst: /usr
+    type: tree
+
+overrides:
+  deb:
+    depends:
+      - "outpost-drive (= ${OUTPOST_DRIVE_FULL_VERSION})"
+      - libwebkit2gtk-4.1-0
+      - "libgtk-3-0t64 | libgtk-3-0"
+    recommends:
+      - xdg-desktop-portal
+  rpm:
+    depends:
+      - "outpost-drive = ${OUTPOST_DRIVE_FULL_VERSION}"
+      - webkit2gtk4.1
+      - gtk3
+    recommends:
+      - xdg-desktop-portal

@@ -10,8 +10,9 @@ type UserMCPResource = components['schemas']['UserMCPResource'];
 // RFC 8252 loopback redirects for native/CLI OAuth clients use plain http://127.0.0.1.
 // Intercepted in-memory via page.route so no request leaves Playwright.
 const LOOPBACK_CALLBACK_ORIGIN = 'http://127.0.0.1:19876';
+const LOOPBACK_IPV6_CALLBACK_ORIGIN = 'http://[::1]:19876';
 
-test.use({ preSeedAdmin: true, extraAllowedOrigins: [LOOPBACK_CALLBACK_ORIGIN] });
+test.use({ preSeedAdmin: true, extraAllowedOrigins: [LOOPBACK_CALLBACK_ORIGIN, LOOPBACK_IPV6_CALLBACK_ORIGIN] });
 
 const OAUTH_VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 const OAUTH_CHALLENGE = createHash('sha256').update(OAUTH_VERIFIER).digest('base64url');
@@ -80,6 +81,7 @@ function authorizeURL(
     resource?: string;
     deviceName?: string;
     mobileProtocolRevision?: number;
+    driveProtocolRevision?: number;
     state: string;
   },
 ): string {
@@ -96,6 +98,9 @@ function authorizeURL(
   if (params.deviceName) query.set('device_name', params.deviceName);
   if (params.mobileProtocolRevision !== undefined) {
     query.set('mobile_protocol_revision', String(params.mobileProtocolRevision));
+  }
+  if (params.driveProtocolRevision !== undefined) {
+    query.set('drive_protocol_revision', String(params.driveProtocolRevision));
   }
   return `${origin}/api/v1/oauth/authorize?${query.toString()}`;
 }
@@ -116,7 +121,7 @@ async function interceptCallback(page: Page, callbackPrefix: string) {
 async function exchangeAuthCode(
   context: BrowserContext,
   origin: string,
-  params: { clientID: string; redirectURI: string; code: string; resource?: string; mobileProtocolRevision?: number },
+  params: { clientID: string; redirectURI: string; code: string; resource?: string; mobileProtocolRevision?: number; driveProtocolRevision?: number },
 ) {
   const form: Record<string, string> = {
     grant_type: 'authorization_code',
@@ -129,9 +134,12 @@ async function exchangeAuthCode(
   if (params.mobileProtocolRevision !== undefined) {
     form.mobile_protocol_revision = String(params.mobileProtocolRevision);
   }
+  if (params.driveProtocolRevision !== undefined) {
+    form.drive_protocol_revision = String(params.driveProtocolRevision);
+  }
   const res = await context.request.post(`${origin}/api/v1/oauth/token`, { form });
   expect(res.ok(), `POST /api/v1/oauth/token failed: ${res.status()} ${await res.text()}`).toBe(true);
-  return (await res.json()) as { access_token: string; refresh_token?: string; token_type: string };
+  return (await res.json()) as { access_token: string; refresh_token?: string; token_type: string; scope?: string };
 }
 
 async function configureAdminMCP(
@@ -934,6 +942,98 @@ test('unauthenticated consent redirects to login and phone viewport renders with
       await phoneContext.close();
     }
   }
+
+  expect(errors.consoleErrors).toEqual([]);
+  expect(errors.pageErrors).toEqual([]);
+});
+
+test('Outpost Drive consent displays drive:read/drive:write copy, defaults omitted scope to drive:read, supports IPv6 loopback, and enforces least-privilege tokens', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  const errors = trackPageErrors(page);
+
+  // 1. Full drive:read drive:write offline_access on IPv4 loopback.
+  const ipv4Callback = `${LOOPBACK_CALLBACK_ORIGIN}/oauth/callback`;
+  const getIPv4Callback = await interceptCallback(page, ipv4Callback);
+
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-drive',
+    redirectURI: ipv4Callback,
+    scope: 'drive:read drive:write offline_access',
+    driveProtocolRevision: 1,
+    state: 'drive-allow-1',
+  }));
+
+  await expect(page).toHaveURL(/\/oauth\/consent\?approval=/);
+  await expect(page.getByTestId('oauth-consent-native')).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Authorize Outpost Drive');
+  await expect(page.getByTestId('oauth-identity-badge')).toHaveText('Built-in Outpost app');
+  await expect(page.getByTestId('oauth-loopback-caution')).toBeVisible();
+  const scopeList = page.getByTestId('oauth-native-scopes');
+  await expect(scopeList).toContainText('Read your Drive files, folders, and Share Links');
+  await expect(scopeList).toContainText('Create, edit, organize, share, and move Drive files to Trash');
+  await expect(scopeList).toContainText('Keep access after you close the browser');
+
+  await page.getByTestId('oauth-consent-allow').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+
+  const cb1 = getIPv4Callback();
+  expect(cb1).not.toBeNull();
+  expect(cb1!.searchParams.get('state')).toBe('drive-allow-1');
+  expect(cb1!.searchParams.get('code')).toBeTruthy();
+
+  const rwTokens = await exchangeAuthCode(context, origin, {
+    clientID: 'outpost-drive',
+    redirectURI: ipv4Callback,
+    code: cb1!.searchParams.get('code')!,
+    driveProtocolRevision: 1,
+  });
+  expect(rwTokens.access_token).toBeTruthy();
+  expect(rwTokens.refresh_token).toBeTruthy();
+  expect(rwTokens.scope).toBe('drive:read drive:write offline_access');
+
+  // Verify the issued token works on Drive with X-Outpost-Drive-Protocol and is denied on non-Drive routes.
+  const driveRes = await context.request.get(`${origin}/api/v1/drive/items`, {
+    headers: {
+      Authorization: `Bearer ${rwTokens.access_token}`,
+      'X-Outpost-Drive-Protocol': '1',
+    },
+  });
+  expect(driveRes.status()).toBe(200);
+  const devicesRes = await context.request.get(`${origin}/api/v1/me/devices`, {
+    headers: {
+      Authorization: `Bearer ${rwTokens.access_token}`,
+      'X-Outpost-Drive-Protocol': '1',
+    },
+  });
+  expect(devicesRes.status()).toBe(403);
+
+  // 2. Omitted scope on IPv6 loopback defaults strictly to drive:read and Deny returns access_denied.
+  const ipv6Callback = `${LOOPBACK_IPV6_CALLBACK_ORIGIN}/oauth/callback`;
+  const getIPv6Callback = await interceptCallback(page, ipv6Callback);
+
+  await page.goto(authorizeURL(origin, {
+    clientID: 'outpost-drive',
+    redirectURI: ipv6Callback,
+    driveProtocolRevision: 1,
+    state: 'drive-default-ipv6',
+  }));
+
+  await expect(page.getByTestId('oauth-consent-native')).toBeVisible();
+  await expect(page.getByTestId('oauth-redirect-host')).toContainText('::1');
+  await expect(page.getByTestId('oauth-native-scopes').locator('li')).toHaveCount(1);
+  await expect(page.getByTestId('oauth-native-scopes')).toContainText('Read your Drive files, folders, and Share Links');
+
+  await page.getByTestId('oauth-consent-cancel').click();
+  await expect(page.locator('#callback-done')).toBeVisible();
+  const denyCB = getIPv6Callback();
+  expect(denyCB).not.toBeNull();
+  expect(denyCB!.searchParams.get('state')).toBe('drive-default-ipv6');
+  expect(denyCB!.searchParams.get('error')).toBe('access_denied');
+  expect(denyCB!.searchParams.get('code')).toBeNull();
 
   expect(errors.consoleErrors).toEqual([]);
   expect(errors.pageErrors).toEqual([]);

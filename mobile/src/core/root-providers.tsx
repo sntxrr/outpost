@@ -61,8 +61,12 @@ import {
   type WipeInProgressMarkerStore,
 } from '../auth';
 import {
+  createFilesProviderConflictHandoffStore,
+  createFilesProviderConflictIngestor,
   createFilesProviderController,
+  resolveFilesProviderConflictHandoffRoot,
   teardownNativeFilesProviders,
+  type FilesProviderConflictIngestor,
   type FilesProviderController,
   type FilesProviderPlatform,
 } from '../files-provider';
@@ -153,6 +157,8 @@ import {
 } from '../screens/drive/drive-queries';
 import { registerBackgroundAvailableOffline } from '../screens/drive/drive-offline-handlers';
 import {
+  DRIVE_QUEUE_ERROR_CODES,
+  canQueueOfflineDriveStructuralMutation,
   cancelAllWaitingMailReminders,
   createExpoBackgroundMailTaskAdapter,
   createExpoNotificationsAdapter,
@@ -191,6 +197,7 @@ import {
   createDeviceSettingsStore,
   createDurableAvailableOfflineStore,
   DEVICE_SETTING_KEYS,
+  createDurableDriveStagingStore,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
   createDurableUploadJobsStore,
@@ -207,6 +214,7 @@ import {
   resolveStorageNamespaceRoots,
   type AutomaticFileCache,
   type BinaryFileStore,
+  type DurableDriveStagingStore,
   type DurableMailStagingStore,
   type DurableNotesStagingStore,
   type DurableWave2StagingStore,
@@ -1171,6 +1179,8 @@ export function RootProviders({
     useState<DurableWave2StagingStore | null>(null);
   const [liveNotesStagingStore, setLiveNotesStagingStore] =
     useState<DurableNotesStagingStore | null>(null);
+  const [liveDriveStagingStore, setLiveDriveStagingStore] =
+    useState<DurableDriveStagingStore | null>(null);
   const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
   const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
@@ -1245,6 +1255,7 @@ export function RootProviders({
   const liveSignOutControllerRef = useRef<AuthSignOutController | null>(null);
   const liveMarkerStoreRef = useRef<WipeInProgressMarkerStore | null>(null);
   const liveCapabilitiesRef = useRef<MeCapabilities | null>(null);
+  const liveCapabilitiesLoadedRef = useRef(false);
   const livePushManagerRef = useRef<PushManager | null>(null);
   const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
   const liveExternalIntentCoordinatorRef = useRef<ExternalIntentCoordinator | null>(null);
@@ -1277,6 +1288,9 @@ export function RootProviders({
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
   const liveWave2StagingStoreRef = useRef<DurableWave2StagingStore | null>(null);
   const liveNotesStagingStoreRef = useRef<DurableNotesStagingStore | null>(null);
+  const liveDriveStagingStoreRef = useRef<DurableDriveStagingStore | null>(null);
+  const liveFilesProviderConflictIngestorRef =
+    useRef<FilesProviderConflictIngestor | null>(null);
   const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
   const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
   const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
@@ -1794,6 +1808,7 @@ export function RootProviders({
             setLiveRetryingStartupStorage(false);
             closeToast();
             liveCapabilitiesRef.current = null;
+            liveCapabilitiesLoadedRef.current = false;
             resetMailPreferences();
             resetSettingsSectionRequest();
             closeAllOverlayDetails();
@@ -2294,6 +2309,9 @@ export function RootProviders({
         capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
           ? capsRes.data.capabilities
           : [];
+      if (metaRes?.response.ok || capsRes?.response.ok) {
+        liveCapabilitiesLoadedRef.current = true;
+      }
       if (capsRes?.response.ok && capsRes.data) {
         liveCapabilitiesRef.current = capsRes.data as MeCapabilities;
         queryClient.setQueryData(ME_CAPABILITIES_QUERY_KEY, capsRes.data);
@@ -2305,6 +2323,21 @@ export function RootProviders({
         };
       }
       const mergedCaps = mergeCapabilities(metaCaps, userCaps);
+      if (canQueueOfflineDriveStructuralMutation(mergedCaps)) {
+        const engine = liveQueueEngineRef.current;
+        if (engine) {
+          const heldDriveRows = engine
+            .getSnapshot()
+            .items.filter(
+              (row) =>
+                row.status === 'waiting_user' &&
+                row.lastErrorCode === DRIVE_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_MUTATION_PRECONDITIONS,
+            );
+          for (const row of heldDriveRows) {
+            void engine.retryItem(row.id).catch(() => undefined);
+          }
+        }
+      }
 
       const isSameSession = () => {
         const st = liveAuthStore.getState();
@@ -2677,6 +2710,7 @@ export function RootProviders({
     let mailStagingStore: DurableMailStagingStore | null = null;
     let wave2StagingStore: DurableWave2StagingStore | null = null;
     let notesStagingStore: DurableNotesStagingStore | null = null;
+    let driveStagingStore: DurableDriveStagingStore | null = null;
     let unregisterMailRules: (() => void) | null = null;
     let unregisterCalendarRules: (() => void) | null = null;
     let unregisterTaskRules: (() => void) | null = null;
@@ -3191,8 +3225,28 @@ export function RootProviders({
           return authState.status === 'signed_in' ? authState.capabilities : [];
         },
       });
+      driveStagingStore = createDurableDriveStagingStore({
+        durableStore: storage.durable,
+      });
       unregisterDriveRules = registerDriveReplayRules(queueRegistry, {
         durableStore: storage.durable,
+        driveStagingStore,
+        binaryFiles: binaryFileStore,
+        filesystem,
+        pendingUploadsDir: storage.layout.pendingUploadsDir,
+        getUploadLimits: () => liveDriveLimitsRef.current,
+        getLocalDeviceName: () => getDefaultDeviceMetadata().deviceName,
+        isCapabilitiesLoaded: () => {
+          const authState = liveAuthStore.getState();
+          return (
+            liveCapabilitiesLoadedRef.current ||
+            (authState.status === 'signed_in' && authState.capabilities.length > 0)
+          );
+        },
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
       });
       unregisterContactsRules = registerContactsReplayRules(queueRegistry);
 
@@ -3230,6 +3284,7 @@ export function RootProviders({
       liveMailStagingStoreRef.current = mailStagingStore;
       liveWave2StagingStoreRef.current = wave2StagingStore;
       liveNotesStagingStoreRef.current = notesStagingStore;
+      liveDriveStagingStoreRef.current = driveStagingStore;
       liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
@@ -3290,6 +3345,7 @@ export function RootProviders({
       setLiveMailStagingStore(mailStagingStore);
       setLiveWave2StagingStore(wave2StagingStore);
       setLiveNotesStagingStore(notesStagingStore);
+      setLiveDriveStagingStore(driveStagingStore);
       setLiveWaitingMailReminder(waitingReminder);
       setLiveSyncEngine(syncEngine);
       setLiveQueueEngine(queueEngine);
@@ -3302,8 +3358,31 @@ export function RootProviders({
       }
 
       // Ingest any Share Extension / Android Share Activity hand-off captures
-      // once signed-in storage & queue are ready (and App Lock is unlocked).
+      // and native Files-provider conflict hand-offs once signed-in storage & queue are ready.
       liveShareHandoffIngestorRef.current?.scheduleIngest();
+
+      const conflictHandoffStore = createFilesProviderConflictHandoffStore({
+        handoffRootDir: resolveFilesProviderConflictHandoffRoot(roots),
+        filesystem,
+        textFiles: cfg?.textFileStore ?? createExpoTextFileStore(),
+        binaryFiles: binaryFileStore,
+      });
+      const conflictIngestor = createFilesProviderConflictIngestor({
+        store: conflictHandoffStore,
+        durableStore: storage.durable,
+        driveStagingStore,
+        queueEngine,
+        binaryFiles: binaryFileStore,
+        filesystem,
+        pendingUploadsDir: storage.layout.pendingUploadsDir,
+      });
+      liveFilesProviderConflictIngestorRef.current = conflictIngestor;
+      void conflictIngestor
+        .ingestForAccount({
+          instanceUrl: signedInInstanceUrl,
+          userId: signedInUserId,
+        })
+        .catch(() => undefined);
 
       // Attach AFTER queueEngine.start() so pre-existing rows loaded from durable.db
       // on launch/sign-in NEVER trigger a notification permission prompt (#1089).
@@ -3352,6 +3431,12 @@ export function RootProviders({
         if (next === 'foreground') {
           backgroundGate.onForeground();
           liveShareHandoffIngestorRef.current?.scheduleIngest();
+          void liveFilesProviderConflictIngestorRef.current
+            ?.ingestForAccount({
+              instanceUrl: signedInInstanceUrl,
+              userId: signedInUserId,
+            })
+            .catch(() => undefined);
         }
       });
 
@@ -3733,6 +3818,7 @@ export function RootProviders({
       const stagingToClear = mailStagingStore;
       const wave2StagingToClear = wave2StagingStore;
       const notesStagingToClear = notesStagingStore;
+      const driveStagingToClear = driveStagingStore;
       const reminderToClear = waitingReminder;
       const pushManagerToDispose = pushManager;
       const localRemindersToDispose = localReminders;
@@ -3746,6 +3832,7 @@ export function RootProviders({
       mailStagingStore = null;
       wave2StagingStore = null;
       notesStagingStore = null;
+      driveStagingStore = null;
       waitingReminder = null;
       pushManager = null;
       localReminders = null;
@@ -3786,6 +3873,11 @@ export function RootProviders({
         liveNotesStagingStoreRef.current = null;
         setLiveNotesStagingStore(null);
       }
+      if (liveDriveStagingStoreRef.current === driveStagingToClear) {
+        liveDriveStagingStoreRef.current = null;
+        setLiveDriveStagingStore(null);
+      }
+      liveFilesProviderConflictIngestorRef.current = null;
       if (liveWaitingMailReminderRef.current === reminderToClear) {
         liveWaitingMailReminderRef.current = null;
         setLiveWaitingMailReminder(null);
@@ -4079,6 +4171,7 @@ export function RootProviders({
       queueEngine: liveQueueEngine,
       stagingStore: liveWave2StagingStore,
       notesStagingStore: liveNotesStagingStore,
+      driveStagingStore: liveDriveStagingStore,
     });
     if (!liveStartupStorageError) {
       return baseRenderer;
@@ -4099,6 +4192,7 @@ export function RootProviders({
     liveQueueEngine,
     liveWave2StagingStore,
     liveNotesStagingStore,
+    liveDriveStagingStore,
     liveStartupStorageError,
     liveRetryingStartupStorage,
     retryStartupStorage,
@@ -4361,6 +4455,7 @@ export function RootProviders({
       mailStagingStore: liveMailStagingStore,
       wave2StagingStore: liveWave2StagingStore,
       notesStagingStore: liveNotesStagingStore,
+      driveStagingStore: liveDriveStagingStore,
       syncEngine: liveSyncEngine,
       queueEngine: liveQueueEngine,
       queueRegistry,
@@ -4397,6 +4492,7 @@ export function RootProviders({
       liveMailStagingStore,
       liveWave2StagingStore,
       liveNotesStagingStore,
+      liveDriveStagingStore,
       liveSyncEngine,
       liveQueueEngine,
       queueRegistry,

@@ -744,7 +744,7 @@ func (s *Service) TrashImpact(ctx context.Context, workspaceID string, itemIDs [
 			if _, err := id.Parse(id.PrefixItem, itemID); err != nil {
 				return ErrNotFound
 			}
-			row, err := q.GetVisibleDriveItem(ctx, sqlcgen.GetVisibleDriveItemParams{
+			row, err := q.GetActiveDriveItem(ctx, sqlcgen.GetActiveDriveItemParams{
 				WorkspaceID: workspaceID,
 				ID:          itemID,
 			})

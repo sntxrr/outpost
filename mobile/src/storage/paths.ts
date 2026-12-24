@@ -10,6 +10,7 @@ import { sha256Hex } from '../core/sha256';
 
 export const STORAGE_ROOT_NAMESPACE = 'outpost-storage';
 export const HANDOFF_ROOT_NAMESPACE = 'outpost-handoff';
+export const FILES_PROVIDER_CONFLICT_HANDOFF_NAMESPACE = 'outpost-files-provider-conflicts';
 export const INTAKE_ROOT_NAMESPACE = 'outpost-intake';
 export const SHARED_TRANSFER_STAGING_NAMESPACE = 'outpost-transfers';
 export const SHARED_METADATA_NAMESPACE = 'outpost-shared-meta';
@@ -93,6 +94,7 @@ export interface StorageNamespaceRoots {
   readonly persistentNamespaceDir: string;
   readonly cacheNamespaceDir: string;
   readonly handoffNamespaceDir: string | null;
+  readonly filesProviderConflictHandoffDir: string;
   readonly sharedTransferStagingDir: string | null;
   readonly sharedMetadataDir: string | null;
   readonly intakeNamespaceDir: string;
@@ -286,11 +288,15 @@ export function resolveStorageNamespaceRoots(roots: StorageRootPaths): StorageNa
   const intakeNamespaceDir = roots.intakeDir?.trim()
     ? stripTrailingSlashes(roots.intakeDir)
     : joinStoragePath(persistentBase, INTAKE_ROOT_NAMESPACE);
+  const filesProviderConflictHandoffDir = handoffBase
+    ? joinStoragePath(handoffBase, FILES_PROVIDER_CONFLICT_HANDOFF_NAMESPACE)
+    : joinStoragePath(persistentBase, FILES_PROVIDER_CONFLICT_HANDOFF_NAMESPACE);
 
   return {
     persistentNamespaceDir: joinStoragePath(persistentBase, STORAGE_ROOT_NAMESPACE),
     cacheNamespaceDir: joinStoragePath(cacheBase, STORAGE_ROOT_NAMESPACE),
     handoffNamespaceDir: handoffBase ? joinStoragePath(handoffBase, HANDOFF_ROOT_NAMESPACE) : null,
+    filesProviderConflictHandoffDir,
     sharedTransferStagingDir,
     sharedMetadataDir,
     intakeNamespaceDir,

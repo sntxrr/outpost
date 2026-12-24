@@ -470,7 +470,7 @@ func TestDriveExternalReconcileStandaloneMarkdownContentAndExplicitTags(t *testi
 	// Hidden .md files (outside and inside Notes/) extract content tags on showHidden reads
 	// without counting in active Drive tag counts; externalTool .md stays untagged with zero
 	// write churn on repeated scans.
-	if err := os.MkdirAll(filepath.Join(wsRoot, ".obsidian"), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Join(wsRoot, ".git"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(wsRoot, ".secret.md"), []byte("# Secret\n\n#hidden-root\n"), 0o640); err != nil {
@@ -479,7 +479,7 @@ func TestDriveExternalReconcileStandaloneMarkdownContentAndExplicitTags(t *testi
 	if err := os.WriteFile(filepath.Join(wsRoot, "Notes", ".hidden-note.md"), []byte("# Hidden\n\n#hidden-in-notes\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wsRoot, ".obsidian", "guide.md"), []byte("# Tool\n\n#tool-ignored\n"), 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(wsRoot, ".git", "guide.md"), []byte("# Tool\n\n#tool-ignored\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.ScanExisting(ctx); err != nil {
@@ -518,17 +518,17 @@ func TestDriveExternalReconcileStandaloneMarkdownContentAndExplicitTags(t *testi
 	}
 
 	toolRow, err := store.Queries().GetDriveItemByPath(ctx, sqlcgen.GetDriveItemByPathParams{
-		WorkspaceID: workspaceID, RelPath: ".obsidian/guide.md",
+		WorkspaceID: workspaceID, RelPath: ".git/guide.md",
 	})
 	if err != nil {
-		t.Fatalf("GetDriveItemByPath .obsidian/guide.md: %v", err)
+		t.Fatalf("GetDriveItemByPath .git/guide.md: %v", err)
 	}
 	toolSummary, err := loadItemTagsSummaryTx(ctx, store.Queries(), workspaceID, toolRow.ID)
 	if err != nil || len(toolSummary.Tags) != 0 {
 		t.Fatalf("externalTool .md had Drive tags: %+v (err=%v)", toolSummary, err)
 	}
 	// Repeated scan with no filesystem changes must NOT re-plan externalTool .md as clearContentTags.
-	toolInfo, err := os.Stat(filepath.Join(wsRoot, ".obsidian", "guide.md"))
+	toolInfo, err := os.Stat(filepath.Join(wsRoot, ".git", "guide.md"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -54,7 +54,7 @@ export interface ConflictCompareSheetProps {
   readonly error?: string | null;
   readonly onReloadLatest: () => void | Promise<void>;
   readonly reloadLabel?: string;
-  readonly onOverwrite: () => void | Promise<void>;
+  readonly onOverwrite?: () => void | Promise<void>;
   readonly overwriteLabel?: string;
   /** Optional "Save as Conflict Copy" / "Save local copy as Note" action. */
   readonly onSaveCopy?: () => void | Promise<void>;
@@ -369,32 +369,34 @@ export function ConflictCompareSheet({
                 </Text>
               </Pressable>
 
-              <Pressable
-                testID={`${testID}-overwrite`}
-                disabled={busy || remoteUnavailable}
-                onPress={() => {
-                  if (!busy && !remoteUnavailable) {
-                    void onOverwrite();
-                  }
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={overwriteLabel}
-                accessibilityState={{ disabled: busy || remoteUnavailable }}
-                style={({ pressed }) => [
-                  styles.actionButton,
-                  {
-                    borderRadius: buttonRadius,
-                    borderColor: colors.accent,
-                    backgroundColor: pressed ? colors.accentHover : colors.accent,
-                    opacity: busy || remoteUnavailable ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Upload size={15} color={colors.accentFg} strokeWidth={2} />
-                <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                  {overwriteLabel}
-                </Text>
-              </Pressable>
+              {onOverwrite ? (
+                <Pressable
+                  testID={`${testID}-overwrite`}
+                  disabled={busy || remoteUnavailable}
+                  onPress={() => {
+                    if (!busy && !remoteUnavailable) {
+                      void onOverwrite();
+                    }
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={overwriteLabel}
+                  accessibilityState={{ disabled: busy || remoteUnavailable }}
+                  style={({ pressed }) => [
+                    styles.actionButton,
+                    {
+                      borderRadius: buttonRadius,
+                      borderColor: colors.accent,
+                      backgroundColor: pressed ? colors.accentHover : colors.accent,
+                      opacity: busy || remoteUnavailable ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Upload size={15} color={colors.accentFg} strokeWidth={2} />
+                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                    {overwriteLabel}
+                  </Text>
+                </Pressable>
+              ) : null}
             </>
           )}
 

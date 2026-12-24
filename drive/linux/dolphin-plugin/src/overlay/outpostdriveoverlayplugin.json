@@ -1,0 +1,7 @@
+{
+    "KPlugin": {
+        "Name": "Outpost Drive Overlay Icons",
+        "Description": "Displays Outpost Drive sync status emblem overlays in Dolphin",
+        "Icon": "outpost-drive"
+    }
+}

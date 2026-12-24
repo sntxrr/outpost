@@ -183,11 +183,12 @@ ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
 -- name: ListActiveDevicesFirstPage :many
-SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+SELECT id, kind, status, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
 FROM (
     SELECT
         id,
-        CAST('mobile' AS TEXT) AS kind,
+        CAST(CASE WHEN client_id = 'outpost-drive' THEN 'drive' ELSE 'mobile' END AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         device_name AS name,
         device_platform AS platform,
         app_version,
@@ -199,13 +200,32 @@ FROM (
     FROM oauth_families
     WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
       AND purpose = 'api'
-      AND client_id = 'outpost-mobile'
+      AND client_id IN ('outpost-mobile', 'outpost-drive')
       AND (idle_expires_at IS NULL OR idle_expires_at > CAST(sqlc.arg(now) AS TEXT))
       AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(sqlc.arg(now) AS TEXT))
     UNION ALL
     SELECT
+        family_id AS id,
+        CAST('drive' AS TEXT) AS kind,
+        CAST('locked' AS TEXT) AS status,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        CAST('' AS TEXT) AS client_ip,
+        created_at,
+        CAST(COALESCE(NULLIF(last_seen_at, ''), created_at) AS TEXT) AS last_seen_at,
+        CAST(NULL AS TEXT) AS idle_expires_at,
+        CAST(NULL AS TEXT) AS absolute_expires_at
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(sqlc.arg(revocation_cutoff) AS TEXT)
+    UNION ALL
+    SELECT
         id,
         CAST('browser' AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         user_agent AS name,
         CAST('' AS TEXT) AS platform,
         CAST('' AS TEXT) AS app_version,
@@ -224,11 +244,12 @@ ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(page_limit);
 
 -- name: ListActiveDevicesAfterCursor :many
-SELECT id, kind, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
+SELECT id, kind, status, name, platform, app_version, client_ip, created_at, last_seen_at, idle_expires_at, absolute_expires_at
 FROM (
     SELECT
         id,
-        CAST('mobile' AS TEXT) AS kind,
+        CAST(CASE WHEN client_id = 'outpost-drive' THEN 'drive' ELSE 'mobile' END AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         device_name AS name,
         device_platform AS platform,
         app_version,
@@ -240,15 +261,36 @@ FROM (
     FROM oauth_families
     WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
       AND purpose = 'api'
-      AND client_id = 'outpost-mobile'
+      AND client_id IN ('outpost-mobile', 'outpost-drive')
       AND (idle_expires_at IS NULL OR idle_expires_at > CAST(sqlc.arg(now) AS TEXT))
       AND (absolute_expires_at IS NULL OR absolute_expires_at > CAST(sqlc.arg(now) AS TEXT))
       AND (created_at < CAST(sqlc.arg(cursor_created_at) AS TEXT)
            OR (created_at = CAST(sqlc.arg(cursor_created_at) AS TEXT) AND id < CAST(sqlc.arg(cursor_id) AS TEXT)))
     UNION ALL
     SELECT
+        family_id AS id,
+        CAST('drive' AS TEXT) AS kind,
+        CAST('locked' AS TEXT) AS status,
+        device_name AS name,
+        device_platform AS platform,
+        app_version,
+        CAST('' AS TEXT) AS client_ip,
+        created_at,
+        CAST(COALESCE(NULLIF(last_seen_at, ''), created_at) AS TEXT) AS last_seen_at,
+        CAST(NULL AS TEXT) AS idle_expires_at,
+        CAST(NULL AS TEXT) AS absolute_expires_at
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(sqlc.arg(user_id) AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(sqlc.arg(revocation_cutoff) AS TEXT)
+      AND (created_at < CAST(sqlc.arg(cursor_created_at) AS TEXT)
+           OR (created_at = CAST(sqlc.arg(cursor_created_at) AS TEXT) AND family_id < CAST(sqlc.arg(cursor_id) AS TEXT)))
+    UNION ALL
+    SELECT
         id,
         CAST('browser' AS TEXT) AS kind,
+        CAST('active' AS TEXT) AS status,
         user_agent AS name,
         CAST('' AS TEXT) AS platform,
         CAST('' AS TEXT) AS app_version,

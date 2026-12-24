@@ -3,10 +3,13 @@ import {
   computePairingDeadlineMs,
   deviceName,
   encodeMobilePairingPayload,
+  formatDeviceAppVersion,
   formatDeviceKind,
   formatDeviceName,
   formatDevicePlatform,
   formatPairingCountdown,
+  isCurrentDevice,
+  isLockedDevice,
   placeName,
   remainingPairingMs,
   sortDevices,
@@ -61,17 +64,39 @@ describe('unified device formatting', () => {
     expect(formatDeviceName({ kind: 'mobile', name: '', platform: 'ios' })).toBe('Outpost for iOS');
     expect(formatDeviceName({ kind: 'mobile', name: '   ', platform: 'android' })).toBe('Outpost for Android');
     expect(formatDeviceName({ kind: 'mobile', name: '', platform: '' })).toBe('Outpost Mobile');
+    expect(formatDeviceName({ kind: 'drive', name: '  Arch ThinkPad  ', platform: 'linux' })).toBe('Arch ThinkPad');
+    expect(formatDeviceName({ kind: 'drive', name: '', platform: 'linux' })).toBe('Outpost Drive on Linux');
+    expect(formatDeviceName({ kind: 'drive', name: '   ', platform: 'macos' })).toBe('Outpost Drive on macOS');
+    expect(formatDeviceName({ kind: 'drive', name: '', platform: 'windows' })).toBe('Outpost Drive on Windows');
+    expect(formatDeviceName({ kind: 'drive', name: '', platform: '' })).toBe('Outpost Drive');
 
     expect(formatDevicePlatform('ios')).toBe('iOS');
     expect(formatDevicePlatform('IOS')).toBe('iOS');
     expect(formatDevicePlatform('ipados')).toBe('iPadOS');
     expect(formatDevicePlatform('android')).toBe('Android');
+    expect(formatDevicePlatform('linux')).toBe('Linux');
     expect(formatDevicePlatform('Linux')).toBe('Linux');
+    expect(formatDevicePlatform('macos')).toBe('macOS');
+    expect(formatDevicePlatform('MACOS')).toBe('macOS');
+    expect(formatDevicePlatform('windows')).toBe('Windows');
     expect(formatDevicePlatform('   ')).toBe('');
     expect(formatDevicePlatform(undefined)).toBe('');
 
+    expect(formatDeviceAppVersion('0.1.0')).toBe('v0.1.0');
+    expect(formatDeviceAppVersion('v0.2.3')).toBe('v0.2.3');
+    expect(formatDeviceAppVersion('V1.0.0')).toBe('v1.0.0');
+    expect(formatDeviceAppVersion('   ')).toBe('');
+    expect(formatDeviceAppVersion(undefined)).toBe('');
+
     expect(formatDeviceKind('browser')).toBe('Browser');
     expect(formatDeviceKind('mobile')).toBe('Mobile app');
+    expect(formatDeviceKind('drive')).toBe('Outpost Drive');
+
+    expect(isLockedDevice({ status: 'locked' })).toBe(true);
+    expect(isLockedDevice({ status: 'active' })).toBe(false);
+    expect(isLockedDevice({})).toBe(false);
+    expect(isCurrentDevice({ id: 'oaf_1', is_current: true, status: 'locked' }, 'oaf_1')).toBe(false);
+    expect(isCurrentDevice({ id: 'oaf_1', is_current: false, status: 'active' }, 'oaf_1')).toBe(true);
 
     const sorted = sortDevices([
       { id: 'oaf_newest', is_current: false },

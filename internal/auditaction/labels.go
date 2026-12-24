@@ -68,6 +68,7 @@ var labels = map[string]string{
 	"auth.app_password_revoked":                      "Revoked an app password",
 	"auth.app_passwords_revoked_master_key_loss":     "App passwords revoked after master key recovery",
 	"auth.app_passwords_revoked_master_key_rotation": "App passwords revoked after a master key change",
+	"auth.drive_device_wipe_queued":                  "Queued a remote wipe for an Outpost Drive device",
 	"auth.invite_accepted":                           "Accepted an invite",
 	"auth.login":                                     "Signed in",
 	"auth.login_blocked":                             "Sign-in blocked",

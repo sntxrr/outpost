@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <style id="current-color-scheme" type="text/css">
+    .ColorScheme-Text { color: currentColor; }
+  </style>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <rect x="11.25" y="1.75" width="1.5" height="2" rx="0.5"/>
+    <path d="M12 3.1L4.5 6.5v1.45h15V6.5L12 3.1Z"/>
+    <rect x="6" y="7.8" width="1.75" height="4.2"/>
+    <rect x="16.25" y="7.8" width="1.75" height="4.2"/>
+    <rect x="10.25" y="8.45" width="3.5" height="2.85" rx="0.4"/>
+    <rect x="4.5" y="11.75" width="15" height="2" rx="0.4"/>
+    <path d="M7.35 13.75h1.95L6.7 22.25H4.75l2.6-8.5Z"/>
+    <path d="M14.7 13.75h1.95l2.6 8.5H17.3l-2.6-8.5Z"/>
+    <path d="M8.5 14.35l8.1 4.05-.67 1.34-8.1-4.05.67-1.34Z"/>
+    <path d="M15.5 14.35l.67 1.34-8.1 4.05-.67-1.34 8.1-4.05Z"/>
+  </g>
+</svg>

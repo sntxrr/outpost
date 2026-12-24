@@ -6,6 +6,12 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
+  canQueueOfflineDriveStructuralMutation,
+  enqueueDriveItemMove,
+  enqueueDriveItemRename,
+  getDriveMutationPreconditionsNotice,
+} from '@/queue';
+import {
   ShareLinkSheet,
   useShareLinksAvailable,
   type ShareLinkTarget,
@@ -161,6 +167,24 @@ export function DriveOverlayPreview({
   );
   const offlineMarks = useAvailableOfflineMarks(offlineController);
   const queueEngine = mobileRuntime?.queueEngine ?? null;
+  const durableStore = mobileRuntime?.storage?.durable ?? null;
+  const effectiveCapabilities =
+    coreRuntime?.authSession.state.status === 'signed_in'
+      ? coreRuntime.authSession.state.capabilities
+      : undefined;
+  const hasMutationPreconditions =
+    effectiveCapabilities === undefined
+      ? true
+      : canQueueOfflineDriveStructuralMutation(effectiveCapabilities);
+  const preconditionsNotice = getDriveMutationPreconditionsNotice();
+  const canRenameOffline = queueEngine !== null && hasMutationPreconditions;
+  const canMoveOffline = queueEngine !== null && durableStore !== null && hasMutationPreconditions;
+  const canTrashOffline = queueEngine !== null && hasMutationPreconditions;
+  const structuralOfflineHint = !isOffline
+    ? null
+    : !hasMutationPreconditions
+      ? preconditionsNotice
+      : null;
   const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
   const fileShare = useDriveFileShare({ apiClient, isOffline });
   const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
@@ -346,7 +370,39 @@ export function DriveOverlayPreview({
 
   const handleOverlayRename = useCallback(
     async (nextName: string) => {
-      if (!renameTarget || !apiClient || isOffline) return;
+      if (!renameTarget) return;
+      if (isOffline || !apiClient) {
+        if (!hasMutationPreconditions) {
+          setRenameError(preconditionsNotice);
+          return;
+        }
+        if (!queueEngine) return;
+        setMutationBusy(true);
+        setRenameError(null);
+        try {
+          await enqueueDriveItemRename(
+            queueEngine,
+            {
+              itemId: renameTarget.id,
+              kind: renameTarget.kind,
+              name: nextName,
+              previousName: renameTarget.name,
+              parentId: renameTarget.parent_id ?? null,
+              expectedWriteEtag: renameTarget.write_etag ?? null,
+              ...(effectiveCapabilities !== undefined ? { capabilities: effectiveCapabilities } : {}),
+            },
+            durableStore ?? undefined,
+          );
+          setActiveFile((prev) => (prev.id === renameTarget.id ? { ...prev, name: nextName } : prev));
+          setRenameTarget(null);
+          showToast({ message: `Renamed to “${nextName}” · Offline` });
+        } catch (err) {
+          setRenameError(driveErrorMessage(err, 'Could not queue rename.'));
+        } finally {
+          setMutationBusy(false);
+        }
+        return;
+      }
       setMutationBusy(true);
       setRenameError(null);
       try {
@@ -360,12 +416,50 @@ export function DriveOverlayPreview({
         setMutationBusy(false);
       }
     },
-    [apiClient, isOffline, queryClient, renameTarget],
+    [
+      apiClient,
+      durableStore,
+      effectiveCapabilities,
+      hasMutationPreconditions,
+      isOffline,
+      preconditionsNotice,
+      queryClient,
+      queueEngine,
+      renameTarget,
+    ],
   );
 
   const handleOverlayTransfer = useCallback(
     async (destinationId: string | null) => {
-      if (!transfer || !apiClient || isOffline) return;
+      if (!transfer) return;
+      if (isOffline || !apiClient) {
+        if (transfer.operation !== 'move') return;
+        if (!hasMutationPreconditions) {
+          setTransferError(preconditionsNotice);
+          return;
+        }
+        if (!queueEngine || !durableStore) return;
+        setMutationBusy(true);
+        setTransferError(null);
+        try {
+          await enqueueDriveItemMove(queueEngine, durableStore, {
+            itemId: transfer.item.id,
+            kind: transfer.item.kind,
+            name: transfer.item.name,
+            sourceParentId: transfer.item.parent_id ?? null,
+            destinationId,
+            expectedWriteEtag: transfer.item.write_etag ?? null,
+            ...(effectiveCapabilities !== undefined ? { capabilities: effectiveCapabilities } : {}),
+          });
+          showToast({ message: `Moved ${selectionLabel([transfer.item])} · Offline` });
+          setTransfer(null);
+        } catch (err) {
+          setTransferError(driveErrorMessage(err, 'Could not queue move.'));
+        } finally {
+          setMutationBusy(false);
+        }
+        return;
+      }
       setMutationBusy(true);
       setTransferError(null);
       try {
@@ -381,7 +475,17 @@ export function DriveOverlayPreview({
         setMutationBusy(false);
       }
     },
-    [apiClient, isOffline, queryClient, transfer],
+    [
+      apiClient,
+      durableStore,
+      effectiveCapabilities,
+      hasMutationPreconditions,
+      isOffline,
+      preconditionsNotice,
+      queryClient,
+      queueEngine,
+      transfer,
+    ],
   );
 
   const handleOverlayTrash = useCallback(
@@ -390,13 +494,21 @@ export function DriveOverlayPreview({
         getLiveConnection,
         queryClient,
         queueEngine,
+        capabilities: effectiveCapabilities,
         toastIdPrefix: 'drive-overlay-trash',
         confirmTrashImpact: confirmOverlayTrashImpact,
         onCommitted: () => {
           onClose();
         },
       }),
-    [confirmOverlayTrashImpact, getLiveConnection, onClose, queryClient, queueEngine],
+    [
+      confirmOverlayTrashImpact,
+      effectiveCapabilities,
+      getLiveConnection,
+      onClose,
+      queryClient,
+      queueEngine,
+    ],
   );
 
   const handleToggleAvailableOffline = useCallback(
@@ -460,17 +572,23 @@ export function DriveOverlayPreview({
         setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name }),
       onTrash: handleOverlayTrash,
       sharingAvailable,
-      canTrashOffline: queueEngine !== null,
+      canTrashOffline,
+      canRenameOffline,
+      canMoveOffline,
+      structuralOfflineHint,
     }),
     [
       apiClient,
+      canMoveOffline,
+      canRenameOffline,
+      canTrashOffline,
       handleOverlayTrash,
       handleToggleAvailableOffline,
       isOffline,
       queryClient,
-      queueEngine,
       sharingAvailable,
       showHidden,
+      structuralOfflineHint,
     ],
   );
 

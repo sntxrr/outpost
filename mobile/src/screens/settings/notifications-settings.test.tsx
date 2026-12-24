@@ -823,6 +823,7 @@ function makeMeCapabilities(overrides?: {
 }): MeCapabilities {
   const includeMobilePushFeature = overrides?.includeMobilePushFeature ?? true;
   return {
+    user_id: 'usr_test_1',
     capabilities: overrides?.capabilities ?? ['mobile_oauth', 'unified_devices', 'mobile_push'],
     drive: {
       backend: 'local',

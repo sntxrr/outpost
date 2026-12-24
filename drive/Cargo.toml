@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/tumbleweedlabs/outpost"
+rust-version = "1.89"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Keep cryptographic KDF/AEAD crates fast in debug tests without weakening parameters.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3

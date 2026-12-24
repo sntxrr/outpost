@@ -371,6 +371,12 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 			if err != nil {
 				return err
 			}
+			// Upgrade any previously locked Outpost Drive devices to full wipe
+			// inside the same transaction so suspended Users' offline laptops
+			// always execute terminal wipe within 90 days (ADR-0039).
+			if err := upgradeUserLockedDriveRevocationsToWipeTx(ctx, q, user.ID, user.UpdatedAt, now); err != nil {
+				return err
+			}
 			if err := q.SetUserMCPEnabled(ctx, sqlcgen.SetUserMCPEnabledParams{
 				McpEnabled: 0,
 				UpdatedAt:  now,
@@ -405,7 +411,7 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 	if err == nil && suspended {
 		s.finishOAuthFamilyTeardown(revokedAPI)
 		for _, fam := range revokedMCP {
-			s.disconnectCredential(fam)
+			s.disconnectCredential(fam, OAuthTeardownReasonUserSuspended)
 		}
 		s.disconnectWorkspace(user.WorkspaceID)
 		s.notifyWorkspaceChanges(pushChanges)
@@ -437,7 +443,8 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 				return err
 			}
 		}
-		nowStr := db.FormatTime(s.clock.Now())
+		now := s.clock.Now().UTC()
+		nowStr := db.FormatTime(now)
 		// Tear down OAuth families explicitly BEFORE q.DeleteAccount so audit
 		// entries, Wave 2 Push Relay hooks, and post-commit SSE disconnects
 		// run instead of silent ON DELETE CASCADE. Omit the Admin's ClientIP
@@ -452,6 +459,12 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 			TxHook:      s.pushRelayTxHook(),
 		})
 		if err != nil {
+			return err
+		}
+		// Upgrade any previously locked Outpost Drive devices to full wipe
+		// inside the same transaction before q.DeleteAccount so deleted Users'
+		// offline laptops always execute terminal wipe within 90 days (ADR-0039).
+		if err := upgradeUserLockedDriveRevocationsToWipeTx(ctx, q, userID, now, nowStr); err != nil {
 			return err
 		}
 		revokedMCP, err = q.DeleteUserMCPOAuthFamilies(ctx, userID)
@@ -498,7 +511,7 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 		}
 		s.finishOAuthFamilyTeardown(revokedAPI)
 		for _, fam := range revokedMCP {
-			s.disconnectCredential(fam)
+			s.disconnectCredential(fam, OAuthTeardownReasonUserDeleted)
 		}
 		s.disconnectWorkspace(workspaceID)
 	}

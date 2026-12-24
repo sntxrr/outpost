@@ -29,6 +29,7 @@ const labels: Record<string, string> = {
   'auth.mfa_failed': 'Wrong verification code',
   'auth.mobile_pairing_created': 'Created a mobile pairing code',
   'auth.mobile_pairing_redeemed': 'Paired a mobile device',
+  'auth.drive_device_wipe_queued': 'Queued a remote wipe for an Outpost Drive device',
   'auth.oauth_family_revoked': 'Signed out an app',
   'auth.oauth_refresh_reused': 'Stopped a reused app sign-in',
   'auth.recovery_code_used': 'Used a recovery code',

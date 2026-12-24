@@ -150,7 +150,10 @@ func (s *Service) ensureS3Notes(ctx context.Context, workspaceID string, target 
 	if err != nil {
 		return seen
 	}
-	return append(seen, *res.Created)
+	created := *res.Created
+	serverAttr := ServerWriteAttribution()
+	created.attribution = &serverAttr
+	return append(seen, created)
 }
 
 // prepareS3Scan validates the binding and captures the index sequence under the
@@ -440,6 +443,9 @@ func (s *Service) recordReadThroughUpdated(ctx context.Context, workspaceID stri
 	updatedRow.ModifiedNs = modNs
 	updatedRow.ContentHash = s3ETagHash(meta.ETag)
 	updatedRow.LocalVersion = version
+	updatedRow.ContentSha256 = sql.NullString{}
+	updatedRow.LastModifiedDeviceName = sql.NullString{}
+	updatedRow.LastModifiedSource = sql.NullString{String: ModifiedSourceExternal, Valid: true}
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		cur, err := q.GetDriveItemByPath(ctx, sqlcgen.GetDriveItemByPathParams{WorkspaceID: workspaceID, RelPath: row.RelPath})
 		if err != nil || cur.ID != row.ID || cur.LocalVersion != row.LocalVersion || cur.MissingSince != 0 {
@@ -452,12 +458,18 @@ func (s *Service) recordReadThroughUpdated(ctx context.Context, workspaceID stri
 		}); err != nil {
 			return err
 		}
-		if err := q.SetDriveObservation(ctx, sqlcgen.SetDriveObservationParams{
-			WorkspaceID: workspaceID, ID: cur.ID,
-			LocalIdentity: cur.LocalIdentity, LocalVersion: version, ContentHash: s3ETagHash(meta.ETag),
-		}); err != nil {
+		found := s3FileObservation(cur.RelPath, cur.Classification, meta)
+		found.localID = cur.LocalIdentity
+		found.modifiedNs = modNs
+		found.remoteVersion = version
+		found.contentHash = s3ETagHash(meta.ETag)
+		obs, err := applyDriveObservation(ctx, q, workspaceID, cur.ID, found, &cur, ExternalWriteAttribution(), false)
+		if err != nil {
 			return err
 		}
+		updatedRow.ContentSha256 = obs.contentSHA256
+		updatedRow.LastModifiedDeviceName = obs.lastModifiedDeviceName
+		updatedRow.LastModifiedSource = obs.lastModifiedSource
 		if s3RowETag(cur) != meta.ETag {
 			if err := s.syncDriveFTSTx(ctx, q, workspaceID, cur.ID, cur.Name, cur.RelPath, cur.Kind, cur.Classification, false, false); err != nil {
 				return err

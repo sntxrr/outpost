@@ -508,6 +508,7 @@ func (s *Service) authenticateMCPAccessToken(ctx context.Context, cfg *config.Co
 		IsAdmin:           false,
 		AuthKind:          authctx.AuthKindMCP,
 		TokenID:           row.ID,
+		DeviceName:        SanitizeOAuthDeviceName(row.Label),
 		MCPCredentialKind: authctx.MCPCredentialToken,
 		MCPCredentialID:   row.ID,
 		ExpiresAt:         expiresAt,
@@ -573,6 +574,7 @@ func (s *Service) authenticateMCPOAuth(ctx context.Context, cfg *config.Config, 
 		AuthKind:          authctx.AuthKindMCP,
 		TokenID:           hash,
 		OAuthFamilyID:     row.FamilyID,
+		DeviceName:        SanitizeOAuthDeviceName(conn.DisplayName),
 		MCPCredentialKind: authctx.MCPCredentialConnection,
 		MCPCredentialID:   conn.ID,
 		ExpiresAt:         &expires,
@@ -1180,7 +1182,7 @@ func (s *Service) DisableUserMCP(ctx context.Context, p *authctx.Principal, conf
 		return UserMCPDisableResponse{}, err
 	}
 	for _, fid := range revokedFamilies {
-		s.disconnectCredential(fid)
+		s.disconnectCredential(fid, OAuthTeardownReasonRevoke)
 	}
 	if s.onMCPWorkspaceDisabled != nil && p != nil {
 		s.onMCPWorkspaceDisabled(p.WorkspaceID)
@@ -1731,7 +1733,7 @@ func (s *Service) RevokeMCPConnection(ctx context.Context, p *authctx.Principal,
 		return err
 	}
 	for _, fid := range deletedFamilies {
-		s.disconnectCredential(fid)
+		s.disconnectCredential(fid, OAuthTeardownReasonDeviceRevoked)
 	}
 	if s.onMCPCredentialRevoked != nil {
 		s.onMCPCredentialRevoked(connID)

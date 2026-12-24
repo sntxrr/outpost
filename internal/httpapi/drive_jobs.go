@@ -2,12 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/logging"
 )
 
 const driveJobsPath = "/api/v1/drive/jobs"
@@ -97,7 +99,13 @@ func registerDriveJobs(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
-		if err := svc.RetryS3Job(ctx, principal.WorkspaceID, input.ID); err != nil {
+		if err := svc.RetryS3Job(ctx, principal.WorkspaceID, input.ID, !principal.IsDriveScoped()); err != nil {
+			if errors.Is(err, drive.ErrPurgeScopeDenied) {
+				p := NewProblem(http.StatusForbidden, "insufficient_scope", "this OAuth token is not permitted to retry permanent Trash purge jobs").
+					WithHeader("WWW-Authenticate", `Bearer error="insufficient_scope"`)
+				p.RequestID = logging.RequestIDFromContext(ctx)
+				return nil, p
+			}
 			return nil, mapDriveError(ctx, deps, err)
 		}
 		return acceptedDriveJob(input.ID), nil

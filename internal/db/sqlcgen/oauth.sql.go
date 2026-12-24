@@ -31,23 +31,23 @@ WHERE retry_envelope IS NOT NULL
   AND rotated_at IS NOT NULL
   AND (
       (
-          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id IN ('outpost-mobile', 'outpost-drive'))
           AND rotated_at <= CAST(?1 AS TEXT)
       )
       OR (
-          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id = 'outpost-mobile')
+          NOT EXISTS (SELECT 1 FROM oauth_families f WHERE f.id = oauth_tokens.family_id AND f.client_id IN ('outpost-mobile', 'outpost-drive'))
           AND rotated_at <= CAST(?2 AS TEXT)
       )
   )
 `
 
 type ClearOAuthRetryEnvelopesParams struct {
-	MobileBefore  string `json:"mobile_before"`
-	DefaultBefore string `json:"default_before"`
+	LongLivedBefore string `json:"long_lived_before"`
+	DefaultBefore   string `json:"default_before"`
 }
 
 func (q *Queries) ClearOAuthRetryEnvelopes(ctx context.Context, arg ClearOAuthRetryEnvelopesParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, clearOAuthRetryEnvelopes, arg.MobileBefore, arg.DefaultBefore)
+	result, err := q.db.ExecContext(ctx, clearOAuthRetryEnvelopes, arg.LongLivedBefore, arg.DefaultBefore)
 	if err != nil {
 		return 0, err
 	}
@@ -68,15 +68,19 @@ func (q *Queries) ClearOAuthTokenParentRefreshHash(ctx context.Context, tokenHas
 const deleteAPIOAuthFamiliesForUser = `-- name: DeleteAPIOAuthFamiliesForUser :many
 DELETE FROM oauth_families
 WHERE user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
 type DeleteAPIOAuthFamiliesForUserRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
 func (q *Queries) DeleteAPIOAuthFamiliesForUser(ctx context.Context, userID string) ([]DeleteAPIOAuthFamiliesForUserRow, error) {
@@ -93,7 +97,11 @@ func (q *Queries) DeleteAPIOAuthFamiliesForUser(ctx context.Context, userID stri
 			&i.ClientID,
 			&i.UserID,
 			&i.Purpose,
+			&i.DeviceName,
 			&i.DevicePlatform,
+			&i.AppVersion,
+			&i.LastSeenAt,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -144,6 +152,30 @@ func (q *Queries) DeleteExpiredOAuthCodes(ctx context.Context, expiresAt string)
 	return result.RowsAffected()
 }
 
+const deleteExpiredOAuthDriveRevocationTokens = `-- name: DeleteExpiredOAuthDriveRevocationTokens :execrows
+DELETE FROM oauth_drive_revocation_tokens WHERE created_at <= ?
+`
+
+func (q *Queries) DeleteExpiredOAuthDriveRevocationTokens(ctx context.Context, createdAt string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredOAuthDriveRevocationTokens, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteExpiredOAuthDriveRevocations = `-- name: DeleteExpiredOAuthDriveRevocations :execrows
+DELETE FROM oauth_drive_revocations WHERE created_at <= ?
+`
+
+func (q *Queries) DeleteExpiredOAuthDriveRevocations(ctx context.Context, createdAt string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredOAuthDriveRevocations, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteExpiredOAuthFamilies = `-- name: DeleteExpiredOAuthFamilies :execrows
 DELETE FROM oauth_families
 WHERE (
@@ -154,8 +186,9 @@ AND NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE family_id = oauth_families.id A
 `
 
 // Daily expiry pruning silently deletes expired desktop and MCP OAuth families
-// (without audit logs or Push Relay hooks). Mobile offline_access families store
-// NULL idle/absolute expiry columns and are never pruned here.
+// (without audit logs or Push Relay hooks). Long-lived device (outpost-mobile
+// and outpost-drive) offline_access families store NULL idle/absolute expiry
+// columns and are never pruned here.
 func (q *Queries) DeleteExpiredOAuthFamilies(ctx context.Context, now string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteExpiredOAuthFamilies, now)
 	if err != nil {
@@ -167,7 +200,7 @@ func (q *Queries) DeleteExpiredOAuthFamilies(ctx context.Context, now string) (i
 const deleteOAuthFamiliesForSession = `-- name: DeleteOAuthFamiliesForSession :many
 DELETE FROM oauth_families
 WHERE session_id = ? AND user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
 type DeleteOAuthFamiliesForSessionParams struct {
@@ -176,11 +209,15 @@ type DeleteOAuthFamiliesForSessionParams struct {
 }
 
 type DeleteOAuthFamiliesForSessionRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
 func (q *Queries) DeleteOAuthFamiliesForSession(ctx context.Context, arg DeleteOAuthFamiliesForSessionParams) ([]DeleteOAuthFamiliesForSessionRow, error) {
@@ -197,7 +234,11 @@ func (q *Queries) DeleteOAuthFamiliesForSession(ctx context.Context, arg DeleteO
 			&i.ClientID,
 			&i.UserID,
 			&i.Purpose,
+			&i.DeviceName,
 			&i.DevicePlatform,
+			&i.AppVersion,
+			&i.LastSeenAt,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -215,15 +256,19 @@ func (q *Queries) DeleteOAuthFamiliesForSession(ctx context.Context, arg DeleteO
 const deleteOAuthFamilyReturning = `-- name: DeleteOAuthFamilyReturning :one
 DELETE FROM oauth_families
 WHERE id = ?
-RETURNING id, client_id, user_id, purpose, device_platform
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
 type DeleteOAuthFamilyReturningRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
 func (q *Queries) DeleteOAuthFamilyReturning(ctx context.Context, id string) (DeleteOAuthFamilyReturningRow, error) {
@@ -234,7 +279,11 @@ func (q *Queries) DeleteOAuthFamilyReturning(ctx context.Context, id string) (De
 		&i.ClientID,
 		&i.UserID,
 		&i.Purpose,
+		&i.DeviceName,
 		&i.DevicePlatform,
+		&i.AppVersion,
+		&i.LastSeenAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -253,12 +302,70 @@ func (q *Queries) DeleteOAuthTokenByHash(ctx context.Context, arg DeleteOAuthTok
 	return err
 }
 
+const deleteOtherAPIOAuthFamiliesExceptFamily = `-- name: DeleteOtherAPIOAuthFamiliesExceptFamily :many
+DELETE FROM oauth_families
+WHERE user_id = ?1
+  AND purpose = 'api'
+  AND id != CAST(?2 AS TEXT)
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
+`
+
+type DeleteOtherAPIOAuthFamiliesExceptFamilyParams struct {
+	UserID       string `json:"user_id"`
+	KeepFamilyID string `json:"keep_family_id"`
+}
+
+type DeleteOtherAPIOAuthFamiliesExceptFamilyRow struct {
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
+}
+
+func (q *Queries) DeleteOtherAPIOAuthFamiliesExceptFamily(ctx context.Context, arg DeleteOtherAPIOAuthFamiliesExceptFamilyParams) ([]DeleteOtherAPIOAuthFamiliesExceptFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteOtherAPIOAuthFamiliesExceptFamily, arg.UserID, arg.KeepFamilyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteOtherAPIOAuthFamiliesExceptFamilyRow{}
+	for rows.Next() {
+		var i DeleteOtherAPIOAuthFamiliesExceptFamilyRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClientID,
+			&i.UserID,
+			&i.Purpose,
+			&i.DeviceName,
+			&i.DevicePlatform,
+			&i.AppVersion,
+			&i.LastSeenAt,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteOtherOAuthFamiliesForUser = `-- name: DeleteOtherOAuthFamiliesForUser :many
 DELETE FROM oauth_families
 WHERE user_id = ?1
   AND purpose = 'api'
   AND (session_id IS NULL OR session_id != CAST(?2 AS TEXT))
-RETURNING id, client_id, user_id, purpose, device_platform
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
 type DeleteOtherOAuthFamiliesForUserParams struct {
@@ -267,11 +374,15 @@ type DeleteOtherOAuthFamiliesForUserParams struct {
 }
 
 type DeleteOtherOAuthFamiliesForUserRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
 func (q *Queries) DeleteOtherOAuthFamiliesForUser(ctx context.Context, arg DeleteOtherOAuthFamiliesForUserParams) ([]DeleteOtherOAuthFamiliesForUserRow, error) {
@@ -288,7 +399,11 @@ func (q *Queries) DeleteOtherOAuthFamiliesForUser(ctx context.Context, arg Delet
 			&i.ClientID,
 			&i.UserID,
 			&i.Purpose,
+			&i.DeviceName,
 			&i.DevicePlatform,
+			&i.AppVersion,
+			&i.LastSeenAt,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -306,7 +421,7 @@ func (q *Queries) DeleteOtherOAuthFamiliesForUser(ctx context.Context, arg Delet
 const deleteUserAPIOAuthFamilyReturning = `-- name: DeleteUserAPIOAuthFamilyReturning :one
 DELETE FROM oauth_families
 WHERE id = ? AND user_id = ? AND purpose = 'api'
-RETURNING id, client_id, user_id, purpose, device_platform
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
 type DeleteUserAPIOAuthFamilyReturningParams struct {
@@ -315,11 +430,15 @@ type DeleteUserAPIOAuthFamilyReturningParams struct {
 }
 
 type DeleteUserAPIOAuthFamilyReturningRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
 func (q *Queries) DeleteUserAPIOAuthFamilyReturning(ctx context.Context, arg DeleteUserAPIOAuthFamilyReturningParams) (DeleteUserAPIOAuthFamilyReturningRow, error) {
@@ -330,39 +449,51 @@ func (q *Queries) DeleteUserAPIOAuthFamilyReturning(ctx context.Context, arg Del
 		&i.ClientID,
 		&i.UserID,
 		&i.Purpose,
+		&i.DeviceName,
 		&i.DevicePlatform,
+		&i.AppVersion,
+		&i.LastSeenAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
 
-const deleteUserMobileOAuthFamilyReturning = `-- name: DeleteUserMobileOAuthFamilyReturning :one
+const deleteUserLongLivedOAuthFamilyReturning = `-- name: DeleteUserLongLivedOAuthFamilyReturning :one
 DELETE FROM oauth_families
-WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id = 'outpost-mobile'
-RETURNING id, client_id, user_id, purpose, device_platform
+WHERE id = ? AND user_id = ? AND purpose = 'api' AND client_id IN ('outpost-mobile', 'outpost-drive')
+RETURNING id, client_id, user_id, purpose, device_name, device_platform, app_version, last_seen_at, created_at
 `
 
-type DeleteUserMobileOAuthFamilyReturningParams struct {
+type DeleteUserLongLivedOAuthFamilyReturningParams struct {
 	ID     string `json:"id"`
 	UserID string `json:"user_id"`
 }
 
-type DeleteUserMobileOAuthFamilyReturningRow struct {
-	ID             string `json:"id"`
-	ClientID       string `json:"client_id"`
-	UserID         string `json:"user_id"`
-	Purpose        string `json:"purpose"`
-	DevicePlatform string `json:"device_platform"`
+type DeleteUserLongLivedOAuthFamilyReturningRow struct {
+	ID             string         `json:"id"`
+	ClientID       string         `json:"client_id"`
+	UserID         string         `json:"user_id"`
+	Purpose        string         `json:"purpose"`
+	DeviceName     string         `json:"device_name"`
+	DevicePlatform string         `json:"device_platform"`
+	AppVersion     string         `json:"app_version"`
+	LastSeenAt     sql.NullString `json:"last_seen_at"`
+	CreatedAt      string         `json:"created_at"`
 }
 
-func (q *Queries) DeleteUserMobileOAuthFamilyReturning(ctx context.Context, arg DeleteUserMobileOAuthFamilyReturningParams) (DeleteUserMobileOAuthFamilyReturningRow, error) {
-	row := q.db.QueryRowContext(ctx, deleteUserMobileOAuthFamilyReturning, arg.ID, arg.UserID)
-	var i DeleteUserMobileOAuthFamilyReturningRow
+func (q *Queries) DeleteUserLongLivedOAuthFamilyReturning(ctx context.Context, arg DeleteUserLongLivedOAuthFamilyReturningParams) (DeleteUserLongLivedOAuthFamilyReturningRow, error) {
+	row := q.db.QueryRowContext(ctx, deleteUserLongLivedOAuthFamilyReturning, arg.ID, arg.UserID)
+	var i DeleteUserLongLivedOAuthFamilyReturningRow
 	err := row.Scan(
 		&i.ID,
 		&i.ClientID,
 		&i.UserID,
 		&i.Purpose,
+		&i.DeviceName,
 		&i.DevicePlatform,
+		&i.AppVersion,
+		&i.LastSeenAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -651,6 +782,61 @@ func (q *Queries) InsertOAuthCode(ctx context.Context, arg InsertOAuthCodeParams
 	return err
 }
 
+const insertOAuthDriveRevocation = `-- name: InsertOAuthDriveRevocation :exec
+INSERT OR REPLACE INTO oauth_drive_revocations (
+    family_id, user_id, token_lookup_hash, action, listed,
+    device_name, device_platform, app_version, last_seen_at, created_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertOAuthDriveRevocationParams struct {
+	FamilyID        string `json:"family_id"`
+	UserID          string `json:"user_id"`
+	TokenLookupHash string `json:"token_lookup_hash"`
+	Action          string `json:"action"`
+	Listed          int64  `json:"listed"`
+	DeviceName      string `json:"device_name"`
+	DevicePlatform  string `json:"device_platform"`
+	AppVersion      string `json:"app_version"`
+	LastSeenAt      string `json:"last_seen_at"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func (q *Queries) InsertOAuthDriveRevocation(ctx context.Context, arg InsertOAuthDriveRevocationParams) error {
+	_, err := q.db.ExecContext(ctx, insertOAuthDriveRevocation,
+		arg.FamilyID,
+		arg.UserID,
+		arg.TokenLookupHash,
+		arg.Action,
+		arg.Listed,
+		arg.DeviceName,
+		arg.DevicePlatform,
+		arg.AppVersion,
+		arg.LastSeenAt,
+		arg.CreatedAt,
+	)
+	return err
+}
+
+const insertOAuthDriveRevocationToken = `-- name: InsertOAuthDriveRevocationToken :exec
+INSERT OR REPLACE INTO oauth_drive_revocation_tokens (
+    token_lookup_hash, family_id, created_at
+)
+VALUES (?, ?, ?)
+`
+
+type InsertOAuthDriveRevocationTokenParams struct {
+	TokenLookupHash string `json:"token_lookup_hash"`
+	FamilyID        string `json:"family_id"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func (q *Queries) InsertOAuthDriveRevocationToken(ctx context.Context, arg InsertOAuthDriveRevocationTokenParams) error {
+	_, err := q.db.ExecContext(ctx, insertOAuthDriveRevocationToken, arg.TokenLookupHash, arg.FamilyID, arg.CreatedAt)
+	return err
+}
+
 const insertOAuthFamily = `-- name: InsertOAuthFamily :exec
 INSERT INTO oauth_families (
     id, client_id, user_id, session_id,
@@ -717,6 +903,150 @@ func (q *Queries) InsertOAuthToken(ctx context.Context, arg InsertOAuthTokenPara
 		arg.ParentRefreshHash,
 	)
 	return err
+}
+
+const listDriveRefreshTokenHashesByFamily = `-- name: ListDriveRefreshTokenHashesByFamily :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE t.family_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
+`
+
+type ListDriveRefreshTokenHashesByFamilyRow struct {
+	FamilyID  string `json:"family_id"`
+	TokenHash string `json:"token_hash"`
+}
+
+func (q *Queries) ListDriveRefreshTokenHashesByFamily(ctx context.Context, familyID string) ([]ListDriveRefreshTokenHashesByFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDriveRefreshTokenHashesByFamily, familyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDriveRefreshTokenHashesByFamilyRow{}
+	for rows.Next() {
+		var i ListDriveRefreshTokenHashesByFamilyRow
+		if err := rows.Scan(&i.FamilyID, &i.TokenHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDriveRefreshTokenHashesBySession = `-- name: ListDriveRefreshTokenHashesBySession :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE f.user_id = ?
+  AND f.session_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
+`
+
+type ListDriveRefreshTokenHashesBySessionParams struct {
+	UserID    string         `json:"user_id"`
+	SessionID sql.NullString `json:"session_id"`
+}
+
+type ListDriveRefreshTokenHashesBySessionRow struct {
+	FamilyID  string `json:"family_id"`
+	TokenHash string `json:"token_hash"`
+}
+
+func (q *Queries) ListDriveRefreshTokenHashesBySession(ctx context.Context, arg ListDriveRefreshTokenHashesBySessionParams) ([]ListDriveRefreshTokenHashesBySessionRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDriveRefreshTokenHashesBySession, arg.UserID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDriveRefreshTokenHashesBySessionRow{}
+	for rows.Next() {
+		var i ListDriveRefreshTokenHashesBySessionRow
+		if err := rows.Scan(&i.FamilyID, &i.TokenHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDriveRefreshTokenHashesByUser = `-- name: ListDriveRefreshTokenHashesByUser :many
+SELECT t.family_id, t.token_hash
+FROM oauth_tokens t
+JOIN oauth_families f ON f.id = t.family_id
+WHERE f.user_id = ?
+  AND t.kind = 'refresh'
+  AND f.client_id = 'outpost-drive'
+  AND (t.rotated_at IS NULL OR t.retry_envelope IS NOT NULL)
+ORDER BY (t.rotated_at IS NULL) DESC, t.rotated_at DESC, t.token_hash ASC
+`
+
+type ListDriveRefreshTokenHashesByUserRow struct {
+	FamilyID  string `json:"family_id"`
+	TokenHash string `json:"token_hash"`
+}
+
+func (q *Queries) ListDriveRefreshTokenHashesByUser(ctx context.Context, userID string) ([]ListDriveRefreshTokenHashesByUserRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDriveRefreshTokenHashesByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDriveRefreshTokenHashesByUserRow{}
+	for rows.Next() {
+		var i ListDriveRefreshTokenHashesByUserRow
+		if err := rows.Scan(&i.FamilyID, &i.TokenHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lookupOAuthDriveRevocationAction = `-- name: LookupOAuthDriveRevocationAction :one
+SELECT r.action
+FROM oauth_drive_revocation_tokens t
+JOIN oauth_drive_revocations r ON r.family_id = t.family_id
+WHERE t.token_lookup_hash = CAST(?1 AS TEXT)
+  AND r.created_at > CAST(?2 AS TEXT)
+LIMIT 1
+`
+
+type LookupOAuthDriveRevocationActionParams struct {
+	TokenLookupHash string `json:"token_lookup_hash"`
+	Cutoff          string `json:"cutoff"`
+}
+
+func (q *Queries) LookupOAuthDriveRevocationAction(ctx context.Context, arg LookupOAuthDriveRevocationActionParams) (string, error) {
+	row := q.db.QueryRowContext(ctx, lookupOAuthDriveRevocationAction, arg.TokenLookupHash, arg.Cutoff)
+	var action string
+	err := row.Scan(&action)
+	return action, err
 }
 
 const markOAuthCodeUsed = `-- name: MarkOAuthCodeUsed :exec
@@ -793,6 +1123,22 @@ func (q *Queries) TakeOAuthApproval(ctx context.Context, arg TakeOAuthApprovalPa
 	return i, err
 }
 
+const touchDriveRevocationTokensByFamily = `-- name: TouchDriveRevocationTokensByFamily :exec
+UPDATE oauth_drive_revocation_tokens
+SET created_at = CAST(?1 AS TEXT)
+WHERE family_id = CAST(?2 AS TEXT)
+`
+
+type TouchDriveRevocationTokensByFamilyParams struct {
+	Now      string `json:"now"`
+	FamilyID string `json:"family_id"`
+}
+
+func (q *Queries) TouchDriveRevocationTokensByFamily(ctx context.Context, arg TouchDriveRevocationTokensByFamilyParams) error {
+	_, err := q.db.ExecContext(ctx, touchDriveRevocationTokensByFamily, arg.Now, arg.FamilyID)
+	return err
+}
+
 const touchOAuthFamily = `-- name: TouchOAuthFamily :exec
 UPDATE oauth_families
 SET idle_expires_at = ?1,
@@ -827,6 +1173,49 @@ func (q *Queries) TouchOAuthFamily(ctx context.Context, arg TouchOAuthFamilyPara
 	return err
 }
 
+const unlistSingleLockedDriveRevocationForDevice = `-- name: UnlistSingleLockedDriveRevocationForDevice :exec
+UPDATE oauth_drive_revocations
+SET listed = 0
+WHERE family_id = (
+    SELECT family_id
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?2 AS TEXT)
+      AND device_name = CAST(?3 AS TEXT)
+      AND device_platform = CAST(?4 AS TEXT)
+    LIMIT 1
+)
+AND (
+    SELECT COUNT(*)
+    FROM oauth_drive_revocations
+    WHERE user_id = CAST(?1 AS TEXT)
+      AND action = 'lock'
+      AND listed = 1
+      AND created_at > CAST(?2 AS TEXT)
+      AND device_name = CAST(?3 AS TEXT)
+      AND device_platform = CAST(?4 AS TEXT)
+) = 1
+`
+
+type UnlistSingleLockedDriveRevocationForDeviceParams struct {
+	UserID         string `json:"user_id"`
+	Cutoff         string `json:"cutoff"`
+	DeviceName     string `json:"device_name"`
+	DevicePlatform string `json:"device_platform"`
+}
+
+func (q *Queries) UnlistSingleLockedDriveRevocationForDevice(ctx context.Context, arg UnlistSingleLockedDriveRevocationForDeviceParams) error {
+	_, err := q.db.ExecContext(ctx, unlistSingleLockedDriveRevocationForDevice,
+		arg.UserID,
+		arg.Cutoff,
+		arg.DeviceName,
+		arg.DevicePlatform,
+	)
+	return err
+}
+
 const updateOAuthRetryEnvelope = `-- name: UpdateOAuthRetryEnvelope :exec
 UPDATE oauth_tokens
 SET retry_envelope = ?
@@ -841,4 +1230,85 @@ type UpdateOAuthRetryEnvelopeParams struct {
 func (q *Queries) UpdateOAuthRetryEnvelope(ctx context.Context, arg UpdateOAuthRetryEnvelopeParams) error {
 	_, err := q.db.ExecContext(ctx, updateOAuthRetryEnvelope, arg.RetryEnvelope, arg.TokenHash)
 	return err
+}
+
+const upgradeAllUserLockedDriveRevocationsToWipe = `-- name: UpgradeAllUserLockedDriveRevocationsToWipe :many
+UPDATE oauth_drive_revocations
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(?1 AS TEXT)
+WHERE user_id = CAST(?2 AS TEXT)
+  AND action = 'lock'
+  AND created_at > CAST(?3 AS TEXT)
+RETURNING family_id
+`
+
+type UpgradeAllUserLockedDriveRevocationsToWipeParams struct {
+	Now    string `json:"now"`
+	UserID string `json:"user_id"`
+	Cutoff string `json:"cutoff"`
+}
+
+func (q *Queries) UpgradeAllUserLockedDriveRevocationsToWipe(ctx context.Context, arg UpgradeAllUserLockedDriveRevocationsToWipeParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, upgradeAllUserLockedDriveRevocationsToWipe, arg.Now, arg.UserID, arg.Cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var family_id string
+		if err := rows.Scan(&family_id); err != nil {
+			return nil, err
+		}
+		items = append(items, family_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const upgradeLockedDriveRevocationToWipe = `-- name: UpgradeLockedDriveRevocationToWipe :one
+UPDATE oauth_drive_revocations
+SET action = 'wipe',
+    listed = 0,
+    device_name = '',
+    app_version = '',
+    created_at = CAST(?1 AS TEXT)
+WHERE family_id = CAST(?2 AS TEXT)
+  AND user_id = CAST(?3 AS TEXT)
+  AND action = 'lock'
+  AND listed = 1
+  AND created_at > CAST(?4 AS TEXT)
+RETURNING family_id, device_platform
+`
+
+type UpgradeLockedDriveRevocationToWipeParams struct {
+	Now      string `json:"now"`
+	FamilyID string `json:"family_id"`
+	UserID   string `json:"user_id"`
+	Cutoff   string `json:"cutoff"`
+}
+
+type UpgradeLockedDriveRevocationToWipeRow struct {
+	FamilyID       string `json:"family_id"`
+	DevicePlatform string `json:"device_platform"`
+}
+
+func (q *Queries) UpgradeLockedDriveRevocationToWipe(ctx context.Context, arg UpgradeLockedDriveRevocationToWipeParams) (UpgradeLockedDriveRevocationToWipeRow, error) {
+	row := q.db.QueryRowContext(ctx, upgradeLockedDriveRevocationToWipe,
+		arg.Now,
+		arg.FamilyID,
+		arg.UserID,
+		arg.Cutoff,
+	)
+	var i UpgradeLockedDriveRevocationToWipeRow
+	err := row.Scan(&i.FamilyID, &i.DevicePlatform)
+	return i, err
 }

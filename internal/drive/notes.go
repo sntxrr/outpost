@@ -604,6 +604,7 @@ func (s *Service) CreateNote(ctx context.Context, workspaceID, parentID, rawName
 
 	stage := s.uploadStagePrefix() + uuid.NewString() + ".tmp"
 	var staging *os.Root
+	var stagedSHA256 string
 	stageContent := func() error {
 		if staging == nil {
 			var err error
@@ -612,7 +613,9 @@ func (s *Service) CreateNote(ctx context.Context, workspaceID, parentID, rawName
 				return err
 			}
 		}
-		return stageBytes(staging, stage, bytes.NewReader(content))
+		var err error
+		stagedSHA256, err = stageBytesWithSHA256(staging, stage, bytes.NewReader(content))
+		return err
 	}
 	defer func() {
 		if staging != nil {
@@ -680,7 +683,9 @@ func (s *Service) CreateNote(ctx context.Context, workspaceID, parentID, rawName
 					return err
 				}
 			}
-			etag, err = m.commitStagedAt(ctx, staging, stage, stage, destination, candidate, FileCommitOptions{})
+			etag, err = m.commitStagedAt(ctx, staging, stage, stage, destination, candidate, FileCommitOptions{
+				contentSHA256: stagedSHA256,
+			})
 			if etag != "" {
 				if options.Remember != nil {
 					m.finalize = func(ctx context.Context, q *sqlcgen.Queries, committed []Item) error {
@@ -744,7 +749,8 @@ func (s *Service) SaveNoteContent(ctx context.Context, workspaceID, itemID, ifMa
 	}
 	defer staging.Close()
 	stage := s.uploadStagePrefix() + uuid.NewString() + ".tmp"
-	if err := stageBytes(staging, stage, bytes.NewReader(content)); err != nil {
+	contentSHA256, err := stageBytesWithSHA256(staging, stage, bytes.NewReader(content))
+	if err != nil {
 		return NoteSaveResult{}, err
 	}
 	defer staging.Remove(stage)
@@ -782,6 +788,7 @@ func (s *Service) SaveNoteContent(ctx context.Context, workspaceID, itemID, ifMa
 			exactName:     true,
 			preserveMode:  true,
 			skipThumbnail: true,
+			contentSHA256: contentSHA256,
 		})
 		return err
 	})
@@ -831,7 +838,7 @@ func (m *storageMutation) commitLocalLinkSource(ctx context.Context, row sqlcgen
 	if info != nil {
 		m.applied = append(m.applied, appliedMutation{entries: []foundItem{{
 			relPath: row.RelPath, info: info, class: classify(row.Name, false, visible), preserveIdentity: true,
-			localID: localIdentityIn(parent, row.Name, info),
+			localID: localIdentityIn(parent, row.Name, info), contentSHA256: sha256Hex([]byte(rewrite.after)),
 		}}})
 		return uploadETag(m.workspaceID, row.RelPath, info), err
 	}

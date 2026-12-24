@@ -1,0 +1,213 @@
+# Maintainer: Tumbleweed Labs <hello@tumbleweedlabs.com>
+# Split AUR PKGBUILD for Outpost Drive (ADR-0039).
+# Builds six cleanly separated packages so mismatched desktop environments never
+# pull unwanted Qt, GTK, or WebKit runtime dependencies:
+#   - outpost-drive           Core CLI + FUSE3 daemon + systemd user unit + icons + Folio + Omarchy copy (zero Qt/GTK/WebKit)
+#   - outpost-drive-tray      Optional lazy-spawned Tauri v2 Offline Manager UI (WebKitGTK 4.1 / GTK3)
+#   - outpost-drive-dolphin   Arch-specific KDE Dolphin Qt6/KF6 overlay + context-menu plugins
+#   - outpost-drive-nautilus  GNOME Nautilus (4.0 & 4.1) Python extension
+#   - outpost-drive-nemo      Cinnamon Nemo (3.0) Python extension
+#   - outpost-drive-caja      MATE Caja (2.0) Python extension
+
+pkgbase=outpost-drive
+pkgname=(
+    outpost-drive
+    outpost-drive-tray
+    outpost-drive-dolphin
+    outpost-drive-nautilus
+    outpost-drive-nemo
+    outpost-drive-caja
+)
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Outpost Drive native Linux virtual cloud drive'
+arch=('x86_64' 'aarch64')
+url='https://github.com/tumbleweedlabs/outpost'
+license=('Apache-2.0')
+options=('!lto')
+makedepends=(
+    'cargo'
+    'cmake'
+    'extra-cmake-modules'
+    'gtk3'
+    'kcoreaddons'
+    'kio'
+    'ninja'
+    'qt6-base'
+    'webkit2gtk-4.1'
+)
+source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/drive-v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir="outpost-drive-v${pkgver}"
+
+prepare() {
+    cd "${srcdir}/${_srcdir}"
+    local host_triple
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+
+    cargo fetch --locked --target "${host_triple}" --manifest-path drive/Cargo.toml
+    cargo fetch --locked --target "${host_triple}" --manifest-path drive/tray/src-tauri/Cargo.toml
+}
+
+build() {
+    cd "${srcdir}/${_srcdir}"
+
+    CARGO_TARGET_DIR="${srcdir}/target-core" \
+        cargo build --release --frozen \
+            --manifest-path drive/Cargo.toml \
+            --package outpost-drive-cli \
+            --bin outpost-drive
+
+    CARGO_TARGET_DIR="${srcdir}/target-tray" \
+        cargo build --release --frozen \
+            --manifest-path drive/tray/src-tauri/Cargo.toml \
+            --bin outpost-drive-ui
+
+    cmake -S drive/linux/dolphin-plugin -B "${srcdir}/build-dolphin" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DBUILD_TESTING=OFF
+    cmake --build "${srcdir}/build-dolphin"
+}
+
+package_outpost-drive() {
+    pkgdesc='Outpost Drive CLI, FUSE3 virtual filesystem daemon, systemd user service, icons, Folio plugin, Strata plugin/actions, and Omarchy plugin copy'
+    arch=('x86_64' 'aarch64')
+    depends=(
+        'fuse3'
+        'ca-certificates'
+        'dbus'
+        'gcc-libs'
+        'glibc'
+    )
+    optdepends=(
+        'outpost-drive-tray: optional lazy-spawned Offline Manager UI window (GTK3/WebKitGTK)'
+        'outpost-drive-dolphin: KDE Dolphin sync overlays and context menus'
+        'outpost-drive-nautilus: GNOME Nautilus sync overlays and context menus'
+        'outpost-drive-nemo: Cinnamon Nemo sync overlays and context menus'
+        'outpost-drive-caja: MATE Caja sync overlays and context menus'
+        'python: Folio file manager plugin support'
+        'hicolor-icon-theme: desktop launcher icons and file sync emblems'
+        'xdg-utils: opening files and folders from CLI or tray'
+    )
+
+    local stage_dir="${srcdir}/stage-core"
+    rm -rf "${stage_dir}"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --core-bin "${srcdir}/target-core/release/outpost-drive" \
+        --packages outpost-drive \
+        --include-omarchy-plugin
+    cp -a "${stage_dir}/outpost-drive/." "${pkgdir}/"
+}
+
+package_outpost-drive-tray() {
+    pkgdesc='Optional lazy-spawned Tauri v2 Offline Manager UI window for Outpost Drive'
+    arch=('x86_64' 'aarch64')
+    depends=(
+        "outpost-drive=${pkgver}-${pkgrel}"
+        'webkit2gtk-4.1'
+        'gtk3'
+    )
+    optdepends=(
+        'xdg-desktop-portal: native file and folder pickers'
+        'wl-clipboard: persistent Wayland clipboard copy for Share Links'
+        'xclip: persistent X11 clipboard copy for Share Links'
+    )
+
+    local stage_dir="${srcdir}/stage-tray"
+    rm -rf "${stage_dir}"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --tray-bin "${srcdir}/target-tray/release/outpost-drive-ui" \
+        --packages outpost-drive-tray
+    cp -a "${stage_dir}/outpost-drive-tray/." "${pkgdir}/"
+}
+
+package_outpost-drive-dolphin() {
+    pkgdesc='KDE Dolphin Qt6/KF6 sync overlay and context menu plugins for Outpost Drive'
+    arch=('x86_64' 'aarch64')
+    depends=(
+        "outpost-drive=${pkgver}-${pkgrel}"
+        'qt6-base'
+        'kcoreaddons'
+        'kio'
+    )
+    optdepends=(
+        'dolphin: KDE file manager integration'
+    )
+
+    local dolphin_install="${srcdir}/install-dolphin"
+    local stage_dir="${srcdir}/stage-dolphin"
+    rm -rf "${dolphin_install}" "${stage_dir}"
+    DESTDIR="${dolphin_install}" cmake --install "${srcdir}/build-dolphin"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --dolphin-stage-dir "${dolphin_install}" \
+        --packages outpost-drive-dolphin
+    cp -a "${stage_dir}/outpost-drive-dolphin/." "${pkgdir}/"
+}
+
+package_outpost-drive-nautilus() {
+    pkgdesc='GNOME Nautilus (API 4.0 & 4.1) sync overlay and context menu extension for Outpost Drive'
+    arch=('any')
+    depends=(
+        "outpost-drive=${pkgver}-${pkgrel}"
+        'python'
+        'python-gobject'
+        'nautilus-python'
+    )
+    optdepends=(
+        'nautilus: GNOME Files integration'
+    )
+
+    local stage_dir="${srcdir}/stage-nautilus"
+    rm -rf "${stage_dir}"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --packages outpost-drive-nautilus
+    cp -a "${stage_dir}/outpost-drive-nautilus/." "${pkgdir}/"
+}
+
+package_outpost-drive-nemo() {
+    pkgdesc='Cinnamon Nemo sync overlay and context menu extension for Outpost Drive'
+    arch=('any')
+    depends=(
+        "outpost-drive=${pkgver}-${pkgrel}"
+        'python'
+        'python-gobject'
+        'nemo-python'
+    )
+    optdepends=(
+        'nemo: Cinnamon file manager integration'
+    )
+
+    local stage_dir="${srcdir}/stage-nemo"
+    rm -rf "${stage_dir}"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --packages outpost-drive-nemo
+    cp -a "${stage_dir}/outpost-drive-nemo/." "${pkgdir}/"
+}
+
+package_outpost-drive-caja() {
+    pkgdesc='MATE Caja sync overlay and context menu extension for Outpost Drive'
+    arch=('any')
+    depends=(
+        "outpost-drive=${pkgver}-${pkgrel}"
+        'python'
+        'python-gobject'
+        'python-caja'
+    )
+    optdepends=(
+        'caja: MATE file manager integration'
+    )
+
+    local stage_dir="${srcdir}/stage-caja"
+    rm -rf "${stage_dir}"
+    "${srcdir}/${_srcdir}/drive/packaging/scripts/stage-split-trees.sh" \
+        --output-dir "${stage_dir}" \
+        --packages outpost-drive-caja
+    cp -a "${stage_dir}/outpost-drive-caja/." "${pkgdir}/"
+}

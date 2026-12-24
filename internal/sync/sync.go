@@ -30,7 +30,20 @@ const (
 	// item.changed events for push-device and browser-subscription mutations.
 	PillarSettings     = "settings"
 	ResourcePushDevice = "push_device"
+
+	// PillarDrive is the canonical change-log and SSE pillar name for Drive.
+	PillarDrive = "drive"
 )
+
+// EnforceDrivePillars restricts a requested pillar filter strictly to
+// PillarDrive whenever driveScoped is true, regardless of whether the caller
+// omitted pillars or requested other pillars.
+func EnforceDrivePillars(requested []string, driveScoped bool) []string {
+	if driveScoped {
+		return []string{PillarDrive}
+	}
+	return requested
+}
 
 // Op classifies a workspace_changes mutation as either an upsert or delete tombstone.
 type Op string
@@ -86,6 +99,7 @@ type ListParams struct {
 	WorkspaceID string
 	Since       int64
 	Pillars     []string
+	DriveScoped bool
 	Limit       int
 }
 
@@ -261,7 +275,8 @@ func (s *Service) ListChanges(ctx context.Context, params ListParams) (ListResul
 			}
 		}
 
-		rows, err := fetchSinceTx(ctx, q, params.WorkspaceID, params.Since, params.Pillars, int64(limit+1))
+		pillars := EnforceDrivePillars(params.Pillars, params.DriveScoped)
+		rows, err := fetchSinceTx(ctx, q, params.WorkspaceID, params.Since, pillars, int64(limit+1))
 		if err != nil {
 			return err
 		}

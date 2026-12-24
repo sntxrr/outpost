@@ -199,6 +199,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 		IsAdmin:                row.IsAdmin != 0,
 		AuthKind:               authctx.AuthKindSession,
 		TokenID:                row.ID,
+		DeviceName:             authctx.FormatBrowserDeviceLabel(row.UserAgent),
 		ExpiresAt:              &effectiveExp,
 		SessionCookieExpiresAt: &absExp,
 		StepUpAt:               stepUpAt,
@@ -261,7 +262,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 	if err != nil {
 		return err
 	}
-	s.disconnectCredential(sessionID)
+	s.disconnectCredential(sessionID, OAuthTeardownReasonLogout)
 	s.finishOAuthFamilyTeardown(families)
 	s.notifyWorkspaceChanges(pushChanges)
 	return nil
@@ -387,7 +388,7 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 	if err != nil {
 		return err
 	}
-	s.disconnectCredential(sessionID)
+	s.disconnectCredential(sessionID, OAuthTeardownReasonSessionRevoked)
 	s.finishOAuthFamilyTeardown(families)
 	s.notifyWorkspaceChanges(pushChanges)
 	return nil

@@ -6,7 +6,7 @@
   .security-view-all { @apply inline-flex items-center gap-0.5; }
   .security-activity-row time { @apply shrink-0 text-sm; }
 
-  /* Unified Signed-in devices rows (browsers + mobile apps). */
+  /* Unified Signed-in devices rows (browsers, mobile apps, and Outpost Drive). */
   .security-device-info {
     @apply flex min-w-0 flex-1 items-start gap-2.5;
   }
@@ -18,6 +18,12 @@
     color: var(--text-secondary);
   }
 
+  .security-device-row[data-status="locked"] .security-device-icon {
+    color: var(--status-warn);
+    border-color: color-mix(in oklab, var(--status-warn) 42%, var(--border-hairline));
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
+  }
+
   .security-device-text {
     @apply grid min-w-0 flex-1 gap-0.5;
   }
@@ -26,17 +32,38 @@
     @apply flex flex-wrap items-center gap-2;
   }
 
-  .security-device-kind {
+  .security-device-title > strong {
+    overflow-wrap: anywhere;
+  }
+
+  .security-device-kind,
+  .security-device-status {
     @apply inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium;
     background: var(--bg-subtle);
     border: 1px solid var(--border-hairline);
     color: var(--text-secondary);
   }
 
-  .security-device-kind[data-kind="mobile"] {
+  .security-device-kind[data-kind="mobile"],
+  .security-device-kind[data-kind="drive"] {
     background: var(--accent-soft);
     border-color: var(--selection-border);
     color: var(--accent-text);
+  }
+
+  .security-device-status[data-status="locked"] {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-warn) 42%, var(--border-hairline));
+    color: var(--status-warn);
+  }
+
+  .security-device-row .secondary-button[data-tone="danger"] {
+    color: var(--status-err);
+    border-color: color-mix(in oklab, var(--status-err) 45%, var(--border-hairline));
+  }
+
+  .security-device-row .secondary-button[data-tone="danger"]:not(:disabled):hover {
+    background: color-mix(in oklab, var(--status-err) 10%, var(--bg-hover));
   }
 
   /* Connect mobile app QR pairing dialog. */
@@ -53,7 +80,13 @@
 
   /* Three Surface styles on tablet and desktop; phones use data-surface="phone" below. */
   :root[data-surface="inset"] .security-device-icon {
+    border-radius: 0.5rem;
     background: var(--bg-elevated);
+  }
+
+  :root[data-surface="hybrid"] .security-device-icon {
+    border-radius: 0.375rem;
+    background: var(--bg-subtle);
   }
 
   :root[data-surface="flat"] .security-device-icon {
@@ -61,16 +94,46 @@
     background: var(--bg-canvas);
   }
 
-  :root[data-surface="inset"] .security-device-kind:not([data-kind="mobile"]) {
+  :root[data-surface="inset"] .security-device-row[data-status="locked"] .security-device-icon {
+    background: color-mix(in oklab, var(--status-warn) 12%, var(--bg-elevated));
+  }
+
+  :root[data-surface="hybrid"] .security-device-row[data-status="locked"] .security-device-icon {
+    background: color-mix(in oklab, var(--status-warn) 10%, var(--bg-subtle));
+  }
+
+  :root[data-surface="flat"] .security-device-row[data-status="locked"] .security-device-icon {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+  }
+
+  :root[data-surface="inset"] .security-device-kind:not([data-kind="mobile"]):not([data-kind="drive"]) {
     background: var(--bg-elevated);
   }
 
-  :root[data-surface="flat"] .security-device-kind {
+  :root[data-surface="hybrid"] .security-device-kind,
+  :root[data-surface="hybrid"] .security-device-status {
+    border-radius: 0.5rem;
+  }
+
+  :root[data-surface="flat"] .security-device-kind,
+  :root[data-surface="flat"] .security-device-status {
     border-radius: 0.25rem;
   }
 
-  :root[data-surface="flat"] .security-device-kind:not([data-kind="mobile"]) {
+  :root[data-surface="flat"] .security-device-kind:not([data-kind="mobile"]):not([data-kind="drive"]) {
     background: var(--bg-canvas);
+  }
+
+  :root[data-surface="inset"] .security-device-status[data-status="locked"] {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-elevated));
+  }
+
+  :root[data-surface="hybrid"] .security-device-status[data-status="locked"] {
+    background: color-mix(in oklab, var(--status-warn) 8%, var(--bg-canvas));
+  }
+
+  :root[data-surface="flat"] .security-device-status[data-status="locked"] {
+    background: color-mix(in oklab, var(--status-warn) 6%, var(--bg-canvas));
   }
 
   :root[data-surface="inset"] .mobile-pairing-stage {
@@ -181,6 +244,14 @@
   }
 
   /* Phone look (#1002): edge-to-edge hairline dividers instead of cards, full-width actions. */
+  :root[data-surface="phone"] .security-device-row {
+    align-items: flex-start;
+  }
+
+  :root[data-surface="phone"] .security-device-row > button {
+    min-block-size: var(--phone-row-min-height);
+  }
+
   :root[data-surface="phone"] .mobile-pairing-stage {
     border-radius: 0;
     border-inline: 0;
@@ -210,6 +281,7 @@
   @media (forced-colors: active) {
     .security-device-icon,
     .security-device-kind,
+    .security-device-status,
     .mobile-pairing-stage,
     .mobile-pairing-store-link {
       border: 1px solid CanvasText;

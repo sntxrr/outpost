@@ -831,6 +831,10 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 	var revokedAPI []RevokedOAuthFamily
 	var revokedMCP []string
 	var pushChanges []wsync.Change
+	reason := OAuthTeardownReasonPasswordReset
+	if kind == ResetTOTP {
+		reason = OAuthTeardownReasonTOTPReset
+	}
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		pushChanges = pushChanges[:0]
 		now := db.FormatTime(s.clock.Now())
@@ -849,10 +853,6 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 			return ErrInvalidAccountLink
 		}
 		workspaceID = user.WorkspaceID
-		reason := OAuthTeardownReasonPasswordReset
-		if kind == ResetTOTP {
-			reason = OAuthTeardownReasonTOTPReset
-		}
 		revokedAPI, revokedMCP, err = applyAccountRecovery(ctx, q, user, kind, passwordHash, now, oauthTeardownParams{
 			WorkspaceID: user.WorkspaceID,
 			ActorType:   "user",
@@ -872,7 +872,7 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 	if err == nil {
 		s.finishOAuthFamilyTeardown(revokedAPI)
 		for _, fam := range revokedMCP {
-			s.disconnectCredential(fam)
+			s.disconnectCredential(fam, reason)
 		}
 		s.disconnectWorkspace(workspaceID)
 		s.notifyWorkspaceChanges(pushChanges)

@@ -32,6 +32,7 @@ type replaceShortcutsInput struct {
 type capabilityOutput struct {
 	CacheControl string `header:"Cache-Control"`
 	Body         struct {
+		UserID string `json:"user_id" doc:"Stable User ID of the authenticated principal."`
 		Limits struct {
 			MaxSimpleUploadBytes  int `json:"max_simple_upload_bytes"`
 			TUSChunkBytes         int `json:"tus_chunk_bytes"`
@@ -92,7 +93,12 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		return updatePreferences(ctx, deps, input.IfMatch, settings.PreferencePatch{}, &input.Body.Shortcuts)
 	})
 	huma.Register(api, accountOperation("getMyCapabilities", http.MethodGet, "/api/v1/me/capabilities", "Get Workspace limits and feature flags", "Discovery"), func(ctx context.Context, _ *struct{}) (*capabilityOutput, error) {
+		principal, err := requirePrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
 		out := &capabilityOutput{CacheControl: "private, no-store"}
+		out.Body.UserID = principal.UserID
 		out.Body.Limits.MaxSimpleUploadBytes = int(maxSimpleUploadBytes(deps))
 		out.Body.Limits.TUSChunkBytes = int(tusChunkBytes(deps))
 		out.Body.Features.AppPasswords = true
@@ -103,10 +109,6 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		out.Body.Drive.Backend = drive.StorageBackendLocal
 		if deps.Drive != nil {
 			if svc := deps.Drive(); svc != nil {
-				principal, err := requirePrincipal(ctx)
-				if err != nil {
-					return nil, err
-				}
 				caps, err := svc.WorkspaceCapabilities(ctx, principal.WorkspaceID)
 				if err != nil {
 					return nil, mapDriveError(ctx, deps, err)

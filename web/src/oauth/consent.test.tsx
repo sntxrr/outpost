@@ -136,6 +136,8 @@ describe('OAuth consent helpers', () => {
       .toBe('https://claude.ai/cb?code=abc&iss=https%3A%2F%2Foutpost.test');
     expect(validateCallbackRedirectURL('http://127.0.0.1:49152/oauth/callback?code=abc'))
       .toBe('http://127.0.0.1:49152/oauth/callback?code=abc');
+    expect(validateCallbackRedirectURL('http://[::1]:49152/oauth/callback?code=abc'))
+      .toBe('http://[::1]:49152/oauth/callback?code=abc');
     expect(validateCallbackRedirectURL('com.tumbleweedlabs.outpost:/oauth/callback?code=abc'))
       .toBe('com.tumbleweedlabs.outpost:/oauth/callback?code=abc');
     expect(validateCallbackRedirectURL('com.tumbleweedlabs.outpost.dev:/oauth/callback?code=abc&state=s1'))
@@ -385,6 +387,31 @@ describe('OAuthConsentView distinct rendering edge cases', () => {
     const fallbackHTML = renderConsentView({ ...mobileConsent, device_name: '   ' });
     expect(fallbackHTML).toContain('Mobile device');
     expect(fallbackHTML).toContain('data-device-form-factor="phone"');
+  });
+
+  it('renders Outpost Drive consent with drive:read and drive:write scope labels and loopback caution', () => {
+    const driveConsent = makeNativeConsent({
+      client_id: 'outpost-drive',
+      client_name: 'Outpost Drive',
+      redirect_uri: 'http://[::1]:49322/oauth/callback',
+      redirect_host: '::1',
+      redirect_loopback: true,
+      scopes: [
+        { scope: 'drive:read', label: 'Read your Drive files, folders, and Share Links' },
+        { scope: 'drive:write', label: 'Create, edit, organize, share, and move Drive files to Trash' },
+        { scope: 'offline_access', label: 'Keep access after you close the browser' },
+      ],
+    });
+    const html = renderConsentView(driveConsent);
+    expect(html).toContain('data-testid="oauth-consent-native"');
+    expect(html).not.toContain('data-testid="oauth-consent-mobile"');
+    expect(html).toContain('Authorize Outpost Drive');
+    expect(html).toContain('Built-in Outpost app');
+    expect(html).toContain('data-testid="oauth-loopback-caution"');
+    expect(html).toContain('Read your Drive files, folders, and Share Links');
+    expect(html).toContain('Create, edit, organize, share, and move Drive files to Trash');
+    expect(html).toContain('Keep access after you close the browser');
+    expect(html).toContain('http://[::1]:49322/oauth/callback');
   });
 
   it('renders expired state when approval query parameter is missing', () => {

@@ -2117,7 +2117,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List a folder in the authenticated Workspace */
+        /** List Drive items in the authenticated Workspace */
         get: operations["listDriveItems"];
         put?: never;
         post?: never;
@@ -2192,7 +2192,7 @@ export interface paths {
         put?: never;
         /**
          * Move or copy Drive items in the authenticated Workspace
-         * @description Validates the selection and destination. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.
+         * @description Validates the selection and destination. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 200 or S3 202 response for 24 hours. S3 transfers return a durable job. If local storage interrupts publication, committed items are indexed before returning drive_partial_mutation.
          */
         post: operations["transferDriveItems"];
         delete?: never;
@@ -2235,7 +2235,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Rename a Drive folder or file */
+        /**
+         * Rename a Drive folder or file
+         * @description Renames a Drive item inside its current parent. Send If-Match with the file's write_etag to fail with 412 version_conflict if the file changed remotely, and an optional UUID Idempotency-Key to replay the 200 or S3 202 response safely for 24 hours.
+         */
         patch: operations["renameDriveItem"];
         trace?: never;
     };
@@ -2489,7 +2492,7 @@ export interface paths {
         put?: never;
         /**
          * Move a Drive selection to Trash
-         * @description Selected descendants move with their selected ancestor folders. S3 operations return a durable job.
+         * @description Selected descendants move with their selected ancestor folders. Optional per-item expected_write_etag preconditions fail the whole batch with 412 version_conflict if any targeted file changed remotely. Optional UUID Idempotency-Key replays the 204 or S3 202 response for 24 hours. S3 operations return a durable job.
          */
         post: operations["trashDriveItems"];
         /** Permanently delete all items in the authenticated Workspace's Drive Trash */
@@ -4375,12 +4378,32 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List active browser and mobile devices for the authenticated User
-         * @description Returns opaque keyset-paginated active browser sessions (ses_...) and mobile app sign-ins (oaf_...) ordered by creation time descending, marking the caller's current device.
+         * List active browser, mobile, and Outpost Drive devices (plus recently locked Drive devices) for the authenticated User
+         * @description Returns opaque keyset-paginated active browser sessions (ses_...), mobile and Outpost Drive sign-ins (oaf_...), and recently locked Outpost Drive devices (up to 90 days) ordered by creation time descending, marking the caller's current device.
          */
         get: operations["listMyDevices"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/devices/sign-out-others": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign out all other devices for the authenticated User (locking Outpost Drive computers)
+         * @description Revokes every active browser session and non-MCP API OAuth family except the caller's own credential with reason bulk_devices_revoked. Outpost Drive computers transition to locked (preserving unsent edits until re-sign-in or explicit Remote wipe) while other browsers and mobile devices sign out immediately.
+         */
+        post: operations["signOutOtherDevices"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4399,9 +4422,29 @@ export interface paths {
         post?: never;
         /**
          * Sign out one of the authenticated User's active devices
-         * @description Revokes the specified browser session (ses_...) or mobile OAuth token family (oaf_...) through unified teardown, writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, or cross-User device IDs return 404.
+         * @description Revokes the specified browser session (ses_...) or mobile/Outpost Drive OAuth token family (oaf_...) through unified teardown (triggering terminal remote wipe for Outpost Drive), writes a security audit entry, and disconnects its live SSE streams. Unknown, MCP, locked, or cross-User device IDs return 404.
          */
         delete: operations["revokeMyDevice"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/devices/{id}/wipe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upgrade a recently locked Outpost Drive device to remote wipe
+         * @description Upgrades a recently locked Outpost Drive device (status: locked, within the 90-day revocation window) from lock to wipe and clears it from Signed-in devices so it executes a full terminal wipe on reconnect. Unknown, active, already-wiped, expired, or cross-User device IDs return 404.
+         */
+        post: operations["wipeLockedDriveDevice"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -7910,6 +7953,8 @@ export interface components {
             drive: components["schemas"]["DriveStruct"];
             features: components["schemas"]["FeaturesStruct"];
             limits: components["schemas"]["LimitsStruct"];
+            /** @description Stable User ID of the authenticated principal. */
+            user_id: string;
         };
         CatalogModel: {
             commit_sha: string;
@@ -8826,41 +8871,46 @@ export interface components {
         DeviceResponse: {
             /**
              * Format: date-time
-             * @description Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.
+             * @description Absolute maximum expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.
              */
             absolute_expires_at: string | null;
-            /** @description Optional mobile application version string. */
+            /** @description Optional mobile or Outpost Drive application version string. */
             app_version?: string;
-            /** @description Last observed trusted client IP. */
+            /** @description Last observed trusted client IP (empty for locked Outpost Drive entries). */
             client_ip: string;
             /**
              * Format: date-time
-             * @description Sign-in creation timestamp (UTC RFC 3339).
+             * @description Sign-in creation timestamp (or lock timestamp for locked Outpost Drive entries) in UTC RFC 3339.
              */
             created_at: string;
-            /** @description Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile devices). */
+            /** @description Type-prefixed UUIDv7 device identifier (ses_... for browsers, oaf_... for mobile and Outpost Drive devices). */
             id: string;
             /**
              * Format: date-time
-             * @description Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile sign-ins.
+             * @description Sliding idle expiration timestamp (UTC RFC 3339), or null for non-expiring mobile/Drive sign-ins and locked entries.
              */
             idle_expires_at: string | null;
-            /** @description True when this device matches the caller's active browser session or mobile OAuth token family. */
+            /** @description True when this device matches the caller's active browser session or long-lived OAuth token family. */
             is_current: boolean;
             /**
-             * @description Device credential kind (browser session or mobile app sign-in).
+             * @description Device credential kind (browser session, mobile app sign-in, or Outpost Drive sign-in).
              * @enum {string}
              */
-            kind: "browser" | "mobile";
+            kind: "browser" | "mobile" | "drive";
             /**
              * Format: date-time
              * @description Last observed activity timestamp (UTC RFC 3339).
              */
             last_seen_at: string;
-            /** @description Human-readable device label (User-Agent for browsers, sanitized device_name for mobile devices). */
+            /** @description Human-readable device label (User-Agent for browsers, sanitized device_name for mobile and Outpost Drive devices). */
             name: string;
-            /** @description Device platform identifier (e.g. ios, android; empty for browser sessions). */
+            /** @description Device platform identifier (e.g. ios, android, linux, macos, windows; empty for browser sessions). */
             platform: string;
+            /**
+             * @description Device lifecycle status (active for signed-in devices, locked for recently locked Outpost Drive devices pending re-sign-in or remote wipe).
+             * @enum {string}
+             */
+            status?: "active" | "locked";
         };
         DisableUserMCPInputBody: {
             /** @description Must be true to irreversibly revoke all MCP Connections, MCP Access Tokens, and pending MCP approvals/codes. Omit or pass false to inspect live counts. */
@@ -9023,6 +9073,11 @@ export interface components {
             existing_name?: string;
             /**
              * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
+            /**
+             * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
              */
             min_mobile_protocol_revision?: number;
@@ -9041,6 +9096,8 @@ export interface components {
             updated_at?: string;
         };
         DriveUploadResult: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             etag: string;
@@ -9059,6 +9116,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -9500,6 +9564,8 @@ export interface components {
             s3?: components["schemas"]["WorkspaceS3View"];
         };
         Item: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -9517,6 +9583,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -11662,6 +11735,11 @@ export interface components {
             api_version: string;
             /** @description Named Instance-level capabilities supported by this server. */
             capabilities: string[];
+            /**
+             * Format: int64
+             * @description Current whole-number Outpost Drive protocol revision supported by this Instance.
+             */
+            drive_protocol_revision: number;
             /** @description True when signed-out Users can request a password reset email from /login. */
             forgot_password_enabled: boolean;
             /** @description Canonical https:// Instance URL to open when sign-in is refused because this request arrived over plain HTTP. */
@@ -11676,6 +11754,11 @@ export interface components {
             login_modes: string[] | null;
             /** @description Minimum client API version supported by this Instance. */
             min_client_api_version: string;
+            /**
+             * Format: int64
+             * @description Lowest Outpost Drive protocol revision this Instance accepts before returning app_too_old.
+             */
+            min_drive_protocol_revision: number;
             /**
              * Format: int64
              * @description Lowest mobile protocol revision this Instance accepts before returning app_too_old.
@@ -11702,6 +11785,11 @@ export interface components {
              * @enum {string}
              */
             sign_in_refused_reason?: "https_required" | "untrusted_proxy" | "public_url_not_https";
+            /**
+             * Format: int64
+             * @description Outpost Drive protocol revision below which Outpost Drive clients show an update-soon warning.
+             */
+            warn_drive_protocol_revision: number;
             /**
              * Format: int64
              * @description Mobile protocol revision below which apps show an update-soon warning.
@@ -11782,6 +11870,8 @@ export interface components {
             username?: string;
         };
         NoteAttachment: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -11799,6 +11889,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
             /**
@@ -12885,6 +12982,11 @@ export interface components {
             errors?: components["schemas"]["FieldError"][] | null;
             /**
              * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
+            /**
+             * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
              */
             min_mobile_protocol_revision?: number;
@@ -13201,6 +13303,8 @@ export interface components {
             name: string;
         };
         RenameResult: {
+            /** @description Verified lowercase hex SHA-256 of the file content when known. Omitted for folders or when unverified (never an S3 ETag). */
+            content_sha256?: string;
             /** @description Read-only tags parsed from standalone Markdown document content without a leading hash. */
             content_tags?: string[] | null;
             /** @description Explicit Drive tags stored in outpost.db without a leading hash. */
@@ -13218,6 +13322,13 @@ export interface components {
             item_count?: number;
             /** @enum {string} */
             kind: "folder" | "file";
+            /** @description Sanitized device or client name that last modified this item, when available. */
+            last_modified_device_name?: string;
+            /**
+             * @description Source category of the last modification to this item.
+             * @enum {string}
+             */
+            last_modified_source?: "drive" | "mobile" | "desktop" | "web" | "mcp" | "server" | "external";
             link_updates?: components["schemas"]["LinkUpdateSummary"];
             /** @description Best-effort MIME media type derived from the filename extension for files. Omitted for folders. */
             mime_type?: string;
@@ -14325,6 +14436,11 @@ export interface components {
             latest_seq: number;
             /**
              * Format: int64
+             * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+             */
+            min_drive_protocol_revision?: number;
+            /**
+             * Format: int64
              * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
              */
             min_mobile_protocol_revision?: number;
@@ -15160,6 +15276,10 @@ export interface components {
         TransferDriveItemsInputBody: {
             /** @description Omit for the Workspace root. */
             destination_id?: string;
+            /** @description Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage. */
+            expected_write_etag?: {
+                [key: string]: string;
+            };
             item_ids: string[] | null;
             /** @enum {string} */
             operation: "move" | "copy";
@@ -15189,6 +15309,10 @@ export interface components {
             type?: string;
         };
         TrashDriveItemsInputBody: {
+            /** @description Optional map of Drive item ID (subset of item_ids) to expected strong write_etag. Fails the entire batch with 412 version_conflict if any targeted file changed in storage. */
+            expected_write_etag?: {
+                [key: string]: string;
+            };
             /** @description Drive item IDs in the current Workspace. */
             item_ids: string[] | null;
         };
@@ -27516,8 +27640,11 @@ export interface operations {
                 parent_id?: string;
                 /** @description Return folders only for folder tree navigation. */
                 folders_only?: boolean;
+                /** @description Return a flat, SQLite-only snapshot of all live Drive items in the Workspace, keyset-paginated by stable item ID. */
+                recursive?: boolean;
                 /** @description Opaque cursor returned by this listing. */
                 cursor?: string;
+                /** @description Page size. Defaults to 50 (max 200) for standard views, or 500 (max 1000) when recursive=true. */
                 limit?: number;
             };
             header?: never;
@@ -27535,6 +27662,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Listing"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not Found */
@@ -27826,7 +27962,10 @@ export interface operations {
     transferDriveItems: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -27878,6 +28017,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28142,7 +28290,12 @@ export interface operations {
     renameDriveItem: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional strong write_etag precondition. Returns 412 version_conflict if the file changed in storage. */
+                "If-Match"?: string;
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 /** @description Type-prefixed Drive item ID. */
                 id: string;
@@ -28197,6 +28350,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29754,7 +29916,10 @@ export interface operations {
     trashDriveItems: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional UUID retry key, retained for 24 hours. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -29806,6 +29971,15 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44079,12 +44253,69 @@ export interface operations {
             };
         };
     };
+    signOutOtherDevices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     revokeMyDevice: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                /** @description Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile device). */
+                /** @description Type-prefixed device identifier (ses_... for a browser session or oaf_... for a mobile or Outpost Drive device). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    wipeLockedDriveDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed OAuth family identifier (oaf_...) of a recently locked Outpost Drive device. */
                 id: string;
             };
             cookie?: never;
@@ -47122,7 +47353,7 @@ export interface operations {
                 code_challenge: string;
                 /** @description Must be S256. */
                 code_challenge_method: string;
-                /** @description Space-separated scopes. Defaults to workspace:read for native apps or mcp for MCP clients. */
+                /** @description Space-separated scopes. Defaults to workspace:read for desktop/mobile apps, drive:read for outpost-drive, or mcp for MCP clients. */
                 scope?: string;
                 /** @description RFC 8707 canonical MCP resource URL for MCP clients. */
                 resource?: string;
@@ -47136,10 +47367,14 @@ export interface operations {
                 app_version?: string;
                 /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol); optional for desktop, web, and MCP clients. */
                 mobile_protocol_revision?: string;
+                /** @description Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol); checked pre-auth when present. */
+                drive_protocol_revision?: string;
             };
             header?: {
                 /** @description Optional integer mobile protocol revision header. Enforced for outpost-mobile when mobile_protocol_revision is omitted. */
                 "X-Outpost-Mobile-Protocol"?: string;
+                /** @description Optional integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive. */
+                "X-Outpost-Drive-Protocol"?: string;
             };
             path?: never;
             cookie?: never;
@@ -47172,7 +47407,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47185,7 +47426,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47198,7 +47445,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47211,7 +47464,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47224,7 +47483,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47263,7 +47528,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47294,7 +47565,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47307,7 +47584,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47583,7 +47866,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47596,7 +47885,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47618,7 +47913,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47631,7 +47932,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47644,7 +47951,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47683,7 +47996,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47696,7 +48015,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47709,7 +48034,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47721,6 +48052,8 @@ export interface operations {
             header?: {
                 /** @description Integer mobile protocol revision header. Enforced for outpost-mobile before token validation (unless supplied via mobile_protocol_revision); optional for desktop and MCP clients. */
                 "X-Outpost-Mobile-Protocol"?: string;
+                /** @description Integer Outpost Drive protocol revision header. Enforced pre-auth when present and required for outpost-drive before token validation (unless supplied via drive_protocol_revision). */
+                "X-Outpost-Drive-Protocol"?: string;
             };
             path?: never;
             cookie?: never;
@@ -47729,13 +48062,15 @@ export interface operations {
             content: {
                 "application/x-www-form-urlencoded": {
                     app_version?: string;
-                    /** @description Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile refresh_token grants to bind the 72-hour retry window. */
+                    /** @description Client-generated retry identifier (1-128 ASCII [A-Za-z0-9._:-] characters). Required for outpost-mobile and outpost-drive refresh_token grants to bind the 72-hour retry window. */
                     attempt_id?: string;
                     client_id: string;
                     code?: string;
                     code_verifier?: string;
                     device_name?: string;
                     device_platform?: string;
+                    /** @description Integer Outpost Drive protocol revision. Required for outpost-drive (unless supplied via X-Outpost-Drive-Protocol) and checked before token validation. */
+                    drive_protocol_revision?: string;
                     grant_type: string;
                     /** @description Integer mobile protocol revision. Required for outpost-mobile (unless supplied via X-Outpost-Mobile-Protocol) and checked before token validation; optional for desktop and MCP clients. */
                     mobile_protocol_revision?: string;
@@ -47765,7 +48100,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47778,7 +48119,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47791,7 +48138,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -47804,7 +48157,13 @@ export interface operations {
                     "application/json": {
                         error: string;
                         error_description?: string;
+                        min_drive_protocol_revision?: number;
                         min_mobile_protocol_revision?: number;
+                        /**
+                         * @description Additive Outpost Drive revocation disposition returned on 400 invalid_grant refresh errors when the dead refresh token matches an oauth_drive_revocations record.
+                         * @enum {string}
+                         */
+                        revocation_action?: "wipe" | "lock";
                     };
                 };
             };
@@ -57804,6 +58163,11 @@ export interface operations {
                         existing_name?: string;
                         /**
                          * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
+                        /**
+                         * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
                          */
                         min_mobile_protocol_revision?: number;
@@ -57843,6 +58207,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -58024,6 +58393,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
@@ -58241,6 +58615,11 @@ export interface operations {
                         existing_name?: string;
                         /**
                          * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
+                        /**
+                         * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.
                          */
                         min_mobile_protocol_revision?: number;
@@ -58280,6 +58659,11 @@ export interface operations {
                         /** @description Live strong ETag, when the destination is a replaceable file. */
                         etag?: string;
                         existing_name?: string;
+                        /**
+                         * Format: int64
+                         * @description Lowest Outpost Drive protocol revision accepted by this Instance when code is app_too_old.
+                         */
+                        min_drive_protocol_revision?: number;
                         /**
                          * Format: int64
                          * @description Lowest mobile protocol revision accepted by this Instance when code is app_too_old.

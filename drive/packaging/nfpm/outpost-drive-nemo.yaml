@@ -1,0 +1,37 @@
+name: "outpost-drive-nemo"
+arch: "all"
+platform: "linux"
+version: "${OUTPOST_DRIVE_VERSION}"
+release: "${OUTPOST_DRIVE_RELEASE}"
+section: "x11"
+priority: "optional"
+maintainer: "Tumbleweed Labs <hello@tumbleweedlabs.com>"
+description: |
+  Cinnamon Nemo sync overlay and context menu extension for Outpost Drive
+  Non-blocking Python extension for Nemo 3.0 providing theme-aware symbolic
+  emblems and multi-select Outpost Drive context menus.
+homepage: "https://github.com/tumbleweedlabs/outpost"
+license: "Apache-2.0"
+
+contents:
+  - src: "${OUTPOST_DRIVE_STAGE_DIR}/outpost-drive-nemo/usr"
+    dst: /usr
+    type: tree
+
+overrides:
+  deb:
+    depends:
+      - "outpost-drive (= ${OUTPOST_DRIVE_FULL_VERSION})"
+      - python3
+      - python3-gi
+      - "nemo-python | python3-nemo"
+    recommends:
+      - nemo
+  rpm:
+    depends:
+      - "outpost-drive = ${OUTPOST_DRIVE_FULL_VERSION}"
+      - python3
+      - python3-gobject
+      - nemo-python
+    recommends:
+      - nemo

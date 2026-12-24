@@ -1,0 +1,76 @@
+# Outpost Drive Offline Manager (`outpost-drive-ui`) Tauri v2 dependency policy
+# (ADR-0001 / ADR-0039). Enforced in CI via `drive/ci/07-tray-ui.sh`.
+#
+# Kept separate from `drive/deny.toml` so the core daemon/CLI/FUSE workspace
+# remains strictly permissive while documenting the exact Tauri v2 / WebKitGTK
+# transitive crates allowed under ADR-0001.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses aligned with Outpost ADR-0001 (no GPL/AGPL in-process).
+# Adds `Apache-2.0 WITH LLVM-exception` (`target-lexicon` via `system-deps` build
+# scripts for GTK/WebKitGTK bindings) and `Zlib` (`foldhash` via `tauri-utils` /
+# `arboard`).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Scoped MPL-2.0 exceptions (file-level weak copyleft, explicitly permitted by
+# ADR-0001) strictly for Tauri v2 / wry transitive crates rather than opening
+# MPL-2.0 globally across the crate graph:
+# - cssparser, cssparser-macros, dtoa-short, selectors: pulled by tauri-utils -> dom_query
+# - option-ext: pulled by tauri / wry -> dirs -> dirs-sys
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser-macros"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "dtoa-short"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "option-ext"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "selectors"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

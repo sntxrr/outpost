@@ -1,0 +1,69 @@
+{
+  "baseline_capabilities": [
+    "drive_oauth",
+    "drive_recursive_list",
+    "drive_mutation_preconditions",
+    "drive_device_attribution",
+    "drive_content_sha256",
+    "external_lookups_preference"
+  ],
+  "suites": [
+    {
+      "package": "outpost-drive-core",
+      "test": "live_auth",
+      "baseline": true,
+      "required_capabilities": [
+        "drive_oauth"
+      ],
+      "needs_fakes3": false,
+      "description": "Custom CA TLS, /api/v1/meta discovery, loopback PKCE sign-in, encrypted keystore, drive:read/write/403 scopes, 426 app_too_old, refresh, and revoke"
+    },
+    {
+      "package": "outpost-drive-core",
+      "test": "live_sync",
+      "baseline": true,
+      "required_capabilities": [
+        "drive_oauth",
+        "drive_recursive_list"
+      ],
+      "needs_fakes3": false,
+      "description": "Recursive flat tree snapshot under mid-listing mutations, page-1 delta catch-up, 410 sync_cursor_expired recovery, live SSE updates, and wipe-vs-lock revocation"
+    },
+    {
+      "package": "outpost-drive-core",
+      "test": "live_content",
+      "baseline": true,
+      "required_capabilities": [
+        "drive_oauth",
+        "drive_recursive_list",
+        "drive_content_sha256"
+      ],
+      "needs_fakes3": false,
+      "description": "256 KiB HTTP Range block cache, dynamic 20% LRU cap, online freshness check, durable Available Offline bytes, Free Up Space, and built-in ignore list"
+    },
+    {
+      "package": "outpost-drive-core",
+      "test": "live_offline",
+      "baseline": true,
+      "required_capabilities": [
+        "drive_oauth",
+        "drive_recursive_list",
+        "drive_mutation_preconditions",
+        "drive_device_attribution"
+      ],
+      "needs_fakes3": true,
+      "description": "Local Disk and fake-S3 202 async causal offline replay, tus uploads, Share Link delete hold, 412 version conflicts with device attribution, and lock-vs-wipe"
+    },
+    {
+      "package": "outpost-drive-core",
+      "test": "live_shares_updates",
+      "baseline": true,
+      "required_capabilities": [
+        "drive_oauth",
+        "external_lookups_preference"
+      ],
+      "needs_fakes3": false,
+      "description": "Drive Share Link lifecycle and GET /api/v1/me/capabilities external_lookups update-check gating"
+    }
+  ]
+}

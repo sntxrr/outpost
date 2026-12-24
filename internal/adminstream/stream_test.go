@@ -286,7 +286,7 @@ func TestAdminStreamDisconnectsOnExpiryRevocationAndBackpressure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET stream 2: %v", err)
 	}
-	hub.DisconnectToken("ses_revoke_me")
+	hub.DisconnectToken("ses_revoke_me", "session_revoked")
 	if _, err := readNextFrame(t, bufio.NewReader(resp2.Body)); err != io.EOF {
 		t.Fatalf("expected EOF after DisconnectToken, got %v", err)
 	}

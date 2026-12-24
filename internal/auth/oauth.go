@@ -36,32 +36,36 @@ const (
 
 	ClientIDDesktop = "outpost-desktop"
 	ClientIDMobile  = "outpost-mobile"
+	ClientIDDrive   = "outpost-drive"
 
-	ScopeRead  = "workspace:read"
-	ScopeWrite = "workspace:write"
-	ScopeDAV   = "dav"
-	ScopeAdmin = "admin"
+	ScopeRead       = "workspace:read"
+	ScopeWrite      = "workspace:write"
+	ScopeDriveRead  = "drive:read"
+	ScopeDriveWrite = "drive:write"
+	ScopeDAV        = "dav"
+	ScopeAdmin      = "admin"
 
 	maxOAuthDeviceNameBytes     = 128
 	maxOAuthDevicePlatformBytes = 32
 	maxOAuthAppVersionBytes     = 64
 	maxOAuthAttemptIDBytes      = 128
 
-	accessLifetime         = 15 * time.Minute
-	codeLifetime           = 5 * time.Minute
-	oauthApprovalLifetime  = 10 * time.Minute
-	mcpRefreshIdleLifetime = 30 * 24 * time.Hour
-	mcpRefreshMaxLifetime  = 90 * 24 * time.Hour
-	refreshGrace           = 20 * time.Second
-	mobileRefreshGrace     = 72 * time.Hour
-	retryPurpose           = "oauth.refresh_retry"
+	accessLifetime           = 15 * time.Minute
+	codeLifetime             = 5 * time.Minute
+	oauthApprovalLifetime    = 10 * time.Minute
+	mcpRefreshIdleLifetime   = 30 * 24 * time.Hour
+	mcpRefreshMaxLifetime    = 90 * 24 * time.Hour
+	refreshGrace             = 20 * time.Second
+	longLivedRefreshGrace    = 72 * time.Hour
+	driveRevocationRetention = 90 * 24 * time.Hour
+	retryPurpose             = "oauth.refresh_retry"
 
-	// mobileRefreshNeverExpiresAt is the non-null UTC RFC 3339 sentinel stored
-	// in oauth_tokens.expires_at for non-expiring outpost-mobile refresh tokens
-	// (whose oauth_families idle/absolute expiry columns are NULL). A far-future
-	// RFC 3339 timestamp prevents any future expires_at <= now comparison from
-	// silently treating mobile refresh tokens as expired.
-	mobileRefreshNeverExpiresAt = "9999-12-31T23:59:59.000000Z"
+	// longLivedRefreshNeverExpiresAt is the non-null UTC RFC 3339 sentinel stored
+	// in oauth_tokens.expires_at for non-expiring long-lived device refresh tokens
+	// (outpost-mobile and outpost-drive, whose oauth_families idle/absolute expiry
+	// columns are NULL). A far-future RFC 3339 timestamp prevents any future
+	// expires_at <= now comparison from silently treating them as expired.
+	longLivedRefreshNeverExpiresAt = "9999-12-31T23:59:59.000000Z"
 )
 
 var (
@@ -372,26 +376,14 @@ func sanitizeBoundedUTF8(raw string, maxBytes int) string {
 	return b.String()
 }
 
-// NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
-// given client ID and purpose ("api" or "mcp"). The first-party mobile client
-// ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
-// and offline_access — never admin, dav, or mcp.
-func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error) {
-	if purpose == "mcp" {
-		return NormalizeOAuthScopesForPurpose("mcp", raw)
-	}
-	if clientID != ClientIDMobile {
-		return NormalizeOAuthScopesForPurpose(purpose, raw)
-	}
+func normalizeAllowedOAuthScopes(raw, defaultScope string, allowed ...string) (string, error) {
 	if raw == "" {
-		raw = ScopeRead
+		raw = defaultScope
 	}
 	seen := make(map[string]bool)
 	var scopes []string
 	for _, scope := range strings.Split(raw, " ") {
-		switch scope {
-		case ScopeRead, ScopeWrite, "offline_access":
-		default:
+		if !slices.Contains(allowed, scope) {
 			return "", ErrOAuthScope
 		}
 		if !seen[scope] {
@@ -400,6 +392,27 @@ func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error
 		}
 	}
 	return strings.Join(scopes, " "), nil
+}
+
+// NormalizeOAuthScopesForClient validates and normalizes OAuth scopes for the
+// given client ID and purpose ("api" or "mcp"). The first-party mobile client
+// ("outpost-mobile") is strictly limited to workspace:read, workspace:write,
+// and offline_access — never admin, dav, drive:*, or mcp. The first-party Drive
+// client ("outpost-drive") is strictly limited to drive:read, drive:write, and
+// offline_access (defaulting omitted scope to drive:read), and drive:* scopes
+// are never issued to any other client.
+func NormalizeOAuthScopesForClient(clientID, purpose, raw string) (string, error) {
+	if purpose == "mcp" {
+		return NormalizeOAuthScopesForPurpose("mcp", raw)
+	}
+	switch clientID {
+	case ClientIDMobile:
+		return normalizeAllowedOAuthScopes(raw, ScopeRead, ScopeRead, ScopeWrite, "offline_access")
+	case ClientIDDrive:
+		return normalizeAllowedOAuthScopes(raw, ScopeDriveRead, ScopeDriveRead, ScopeDriveWrite, "offline_access")
+	default:
+		return NormalizeOAuthScopesForPurpose(purpose, raw)
+	}
 }
 
 // NormalizeOAuthScopesForPurpose validates and normalizes OAuth scopes for the
@@ -473,6 +486,14 @@ func hasOAuthScope(scopes, scope string) bool {
 	return strings.Contains(" "+scopes+" ", " "+scope+" ")
 }
 
+// IsLongLivedDeviceClient reports whether clientID is a first-party long-lived
+// device OAuth client (outpost-mobile or outpost-drive) that is decoupled from
+// browser sessions, carries non-expiring offline_access refresh tokens, uses
+// 72-hour attempt_id retry grace, and appears in /api/v1/me/devices.
+func IsLongLivedDeviceClient(clientID string) bool {
+	return clientID == ClientIDMobile || clientID == ClientIDDrive
+}
+
 func (s *Service) BeginOAuthApproval(ctx context.Context, p *authctx.Principal, input OAuthAuthorization) (string, error) {
 	if p == nil || p.AuthKind != authctx.AuthKindSession {
 		return "", authctx.ErrUnauthenticated
@@ -509,7 +530,7 @@ func (s *Service) BeginOAuthApproval(ctx context.Context, p *authctx.Principal, 
 		return raw, err
 	}
 	var meta OAuthDeviceMetadata
-	if input.ClientID == ClientIDMobile {
+	if IsLongLivedDeviceClient(input.ClientID) {
 		meta = sanitizeOAuthDeviceMetadata(OAuthDeviceMetadata{
 			DeviceName:     input.DeviceName,
 			DevicePlatform: input.DevicePlatform,
@@ -604,7 +625,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 			}
 			issueRefresh := hasOAuthScope(normScopes, "offline_access")
 			var deviceName, devicePlatform, appVersion string
-			if clientID == ClientIDMobile {
+			if IsLongLivedDeviceClient(clientID) {
 				// Consented metadata stored on the authorization code wins; form
 				// values on /token only fill omitted fields.
 				deviceName = SanitizeOAuthDeviceName(code.DeviceName)
@@ -627,11 +648,12 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 				absExp        sql.NullString
 				refreshExpiry string
 			)
-			if clientID == ClientIDMobile {
-				// Mobile sign-ins are decoupled from browser sessions and have no
-				// idle or absolute expiry when offline_access is granted.
+			if IsLongLivedDeviceClient(clientID) {
+				// Long-lived device sign-ins (outpost-mobile, outpost-drive) are
+				// decoupled from browser sessions and have no idle or absolute
+				// expiry when offline_access is granted.
 				if issueRefresh {
-					refreshExpiry = mobileRefreshNeverExpiresAt
+					refreshExpiry = longLivedRefreshNeverExpiresAt
 				} else {
 					accessExp := db.FormatTime(now.Add(accessLifetime))
 					idleExp = nullStr(accessExp)
@@ -665,6 +687,21 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 				LastClientIp:      clientIP,
 			}); err != nil {
 				return err
+			}
+			if clientID == ClientIDDrive && deviceName != "" {
+				// Re-signing in on a locked Outpost Drive device clears its
+				// "Locked — pending re-sign-in" entry only when uniquely
+				// identified (strictly 1 unexpired locked entry matching
+				// (user_id, device_name, device_platform)) so identically named
+				// or unnamed computers never lose Remote wipe on a stolen device.
+				if err := q.UnlistSingleLockedDriveRevocationForDevice(ctx, sqlcgen.UnlistSingleLockedDriveRevocationForDeviceParams{
+					UserID:         code.UserID,
+					Cutoff:         db.FormatTime(now.Add(-driveRevocationRetention)),
+					DeviceName:     deviceName,
+					DevicePlatform: devicePlatform,
+				}); err != nil {
+					return err
+				}
 			}
 			tokens, err = mintOAuthTokens(ctx, q, now, familyID, normScopes, refreshExpiry, "", issueRefresh, true)
 			if err != nil {
@@ -824,8 +861,8 @@ func validOAuthAttemptID(raw string) bool {
 }
 
 func retryGraceForClient(clientID string) time.Duration {
-	if clientID == ClientIDMobile {
-		return mobileRefreshGrace
+	if IsLongLivedDeviceClient(clientID) {
+		return longLivedRefreshGrace
 	}
 	return refreshGrace
 }
@@ -869,17 +906,18 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	return out, err
 }
 
-func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, nowStr, clientIP string, pushChanges *[]wsync.Change) ([]RevokedOAuthFamily, error) {
+func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, reusedHash, nowStr, clientIP string, pushChanges *[]wsync.Change) ([]RevokedOAuthFamily, error) {
 	return teardownOAuthFamilyByIDTx(ctx, q, row.FamilyID, oauthTeardownParams{
-		WorkspaceID: row.WorkspaceID,
-		ActorType:   "user",
-		ActorID:     row.UserID,
-		Reason:      OAuthTeardownReasonRefreshReused,
-		ClientIP:    clientIP,
-		NowStr:      nowStr,
-		Clock:       s.clock,
-		PushChanges: pushChanges,
-		TxHook:      s.pushRelayTxHook(),
+		WorkspaceID:           row.WorkspaceID,
+		ActorType:             "user",
+		ActorID:               row.UserID,
+		Reason:                OAuthTeardownReasonRefreshReused,
+		ClientIP:              clientIP,
+		NowStr:                nowStr,
+		Clock:                 s.clock,
+		PushChanges:           pushChanges,
+		ExtraDriveRefreshHash: reusedHash,
+		TxHook:                s.pushRelayTxHook(),
 	})
 }
 
@@ -989,6 +1027,18 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		nowStr := db.FormatTime(now)
 		row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: hash, Kind: "refresh"})
 		if errors.Is(err, sql.ErrNoRows) {
+			if clientID == ClientIDDrive {
+				action, lerr := q.LookupOAuthDriveRevocationAction(ctx, sqlcgen.LookupOAuthDriveRevocationActionParams{
+					Cutoff:          db.FormatTime(now.Add(-driveRevocationRetention)),
+					TokenLookupHash: hashDriveRevocationLookup(hash),
+				})
+				if lerr == nil && (action == string(DriveRevocationActionWipe) || action == string(DriveRevocationActionLock)) {
+					return &OAuthGrantRevokedError{Action: DriveRevocationAction(action)}
+				}
+				if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
+					return lerr
+				}
+			}
 			return ErrOAuthGrant
 		}
 		if err != nil {
@@ -999,9 +1049,9 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		}
 
 		// Detect refresh-token replay outside the retry grace window (or on
-		// outpost-mobile after first-use invalidation / attempt_id mismatch)
-		// BEFORE scope or resource validation so an attacker replaying a stolen
-		// token with a disallowed scope still trips reuse revocation.
+		// long-lived device clients after first-use invalidation / attempt_id
+		// mismatch) BEFORE scope or resource validation so an attacker replaying
+		// a stolen token with a disallowed scope still trips reuse revocation.
 		var rotatedAt time.Time
 		if row.RotatedAt.Valid {
 			rotatedAt, err = parseTimestamp(row.RotatedAt.String)
@@ -1010,7 +1060,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 			grace := retryGraceForClient(row.ClientID)
 			reused := !now.Before(rotatedAt.Add(grace))
-			if !reused && row.ClientID == ClientIDMobile {
+			if !reused && IsLongLivedDeviceClient(row.ClientID) {
 				if !row.RetryEnvelope.Valid || !row.RetryAttemptID.Valid || attemptID == "" {
 					reused = true
 				} else {
@@ -1022,7 +1072,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 			if reused {
 				reusedDetected = true
-				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP, &pushChanges)
+				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP, &pushChanges)
 				return err
 			}
 		}
@@ -1098,7 +1148,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		if row.Purpose == "mcp" && (!row.IdleExpiresAt.Valid || !row.AbsoluteExpiresAt.Valid || mcpConn.MaxExpiresAt <= nowStr) {
 			expired = true
 		}
-		if row.Purpose == "api" && row.ClientID != ClientIDMobile && (!row.IdleExpiresAt.Valid || !row.AbsoluteExpiresAt.Valid) {
+		if row.Purpose == "api" && !IsLongLivedDeviceClient(row.ClientID) && (!row.IdleExpiresAt.Valid || !row.AbsoluteExpiresAt.Valid) {
 			expired = true
 		}
 
@@ -1116,14 +1166,14 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			if normRequested != "" && (!oauthScopeSubset(normRequested, out.Scope) || !oauthScopeSubset(out.Scope, normRequested)) {
 				return ErrOAuthScope
 			}
-			if row.ClientID == ClientIDMobile {
+			if IsLongLivedDeviceClient(row.ClientID) {
 				recovered, needsTeardown, err := s.recoverMobileRetryTokensTx(ctx, q, now, row, hash, out)
 				if err != nil {
 					return err
 				}
 				if needsTeardown {
 					reusedDetected = true
-					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, nowStr, clientIP, &pushChanges)
+					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP, &pushChanges)
 					return err
 				}
 				if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{
@@ -1151,7 +1201,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		if expired {
 			return ErrOAuthGrant
 		}
-		if row.ClientID == ClientIDMobile && !validOAuthAttemptID(attemptID) {
+		if IsLongLivedDeviceClient(row.ClientID) && !validOAuthAttemptID(attemptID) {
 			return ErrOAuthRequest
 		}
 
@@ -1188,9 +1238,9 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 				scopes = normRequested
 			}
 			issueRefresh = hasOAuthScope(scopes, "offline_access")
-			if row.ClientID == ClientIDMobile {
+			if IsLongLivedDeviceClient(row.ClientID) {
 				if issueRefresh {
-					refreshExpiry = mobileRefreshNeverExpiresAt
+					refreshExpiry = longLivedRefreshNeverExpiresAt
 				} else {
 					accessExp := db.FormatTime(now.Add(accessLifetime))
 					refreshExpiry = accessExp
@@ -1220,7 +1270,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 		}
 
 		parentHashForSuccessors := ""
-		if row.ClientID == ClientIDMobile {
+		if IsLongLivedDeviceClient(row.ClientID) {
 			parentHashForSuccessors = hash
 		}
 
@@ -1240,7 +1290,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			return err
 		}
 		var retryAttemptID sql.NullString
-		if row.ClientID == ClientIDMobile {
+		if IsLongLivedDeviceClient(row.ClientID) {
 			retryAttemptID = nullStr(hashOpaqueToken("oauth.retry_attempt", attemptID))
 		}
 		if err := q.RotateOAuthRefresh(ctx, sqlcgen.RotateOAuthRefreshParams{
@@ -1257,7 +1307,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			LastSeenAt:    nullStr(nowStr),
 			LastClientIp:  clientIP,
 		}
-		if row.ClientID == ClientIDMobile {
+		if IsLongLivedDeviceClient(row.ClientID) {
 			touchParams.DeviceName = cleanMeta.DeviceName
 			touchParams.DevicePlatform = cleanMeta.DevicePlatform
 			touchParams.AppVersion = cleanMeta.AppVersion
@@ -1278,7 +1328,11 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 	if err == nil && reusedDetected {
 		s.finishOAuthFamilyTeardown(revoked)
 		s.notifyWorkspaceChanges(pushChanges)
-		err = ErrOAuthGrant
+		if clientID == ClientIDDrive {
+			err = &OAuthGrantRevokedError{Action: DriveRevocationActionLock}
+		} else {
+			err = ErrOAuthGrant
+		}
 	}
 	return out, err
 }
@@ -1327,6 +1381,9 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	if err != nil || row.Purpose != "api" || strings.TrimSpace(row.Resource) != "" || hasOAuthScope(row.Scopes, ScopeMCP) {
 		return nil, authctx.ErrUnauthenticated
 	}
+	if _, err := NormalizeOAuthScopesForClient(row.ClientID, "api", row.Scopes); err != nil {
+		return nil, authctx.ErrUnauthenticated
+	}
 	expires, err := parseTimestamp(row.ExpiresAt)
 	if err != nil || !s.clock.Now().Before(expires) {
 		return nil, authctx.ErrUnauthenticated
@@ -1338,7 +1395,8 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 	}
 	return &authctx.Principal{
 		UserID: row.UserID, WorkspaceID: row.WorkspaceID, AuthKind: authctx.AuthKindOAuthBearer,
-		TokenID: hash, OAuthFamilyID: row.FamilyID, ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
+		TokenID: hash, OAuthFamilyID: row.FamilyID, OAuthClientID: row.ClientID, DeviceName: SanitizeOAuthDeviceName(row.DeviceName),
+		ExpiresAt: &expires, Scopes: strings.Fields(row.Scopes),
 		IsAdmin: row.IsAdmin != 0 && hasOAuthScope(row.Scopes, ScopeAdmin),
 	}, nil
 }
@@ -1411,8 +1469,8 @@ func (s *Service) LogoutOAuth(ctx context.Context, p *authctx.Principal, clientI
 	return err
 }
 
-func (s *Service) disconnectCredential(id string) {
+func (s *Service) disconnectCredential(id string, reason OAuthTeardownReason) {
 	if s.onSessionRevoked != nil && id != "" {
-		s.onSessionRevoked(id)
+		s.onSessionRevoked(id, reason)
 	}
 }

@@ -49,7 +49,7 @@ func (q *Queries) GetDriveFTSEntryRowID(ctx context.Context, arg GetDriveFTSEntr
 }
 
 const getDriveItemForSearch = `-- name: GetDriveItemForSearch :one
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items WHERE workspace_id = ? AND id = ?
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items WHERE workspace_id = ? AND id = ?
 `
 
 type GetDriveItemForSearchParams struct {
@@ -77,6 +77,9 @@ func (q *Queries) GetDriveItemForSearch(ctx context.Context, arg GetDriveItemFor
 		&i.LocalVersion,
 		&i.ContentHash,
 		&i.MissingSince,
+		&i.ContentSha256,
+		&i.LastModifiedDeviceName,
+		&i.LastModifiedSource,
 	)
 	return i, err
 }
@@ -114,7 +117,7 @@ func (q *Queries) InsertDriveFTSEntry(ctx context.Context, arg InsertDriveFTSEnt
 }
 
 const listDriveItemsForSearchRebuild = `-- name: ListDriveItemsForSearchRebuild :many
-SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since FROM drive_items
+SELECT id, workspace_id, rel_path, parent_id, name, kind, size_bytes, modified_ns, classification, scan_generation, self_write, sort_key, local_identity, local_version, content_hash, missing_since, content_sha256, last_modified_device_name, last_modified_source FROM drive_items
 WHERE workspace_id = ?1
 AND (rel_path < '.trash/' OR rel_path >= '.trash0')
 AND classification <> 'external_tool'
@@ -155,6 +158,9 @@ func (q *Queries) ListDriveItemsForSearchRebuild(ctx context.Context, arg ListDr
 			&i.LocalVersion,
 			&i.ContentHash,
 			&i.MissingSince,
+			&i.ContentSha256,
+			&i.LastModifiedDeviceName,
+			&i.LastModifiedSource,
 		); err != nil {
 			return nil, err
 		}

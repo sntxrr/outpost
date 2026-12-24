@@ -69,7 +69,7 @@ export function formatDeviceLocation(address: string | undefined): string {
 /** Alias for `formatDeviceLocation` retained for web Security settings ergonomics. */
 export const placeName = formatDeviceLocation;
 
-/** Formats a mobile platform identifier into a human-readable label. */
+/** Formats a mobile or Outpost Drive platform identifier into a human-readable label. */
 export function formatDevicePlatform(platform: string | undefined): string {
   const trimmed = platform?.trim() ?? '';
   if (!trimmed) return '';
@@ -80,19 +80,45 @@ export function formatDevicePlatform(platform: string | undefined): string {
       return 'iPadOS';
     case 'android':
       return 'Android';
+    case 'linux':
+      return 'Linux';
+    case 'macos':
+      return 'macOS';
+    case 'windows':
+      return 'Windows';
     default:
       return trimmed;
   }
 }
 
+/** Formats an optional mobile or Outpost Drive app version with a single leading `v`. */
+export function formatDeviceAppVersion(appVersion: string | undefined): string {
+  const trimmed = appVersion?.trim() ?? '';
+  if (!trimmed) return '';
+  return /^v/iu.test(trimmed) ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
 /** Plain label for a signed-in device's credential kind. */
 export function formatDeviceKind(kind: SignedInDevice['kind']): string {
-  return kind === 'mobile' ? 'Mobile app' : 'Browser';
+  switch (kind) {
+    case 'mobile':
+      return 'Mobile app';
+    case 'drive':
+      return 'Outpost Drive';
+    default:
+      return 'Browser';
+  }
+}
+
+/** Reports whether a device entry is a recently locked Outpost Drive computer. */
+export function isLockedDevice(device: { readonly status?: SignedInDevice['status'] }): boolean {
+  return device.status === 'locked';
 }
 
 /**
  * Display title for an entry from `GET /api/v1/me/devices`: parses User-Agent
- * strings for browsers and preserves sanitized device names for mobile apps.
+ * strings for browsers and preserves sanitized device names for mobile and
+ * Outpost Drive apps.
  */
 export function formatDeviceName(
   device: Pick<SignedInDevice, 'kind' | 'name' | 'platform'>,
@@ -103,18 +129,28 @@ export function formatDeviceName(
   const cleanName = device.name.trim();
   if (cleanName) return cleanName;
   const platform = formatDevicePlatform(device.platform);
+  if (device.kind === 'drive') {
+    return platform ? `Outpost Drive on ${platform}` : 'Outpost Drive';
+  }
   return platform ? `Outpost for ${platform}` : 'Outpost Mobile';
 }
 
 /**
  * Determines whether a device entry represents the active device, matching
  * either an explicit `currentFamilyId` (mobile OAuth token family) or the
- * server-flagged `is_current` boolean.
+ * server-flagged `is_current` boolean. Locked devices are never current.
  */
 export function isCurrentDevice(
-  device: { readonly id?: string; readonly is_current: boolean },
+  device: {
+    readonly id?: string;
+    readonly is_current: boolean;
+    readonly status?: SignedInDevice['status'];
+  },
   currentFamilyId?: string | null,
 ): boolean {
+  if (isLockedDevice(device)) {
+    return false;
+  }
   const normalizedFamilyId = currentFamilyId?.trim();
   if (normalizedFamilyId && device.id === normalizedFamilyId) {
     return true;
@@ -123,10 +159,13 @@ export function isCurrentDevice(
 }
 
 /** Moves the current device to the top while preserving server order for others. */
-export function sortDevices<T extends { readonly id?: string; readonly is_current: boolean }>(
-  devices: readonly T[],
-  currentFamilyId?: string | null,
-): T[] {
+export function sortDevices<
+  T extends {
+    readonly id?: string;
+    readonly is_current: boolean;
+    readonly status?: SignedInDevice['status'];
+  },
+>(devices: readonly T[], currentFamilyId?: string | null): T[] {
   return [...devices].sort(
     (a, b) =>
       Number(isCurrentDevice(b, currentFamilyId)) -

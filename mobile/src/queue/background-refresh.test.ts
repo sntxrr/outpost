@@ -21,6 +21,7 @@ import {
   type BackgroundRefreshTrigger,
 } from './background-refresh';
 import { CALENDAR_PENDING_ACTIONS } from './calendar-replay-rules';
+import { DRIVE_PENDING_ACTIONS } from './drive-replay-rules';
 import { createPendingChangesEngine } from './engine';
 import { MAIL_PENDING_ACTIONS } from './mail-replay-rules';
 import { NOTE_PENDING_ACTIONS } from './notes-replay-rules';
@@ -375,7 +376,8 @@ describe('isSafeBackgroundReplay', () => {
     [MAIL_PENDING_ACTIONS.DRAFT_SEND, {}, false],
     [MAIL_PENDING_ACTIONS.INVITATION_RESPOND, {}, false],
     [CALENDAR_PENDING_ACTIONS.EVENT_RESPOND, {}, false],
-    ['drive.item.move', {}, false],
+    [DRIVE_PENDING_ACTIONS.ITEM_MOVE, {}, true],
+    ['unknown.future.action', {}, false],
     [
       CALENDAR_PENDING_ACTIONS.EVENT_CREATE,
       { localEventId: 'lev_1', event: { calendar_id: 'cal_1', title: 'Dentist' } },

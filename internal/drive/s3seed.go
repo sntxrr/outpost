@@ -48,6 +48,7 @@ func (s *Service) runS3Seed(ctx context.Context, rc jobs.RunContext) error {
 	if err != nil {
 		return errors.New("Could not create the S3 Workspace Notes folder")
 	}
+	created := res.Created != nil
 	existing := res.Existing
 	if existing == nil {
 		existing = res.Created
@@ -59,7 +60,7 @@ func (s *Service) runS3Seed(ctx context.Context, rc jobs.RunContext) error {
 	defer unlock()
 	var changes []wsync.Change
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		_, indexed, err := s.indexItemTx(ctx, q, workspaceID, 0, *existing, false)
+		_, indexed, err := s.indexItemTx(WithServerAttribution(ctx), q, workspaceID, 0, *existing, created)
 		if err != nil {
 			return err
 		}

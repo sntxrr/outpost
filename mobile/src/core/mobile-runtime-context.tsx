@@ -20,6 +20,7 @@ import type {
 } from '../queue';
 import type {
   AutomaticFileCache,
+  DurableDriveStagingStore,
   DurableMailStagingStore,
   DurableNotesStagingStore,
   DurableWave2StagingStore,
@@ -75,6 +76,7 @@ export interface MobileRuntimeContextValue {
   readonly mailStagingStore?: DurableMailStagingStore | null;
   readonly wave2StagingStore?: DurableWave2StagingStore | null;
   readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly driveStagingStore?: DurableDriveStagingStore | null;
   readonly syncEngine: MobileSyncEngine | null;
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;

@@ -1,0 +1,22 @@
+# See https://github.com/lgse/strata/blob/main/docs/custom-actions.md
+
+schema_version = 1
+id = "outpost-resolve-conflicts"
+name = "Resolve Conflict…"
+description = "Open Outpost Drive Sync Conflicts to review and resolve conflicting edits."
+icon = "triangle-alert"
+enabled = true
+menu = "submenu"
+
+[when]
+kinds = ["file", "folder"]
+min_items = 1
+
+[run]
+runtime = "bash"
+entrypoint = "run.sh"
+mode = "whole-selection"
+on_error = "continue"
+jobs_panel = "on-error"
+working_directory = "parent"
+confirm = false

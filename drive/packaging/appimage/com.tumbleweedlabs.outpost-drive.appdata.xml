@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.tumbleweedlabs.outpost-drive</id>
+  <metadata_license>Apache-2.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Outpost Drive</name>
+  <summary>Access and manage your Outpost Drive files, offline folders, and sync status</summary>
+  <description>
+    <p>
+      Outpost Drive mounts your Outpost Drive files and Notes folder as a native
+      user-space FUSE3 folder (~/Outpost Drive) with on-demand caching, Available
+      Offline folders, Pending Changes, Sync Conflict resolution, and Share Links.
+    </p>
+  </description>
+  <launchable type="desktop-id">outpost-drive.desktop</launchable>
+  <url type="homepage">https://github.com/tumbleweedlabs/outpost</url>
+  <url type="help">https://github.com/tumbleweedlabs/outpost/blob/main/docs/outpost-drive-install.md</url>
+  <provides>
+    <binary>outpost-drive</binary>
+    <binary>outpost-drive-ui</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>
