@@ -436,7 +436,7 @@ Compatibility warnings from your Outpost Instance itself are always shown so you
    outpost-drive logout
    ```
 
-   If you have unsent **Pending Changes** or unresolved **Sync Conflicts**, `logout` stops and lets you either wait for sync, export copies to `~/Outpost Drive (Unsaved Backup)` (`outpost-drive logout --export-unsaved`), or discard them (`outpost-drive logout --discard`).
+   If you have unsent **Pending Changes**, unresolved **Sync Conflicts**, or a `.git` folder inside your Drive (these never sync, so this device has the only copy), `logout` stops and lets you either wait for sync, export copies to `~/Outpost Drive (Unsaved Backup)` (`outpost-drive logout --export-unsaved`), or discard them (`outpost-drive logout --discard`).
 
 2. **Stop and disable the user service:**
 

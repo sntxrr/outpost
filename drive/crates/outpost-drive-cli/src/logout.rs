@@ -3,6 +3,8 @@
 //! bounded OAuth token revocation, and local storage wipe (Ticket #1296 / ADR-0039).
 
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -27,22 +29,82 @@ const MAX_EXPORT_NAME_COLLISIONS: usize = 10_000;
 pub struct UnsavedWorkCounts {
     pub pending_changes: usize,
     pub conflicts: usize,
+    /// `.git` entries, which never sync and so exist only on this device.
+    pub git_folders: usize,
 }
 
 impl UnsavedWorkCounts {
     pub fn has_unsaved(self) -> bool {
-        self.pending_changes > 0 || self.conflicts > 0
+        self.pending_changes > 0 || self.conflicts > 0 || self.git_folders > 0
     }
 }
 
-/// Counts unsent `Pending Changes` and unresolved conflicts for `storage`.
+impl fmt::Display for UnsavedWorkCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parts: Vec<String> = [
+            (self.pending_changes, "Pending Changes"),
+            (self.conflicts, "unresolved conflicts"),
+            (self.git_folders, "never-synced .git folder(s)"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+        f.write_str(&parts.join(", "))
+    }
+}
+
+/// Counts unsent `Pending Changes`, unresolved conflicts, and local-only `.git`
+/// folders for `storage`.
 pub fn count_unsaved_work(storage: &AccountStorage) -> Result<UnsavedWorkCounts> {
     let pending_changes = storage.list_pending_changes()?.len();
     let conflicts = storage.list_conflicts()?.len();
     Ok(UnsavedWorkCounts {
         pending_changes,
         conflicts,
+        git_folders: list_local_git_folders(storage.paths())?.len(),
     })
+}
+
+/// Returns the sorted Drive-relative path of every `.git` entry in the local-only
+/// ignored tree. The rest of that tree is disposable (`.DS_Store`, editor locks,
+/// partial downloads), but `.git` can hold commits that were never pushed.
+pub fn list_local_git_folders(paths: &AccountStoragePaths) -> Result<Vec<PathBuf>> {
+    let root = paths.local_ignored_dir();
+    let mut found = Vec::new();
+    let mut pending_dirs = vec![PathBuf::new()];
+    while let Some(rel_dir) = pending_dirs.pop() {
+        for (name, file_type) in read_dir_entries(&root.join(&rel_dir))? {
+            let rel = rel_dir.join(&name);
+            if name == ".git" {
+                found.push(rel);
+            } else if file_type.is_dir() {
+                pending_dirs.push(rel);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Lists `dir` without following symlinks. A missing directory is empty.
+fn read_dir_entries(dir: &Path) -> Result<Vec<(OsString, fs::FileType)>> {
+    let io_err = |source| CliError::Io {
+        path: Some(dir.to_path_buf()),
+        source,
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io_err(source)),
+    };
+    entries
+        .map(|entry| {
+            let entry = entry.map_err(io_err)?;
+            let file_type = entry.file_type().map_err(io_err)?;
+            Ok((entry.file_name(), file_type))
+        })
+        .collect()
 }
 
 /// Validates that `export_dir` is an absolute, non-symlink path outside the Drive
@@ -145,8 +207,9 @@ fn resolve_with_canonical_ancestor(path: &Path) -> PathBuf {
     normalize_lexical_path(path)
 }
 
-/// Exports every staged unsent `Pending Change` payload and unresolved conflict's
-/// local copy (and staged server copy when present) into `export_dir`.
+/// Exports every staged unsent `Pending Change` payload, unresolved conflict's
+/// local copy (and staged server copy when present), and local-only `.git` folder
+/// into `export_dir`.
 ///
 /// Fails closed (returning `Err` so logout aborts BEFORE wiping) if any expected
 /// payload or conflict copy is missing, unreadable, traverses symlinks, or cannot
@@ -238,7 +301,112 @@ pub fn export_unsaved_copies(
         }
     }
 
+    let ignored_root = storage.paths().local_ignored_dir();
+    for rel in list_local_git_folders(storage.paths())? {
+        exported += export_git_entry(export_dir, &ignored_root.join(&rel), &rel)?;
+    }
+
     Ok(exported)
+}
+
+/// Copies one `.git` entry and returns the number of files written. A folder always
+/// goes into a new directory, so two repositories are never merged into each other.
+fn export_git_entry(export_dir: &Path, src: &Path, rel: &Path) -> Result<usize> {
+    let meta = fs::symlink_metadata(src).map_err(|source| CliError::Io {
+        path: Some(src.to_path_buf()),
+        source,
+    })?;
+    if !meta.is_dir() {
+        copy_file_unique_0600(export_dir, rel, src)?;
+        return Ok(1);
+    }
+
+    let mut target = rel.to_path_buf();
+    let mut attempt = 1;
+    while fs::symlink_metadata(export_dir.join(&target)).is_ok() {
+        attempt += 1;
+        if attempt > MAX_EXPORT_NAME_COLLISIONS {
+            return Err(CliError::Config(format!(
+                "failed to find unused backup folder name for {}",
+                rel.display()
+            )));
+        }
+        target = append_filename_tag(rel, &format!(" ({attempt})"));
+    }
+
+    let mut copied = 0usize;
+    let mut pending_dirs = vec![PathBuf::new()];
+    while let Some(sub) = pending_dirs.pop() {
+        // Created even when empty: git needs `refs/` to recognise a repository.
+        ensure_real_subdir(export_dir, &target.join(&sub))?;
+        for (name, file_type) in read_dir_entries(&src.join(&sub))? {
+            let sub_path = sub.join(&name);
+            if file_type.is_dir() {
+                pending_dirs.push(sub_path);
+            } else if file_type.is_file() {
+                let from = src.join(&sub_path);
+                let dest = copy_file_unique_0600(export_dir, &target.join(&sub_path), &from)?;
+                keep_owner_exec_bit(&from, &dest)?;
+                copied += 1;
+            } else {
+                return Err(CliError::Config(format!(
+                    "cannot export {}: not a regular file or folder",
+                    src.join(&sub_path).display()
+                )));
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Makes `dest` executable by its owner when `src` is, so Git hooks keep working.
+#[cfg(unix)]
+fn keep_owner_exec_bit(src: &Path, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let apply = || -> io::Result<()> {
+        if fs::metadata(src)?.permissions().mode() & 0o100 != 0 {
+            fs::set_permissions(dest, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    };
+    apply().map_err(|source| CliError::Io {
+        path: Some(dest.to_path_buf()),
+        source,
+    })
+}
+
+#[cfg(not(unix))]
+fn keep_owner_exec_bit(_src: &Path, _dest: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Cheap change marker per `.git` entry (file count, bytes, newest mtime), so sign-out
+/// can tell whether one changed after it was exported.
+pub fn git_folder_fingerprints(paths: &AccountStoragePaths) -> Result<Vec<String>> {
+    let root = paths.local_ignored_dir();
+    let mut out = Vec::new();
+    for rel in list_local_git_folders(paths)? {
+        let (mut files, mut bytes, mut newest) = (0u64, 0u64, None);
+        let mut pending_paths = vec![root.join(&rel)];
+        while let Some(path) = pending_paths.pop() {
+            let io_err = |source| CliError::Io {
+                path: Some(path.clone()),
+                source,
+            };
+            let meta = fs::symlink_metadata(&path).map_err(io_err)?;
+            newest = newest.max(Some(meta.modified().map_err(io_err)?));
+            if meta.is_dir() {
+                for (name, _) in read_dir_entries(&path)? {
+                    pending_paths.push(path.join(name));
+                }
+            } else {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+        out.push(format!("g:{}:{files}:{bytes}:{newest:?}", rel.display()));
+    }
+    Ok(out)
 }
 
 fn resolve_conflict_local_source(
@@ -684,5 +852,102 @@ mod tests {
             .unwrap();
         let export_dir = tmp.path().join("safe-backup");
         assert!(export_unsaved_copies(&storage, Some(&mp), &export_dir).is_err());
+    }
+
+    fn storage_with_git_repo(tmp: &Path) -> AccountStorage {
+        let roots = StorageRoots::from_xdg_dirs(tmp.join("cache"), tmp.join("data"));
+        let key = AccountKey::new(
+            InstanceUrl::parse("https://cloud.example.test").unwrap(),
+            "usr_1",
+        )
+        .unwrap();
+        let storage = AccountStorage::open(&roots, &key).unwrap();
+        let ignored = storage.paths().local_ignored_dir();
+        let git = ignored.join("Projects/app/.git");
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::create_dir_all(git.join("hooks")).unwrap();
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("hooks/pre-push"), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                git.join("hooks/pre-push"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        // Disposable junk next to it must not count as unsaved work.
+        fs::write(ignored.join(".DS_Store"), b"junk").unwrap();
+        fs::write(ignored.join("Projects/app/.main.rs.swp"), b"junk").unwrap();
+        storage
+    }
+
+    #[test]
+    fn local_git_folder_counts_as_unsaved_but_ignored_junk_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_with_git_repo(tmp.path());
+
+        let counts = count_unsaved_work(&storage).unwrap();
+        assert_eq!(counts.git_folders, 1);
+        assert!(counts.has_unsaved());
+        assert!(counts.to_string().contains("1 never-synced .git folder(s)"));
+
+        fs::remove_dir_all(
+            storage
+                .paths()
+                .local_ignored_dir()
+                .join("Projects/app/.git"),
+        )
+        .unwrap();
+        assert!(!count_unsaved_work(&storage).unwrap().has_unsaved());
+    }
+
+    #[test]
+    fn export_copies_whole_git_folder_without_merging_into_an_existing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_with_git_repo(tmp.path());
+        let export_dir = tmp.path().join("backup");
+
+        assert_eq!(
+            export_unsaved_copies(&storage, None, &export_dir).unwrap(),
+            2
+        );
+        assert_eq!(
+            export_unsaved_copies(&storage, None, &export_dir).unwrap(),
+            2
+        );
+
+        for name in [".git", ".git (2)"] {
+            let copy = export_dir.join("Projects/app").join(name);
+            assert_eq!(
+                fs::read(copy.join("HEAD")).unwrap(),
+                b"ref: refs/heads/main\n"
+            );
+            assert!(copy.join("refs/heads").is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &str| fs::metadata(copy.join(p)).unwrap().permissions().mode();
+                assert_eq!(mode("HEAD") & 0o777, 0o600);
+                assert_eq!(mode("hooks/pre-push") & 0o777, 0o700);
+            }
+        }
+        assert!(!export_dir.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn git_fingerprint_changes_when_a_commit_lands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_with_git_repo(tmp.path());
+        let before = git_folder_fingerprints(storage.paths()).unwrap();
+        assert_eq!(before, git_folder_fingerprints(storage.paths()).unwrap());
+
+        let git = storage
+            .paths()
+            .local_ignored_dir()
+            .join("Projects/app/.git");
+        fs::write(git.join("refs/heads/main"), b"0123abcd\n").unwrap();
+        assert_ne!(before, git_folder_fingerprints(storage.paths()).unwrap());
     }
 }

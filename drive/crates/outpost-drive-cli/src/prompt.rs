@@ -97,45 +97,35 @@ impl Drop for TerminalEchoGuard<'_> {
     }
 }
 
-/// Prompts interactively for the three ADR-0039 logout options when unsent
-/// `Pending Changes` or unresolved conflicts exist.
+/// Prompts interactively for the three ADR-0039 logout options after sign-out was
+/// refused. `refusal` says what would be lost, up to its first `;` (the rest lists
+/// CLI flags, which the options below replace).
 pub fn prompt_logout_choice(
-    pending_changes: usize,
-    conflicts: usize,
+    refusal: &str,
     default_backup_dir: &Path,
 ) -> Result<LogoutPromptChoice> {
     let stdin = io::stdin();
     let stderr = io::stderr();
-    prompt_logout_choice_with_io(
-        pending_changes,
-        conflicts,
-        default_backup_dir,
-        stdin.lock(),
-        stderr.lock(),
-    )
+    prompt_logout_choice_with_io(refusal, default_backup_dir, stdin.lock(), stderr.lock())
 }
 
 /// Deterministic testable core for [`prompt_logout_choice`].
 pub fn prompt_logout_choice_with_io<R: BufRead, W: Write>(
-    pending_changes: usize,
-    conflicts: usize,
+    refusal: &str,
     default_backup_dir: &Path,
     mut reader: R,
     mut writer: W,
 ) -> Result<LogoutPromptChoice> {
+    let summary = refusal.split(';').next().unwrap_or(refusal);
+    writeln!(writer, "{summary}.").map_err(|source| CliError::Io { path: None, source })?;
     writeln!(
         writer,
-        "Unsaved local work detected: {pending_changes} Pending Changes, {conflicts} unresolved conflicts."
+        "  [1] Cancel sign-out (Pending Changes keep syncing; .git folders never do)"
     )
-    .map_err(|source| CliError::Io {
-        path: None,
-        source,
-    })?;
-    writeln!(writer, "  [1] Wait to sync (cancel sign-out)")
-        .map_err(|source| CliError::Io { path: None, source })?;
+    .map_err(|source| CliError::Io { path: None, source })?;
     writeln!(
         writer,
-        "  [2] Export unsent copies to {}/ and sign out",
+        "  [2] Export copies to {}/ and sign out",
         default_backup_dir.display()
     )
     .map_err(|source| CliError::Io { path: None, source })?;
@@ -269,32 +259,34 @@ mod tests {
     #[test]
     fn logout_prompt_handles_all_three_choices_and_eof_safely() {
         let dir = Path::new("/home/alice/Outpost Drive (Unsaved Backup)");
+        let refusal = "cannot sign out: 2 Pending Changes exist; pass --discard";
 
         let mut out = Vec::new();
         assert_eq!(
-            prompt_logout_choice_with_io(2, 1, dir, &b"1\n"[..], &mut out).unwrap(),
+            prompt_logout_choice_with_io(refusal, dir, &b"1\n"[..], &mut out).unwrap(),
             LogoutPromptChoice::WaitToSync
         );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("2 Pending Changes"));
+        assert!(!text.contains("--discard"));
         assert!(text.contains("Outpost Drive (Unsaved Backup)"));
 
         let mut out2 = Vec::new();
         assert_eq!(
-            prompt_logout_choice_with_io(1, 0, dir, &b"2\n"[..], &mut out2).unwrap(),
+            prompt_logout_choice_with_io(refusal, dir, &b"2\n"[..], &mut out2).unwrap(),
             LogoutPromptChoice::ExportAndSignOut
         );
 
         let mut out3 = Vec::new();
         assert_eq!(
-            prompt_logout_choice_with_io(0, 1, dir, &b"3\n"[..], &mut out3).unwrap(),
+            prompt_logout_choice_with_io(refusal, dir, &b"3\n"[..], &mut out3).unwrap(),
             LogoutPromptChoice::DiscardAndSignOut
         );
 
         // EOF fails safe to WaitToSync (never silently discarding user work).
         let mut out4 = Vec::new();
         assert_eq!(
-            prompt_logout_choice_with_io(3, 0, dir, &b""[..], &mut out4).unwrap(),
+            prompt_logout_choice_with_io(refusal, dir, &b""[..], &mut out4).unwrap(),
             LogoutPromptChoice::WaitToSync
         );
     }

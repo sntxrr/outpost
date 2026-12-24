@@ -77,8 +77,8 @@ use crate::dbus::{try_register_session_dbus, DbusDaemonBridge, DBUS_WELL_KNOWN_N
 use crate::error::{CliError, Result};
 use crate::lock::{InstanceLock, DAEMON_LOCK_FILENAME};
 use crate::logout::{
-    count_unsaved_work, export_unsaved_copies, revoke_and_wipe_account, validate_export_dir,
-    wipe_account_dirs_and_config,
+    count_unsaved_work, export_unsaved_copies, git_folder_fingerprints, revoke_and_wipe_account,
+    validate_export_dir, wipe_account_dirs_and_config,
 };
 use crate::open_ui::{run_open_ui, OpenUiOptions, OFFLINE_MANAGER_UI_PLUGIN_ID};
 use crate::sd_notify;
@@ -1949,8 +1949,7 @@ impl DaemonIpcHandler {
                 return Err(IpcError::Remote {
                     code: "unsaved_changes".to_string(),
                     message: format!(
-                        "cannot sign out: {} Pending Changes and {} unresolved conflicts exist; wait to sync, pass --export-unsaved <dir>, or pass --discard",
-                        initial_counts.pending_changes, initial_counts.conflicts
+                        "cannot sign out: {initial_counts} exist; wait to sync, pass --export-unsaved <dir>, or pass --discard"
                     ),
                 });
             }
@@ -2014,8 +2013,7 @@ impl DaemonIpcHandler {
                 return Err(IpcError::Remote {
                     code: "unsaved_changes".to_string(),
                     message: format!(
-                        "cannot sign out: {} Pending Changes and {} unresolved conflicts appeared before unmount; wait to sync, pass --export-unsaved <dir>, or pass --discard",
-                        final_counts.pending_changes, final_counts.conflicts
+                        "cannot sign out: {final_counts} appeared before unmount; wait to sync, pass --export-unsaved <dir>, or pass --discard"
                     ),
                 });
             }
@@ -2142,8 +2140,7 @@ impl DaemonIpcHandler {
             return Err(IpcError::Remote {
                 code: "unsaved_changes".to_string(),
                 message: format!(
-                    "cannot sign out: {} Pending Changes and {} unresolved conflicts exist on this locked account; pass --export-unsaved <dir> or --discard",
-                    counts.pending_changes, counts.conflicts
+                    "cannot sign out: {counts} exist on this locked account; pass --export-unsaved <dir> or --discard"
                 ),
             });
         }
@@ -4348,6 +4345,7 @@ fn unsaved_work_fingerprint(storage: &AccountStorage) -> Result<Vec<String>> {
     for c in storage.list_conflicts()? {
         fp.push(format!("c:{}:{}:{}", c.id, c.created_at, c.reason));
     }
+    fp.extend(git_folder_fingerprints(storage.paths())?);
     fp.sort();
     Ok(fp)
 }
@@ -4887,6 +4885,40 @@ mod tests {
             daemon.account.read().unwrap().is_some(),
             "failed export must NOT detach active account!"
         );
+    }
+
+    #[tokio::test]
+    async fn handle_logout_blocks_on_local_git_folder_and_keeps_it() {
+        let (_tmp, daemon, runtime) = test_daemon_and_runtime("http://127.0.0.1:9");
+        let git = runtime
+            .storage
+            .paths()
+            .local_ignored_dir()
+            .join("Projects/app/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let handler = DaemonIpcHandler {
+            daemon: Arc::clone(&daemon),
+            runtime_handle: tokio::runtime::Handle::current(),
+        };
+        let err = handler
+            .handle_logout(outpost_drive_ipc::LogoutParams::default())
+            .await
+            .expect_err("a local-only .git folder must block sign-out");
+        match err {
+            IpcError::Remote { code, message } => {
+                assert_eq!(code, "unsaved_changes");
+                assert!(
+                    message.contains("1 never-synced .git folder(s)"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(git.join("HEAD").is_file());
+        assert!(!runtime.logout_cancel.is_cancelled());
+        assert!(daemon.account.read().unwrap().is_some());
     }
 
     #[test]

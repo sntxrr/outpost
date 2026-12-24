@@ -718,7 +718,7 @@ impl OutpostFuseFs {
         let local_ignored_dir = options
             .local_ignored_dir
             .clone()
-            .unwrap_or_else(|| storage.paths().data_dir.join("local-ignored"));
+            .unwrap_or_else(|| storage.paths().local_ignored_dir());
         let local_trash_dir = options
             .local_trash_dir
             .clone()

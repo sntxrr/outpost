@@ -233,6 +233,12 @@ pub struct AccountStoragePaths {
 }
 
 impl AccountStoragePaths {
+    /// Directory holding files on the built-in ignore list (`.git/`, lock files, ...).
+    /// They exist only on this device and are never uploaded.
+    pub fn local_ignored_dir(&self) -> PathBuf {
+        self.data_dir.join("local-ignored")
+    }
+
     /// Returns a safe path inside `offline/` for storing an item's `Available Offline`
     /// bytes, rejecting empty or path-traversal IDs.
     pub fn offline_file_path(&self, item_id: &str) -> Result<PathBuf> {

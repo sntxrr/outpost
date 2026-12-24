@@ -1239,6 +1239,13 @@ mod linux_cli_harness {
             b"important offline draft saved on airplane\n",
         )
         .unwrap();
+        // `.git/` never syncs, so sign-out would delete the only copy.
+        fs::create_dir(env.mountpoint.join("Notes/.git")).unwrap();
+        fs::write(
+            env.mountpoint.join("Notes/.git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .unwrap();
 
         // Wait until status reports Pending Changes >= 1.
         let st_before_logout = env.run_cli_json(&bin, &["status"], None).await;
@@ -1256,6 +1263,10 @@ mod linux_cli_harness {
             logout_block_code,
             i32::from(exit_codes::BLOCKED_BY_GUARD),
             "logout with Pending Changes must block with exit code 4; stderr={logout_block_err}"
+        );
+        assert!(
+            logout_block_err.contains(".git folder"),
+            "blocked logout must mention the local-only .git folder; stderr={logout_block_err}"
         );
         assert!(is_mounted_in_mountinfo(&env.mountpoint));
 
@@ -1294,6 +1305,11 @@ mod linux_cli_harness {
         assert_eq!(
             exported_draft,
             b"important offline draft saved on airplane\n"
+        );
+        assert_eq!(
+            fs::read(default_backup_dir.join("Notes/.git/HEAD"))
+                .expect("exported .git folder exists in ~/Outpost Drive (Unsaved Backup)"),
+            b"ref: refs/heads/main\n"
         );
         let draft_mode = fs::metadata(default_backup_dir.join("Notes/unsaved-flight-draft.md"))
             .unwrap()

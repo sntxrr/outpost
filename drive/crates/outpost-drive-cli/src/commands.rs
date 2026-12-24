@@ -495,12 +495,9 @@ fn resolve_login_user_id(
 
 fn account_has_unsaved_work(roots: &StorageRoots, key: &AccountKey) -> bool {
     AccountStorage::open(roots, key)
-        .and_then(|s| {
-            let p = s.list_pending_changes()?.len();
-            let c = s.list_conflicts()?.len();
-            Ok(p > 0 || c > 0)
-        })
-        .unwrap_or(true)
+        .map_err(CliError::from)
+        .and_then(|s| count_unsaved_work(&s))
+        .map_or(true, |counts| counts.has_unsaved())
 }
 
 /// Pre-OAuth guard:
@@ -533,7 +530,7 @@ fn check_existing_accounts_before_oauth(
         }
         if account_has_unsaved_work(roots, &acct.account_key) {
             return Err(CliError::BlockedByGuard(format!(
-                "locked account {} on {} has unsaved Pending Changes or conflicts; sign in as {} to unlock it, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
+                "locked account {} on {} has unsaved local work (Pending Changes, conflicts, or .git folders); sign in as {} to unlock it, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
                 acct.account_key.user_id,
                 acct.account_key.instance_url,
                 acct.account_key.user_id
@@ -568,7 +565,7 @@ fn check_existing_accounts_after_oauth(
         }
         if account_has_unsaved_work(roots, &acct.account_key) {
             return Err(CliError::BlockedByGuard(format!(
-                "signed-in user ({resolved_user_id}) does not match locked account ({}) on {} which has unsaved Pending Changes or conflicts; refusing to unlock another user's local changes — sign in as {} to unlock, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
+                "signed-in user ({resolved_user_id}) does not match locked account ({}) on {} which has unsaved local work (Pending Changes, conflicts, or .git folders); refusing to unlock another user's local changes — sign in as {} to unlock, or run `outpost-drive logout --export-unsaved <dir>` / `--discard` first",
                 acct.account_key.user_id,
                 acct.account_key.instance_url,
                 acct.account_key.user_id
@@ -604,20 +601,23 @@ pub async fn run_logout(
                 ));
             }
 
-            let (export_dir, discard) = resolve_logout_disposition(
-                status.sync.pending_changes_count,
-                status.sync.conflicts_count,
-                explicit_export_dir,
-                args.discard,
-                json,
-            )?;
-
-            let result: LogoutResult = client
-                .request_typed(IpcRequest::Logout(LogoutParams {
-                    export_unsaved_dir: export_dir.map(|p| p.display().to_string()),
-                    discard,
-                }))
-                .await?;
+            // Ask without a choice first: the daemon refuses, before touching the mount,
+            // when anything would be lost, and its message lists everything at stake.
+            let has_explicit_choice = explicit_export_dir.is_some() || args.discard;
+            let first_try = client
+                .request_typed(logout_request(explicit_export_dir, args.discard))
+                .await;
+            let result: LogoutResult = match first_try {
+                Err(outpost_drive_ipc::IpcError::Remote { code, message })
+                    if code == "unsaved_changes" && !has_explicit_choice =>
+                {
+                    let (export_dir, discard) = resolve_logout_disposition(&message, json)?;
+                    client
+                        .request_typed(logout_request(export_dir, discard))
+                        .await?
+                }
+                other => other?,
+            };
 
             print_logout_result(&result, json)?;
             return Ok(());
@@ -664,13 +664,14 @@ pub async fn run_logout(
     let storage = AccountStorage::open(&roots, &account_key)?;
     let is_locked = storage.lock_status()?.locked;
     let counts = count_unsaved_work(&storage)?;
-    let (export_dir, _discard) = resolve_logout_disposition(
-        counts.pending_changes,
-        counts.conflicts,
-        explicit_export_dir,
-        args.discard,
-        json,
-    )?;
+    let export_dir = if explicit_export_dir.is_some() || args.discard || !counts.has_unsaved() {
+        explicit_export_dir
+    } else {
+        let refusal = format!(
+            "cannot sign out: {counts} exist; wait to sync, pass --export-unsaved <dir>, or pass --discard"
+        );
+        resolve_logout_disposition(&refusal, json)?.0
+    };
 
     let mountpoint = cfg.resolved_mountpoint().ok();
     let validated_export_dir = match export_dir {
@@ -771,28 +772,23 @@ pub async fn run_logout(
     print_logout_result(&result, json)
 }
 
-fn resolve_logout_disposition(
-    pending_changes: usize,
-    conflicts: usize,
-    explicit_export_dir: Option<PathBuf>,
-    explicit_discard: bool,
-    json: bool,
-) -> Result<(Option<PathBuf>, bool)> {
-    if explicit_export_dir.is_some() || explicit_discard {
-        return Ok((explicit_export_dir, explicit_discard));
-    }
+fn logout_request(export_dir: Option<PathBuf>, discard: bool) -> IpcRequest {
+    IpcRequest::Logout(LogoutParams {
+        export_unsaved_dir: export_dir.map(|p| p.display().to_string()),
+        discard,
+    })
+}
 
-    if pending_changes == 0 && conflicts == 0 {
-        return Ok((None, false));
-    }
-
+/// Turns a refused sign-out into an export dir or discard choice by asking on a
+/// terminal, or fails with `refusal` when nobody can be asked.
+fn resolve_logout_disposition(refusal: &str, json: bool) -> Result<(Option<PathBuf>, bool)> {
     if !json && io::stdin().is_terminal() {
         let default_dir = default_unsaved_backup_dir()?;
-        match prompt_logout_choice(pending_changes, conflicts, &default_dir)? {
+        match prompt_logout_choice(refusal, &default_dir)? {
             LogoutPromptChoice::WaitToSync => {
-                return Err(CliError::BlockedByGuard(format!(
-                    "sign-out cancelled to wait for {pending_changes} Pending Changes and {conflicts} unresolved conflicts to sync"
-                )));
+                return Err(CliError::BlockedByGuard(
+                    "sign-out cancelled; nothing was deleted".to_string(),
+                ));
             }
             LogoutPromptChoice::ExportAndSignOut => {
                 return Ok((Some(default_dir), false));
@@ -803,9 +799,7 @@ fn resolve_logout_disposition(
         }
     }
 
-    Err(CliError::BlockedByGuard(format!(
-        "cannot sign out: {pending_changes} Pending Changes and {conflicts} unresolved conflicts exist; wait to sync, pass --export-unsaved <dir>, or pass --discard"
-    )))
+    Err(CliError::BlockedByGuard(refusal.to_string()))
 }
 
 fn print_logout_result(result: &LogoutResult, json: bool) -> Result<()> {
