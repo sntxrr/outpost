@@ -211,16 +211,14 @@ describe('MailActionQueue', () => {
     expect(e2.state).toBe('queued');
     expect(e3.state).toBe('queued');
 
-    const onBeforeServerUndo = vi.fn();
     const onRestored = vi.fn();
     const onError = vi.fn();
     const onAlreadySuperseded = vi.fn();
 
     // Undo msg_2 while it is still queued.
-    await queue.undo(e2.id, { onBeforeServerUndo, onRestored, onError, onAlreadySuperseded });
+    await queue.undo(e2.id, { onRestored, onError, onAlreadySuperseded });
 
     expect(e2.state).toBe('cancelled');
-    expect(onBeforeServerUndo).not.toHaveBeenCalled();
     expect(undoMovesSpy).not.toHaveBeenCalled();
     expect(onRestored).toHaveBeenCalledWith(makeUndoPoint('msg_2'));
     expect(queue.isRowHiddenInScope('msg_2', inboxScope)).toBe(false);
@@ -270,16 +268,13 @@ describe('MailActionQueue', () => {
       onSucceeded,
     });
 
-    const onBeforeServerUndo = vi.fn();
     const onRestored = vi.fn();
     const undoPromise = queue.undo(entry.id, {
-      onBeforeServerUndo,
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
     });
 
-    expect(onBeforeServerUndo).toHaveBeenCalledTimes(1);
     expect(undoMovesSpy).not.toHaveBeenCalled();
 
     const moved: MovedMessage[] = [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }];
@@ -323,7 +318,6 @@ describe('MailActionQueue', () => {
     });
 
     const undoPromise = queue.undo(entry.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
@@ -434,13 +428,11 @@ describe('MailActionQueue', () => {
     // Undo after completion succeeds and is idempotent if called twice.
     const onRestored = vi.fn();
     await queue.undo(e1.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
     });
     await queue.undo(e1.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
@@ -464,13 +456,112 @@ describe('MailActionQueue', () => {
 
     const onAlreadySuperseded = vi.fn();
     await queue.undo(e2.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored: vi.fn(),
       onError: vi.fn(),
       onAlreadySuperseded,
     });
     expect(onAlreadySuperseded).toHaveBeenCalledTimes(1);
     expect(undoMovesSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('unhides a running/settling row and settles the entry when Undo fails or is superseded', async () => {
+    const firstExec = deferred<MailActionResult>();
+    const secondExec = deferred<MailActionResult>();
+    let latestToken = 0;
+    const undoError = new Error('Server rejected undo');
+    const undoMovesSpy = vi.fn(async () => {
+      throw undoError;
+    });
+
+    const queue = new MailActionQueue({
+      execute: () => firstExec.promise,
+      undoMoves: undoMovesSpy,
+      claimMoves: () => ++latestToken,
+      stillUndoable: (token, moved) => (token === latestToken ? moved : []),
+    });
+
+    // Case 1: Undo requested while move is still running, then server Undo fails.
+    const e1 = queue.enqueue({
+      action: 'trash',
+      rows: [makeRow('msg_1')],
+      request: { action: 'trash', rowIDs: ['msg_1'], folderID: 'mfl_inbox' },
+      keepInActiveList: false,
+      removesFromViews: true,
+      sourceScopeKey: inboxScope.scopeKey,
+      before: makeUndoPoint('msg_1'),
+      toastID: 'toast-1',
+    });
+    expect(e1.state).toBe('running');
+    expect(queue.isRowHiddenInScope('msg_1', inboxScope)).toBe(true);
+
+    const onError = vi.fn();
+    const onRestored = vi.fn();
+    const undo1 = queue.undo(e1.id, {
+      onRestored,
+      onError,
+      onAlreadySuperseded: vi.fn(),
+    });
+
+    firstExec.resolve({
+      message_ids: ['msg_1'],
+      moved: [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }],
+    });
+    await undo1;
+    await flushMicrotasks();
+
+    expect(onError).toHaveBeenCalledWith(undoError);
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(e1.state).toBe('succeeded');
+    expect(queue.isRowHiddenInScope('msg_1', inboxScope)).toBe(false);
+    expect(queue.getHiddenEntries()).toHaveLength(0);
+
+    // Case 2: Undo requested while move is settling, then superseded before server Undo runs.
+    const drainHold = deferred<void>();
+    const settlingQueue = new MailActionQueue({
+      execute: () => secondExec.promise,
+      undoMoves: undoMovesSpy,
+      claimMoves: () => ++latestToken,
+      stillUndoable: (token, moved) => (token === latestToken ? moved : []),
+      onDrain: () => drainHold.promise,
+    });
+    const e2 = settlingQueue.enqueue({
+      action: 'trash',
+      rows: [makeRow('msg_2')],
+      request: { action: 'trash', rowIDs: ['msg_2'], folderID: 'mfl_inbox' },
+      keepInActiveList: false,
+      removesFromViews: true,
+      sourceScopeKey: inboxScope.scopeKey,
+      before: makeUndoPoint('msg_2'),
+      toastID: 'toast-2',
+    });
+
+    secondExec.resolve({
+      message_ids: ['msg_2'],
+      moved: [{ message_id: 'msg_2', from_folder_id: 'mfl_inbox', was_unread: true }],
+    });
+    await e2.donePromise;
+    expect(e2.state).toBe('settling');
+    expect(settlingQueue.isRowHiddenInScope('msg_2', inboxScope)).toBe(true);
+
+    // Supersede the move's claim token while the entry is still settling.
+    latestToken += 1;
+
+    const onAlreadySuperseded = vi.fn();
+    await settlingQueue.undo(e2.id, {
+      onRestored: vi.fn(),
+      onError: vi.fn(),
+      onAlreadySuperseded,
+    });
+
+    // Assert before drainHold resolves so drain()'s finally block cannot mask
+    // a missing settleHiddenEntry() call in the superseded Undo branch.
+    expect(onAlreadySuperseded).toHaveBeenCalledTimes(1);
+    expect(e2.state).toBe('succeeded');
+    expect(settlingQueue.isRowHiddenInScope('msg_2', inboxScope)).toBe(false);
+    expect(settlingQueue.getHiddenEntries()).toHaveLength(0);
+
+    drainHold.resolve();
+    await flushMicrotasks();
   });
 });
 
@@ -643,6 +734,64 @@ describe('getMailActionQueue cache integration', () => {
       const trashData = queryClient.getQueryData<InfiniteData<Page>>(trashKey);
       expect(inboxData?.pages[0]?.items.map((it) => it.id)).toEqual(['msg_2']);
       expect(trashData?.pages[0]?.items.map((it) => it.id)).toEqual(['msg_1']);
+    } finally {
+      postSpy.mockRestore();
+    }
+  });
+
+  it('strips flat palette/contact mail search caches alongside paginated search caches without throwing (#1336)', async () => {
+    const postSpy = vi.spyOn(apiClient, 'POST').mockResolvedValue({
+      data: {
+        message_ids: ['msg_1'],
+        moved: [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }],
+      },
+      error: undefined,
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    try {
+      const queryClient = new QueryClient();
+      const paletteSearchKey = ['mail', 'usr_1', 'search', 'palette', 'a', 5, false, 'UTC'] as const;
+      const contactSearchKey = ['mail', 'usr_1', 'search', 'contact', 'with:"rowan@grove.example"', 'UTC'] as const;
+      const infiniteSearchKey = ['mail', 'usr_1', 'search', 'alder', 'UTC'] as const;
+
+      type FlatPage = { items: { id: string }[] };
+      queryClient.setQueryData<FlatPage>(paletteSearchKey, {
+        items: [{ id: 'msg_1' }, { id: 'msg_2' }],
+      });
+      queryClient.setQueryData<FlatPage>(contactSearchKey, {
+        items: [{ id: 'msg_1' }, { id: 'msg_2' }],
+      });
+      queryClient.setQueryData<InfiniteData<FlatPage>>(infiniteSearchKey, {
+        pageParams: [undefined],
+        pages: [{ items: [{ id: 'msg_1' }, { id: 'msg_2' }] }],
+      });
+
+      const onSucceeded = vi.fn();
+      const onFailed = vi.fn();
+      const queue = getMailActionQueue(queryClient, 'usr_1');
+      const entry = queue.enqueue({
+        action: 'trash',
+        rows: [makeRow('msg_1')],
+        request: { action: 'trash', rowIDs: ['msg_1'], folderID: 'mfl_inbox' },
+        keepInActiveList: false,
+        removesFromViews: true,
+        sourceScopeKey: inboxScope.scopeKey,
+        before: makeUndoPoint('msg_1'),
+        toastID: 'toast-1',
+        onSucceeded,
+        onFailed,
+      });
+
+      const outcome = await entry.donePromise;
+      await flushMicrotasks();
+
+      expect(outcome.ok).toBe(true);
+      expect(onSucceeded).toHaveBeenCalledTimes(1);
+      expect(onFailed).not.toHaveBeenCalled();
+      expect(queryClient.getQueryData<FlatPage>(paletteSearchKey)?.items.map((it) => it.id)).toEqual(['msg_2']);
+      expect(queryClient.getQueryData<FlatPage>(contactSearchKey)?.items.map((it) => it.id)).toEqual(['msg_2']);
+      expect(queryClient.getQueryData<InfiniteData<FlatPage>>(infiniteSearchKey)?.pages[0]?.items.map((it) => it.id)).toEqual(['msg_2']);
     } finally {
       postSpy.mockRestore();
     }

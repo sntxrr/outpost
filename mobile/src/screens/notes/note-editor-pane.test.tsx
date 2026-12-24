@@ -163,7 +163,25 @@ function createNoteServer(options: { readonly outgoing?: readonly unknown[] } = 
       });
     }
     if (method === 'PUT' && url.pathname === '/api/v1/notes/nte_plan') {
-      return json({ id: 'nte_plan', etag: '"v2"' });
+      const updated = JSON.parse(text) as { content?: string };
+      const nextContent = updated.content ?? PLAN_CONTENT;
+      return json(
+        {
+          id: 'nte_plan',
+          title: 'Launch plan',
+          name: 'Launch plan.md',
+          path: 'Notes/Work/Launch plan.md',
+          rel_path: 'Work/Launch plan.md',
+          parent_id: 'itm_work',
+          note_folder_id: 'itm_root',
+          in_note_folder: true,
+          etag: '"v2"',
+          modified_at: '2026-12-10T10:02:00Z',
+          size_bytes: nextContent.length,
+        },
+        200,
+        { ETag: '"v2"' },
+      );
     }
     if (method === 'POST' && url.pathname === '/api/v1/notes') {
       const created = JSON.parse(text) as { name?: string; content?: string; parent_id?: string };

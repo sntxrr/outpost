@@ -294,6 +294,7 @@ func newArchiveBackfillTestEnv(t *testing.T, maintConcurrency int, withEmbedding
 	if err := svc.RegisterJobs(mgr); err != nil {
 		t.Fatalf("RegisterJobs: %v", err)
 	}
+	disableMailPolling(t, mgr)
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -332,6 +333,26 @@ func seedArchiveUserWorkspace(t *testing.T, store *db.Store, crypt *crypto.Servi
 		t.Fatalf("seed user/workspace %s: %v", username, err)
 	}
 	return userID, wsID
+}
+
+// disableMailPolling replaces the periodic mail poll handler with a no-op so
+// FakeClock jumps in archive-backfill tests do not enqueue competing sync jobs
+// that race for the IMAP command slot and strand a short yield defer forever.
+// Tests that explicitly exercise polling call env.enableMailPolling().
+func disableMailPolling(t *testing.T, mgr *jobs.Manager) {
+	t.Helper()
+	if err := mgr.Register(KindPollAccounts, jobs.PoolMaintenance, func(context.Context, jobs.RunContext) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("disable KindPollAccounts: %v", err)
+	}
+}
+
+func (e *archiveBackfillTestEnv) enableMailPolling() {
+	e.t.Helper()
+	if err := e.mgr.Register(KindPollAccounts, jobs.PoolMaintenance, e.svc.runPollAccountsJob); err != nil {
+		e.t.Fatalf("enable KindPollAccounts: %v", err)
+	}
 }
 
 func (e *archiveBackfillTestEnv) start() {
@@ -1111,6 +1132,7 @@ func TestSearchArchiveBackfillSliceYieldsToMailPollingAndPrioritySlot(t *testing
 			}
 		}
 
+		env.enableMailPolling()
 		env.start()
 		env.syncAccountNow(env.wsID, env.userID, acct.ID)
 
@@ -1371,6 +1393,7 @@ func TestSearchArchiveBackfillRestartResumesFromSavedCursor(t *testing.T) {
 	if err := svc2.RegisterJobs(mgr2); err != nil {
 		t.Fatal(err)
 	}
+	disableMailPolling(t, mgr2)
 	t.Cleanup(func() {
 		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()

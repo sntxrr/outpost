@@ -484,8 +484,13 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
   await expect(alphaToast.getByRole('button', { name: 'Undo' })).toBeVisible();
   await expect(betaToast.getByRole('button', { name: 'Undo' })).toBeVisible();
   await alphaToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.locator('[data-testid="toast"]', { hasText: 'Undoing…' })).toHaveCount(0);
   await expect(row('Rapid alpha')).toBeVisible();
+  // Wait for alphaToast's exit transition to finish unmounting so betaToast's
+  // vertical position in the bottom-up stack has settled before clicking Undo.
+  await expect(page.locator('[data-testid="toast"]', { hasText: 'Rapid alpha' })).toHaveCount(0);
   await betaToast.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.locator('[data-testid="toast"]', { hasText: 'Undoing…' })).toHaveCount(0);
   await expect(row('Rapid beta')).toBeVisible();
 
   // 5. Bulk Trash uses "Moved <N> messages to Trash" with Undo restoring every item.

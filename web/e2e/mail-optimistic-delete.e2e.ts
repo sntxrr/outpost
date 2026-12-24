@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import {
   admin,
   connectLocalBridgeMailAccount,
@@ -62,14 +62,35 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   await rows.first().click();
   await expect(openRow).toContainText('Rapid message 01');
 
-  // Make subsequent message-detail fetches slow and serialize/delay action POSTs
-  // so deletes queue behind one another while message bodies are still loading.
-  await page.route('**/api/v1/mail/messages/msg_*', async (route) => {
-    if (route.request().method() === 'GET') {
-      await new Promise((resolve) => setTimeout(resolve, 600));
+  // Hold subsequent message-detail fetches on a release gate and serialize/delay
+  // action POSTs so deletes queue behind one another while message bodies are
+  // strictly still loading.
+  let holdBodies = true;
+  const pendingBodyReleases = new Set<() => void>();
+  const slowBodyHandler = async (route: Route) => {
+    if (holdBodies && route.request().method() === 'GET') {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          pendingBodyReleases.delete(finish);
+          resolve();
+        };
+        pendingBodyReleases.add(finish);
+      });
     }
-    await route.continue();
-  });
+    try {
+      await route.continue();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        msg.includes('Route is already handled') ||
+        msg.includes('Target page, context or browser has been closed')
+      ) {
+        return;
+      }
+      throw error;
+    }
+  };
+  await page.route('**/api/v1/mail/messages/msg_*', slowBodyHandler);
 
   let inFlight = 0;
   let maxInFlight = 0;
@@ -124,8 +145,10 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   await expect(rows.nth(0)).toContainText('Rapid message 11');
   await expect(rows.nth(1)).toContainText('Rapid message 12');
 
-  // Remove the slow-body route before inspecting Trash so assertions are snappy.
-  await page.unroute('**/api/v1/mail/messages/msg_*');
+  // Release held body fetches and remove the route before inspecting Trash so assertions are snappy.
+  holdBodies = false;
+  for (const release of [...pendingBodyReleases]) release();
+  await page.unroute('**/api/v1/mail/messages/msg_*', slowBodyHandler);
   await page.unroute('**/api/v1/mail/messages/actions');
 
   const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });
