@@ -209,6 +209,27 @@ func deleteOtherMobilePushDevicesForUserTx(
 	return appendPushDeviceDeleteChangesTx(ctx, q, clk, deleted, out)
 }
 
+func deleteOtherMobilePushDevicesExceptFamilyTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	clk clock.Clock,
+	userID, keepFamilyID string,
+	out *[]wsync.Change,
+) error {
+	rows, err := q.DeleteOtherMobilePushDevicesExceptFamily(ctx, sqlcgen.DeleteOtherMobilePushDevicesExceptFamilyParams{
+		UserID:       userID,
+		KeepFamilyID: keepFamilyID,
+	})
+	if err != nil {
+		return err
+	}
+	deleted := make([]deletedPushDevice, len(rows))
+	for i, r := range rows {
+		deleted[i] = deletedPushDevice{id: r.ID, workspaceID: r.WorkspaceID}
+	}
+	return appendPushDeviceDeleteChangesTx(ctx, q, clk, deleted, out)
+}
+
 func deleteAllAPIMobilePushDevicesForUserTx(
 	ctx context.Context,
 	q *sqlcgen.Queries,

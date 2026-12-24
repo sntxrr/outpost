@@ -259,6 +259,16 @@ WHERE oauth_family_id IN (
 )
 RETURNING id, workspace_id;
 
+-- name: DeleteOtherMobilePushDevicesExceptFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = sqlc.arg(user_id)
+      AND f.purpose = 'api'
+      AND f.id != sqlc.arg(keep_family_id)
+)
+RETURNING id, workspace_id;
+
 -- name: DeleteAllAPIMobilePushDevicesForUser :many
 DELETE FROM mobile_push_devices
 WHERE oauth_family_id IN (

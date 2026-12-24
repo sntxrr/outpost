@@ -12,6 +12,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -207,7 +208,9 @@ func (s *Service) SignOutOtherDevices(ctx context.Context, p *authctx.Principal,
 	nowStr := db.FormatTime(s.clock.Now().UTC())
 	var revokedSessionIDs []string
 	var revokedFamilies []RevokedOAuthFamily
+	var pushChanges []wsync.Change
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
 		}
@@ -249,11 +252,11 @@ func (s *Service) SignOutOtherDevices(ctx context.Context, p *authctx.Principal,
 			}
 		}
 		if keepSessionID != "" {
-			if err := deleteOtherPushSubscriptionsTx(ctx, q, p.UserID, keepSessionID); err != nil {
+			if err := deleteOtherPushSubscriptionsTx(ctx, q, s.clock, p.UserID, keepSessionID, &pushChanges); err != nil {
 				return err
 			}
 		} else {
-			if err := deletePushSubscriptionsForUserTx(ctx, q, p.UserID); err != nil {
+			if err := deletePushSubscriptionsForUserTx(ctx, q, s.clock, p.UserID, &pushChanges); err != nil {
 				return err
 			}
 		}
@@ -265,6 +268,8 @@ func (s *Service) SignOutOtherDevices(ctx context.Context, p *authctx.Principal,
 			Reason:      OAuthTeardownReasonBulkDevicesRevoked,
 			ClientIP:    clientIP,
 			NowStr:      nowStr,
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		}
 		if p.AuthKind == authctx.AuthKindSession {
@@ -281,6 +286,7 @@ func (s *Service) SignOutOtherDevices(ctx context.Context, p *authctx.Principal,
 		s.disconnectCredential(sid, OAuthTeardownReasonBulkDevicesRevoked)
 	}
 	s.finishOAuthFamilyTeardown(revokedFamilies)
+	s.notifyWorkspaceChanges(pushChanges)
 	return nil
 }
 

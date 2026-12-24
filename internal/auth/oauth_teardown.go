@@ -571,6 +571,9 @@ func teardownOtherAPIOAuthFamiliesForUserTx(ctx context.Context, q *sqlcgen.Quer
 }
 
 func teardownOtherAPIOAuthFamiliesExceptFamilyTx(ctx context.Context, q *sqlcgen.Queries, userID, keepFamilyID string, params oauthTeardownParams) ([]RevokedOAuthFamily, error) {
+	if err := deleteOtherMobilePushDevicesExceptFamilyTx(ctx, q, params.Clock, userID, keepFamilyID, params.PushChanges); err != nil {
+		return nil, err
+	}
 	driveHashes, err := collectDriveRefreshHashesByUser(ctx, q, userID)
 	if err != nil {
 		return nil, err
