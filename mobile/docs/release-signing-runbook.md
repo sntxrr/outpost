@@ -164,7 +164,7 @@ Every step in `.github/workflows/mobile-release.yml` can be run locally from a m
    ```
 3. **Build, check native manifests, sign, and upload iOS:**
    - `mobile/scripts/release-ios.sh` runs prebuild, invokes `mobile/scripts/check-prebuilt-manifest.mjs` with `OUTPOST_REQUIRE_TEAM_ID=1`, imports the `.p12` into an ephemeral temporary Keychain (leaving your login Keychain untouched and deleting the temporary Keychain on exit), runs `xcodebuild archive` + `-exportArchive -allowProvisioningUpdates`, and uploads to TestFlight Internal.
-   - Pass `OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1` only after Apple approves the `com.apple.developer.usernotifications.filtering` entitlement for `com.tumbleweedlabs.outpost.notification-service` (off by default).
+   - Keep `iosNotificationFiltering: false` (default — do not pass `OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1`): Apple declined request `28HV8QA45M` (`com.apple.developer.usernotifications.filtering`), and standard zero-content `OutpostNotificationService` hydration works in full without it. Only `V4FM4KPRF5` (`iosMailClient`) gates `1.0.0`.
    ```sh
    OUTPOST_REQUIRE_TEAM_ID=1 mobile/scripts/release-ios.sh
    ```

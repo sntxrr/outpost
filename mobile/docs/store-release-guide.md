@@ -79,12 +79,12 @@ Fixed app identities live in [`mobile/identity.manifest.json`](../identity.manif
 
 ### Apple Managed Entitlements
 
-Two iOS entitlements require one-time Apple approval and are controlled by committed boolean flags in [`mobile/identity.manifest.json`](../identity.manifest.json) (where unset env honors the committed manifest value so `mobile-v*` tag pushes need zero manual workflow flags):
+Apple managed entitlements are controlled by committed boolean flags in [`mobile/identity.manifest.json`](../identity.manifest.json) (where unset env honors the committed manifest value so `mobile-v*` tag pushes need zero manual workflow flags). Only `V4FM4KPRF5` (`com.apple.developer.mail-client`) gates the iOS `1.0.0` App Store release; Apple declined `28HV8QA45M` (`com.apple.developer.usernotifications.filtering`) as outside its E2EE-messaging scope, and standard zero-content Notification Service Extension (`OutpostNotificationService`) hydration works in full without any special entitlement ([ADR-0026](../../docs/adr/0026-push-notifications.md)):
 
 | Apple Request ID | Entitlement | Target | Manifest Flag | Status Gate |
 | --- | --- | --- | --- | --- |
-| `28HV8QA45M` | `com.apple.developer.usernotifications.filtering` | `com.tumbleweedlabs.outpost.notification-service` | `iosNotificationFiltering` | Hold final App Store `1.0.0` submission until approved & flipped to `true` |
 | `V4FM4KPRF5` | `com.apple.developer.mail-client` | `com.tumbleweedlabs.outpost` | `iosMailClient` | Hold final App Store `1.0.0` submission until approved & flipped to `true` |
+| `28HV8QA45M` | `com.apple.developer.usernotifications.filtering` | `com.tumbleweedlabs.outpost.notification-service` | `iosNotificationFiltering` | Declined by Apple / unused — stays `false` (not a `1.0.0` gate; standard zero-content NSE hydration requires no special entitlement) |
 
 ### Public Release Sequence
 
@@ -95,16 +95,16 @@ Two iOS entitlements require one-time Apple approval and are controlled by commi
    - Tag and ship Outpost server `v1.0.5` (exposing `drive_write_etag` and `scratchpad_append`).
    - Upgrade the Showcase Review `Instance` to `v1.0.5+` and verify both capabilities in `GET /api/v1/meta`.
 3. **Post-Merge Public Release Prep PR (`1.0.0`):**
-   - Once Apple approves `28HV8QA45M` and `V4FM4KPRF5`, open a reviewed PR that:
+   - Once Apple approves `V4FM4KPRF5`, open a reviewed PR that:
      - Bumps `mobile/package.json` and `mobile/app.config.ts` to `1.0.0`.
-     - Flips `iosNotificationFiltering` and `iosMailClient` to `true` in `mobile/identity.manifest.json`.
+     - Flips `iosMailClient` to `true` in `mobile/identity.manifest.json` (leaving `iosNotificationFiltering` at `false`).
      - Updates [`mobile/CHANGELOG.md`](../CHANGELOG.md) with protocol revision, oldest supported server (`v1.0.4`), and Wave 5 capability-gated features (`v1.0.5`).
 4. **Cut `mobile-v1.0.0` & Physical-Device QA:**
    - Tag `mobile-v1.0.0`, approve the `mobile-release` GitHub Environment after all pre-signing gates (including Maestro E2E and `ADR-0037` compat) pass, and complete [`wave5-real-device-checklist.md`](wave5-real-device-checklist.md) on iPhone, iPad, Android phone, and Android tablet (including Android Release verification of `#1103`).
 5. **Google Play Closed Testing (Personal Account Gate):**
    - Personal Google Play accounts created after November 13, 2023 require **at least 12 testers opted in continuously for at least 14 days** on a Closed Testing track before applying for Production access. Start this 14-day clock once the Wave 5 app is substantively complete and uploaded to Closed Testing; publish updates to the track as needed during the 14 days without resetting tester opt-ins.
 6. **Final Public Submissions:**
-   - Submit iOS `1.0.0` in App Store Connect with the Review Notes below once both Apple entitlements are active and verified on physical iPhone/iPad.
+   - Submit iOS `1.0.0` in App Store Connect with the Review Notes below once `V4FM4KPRF5` (`com.apple.developer.mail-client`) is active and verified on physical iPhone/iPad.
    - Apply for Google Play Production access and submit Android `1.0.0` once the 12-tester / 14-day closed test completes.
 
 ---
@@ -148,11 +148,10 @@ OS INTEGRATIONS TO VERIFY:
 4. Default Mail App (com.apple.developer.mail-client): In iOS Settings -> Apps
    -> Default Apps -> Email (or Mail), select Outpost and tap any mailto: link
    to open Outpost's native Mail composer pre-filled.
-5. Zero-Content Push Notification Filtering
-   (com.apple.developer.usernotifications.filtering): Used by
-   OutpostNotificationService to suppress silent/already-dismissed wake-up
-   notifications without displaying empty alerts while preserving strict
-   zero-content privacy.
+
+Note on push notifications: OutpostNotificationService performs standard
+zero-content Notification Service Extension hydration directly against the
+user's self-hosted server and requires no special Apple entitlement.
 
 GUIDELINE 4.8 (SIGN IN WITH APPLE EXEMPTION)
 Outpost uses its own built-in account system hosted directly on each user's

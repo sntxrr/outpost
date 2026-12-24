@@ -9,7 +9,7 @@ Automated suites cover Go server contracts, Playwright web handoffs, Swift & Gra
 ## Prerequisites
 
 1. **Signed Release builds installed on all four physical devices** (NOT debug/Metro builds):
-   - **iPhone** (iOS 16+): TestFlight build from the Wave 5 / `1.0.0` release candidate (with `OutpostNotificationService`, `OutpostShareExtension`, and `OutpostFileProvider` signed; verify `iosMailClient` / `V4FM4KPRF5` and `iosNotificationFiltering` / `28HV8QA45M` active once approved).
+   - **iPhone** (iOS 16+): TestFlight build from the Wave 5 / `1.0.0` release candidate (with `OutpostNotificationService`, `OutpostShareExtension`, and `OutpostFileProvider` signed; verify `iosMailClient` / `V4FM4KPRF5` is active once approved and confirm `iosNotificationFiltering` stays `false` — Apple declined `28HV8QA45M` and standard zero-content NSE hydration works without it).
    - **iPad** (iPadOS 16+): same TestFlight build.
    - **Android phone** (e.g., Galaxy S10+ / Android 11+ or newer): Google Play Internal/Closed Testing **Release** `.aab` install.
    - **Android tablet**: Google Play Internal/Closed Testing **Release** `.aab` install.
@@ -252,7 +252,7 @@ Copy this into the Wave 5 physical-device QA / store-release tracking issue:
 - **Android phone:** `<model>`, Android `<version>` — Google Play Release `.aab` build `<version (build)>`
 - **Android tablet:** `<model>`, Android `<version>` — Google Play Release `.aab` build `<version (build)>`
 - **Instance:** `v1.0.5+` (`<commit / URL>`) over HTTPS + IPv6 (plus optional `v1.0.4` read-only check)
-- **Apple Entitlements:** `28HV8QA45M` (`iosNotificationFiltering`): `<true/false>` | `V4FM4KPRF5` (`iosMailClient`): `<true/false>`
+- **Apple Entitlements:** `V4FM4KPRF5` (`iosMailClient`): `<true/false>` | `iosNotificationFiltering`: `false` (declined/unused — `28HV8QA45M`)
 - **`#1103` Android Release Build Sign-Off:** PASS / FAIL (verified on physical Android phone + tablet Release `.aab` — ready to close `#1103`)
 
 | # | Check | iPhone | iPad | Android Phone | Android Tablet | Notes |
