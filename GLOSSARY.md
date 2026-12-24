@@ -28,6 +28,10 @@ _Avoid_: Space, home, profile
 The fixed demo Workspace, belonging to the fictional User Maya Lin, that appears in the README and wiki screenshots. It is rebuilt the same way for every docs refresh. Different from the Reference Workspace, which is bulk data for load testing.
 _Avoid_: Demo account, sample data, test Workspace
 
+**Reference Workspace**:
+A deterministic bulk Workspace seeded with realistic high-volume data across all six **App**s (Email including **Mail View**s and **Mail VIP**s, Drive, Notes, Calendar with recurring events and reminders, Contacts, and Tasks) used to benchmark performance budgets, test stress behavior, and detect regressions. Distinct from the **Showcase Workspace**.
+_Avoid_: Load fixture, perf dataset, stress account
+
 **App**:
 One of the six core areas of a Workspace: Email, Drive, Notes, Calendar, Contacts, and Tasks.
 _Avoid_: Pillar, tool, module
@@ -61,7 +65,7 @@ The quick-capture Markdown pad available both inside Workbench and as a top-leve
 _Avoid_: Scratch notes, sticky note, quick note
 
 **Unified Search**:
-The one search that looks across every **App** in a **Workspace** at once and groups what it finds by App, opened from the **Workspace Header** (`Cmd/Ctrl+K` on desktop). Distinct from searching inside a single App, which shows only that App's results with its own filters. In the mobile apps it also works without a connection, over what is on the device.
+The one search that looks across every **App** in a **Workspace** at once and groups what it finds by App, opened from the **Workspace Header** (`Cmd/Ctrl+K` on desktop). Distinct from searching inside a single App, which shows only that App's results with its own filters. On web it shows instant local-cache matches alongside server full-text and **Semantic Search** results; in the mobile apps it also works without a connection, over what is on the device.
 _Avoid_: Global search, command palette, universal search, spotlight
 
 **User Settings**:
@@ -119,6 +123,10 @@ _Avoid_: Integration, connector, OAuth link
 **Step-up Re-authentication**:
 A fresh credential verification required within the last 15 minutes on an active session before performing high-impact security or Admin mutations (such as changing a password, modifying TOTP MFA, creating an App Password or MCP Access Token, enabling MCP for a Workspace, approving an MCP Connection, or modifying Admin/OIDC settings).
 _Avoid_: Sudo mode, elevated session, fresh login
+
+**Shared Device Session**:
+A web sign-in created with the **"Shared device"** option checked on the sign-in screen (for a public, family, or borrowed computer). It never stores Workspace data in local browser storage and signs the **User** out automatically after inactivity, an absolute cap, or closing the browser. Personal browser sessions without the option checked never sign out automatically on inactivity or browser close.
+_Avoid_: Public mode, kiosk session, temporary login, incognito session
 
 **Mobile Pairing**:
 Signing the Outpost mobile app in by scanning a short-lived, single-use QR code that a **User** who is already signed in on the web shows from **User Settings**, after **Step-up Re-authentication**. The other way to sign the mobile app in is the ordinary sign-in page, with the same result.
