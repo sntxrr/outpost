@@ -1,5 +1,5 @@
 import { CompletionContext } from '@codemirror/autocomplete';
-import { history, insertNewlineAndIndent, undo } from '@codemirror/commands';
+import { history, insertNewlineAndIndent, redo, undo } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
 import { Compartment, EditorSelection, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, getTooltip, showTooltip } from '@codemirror/view';
@@ -801,6 +801,16 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
     expect(undo(view)).toBe(true);
     expect(serializeEditorDoc(view.state)).toBe(
       'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section\n',
+    );
+
+    // Redo restores each local edit cleanly across the merged remote prefix.
+    expect(redo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n',
+    );
+    expect(redo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n',
     );
   });
 });
