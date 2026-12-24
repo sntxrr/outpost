@@ -843,18 +843,23 @@ impl DaemonState {
                 )
             });
 
-        let (cursor_seq, pending_changes_count, conflicts_count, failed_pending_error, cache_summary) =
-            if let Some(ref acct) = acct_opt {
-                let cursor_seq = acct.storage.sync_state().map(|s| s.cursor_seq).unwrap_or(0);
-                let pending_list = acct.storage.list_pending_changes().unwrap_or_default();
-                let failed_error = first_failed_pending_error(&pending_list);
-                let pending = pending_list.len();
-                let conflicts = acct.storage.list_conflicts().map(|v| v.len()).unwrap_or(0);
-                let cache = compute_cache_status(acct).ok();
-                (cursor_seq, pending, conflicts, failed_error, cache)
-            } else {
-                (0, 0, 0, None, None)
-            };
+        let (
+            cursor_seq,
+            pending_changes_count,
+            conflicts_count,
+            failed_pending_error,
+            cache_summary,
+        ) = if let Some(ref acct) = acct_opt {
+            let cursor_seq = acct.storage.sync_state().map(|s| s.cursor_seq).unwrap_or(0);
+            let pending_list = acct.storage.list_pending_changes().unwrap_or_default();
+            let failed_error = first_failed_pending_error(&pending_list);
+            let pending = pending_list.len();
+            let conflicts = acct.storage.list_conflicts().map(|v| v.len()).unwrap_or(0);
+            let cache = compute_cache_status(acct).ok();
+            (cursor_seq, pending, conflicts, failed_error, cache)
+        } else {
+            (0, 0, 0, None, None)
+        };
 
         let (effective_state, effective_last_error) = effective_sync_state(
             &counters.0,
