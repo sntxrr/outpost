@@ -19,6 +19,29 @@ def build_failure_reason(platform: str, build_outcome: str, status: str, test_ou
     return ""
 
 
+def extract_failure_excerpt(lines: list[str], *, include_error_context: bool) -> str:
+    """Return the tail of a log, prepending earlier `error:` lines if they fell outside the tail."""
+    tail_count = 120
+    tail_start = max(0, len(lines) - tail_count)
+    tail_lines = lines[tail_start:]
+
+    if not include_error_context or tail_start == 0:
+        return "".join(tail_lines)
+
+    earlier = lines[:tail_start]
+    selected_indices: set[int] = set()
+    for idx, line in enumerate(earlier):
+        if "error:" in line.lower():
+            for ctx in range(max(0, idx - 1), min(len(earlier), idx + 3)):
+                selected_indices.add(ctx)
+
+    if not selected_indices:
+        return "".join(tail_lines)
+
+    error_excerpt = [earlier[idx] for idx in sorted(selected_indices)][:40]
+    return "".join(error_excerpt) + "...\n" + "".join(tail_lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Write Maestro flake shard status.json and copy JUnit XML."
@@ -72,9 +95,12 @@ def main() -> int:
             log_path = os.path.join(args.artifacts_dir, log_name)
             if os.path.isfile(log_path):
                 with open(log_path, "r", encoding="utf-8", errors="replace") as lfh:
-                    lines = lfh.readlines()[-120:]
+                    lines = lfh.readlines()
                 if lines:
-                    payload["output"] = "".join(lines)
+                    payload["output"] = extract_failure_excerpt(
+                        lines,
+                        include_error_context=(build_outcome == "failure"),
+                    )
                     break
 
     with open(os.path.join(args.flake_dir, "status.json"), "w", encoding="utf-8") as fh:
