@@ -62,22 +62,18 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   await rows.first().click();
   await expect(openRow).toContainText('Rapid message 01');
 
-  // Make subsequent message-detail fetches slow and serialize/delay action POSTs
-  // so deletes queue behind one another while message bodies are still loading.
-  let slowBodiesActive = true;
+  // Hold subsequent message-detail fetches on a release gate and serialize/delay
+  // action POSTs so deletes queue behind one another while message bodies are
+  // strictly still loading.
+  let holdBodies = true;
   const pendingBodyReleases = new Set<() => void>();
   const slowBodyHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
-    if (slowBodiesActive && route.request().method() === 'GET') {
+    if (holdBodies && route.request().method() === 'GET') {
       await new Promise<void>((resolve) => {
-        let settled = false;
         const finish = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
           pendingBodyReleases.delete(finish);
           resolve();
         };
-        const timer = setTimeout(finish, 600);
         pendingBodyReleases.add(finish);
       });
     }
@@ -149,8 +145,8 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   await expect(rows.nth(0)).toContainText('Rapid message 11');
   await expect(rows.nth(1)).toContainText('Rapid message 12');
 
-  // Remove the slow-body route before inspecting Trash so assertions are snappy.
-  slowBodiesActive = false;
+  // Release held body fetches and remove the route before inspecting Trash so assertions are snappy.
+  holdBodies = false;
   for (const release of [...pendingBodyReleases]) release();
   await page.unroute('**/api/v1/mail/messages/msg_*', slowBodyHandler);
   await page.unroute('**/api/v1/mail/messages/actions');

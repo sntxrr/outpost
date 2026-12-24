@@ -211,16 +211,14 @@ describe('MailActionQueue', () => {
     expect(e2.state).toBe('queued');
     expect(e3.state).toBe('queued');
 
-    const onBeforeServerUndo = vi.fn();
     const onRestored = vi.fn();
     const onError = vi.fn();
     const onAlreadySuperseded = vi.fn();
 
     // Undo msg_2 while it is still queued.
-    await queue.undo(e2.id, { onBeforeServerUndo, onRestored, onError, onAlreadySuperseded });
+    await queue.undo(e2.id, { onRestored, onError, onAlreadySuperseded });
 
     expect(e2.state).toBe('cancelled');
-    expect(onBeforeServerUndo).not.toHaveBeenCalled();
     expect(undoMovesSpy).not.toHaveBeenCalled();
     expect(onRestored).toHaveBeenCalledWith(makeUndoPoint('msg_2'));
     expect(queue.isRowHiddenInScope('msg_2', inboxScope)).toBe(false);
@@ -270,16 +268,13 @@ describe('MailActionQueue', () => {
       onSucceeded,
     });
 
-    const onBeforeServerUndo = vi.fn();
     const onRestored = vi.fn();
     const undoPromise = queue.undo(entry.id, {
-      onBeforeServerUndo,
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
     });
 
-    expect(onBeforeServerUndo).toHaveBeenCalledTimes(1);
     expect(undoMovesSpy).not.toHaveBeenCalled();
 
     const moved: MovedMessage[] = [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }];
@@ -323,7 +318,6 @@ describe('MailActionQueue', () => {
     });
 
     const undoPromise = queue.undo(entry.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
@@ -434,13 +428,11 @@ describe('MailActionQueue', () => {
     // Undo after completion succeeds and is idempotent if called twice.
     const onRestored = vi.fn();
     await queue.undo(e1.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
     });
     await queue.undo(e1.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored,
       onError: vi.fn(),
       onAlreadySuperseded: vi.fn(),
@@ -464,7 +456,6 @@ describe('MailActionQueue', () => {
 
     const onAlreadySuperseded = vi.fn();
     await queue.undo(e2.id, {
-      onBeforeServerUndo: vi.fn(),
       onRestored: vi.fn(),
       onError: vi.fn(),
       onAlreadySuperseded,

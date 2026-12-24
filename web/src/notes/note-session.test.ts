@@ -1169,31 +1169,44 @@ describe('NoteSession — StrictMode lifecycle and dispose cancellation races', 
     expect(harness.session.dirty()).toBe(false);
   });
 
-  it('preserves loaded note metadata when a save response omits fields', async () => {
+  it('preserves required note metadata on partial saves while clearing omitted optional folder fields', async () => {
     const harness = createTestHarness();
     const initial = makeDoc({
       title: 'Launch plan',
       name: 'Launch plan.md',
       path: 'Notes/Work/Launch plan.md',
+      parent_id: 'itm_work',
+      note_folder_id: 'itm_root',
+      rel_path: 'Work/Launch plan.md',
+      in_note_folder: true,
       content: 'Initial body',
       etag: '"etag-1"',
     });
     await harness.open(initial);
 
     harness.session.onChange('Updated body', 'editor');
-    harness.saveNote.mockResolvedValueOnce({ id: 'note-1', etag: '"etag-2"' } as unknown as NoteSaveResult);
+    harness.saveNote.mockResolvedValueOnce({
+      id: 'note-1',
+      etag: '"etag-2"',
+      in_note_folder: false,
+    } as unknown as NoteSaveResult);
 
     await harness.session.flushSave();
-    expect(harness.session.getSnapshot().doc).toEqual(
+    const doc = harness.session.getSnapshot().doc;
+    expect(doc).toEqual(
       expect.objectContaining({
         id: 'note-1',
         title: 'Launch plan',
         name: 'Launch plan.md',
         path: 'Notes/Work/Launch plan.md',
+        in_note_folder: false,
         content: 'Updated body',
         etag: '"etag-2"',
       }),
     );
+    expect(doc?.parent_id).toBeUndefined();
+    expect(doc?.note_folder_id).toBeUndefined();
+    expect(doc?.rel_path).toBeUndefined();
   });
 
   it('suppresses autosave and flushSave while readOnly is enabled', async () => {

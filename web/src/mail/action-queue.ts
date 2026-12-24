@@ -87,7 +87,6 @@ export interface EnqueueMoveParams {
 }
 
 export interface UndoQueueCallbacks {
-  onBeforeServerUndo?: () => void;
   onRestored: (before: UndoPoint) => void;
   onError: (error: unknown) => void;
   onAlreadySuperseded: () => void;
@@ -316,10 +315,7 @@ export class MailActionQueue {
       return;
     }
 
-    let announcedPendingUndo = false;
     if (entry.state === 'running') {
-      announcedPendingUndo = true;
-      callbacks.onBeforeServerUndo?.();
       const outcome = await entry.donePromise;
       if (!outcome.ok) {
         callbacks.onRestored(entry.before);
@@ -343,10 +339,6 @@ export class MailActionQueue {
     if (moved.length === 0) {
       callbacks.onAlreadySuperseded();
       return;
-    }
-
-    if (!announcedPendingUndo) {
-      callbacks.onBeforeServerUndo?.();
     }
 
     try {

@@ -1019,10 +1019,25 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
         conflictPending = false;
         conflictRetries = 0;
         preserveStoredDraft = false;
-        const definedSaved = Object.fromEntries(
-          Object.entries(saved).filter(([, value]) => value !== undefined),
-        ) as Partial<NoteSaveResult>;
-        base = base ? ({ ...base, ...definedSaved, content } as NoteDocument) : { ...saved, content };
+        base = base
+          ? {
+              ...saved,
+              id: saved.id ?? base.id,
+              title: saved.title ?? base.title,
+              name: saved.name ?? base.name,
+              path: saved.path ?? base.path,
+              in_note_folder: saved.in_note_folder ?? base.in_note_folder,
+              etag: saved.etag ?? base.etag,
+              modified_at: saved.modified_at ?? base.modified_at,
+              size_bytes: saved.size_bytes ?? base.size_bytes,
+              // Optional server fields (parent_id, note_folder_id, rel_path) are
+              // omitted when cleared, so take them directly from `saved`.
+              parent_id: saved.parent_id,
+              note_folder_id: saved.note_folder_id,
+              rel_path: saved.rel_path,
+              content,
+            }
+          : { ...saved, content };
         problem = null;
         update({ doc: base, problem: null, comparisonDraft: '', status: 'saved' }, runEpoch);
         void persistDraft();
