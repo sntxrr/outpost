@@ -4352,6 +4352,45 @@ pub fn parse_instance_url_override(raw: &str) -> Result<InstanceUrl> {
     Ok(InstanceUrl::parse(raw)?)
 }
 
+fn first_failed_pending_error(
+    pending: &[outpost_drive_core::storage::PendingChangeRecord],
+) -> Option<String> {
+    pending.iter().find_map(|p| {
+        if p.state == "failed" {
+            let detail = p
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Sync operation failed");
+            Some(detail.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn effective_sync_state(
+    base_state: &str,
+    online: bool,
+    paused: bool,
+    locked: bool,
+    signed_in: bool,
+    base_error: Option<String>,
+    failed_pending_error: Option<String>,
+) -> (String, Option<String>) {
+    if signed_in && !locked && !paused && online && failed_pending_error.is_some() {
+        let state = if base_state == "error" {
+            base_state.to_string()
+        } else {
+            "error".to_string()
+        };
+        let err = base_error.or(failed_pending_error);
+        return (state, err);
+    }
+    (base_state.to_string(), base_error)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -4879,41 +4918,4 @@ mod tests {
             Some("Drive job failed: A source item changed")
         );
     }
-}
-
-fn first_failed_pending_error(pending: &[outpost_drive_core::storage::PendingChangeRecord]) -> Option<String> {
-    pending.iter().find_map(|p| {
-        if p.state == "failed" {
-            let detail = p
-                .last_error
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Sync operation failed");
-            Some(detail.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn effective_sync_state(
-    base_state: &str,
-    online: bool,
-    paused: bool,
-    locked: bool,
-    signed_in: bool,
-    base_error: Option<String>,
-    failed_pending_error: Option<String>,
-) -> (String, Option<String>) {
-    if signed_in && !locked && !paused && online && failed_pending_error.is_some() {
-        let state = if base_state == "error" {
-            base_state.to_string()
-        } else {
-            "error".to_string()
-        };
-        let err = base_error.or(failed_pending_error);
-        return (state, err);
-    }
-    (base_state.to_string(), base_error)
 }

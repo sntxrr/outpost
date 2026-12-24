@@ -33,6 +33,19 @@ func init() {
 			},
 			allowed: http.StatusConflict, // The fixture Workspace is currently local.
 		},
+		{http.MethodPost, "/api/v1/drive/jobs/{id}/dismiss"}: {
+			target: func(t *testing.T, f isolationFixture) isolationTarget {
+				job, err := f.ti.Jobs.Enqueue(t.Context(), jobs.EnqueueInput{
+					WorkspaceID: f.alice.WorkspaceID, Kind: "drive.s3_mutation",
+					RunAt: f.ti.Clock.Now().Add(time.Hour),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return isolationTarget{id: job.ID}
+			},
+			allowed: http.StatusConflict, // The enqueued job is not in failed state.
+		},
 		{http.MethodGet, driveItemsPath}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
 				folder := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")
