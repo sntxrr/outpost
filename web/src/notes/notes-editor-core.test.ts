@@ -1,7 +1,7 @@
 import { CompletionContext } from '@codemirror/autocomplete';
 import { history, insertNewlineAndIndent, undo } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
-import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, getTooltip, showTooltip } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -770,6 +770,7 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
       changes: { from: endOfLine5, to: endOfLine5, insert: ' (browser)' },
       selection: { anchor: endOfLine5 + ' (browser)'.length },
       userEvent: 'input.type',
+      annotations: [Transaction.time.of(1000)],
     });
 
     const mergedDoc = 'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n';
@@ -782,6 +783,7 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
       changes: { from: pos, to: pos, insert: ' continued' },
       selection: { anchor: pos + ' continued'.length },
       userEvent: 'input.type',
+      annotations: [Transaction.time.of(1460)],
     });
     expect(serializeEditorDoc(view.state)).toBe(
       'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n',
