@@ -1,7 +1,7 @@
 import { CompletionContext } from '@codemirror/autocomplete';
-import { insertNewlineAndIndent } from '@codemirror/commands';
+import { history, insertNewlineAndIndent, redo, undo } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
-import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, getTooltip, showTooltip } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -754,6 +754,64 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
     expect(view.state.selection.main.head).toBe(mergedDoc.indexOf(caretWord) + caretWord.length);
 
     handle.dispose();
+  });
+
+  it('isolates undo history across syncEditorDoc so rapid post-merge typing does not coalesce with pre-merge typing (#1373)', () => {
+    const baseDoc = 'Top section\n\nMiddle anchor\n\nBottom section\n';
+    const view = createFakeEditorView(
+      EditorState.create({
+        doc: baseDoc,
+        extensions: [history()],
+      }),
+    );
+
+    const endOfLine5 = baseDoc.length - 1;
+    view.dispatch({
+      changes: { from: endOfLine5, to: endOfLine5, insert: ' (browser)' },
+      selection: { anchor: endOfLine5 + ' (browser)'.length },
+      userEvent: 'input.type',
+      annotations: [Transaction.time.of(1000)],
+    });
+
+    const mergedDoc = 'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n';
+    expect(
+      syncEditorDoc(view, mergedDoc, (doc) => EditorState.create({ doc, extensions: [history()] })),
+    ).toBe(true);
+
+    const pos = view.state.selection.main.head;
+    view.dispatch({
+      changes: { from: pos, to: pos, insert: ' continued' },
+      selection: { anchor: pos + ' continued'.length },
+      userEvent: 'input.type',
+      annotations: [Transaction.time.of(1460)],
+    });
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n',
+    );
+
+    // First undo must revert only the post-merge edit (" continued"), leaving
+    // both the merged remote prefix and the pre-merge local edit (" (browser)").
+    expect(undo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n',
+    );
+
+    // Second undo reverts the pre-merge local edit (" (browser)") while still
+    // preserving the merged remote prefix.
+    expect(undo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section\n',
+    );
+
+    // Redo restores each local edit cleanly across the merged remote prefix.
+    expect(redo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n',
+    );
+    expect(redo(view)).toBe(true);
+    expect(serializeEditorDoc(view.state)).toBe(
+      'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n',
+    );
   });
 });
 

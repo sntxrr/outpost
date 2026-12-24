@@ -1,5 +1,5 @@
 import { autocompletion } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { yamlFrontmatter } from '@codemirror/lang-yaml';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -208,7 +208,11 @@ export function syncEditorDoc(
 
   view.dispatch({
     changes,
-    annotations: [externalSync.of(true), Transaction.addToHistory.of(false)],
+    annotations: [
+      externalSync.of(true),
+      Transaction.addToHistory.of(false),
+      isolateHistory.of('full'),
+    ],
   });
   return true;
 }

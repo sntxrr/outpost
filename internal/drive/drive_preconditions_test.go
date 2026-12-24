@@ -831,6 +831,11 @@ func TestDriveMutationIdempotencyConcurrencyRestartAndExpiry(t *testing.T) {
 		t.Fatalf("post-restart S3 202 replay mismatch: loc=%q body=%s want=(%q, %q)", res.Header.Get("Location"), raw, locs[0], jobIDs[0])
 	}
 
+	// Wait for the restarted instance's background startup scan to finish so
+	// the post-expiry trash request reaches the Drive handler instead of
+	// racing against 503 drive_indexing.
+	_ = listDrive(t, ti2, f.AliceCookie, "")
+
 	// Advance clock past the 24h IdempotencyTTL: key expires, so the item (now trashed) returns 404 not_found.
 	ti2.Clock.Advance(24 * time.Hour)
 	res, raw = apiclient.DoJSON(t, ti2, http.MethodPost, driveTrashPath, trashBody, f.AliceCookie, restartHeaders)
