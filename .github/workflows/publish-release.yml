@@ -1,6 +1,6 @@
 name: Publish release
 
-# Promotes a published GitHub Release's multi-arch image to the moving
+# Promotes a published stable GitHub Release's multi-arch image to the moving
 # `:release` tag in GHCR, and optionally notifies a private ops repository via
 # `repository_dispatch`. It runs when a GitHub Release is published, and by
 # hand for a release that already exists. It never runs on a PR or a push.
@@ -8,16 +8,19 @@ name: Publish release
 # The image job verifies that the multi-arch manifest built and pushed by
 # .github/workflows/release.yml is in GHCR under <tag> for linux/amd64 and
 # linux/arm64, and points the moving `release` tag at that exact manifest.
-# Nothing is rebuilt or loaded from a tarball. The dispatch job emits an
-# `outpost-release` repository_dispatch event when OPS_DISPATCH_TOKEN is
-# configured, and skips cleanly on forks or unconfigured repositories.
+# Nothing is rebuilt or loaded from a tarball. A prerelease (a tag with a `-`
+# in it, as release.yml decides) never moves `:release`, because the reference
+# Compose file follows that tag by default. The dispatch job runs for stable
+# releases and prereleases alike: it emits an `outpost-release`
+# repository_dispatch event when OPS_DISPATCH_TOKEN is configured, and skips
+# cleanly on forks or unconfigured repositories.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: The release to publish, as its tag (for example v1.0.0-rc.1)
+        description: The release to publish, as its tag (for example v1.0.0)
         required: true
         type: string
 
@@ -56,8 +59,9 @@ jobs:
           fi
       # The release workflow already pushed the multi-arch manifest under
       # <tag>. Point `release` at that exact manifest digest and verify both
-      # tags resolve to it in GHCR.
+      # tags resolve to it in GHCR. Prereleases keep only their own <tag>.
       - name: Point release at the multi-arch manifest in GHCR
+        if: ${{ !contains(env.TAG, '-') }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

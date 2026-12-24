@@ -686,6 +686,24 @@ test_publish_release_workflow_rejects_non_server_tags() {
     done
 }
 
+test_publish_release_keeps_prereleases_off_release_tag() {
+    local wf="$root/.github/workflows/publish-release.yml"
+    local promote_step
+    promote_step=$(awk '
+        /^      - name: Point release at the multi-arch manifest in GHCR$/ { in_step=1; print; next }
+        in_step && (/^      - / || /^  [A-Za-z0-9_-]+:/) { exit }
+        in_step { print }
+    ' "$wf")
+    assert_contains "$promote_step" "--target release"
+    assert_contains "$promote_step" "if: \${{ !contains(env.TAG, '-') }}"
+
+    # Prereleases still reach the ops dispatch, which must not be gated.
+    local dispatch_block
+    dispatch_block=$(extract_job_block "$wf" "dispatch")
+    assert_contains "$dispatch_block" "needs: image"
+    assert_not_contains "$dispatch_block" "contains(env.TAG"
+}
+
 extract_job_block() {
     local wf=$1 job=$2
     awk -v job="$job" '
@@ -911,6 +929,7 @@ run test_server_edge_builds_candidate_from_repo_when_no_bin_given
 run test_app_edge_runs_maestro_compat_smoke_alongside_node_suite
 run test_app_edge_maestro_only_forwards_flags_validates_args_and_cleans_up
 run test_publish_release_workflow_rejects_non_server_tags
+run test_publish_release_keeps_prereleases_off_release_tag
 run test_release_workflows_wire_two_edge_compatibility_gates
 run test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3
 

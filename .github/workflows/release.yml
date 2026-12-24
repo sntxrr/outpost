@@ -9,7 +9,8 @@ name: Release
 # can test the exact digest. Only when every build and gate job succeeds does
 # the final `release` job promote that digest to the release tag in GHCR and
 # create (or update) a draft GitHub Release. Publishing that draft triggers
-# .github/workflows/publish-release.yml to promote :release in GHCR.
+# .github/workflows/publish-release.yml, which promotes :release in GHCR for
+# stable releases only.
 on:
   push:
     tags: ["v*"]

@@ -94,13 +94,16 @@ that ship.
 6. **Publish it.** Publishing starts the **Publish release** workflow
    (`.github/workflows/publish-release.yml`), which points
    `ghcr.io/tumbleweedlabs/outpost:release` at the published multi-arch
-   manifest. To re-run it by hand for an existing release:
+   manifest. A prerelease leaves `:release` where it is, so Instances that
+   follow it stay on the newest stable release; the prerelease image is
+   available under its own `<tag>`. To re-run it by hand for an existing
+   release:
 
    ```sh
    gh workflow run publish-release.yml -f tag=v1.0.0
    ```
 
-   Running it for an older tag moves `:release` back to that tag and triggers
+   Running it for an older stable tag moves `:release` back to that tag and triggers
    any configured downstream release dispatch, so only re-run it for the
    release you intend to publish.
 
