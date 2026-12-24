@@ -834,7 +834,7 @@ func TestDriveMutationIdempotencyConcurrencyRestartAndExpiry(t *testing.T) {
 	// Wait for the restarted instance's background startup scan to finish so
 	// the post-expiry trash request reaches the Drive handler instead of
 	// racing against 503 drive_indexing.
-	driveGetAfterIndex(t, ti2, f.AliceCookie, driveItemsPath)
+	_ = listDrive(t, ti2, f.AliceCookie, "")
 
 	// Advance clock past the 24h IdempotencyTTL: key expires, so the item (now trashed) returns 404 not_found.
 	ti2.Clock.Advance(24 * time.Hour)
