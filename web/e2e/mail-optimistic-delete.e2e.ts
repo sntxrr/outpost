@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import {
   admin,
   connectLocalBridgeMailAccount,
@@ -67,7 +67,7 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   // strictly still loading.
   let holdBodies = true;
   const pendingBodyReleases = new Set<() => void>();
-  const slowBodyHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+  const slowBodyHandler = async (route: Route) => {
     if (holdBodies && route.request().method() === 'GET') {
       await new Promise<void>((resolve) => {
         const finish = () => {

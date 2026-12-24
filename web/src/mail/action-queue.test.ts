@@ -552,13 +552,16 @@ describe('MailActionQueue', () => {
       onError: vi.fn(),
       onAlreadySuperseded,
     });
-    drainHold.resolve();
-    await flushMicrotasks();
 
+    // Assert before drainHold resolves so drain()'s finally block cannot mask
+    // a missing settleHiddenEntry() call in the superseded Undo branch.
     expect(onAlreadySuperseded).toHaveBeenCalledTimes(1);
     expect(e2.state).toBe('succeeded');
     expect(settlingQueue.isRowHiddenInScope('msg_2', inboxScope)).toBe(false);
     expect(settlingQueue.getHiddenEntries()).toHaveLength(0);
+
+    drainHold.resolve();
+    await flushMicrotasks();
   });
 });
 

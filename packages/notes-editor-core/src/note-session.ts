@@ -1021,6 +1021,9 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
         preserveStoredDraft = false;
         base = base
           ? {
+              // Optional server fields (parent_id, note_folder_id, rel_path) are
+              // omitted when cleared, so spread `saved` directly and fall back to
+              // `base` only for required metadata fields.
               ...saved,
               id: saved.id ?? base.id,
               title: saved.title ?? base.title,
@@ -1030,11 +1033,6 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
               etag: saved.etag ?? base.etag,
               modified_at: saved.modified_at ?? base.modified_at,
               size_bytes: saved.size_bytes ?? base.size_bytes,
-              // Optional server fields (parent_id, note_folder_id, rel_path) are
-              // omitted when cleared, so take them directly from `saved`.
-              parent_id: saved.parent_id,
-              note_folder_id: saved.note_folder_id,
-              rel_path: saved.rel_path,
               content,
             }
           : { ...saved, content };
