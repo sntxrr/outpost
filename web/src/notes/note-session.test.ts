@@ -1169,6 +1169,33 @@ describe('NoteSession — StrictMode lifecycle and dispose cancellation races', 
     expect(harness.session.dirty()).toBe(false);
   });
 
+  it('preserves loaded note metadata when a save response omits fields', async () => {
+    const harness = createTestHarness();
+    const initial = makeDoc({
+      title: 'Launch plan',
+      name: 'Launch plan.md',
+      path: 'Notes/Work/Launch plan.md',
+      content: 'Initial body',
+      etag: '"etag-1"',
+    });
+    await harness.open(initial);
+
+    harness.session.onChange('Updated body', 'editor');
+    harness.saveNote.mockResolvedValueOnce({ id: 'note-1', etag: '"etag-2"' } as unknown as NoteSaveResult);
+
+    await harness.session.flushSave();
+    expect(harness.session.getSnapshot().doc).toEqual(
+      expect.objectContaining({
+        id: 'note-1',
+        title: 'Launch plan',
+        name: 'Launch plan.md',
+        path: 'Notes/Work/Launch plan.md',
+        content: 'Updated body',
+        etag: '"etag-2"',
+      }),
+    );
+  });
+
   it('suppresses autosave and flushSave while readOnly is enabled', async () => {
     const harness = createTestHarness({
       initialDraft: {

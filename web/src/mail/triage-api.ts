@@ -53,6 +53,27 @@ export interface MailActionResult {
 }
 
 type Page = { items?: { id: string }[] | null };
+type CachedMailListData = InfiniteData<Page> | Page;
+
+function stripGoneRowsFromCachedData(
+  data: CachedMailListData | undefined,
+  gone: ReadonlySet<string>,
+): CachedMailListData | undefined {
+  if (!data || typeof data !== 'object') return data;
+  if ('pages' in data && Array.isArray(data.pages)) {
+    return {
+      ...data,
+      pages: data.pages.map((p) => ({ ...p, items: (p.items ?? []).filter((it) => !gone.has(it.id)) })),
+    };
+  }
+  if ('items' in data && Array.isArray(data.items)) {
+    return {
+      ...data,
+      items: data.items.filter((it) => !gone.has(it.id)),
+    };
+  }
+  return data;
+}
 
 /** The most rows one action request takes (the API's maxItems). */
 const MAX_ACTION_IDS = 500;
@@ -111,15 +132,12 @@ export function removeRowsFromMailCaches(
     ...(options.includeSearch ? [['mail', userID, 'search']] : []),
   ];
   for (const queryKey of keys) {
-    queryClient.setQueriesData<InfiniteData<Page>>(
+    queryClient.setQueriesData<CachedMailListData>(
       {
         queryKey,
         predicate: options.predicate ? (query) => options.predicate!(query.queryKey) : undefined,
       },
-      (data) =>
-        data
-          ? { ...data, pages: data.pages.map((p) => ({ ...p, items: (p.items ?? []).filter((it) => !gone.has(it.id)) })) }
-          : data,
+      (data) => stripGoneRowsFromCachedData(data, gone),
     );
   }
 }
@@ -218,10 +236,8 @@ export function useMailAction(userID: string) {
           : []),
       ]) {
         await queryClient.cancelQueries({ queryKey });
-        queryClient.setQueriesData<InfiniteData<Page>>({ queryKey }, (data) =>
-          data
-            ? { ...data, pages: data.pages.map((p) => ({ ...p, items: (p.items ?? []).filter((it) => !gone.has(it.id)) })) }
-            : data,
+        queryClient.setQueriesData<CachedMailListData>({ queryKey }, (data) =>
+          stripGoneRowsFromCachedData(data, gone),
         );
       }
     },

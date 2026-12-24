@@ -1606,8 +1606,31 @@ func TestMobilePushDeliverAllTriggersAndErrorsHTTP(t *testing.T) {
 	_ = task
 
 	// 5. Upstream 410 device_unregistered deletes the dead device row cleanly on next delivery.
-	// Open a fresh Admin SSE stream right before triggering the 410 delivery so we observe
-	// exactly the 2 new mobilepush.deliver completions cleanly.
+	// Snapshot prior mobilepush.deliver job IDs (steps 1-4) and open a fresh Admin SSE stream
+	// before triggering step 5 so lingering step 4 job-completion events are ignored and we
+	// wait specifically for the 2 new step 5 deliver jobs (iOS 2xx + Android 410 -> delete).
+	priorDeliverJobIDs := make(map[string]struct{})
+	priorRows, err := ti.DB.Reader().QueryContext(t.Context(),
+		`SELECT id FROM jobs WHERE workspace_id = ? AND kind = ?`,
+		f.alice.WorkspaceID, mobilepush.JobKindDeliver,
+	)
+	if err != nil {
+		t.Fatalf("query prior mobilepush.deliver job IDs: %v", err)
+	}
+	for priorRows.Next() {
+		var jobID string
+		if err := priorRows.Scan(&jobID); err != nil {
+			priorRows.Close()
+			t.Fatalf("scan prior mobilepush.deliver job ID: %v", err)
+		}
+		priorDeliverJobIDs[jobID] = struct{}{}
+	}
+	if err := priorRows.Err(); err != nil {
+		priorRows.Close()
+		t.Fatalf("iterate prior mobilepush.deliver job IDs: %v", err)
+	}
+	priorRows.Close()
+
 	admin2Ctx, cancelAdmin2 := context.WithCancel(t.Context())
 	defer cancelAdmin2()
 	admin2Resp, admin2Reader := openSSEWithCookie(t, ti, admin2Ctx, adminEventsPath, f.adminCookie)
@@ -1626,8 +1649,9 @@ func TestMobilePushDeliverAllTriggersAndErrorsHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	triggerMailSyncAndWaitSSE(t, f, mailStream, f.aliceCookie, acct.ID, "succeeded")
-	// Wait for both iOS (2xx) and Android (410 -> delete) deliver jobs to succeed.
-	for done := 0; done < 2; {
+	// Wait for both new iOS (2xx) and Android (410 -> delete) deliver jobs to succeed.
+	step5Done := make(map[string]struct{}, 2)
+	for len(step5Done) < 2 {
 		sseEv, err := readAdminSSEEvent(admin2Reader)
 		if err != nil {
 			t.Fatalf("read admin SSE for 410 deliver completion: %v", err)
@@ -1639,8 +1663,17 @@ func TestMobilePushDeliverAllTriggersAndErrorsHTTP(t *testing.T) {
 		if err := json.Unmarshal([]byte(sseEv.Data), &payload); err != nil {
 			continue
 		}
-		if payload.Job.Kind == mobilepush.JobKindDeliver && payload.Job.Status == "succeeded" {
-			done++
+		if payload.Job.Kind != mobilepush.JobKindDeliver {
+			continue
+		}
+		if _, prior := priorDeliverJobIDs[payload.Job.ID]; prior {
+			continue
+		}
+		switch payload.Job.Status {
+		case "succeeded":
+			step5Done[payload.Job.ID] = struct{}{}
+		case "failed", "cancelled":
+			t.Fatalf("step 5 mobilepush.deliver job %s ended unexpectedly: %+v", payload.Job.ID, payload.Job)
 		}
 	}
 

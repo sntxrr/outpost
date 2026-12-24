@@ -64,12 +64,37 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
 
   // Make subsequent message-detail fetches slow and serialize/delay action POSTs
   // so deletes queue behind one another while message bodies are still loading.
-  await page.route('**/api/v1/mail/messages/msg_*', async (route) => {
-    if (route.request().method() === 'GET') {
-      await new Promise((resolve) => setTimeout(resolve, 600));
+  let slowBodiesActive = true;
+  const pendingBodyReleases = new Set<() => void>();
+  const slowBodyHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+    if (slowBodiesActive && route.request().method() === 'GET') {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          pendingBodyReleases.delete(finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 600);
+        pendingBodyReleases.add(finish);
+      });
     }
-    await route.continue();
-  });
+    try {
+      await route.continue();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        msg.includes('Route is already handled') ||
+        msg.includes('Target page, context or browser has been closed')
+      ) {
+        return;
+      }
+      throw error;
+    }
+  };
+  await page.route('**/api/v1/mail/messages/msg_*', slowBodyHandler);
 
   let inFlight = 0;
   let maxInFlight = 0;
@@ -125,7 +150,9 @@ test('rapid Delete across 10 slow-loading messages lands all 10 in Trash in FIFO
   await expect(rows.nth(1)).toContainText('Rapid message 12');
 
   // Remove the slow-body route before inspecting Trash so assertions are snappy.
-  await page.unroute('**/api/v1/mail/messages/msg_*');
+  slowBodiesActive = false;
+  for (const release of [...pendingBodyReleases]) release();
+  await page.unroute('**/api/v1/mail/messages/msg_*', slowBodyHandler);
   await page.unroute('**/api/v1/mail/messages/actions');
 
   const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });

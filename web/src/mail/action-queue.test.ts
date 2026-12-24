@@ -647,4 +647,62 @@ describe('getMailActionQueue cache integration', () => {
       postSpy.mockRestore();
     }
   });
+
+  it('strips flat palette/contact mail search caches alongside paginated search caches without throwing (#1336)', async () => {
+    const postSpy = vi.spyOn(apiClient, 'POST').mockResolvedValue({
+      data: {
+        message_ids: ['msg_1'],
+        moved: [{ message_id: 'msg_1', from_folder_id: 'mfl_inbox', was_unread: true }],
+      },
+      error: undefined,
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    try {
+      const queryClient = new QueryClient();
+      const paletteSearchKey = ['mail', 'usr_1', 'search', 'palette', 'a', 5, false, 'UTC'] as const;
+      const contactSearchKey = ['mail', 'usr_1', 'search', 'contact', 'with:"rowan@grove.example"', 'UTC'] as const;
+      const infiniteSearchKey = ['mail', 'usr_1', 'search', 'alder', 'UTC'] as const;
+
+      type FlatPage = { items: { id: string }[] };
+      queryClient.setQueryData<FlatPage>(paletteSearchKey, {
+        items: [{ id: 'msg_1' }, { id: 'msg_2' }],
+      });
+      queryClient.setQueryData<FlatPage>(contactSearchKey, {
+        items: [{ id: 'msg_1' }, { id: 'msg_2' }],
+      });
+      queryClient.setQueryData<InfiniteData<FlatPage>>(infiniteSearchKey, {
+        pageParams: [undefined],
+        pages: [{ items: [{ id: 'msg_1' }, { id: 'msg_2' }] }],
+      });
+
+      const onSucceeded = vi.fn();
+      const onFailed = vi.fn();
+      const queue = getMailActionQueue(queryClient, 'usr_1');
+      const entry = queue.enqueue({
+        action: 'trash',
+        rows: [makeRow('msg_1')],
+        request: { action: 'trash', rowIDs: ['msg_1'], folderID: 'mfl_inbox' },
+        keepInActiveList: false,
+        removesFromViews: true,
+        sourceScopeKey: inboxScope.scopeKey,
+        before: makeUndoPoint('msg_1'),
+        toastID: 'toast-1',
+        onSucceeded,
+        onFailed,
+      });
+
+      const outcome = await entry.donePromise;
+      await flushMicrotasks();
+
+      expect(outcome.ok).toBe(true);
+      expect(onSucceeded).toHaveBeenCalledTimes(1);
+      expect(onFailed).not.toHaveBeenCalled();
+      expect(queryClient.getQueryData<FlatPage>(paletteSearchKey)?.items.map((it) => it.id)).toEqual(['msg_2']);
+      expect(queryClient.getQueryData<FlatPage>(contactSearchKey)?.items.map((it) => it.id)).toEqual(['msg_2']);
+      expect(queryClient.getQueryData<InfiniteData<FlatPage>>(infiniteSearchKey)?.pages[0]?.items.map((it) => it.id)).toEqual(['msg_2']);
+    } finally {
+      postSpy.mockRestore();
+    }
+  });
 });

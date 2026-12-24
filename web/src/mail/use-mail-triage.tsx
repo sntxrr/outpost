@@ -326,37 +326,27 @@ export function useMailTriage({
       showToast({ message: 'That mail has moved again since, so there’s nothing to undo' });
       return;
     }
-    // The undo may wait for the move to reach the mail server first.
-    const pending = showToast({ message: 'Undoing…', duration: 0 });
     try {
       await undoMoves(queryClient, userID, moved, snoozed);
     } catch (error) {
-      showToast({ id: pending, message: 'Couldn’t undo that', detail: error instanceof Error ? error.message : undefined, tone: 'error' });
+      showToast({ message: 'Couldn’t undo that', detail: error instanceof Error ? error.message : undefined, tone: 'error' });
       return;
     }
-    closeToast(pending);
     if (!mountedRef.current) return;
     restoreUndoPoint(before, scopeKeyRef.current, isStackedViewport(), restoreTargetsRef.current);
   }
 
   async function runQueuedUndo(entryID: number) {
-    let pendingToastID: string | undefined;
     await actionQueue.undo(entryID, {
-      onBeforeServerUndo: () => {
-        pendingToastID = showToast({ message: 'Undoing…', duration: 0 });
-      },
       onRestored: (before) => {
-        if (pendingToastID) closeToast(pendingToastID);
         if (!mountedRef.current) return;
         restoreUndoPoint(before, scopeKeyRef.current, isStackedViewport(), restoreTargetsRef.current);
       },
       onAlreadySuperseded: () => {
-        if (pendingToastID) closeToast(pendingToastID);
         showToast({ message: 'That mail has moved again since, so there’s nothing to undo' });
       },
       onError: (error) => {
         showToast({
-          id: pendingToastID,
           message: 'Couldn’t undo that',
           detail: error instanceof Error ? error.message : undefined,
           tone: 'error',
@@ -769,19 +759,16 @@ export function useMailTriage({
     senderFeedback?: readonly MailPurchaseSenderFeedbackPreviousState[],
   ) {
     if (previous.length === 0) return;
-    const pending = showToast({ message: 'Undoing…', duration: 0 });
     try {
       await undoViewOverride.mutateAsync({ viewID: view.id, items: previous, senderFeedback });
     } catch (error) {
       showToast({
-        id: pending,
         message: 'Couldn’t undo that',
         detail: error instanceof Error ? error.message : undefined,
         tone: 'error',
       });
       return;
     }
-    closeToast(pending);
     restoreUndoPoint(before, scopeKeyRef.current, isStackedViewport(), {
       clearSelection: rowSelection.clear,
       enterTouchMode: rowSelection.enterTouchMode,

@@ -554,6 +554,14 @@ test('resizes expanded composer symmetrically via top/bottom handles with pointe
   await expect(sheet).toHaveCount(0);
   await expect(page.getByTestId('compose-notice')).toContainText('Message sent');
 
+  // Wait for the sent reply to sync into the conversation and finish loading so
+  // reopening an inline reply and clicking Expand does not race an incoming layout shift.
+  const reading = page.getByTestId('mail-reading-pane');
+  await expect(reading.locator('details.mail-conversation-message')).toHaveCount(2);
+  await expect(
+    reading.locator('details.mail-conversation-message').first().frameLocator('iframe').locator('body'),
+  ).toContainText('After drag');
+
   // Reopen expanded on phone viewport (data-surface="phone"): resize handles are hidden/absent.
   await page.keyboard.press('r');
   await expect(sheet).toHaveAttribute('data-view', 'inline');

@@ -1019,7 +1019,10 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
         conflictPending = false;
         conflictRetries = 0;
         preserveStoredDraft = false;
-        base = { ...saved, content };
+        const definedSaved = Object.fromEntries(
+          Object.entries(saved).filter(([, value]) => value !== undefined),
+        ) as Partial<NoteSaveResult>;
+        base = base ? ({ ...base, ...definedSaved, content } as NoteDocument) : { ...saved, content };
         problem = null;
         update({ doc: base, problem: null, comparisonDraft: '', status: 'saved' }, runEpoch);
         void persistDraft();
