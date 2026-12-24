@@ -253,7 +253,7 @@ jobs:
   # cleanly when neither mobile/modules/ nor mobile/plugins/ changed; otherwise
   # runs Swift and Android Gradle JVM unit tests across native modules.
   mobile-native-tests:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

@@ -277,30 +277,57 @@ public final class OutpostPushModule: Module {
       observingPushTokenError = pushTokenError
     }
 
-    let fgSink: PushEventRouter.EventSink? = observingForegroundAlerts ? { [weak self] payload in
-      let body: [String: Any?] = payload
-      self?.sendEvent(Self.foregroundPushAlertEvent, body)
-    } : nil
+    // Use explicit if/else rather than ternary expressions (`flag ? { ... } : nil`),
+    // which triggers a Swift type-checker crash on @Sendable optional closures (Xcode 27.2 / Swift 6.4.2).
+    let fgSink: PushEventRouter.EventSink?
+    if observingForegroundAlerts {
+      fgSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.foregroundPushAlertEvent, body)
+      }
+    } else {
+      fgSink = nil
+    }
 
-    let tapSink: PushEventRouter.EventSink? = observingNotificationTaps ? { [weak self] payload in
-      let body: [String: Any?] = payload
-      self?.sendEvent(Self.notificationTapEvent, body)
-    } : nil
+    let tapSink: PushEventRouter.EventSink?
+    if observingNotificationTaps {
+      tapSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.notificationTapEvent, body)
+      }
+    } else {
+      tapSink = nil
+    }
 
-    let challengeSink: PushEventRouter.EventSink? = observingChallengeVerified ? { [weak self] payload in
-      let body: [String: Any?] = payload
-      self?.sendEvent(Self.challengeVerifiedEvent, body)
-    } : nil
+    let challengeSink: PushEventRouter.EventSink?
+    if observingChallengeVerified {
+      challengeSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.challengeVerifiedEvent, body)
+      }
+    } else {
+      challengeSink = nil
+    }
 
-    let tokenSink: PushEventRouter.EventSink? = observingPushToken ? { [weak self] payload in
-      let body: [String: Any?] = payload
-      self?.sendEvent(Self.pushTokenEvent, body)
-    } : nil
+    let tokenSink: PushEventRouter.EventSink?
+    if observingPushToken {
+      tokenSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.pushTokenEvent, body)
+      }
+    } else {
+      tokenSink = nil
+    }
 
-    let tokenErrorSink: PushEventRouter.EventSink? = observingPushTokenError ? { [weak self] payload in
-      let body: [String: Any?] = payload
-      self?.sendEvent(Self.pushTokenErrorEvent, body)
-    } : nil
+    let tokenErrorSink: PushEventRouter.EventSink?
+    if observingPushTokenError {
+      tokenErrorSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.pushTokenErrorEvent, body)
+      }
+    } else {
+      tokenErrorSink = nil
+    }
 
     core.eventRouter.setEventSink(
       onForegroundAlert: fgSink,

@@ -717,15 +717,18 @@ test_release_workflows_wire_two_edge_compatibility_gates() {
     assert_not_contains "$mobile_compat_job" "if: false"
 
     # Both signing jobs in mobile-release.yml must gate on mobile-compat and mobile-e2e.
-    local release_ios_job release_android_job mobile_e2e_job
+    local release_ios_job release_android_job ios_native_job mobile_e2e_job
     release_ios_job=$(extract_job_block "$mobile_wf" "release-ios")
     release_android_job=$(extract_job_block "$mobile_wf" "release-android")
+    ios_native_job=$(extract_job_block "$mobile_wf" "ios-native-checks")
     mobile_e2e_job=$(extract_job_block "$mobile_wf" "mobile-e2e")
     assert_contains "$mobile_e2e_job" "uses: ./.github/workflows/mobile-e2e.yml"
     assert_contains "$mobile_e2e_job" "contents: read"
     assert_contains "$mobile_e2e_job" "issues: write"
     assert_contains "$mobile_e2e_job" "actions: read"
     assert_contains "$mobile_e2e_job" "enable_flake_reporting: false"
+    assert_contains "$ios_native_job" "runs-on: macos-26"
+    assert_contains "$release_ios_job" "runs-on: macos-26"
     assert_contains "$release_ios_job" "mobile-compat"
     assert_contains "$release_ios_job" "mobile-e2e"
     assert_contains "$release_android_job" "mobile-compat"
@@ -750,12 +753,13 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     [[ -f $e2e_wf ]] || fail "missing $e2e_wf"
     [[ -f $ci_wf ]] || fail "missing $ci_wf"
 
-    local e2e_body android_job ios_job flakes_job ci_mobile_job
+    local e2e_body android_job ios_job flakes_job ci_mobile_job ci_native_job
     e2e_body=$(cat "$e2e_wf")
     android_job=$(extract_job_block "$e2e_wf" "maestro-android")
     ios_job=$(extract_job_block "$e2e_wf" "maestro-ios")
     flakes_job=$(extract_job_block "$e2e_wf" "report-flakes")
     ci_mobile_job=$(extract_job_block "$ci_wf" "mobile-checks")
+    ci_native_job=$(extract_job_block "$ci_wf" "mobile-native-tests")
 
     # mobile-e2e.yml triggers: nightly schedule, PR label mobile-e2e, manual dispatch, and workflow_call.
     assert_contains "$e2e_body" "schedule:"
@@ -769,7 +773,7 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_not_contains "$e2e_body" "github.event_name == 'workflow_call'"
     assert_not_contains "$e2e_body" "github.event_name != 'workflow_call'"
 
-    # Android KVM (ubuntu-latest) + iOS (macos-15) jobs invoke scripts/run-mobile-e2e.sh,
+    # Android KVM (ubuntu-latest) + iOS (macos-26, Xcode 26 / Swift 6.2+) jobs invoke scripts/run-mobile-e2e.sh,
     # check out inputs.ref directly, use shared scripts/write-maestro-flake-status.py,
     # and upload screenshots/logs on failure with 7-day retention.
     assert_contains "$android_job" "runs-on: ubuntu-latest"
@@ -778,8 +782,13 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_contains "$android_job" "scripts/write-maestro-flake-status.py"
     assert_contains "$android_job" "retention-days: 7"
     assert_contains "$android_job" "failure()"
+    # reactivecircus/android-emulator-runner@v2 splits multiline `script` inputs
+    # line-by-line and executes each line with `/usr/bin/sh -c`, so the workflow
+    # must pass a single-line command rather than a YAML block scalar.
+    assert_not_contains "$android_job" "script: |"
+    assert_contains "$android_job" "script: bash -euo pipefail \"\${RUNNER_TEMP}/run-android-e2e.sh\""
 
-    assert_contains "$ios_job" "runs-on: macos-15"
+    assert_contains "$ios_job" "runs-on: macos-26"
     assert_contains "$ios_job" "ref: \${{ inputs.ref }}"
     assert_contains "$ios_job" "scripts/run-mobile-e2e.sh"
     assert_contains "$ios_job" "scripts/write-maestro-flake-status.py"
@@ -821,9 +830,71 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_contains "$status_body" 'gradle error line'
     rm -rf "$tmp_art" "$tmp_flake"
 
-    # ci.yml mobile-checks prebuilds outpost-fakes3 and exports OUTPOST_FAKES3_BIN.
+    # When the build succeeded and the test step failed, write-maestro-flake-status.py
+    # must prefer e2e-runner.log and never attach the successful build log as failure output.
+    tmp_art=$(mktemp -d)
+    tmp_flake=$(mktemp -d)
+    printf 'successful gradle build output\n' >"$tmp_art/android-gradle.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-android \
+        --platform android \
+        --job-status failure \
+        --build-outcome success \
+        --test-outcome failure \
+        --build-log android-gradle.log
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_not_contains "$status_body" 'successful gradle build output'
+
+    printf 'maestro runner failure line\n' >"$tmp_art/e2e-runner.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-android \
+        --platform android \
+        --job-status failure \
+        --build-outcome success \
+        --test-outcome failure \
+        --build-log android-gradle.log
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_contains "$status_body" 'maestro runner failure line'
+    assert_not_contains "$status_body" 'successful gradle build output'
+    rm -rf "$tmp_art" "$tmp_flake"
+
+    # When a build log has an `error:` more than 120 lines before EOF (e.g., xcodebuild
+    # emitting hundreds of trailing `note:` lines), preserve the error lines in output.
+    tmp_art=$(mktemp -d)
+    tmp_flake=$(mktemp -d)
+    {
+        printf 'xcodebuild: error: Could not resolve package dependencies:\n'
+        printf '  package apple is using Swift tools version 6.2.0\n'
+        local idx
+        for ((idx = 1; idx <= 150; idx++)); do
+            printf 'note: Disabling previews %d\n' "$idx"
+        done
+        printf '** BUILD FAILED **\n'
+    } >"$tmp_art/ios-xcodebuild.log"
+    python3 -I "$helper" \
+        --artifacts-dir "$tmp_art" \
+        --flake-dir "$tmp_flake" \
+        --suite mobile-e2e-ios \
+        --platform ios \
+        --job-status failure \
+        --build-outcome failure \
+        --test-outcome skipped \
+        --build-log ios-xcodebuild.log
+    status_body=$(cat "$tmp_flake/status.json")
+    assert_contains "$status_body" 'Could not resolve package dependencies'
+    assert_contains "$status_body" 'Swift tools version 6.2.0'
+    assert_contains "$status_body" '** BUILD FAILED **'
+    rm -rf "$tmp_art" "$tmp_flake"
+
+    # ci.yml mobile-checks prebuilds outpost-fakes3 and exports OUTPOST_FAKES3_BIN,
+    # and mobile-native-tests stays aligned on macos-26 with mobile-release.yml.
     assert_contains "$ci_mobile_job" "./cmd/outpost-fakes3"
     assert_contains "$ci_mobile_job" "OUTPOST_FAKES3_BIN:"
+    assert_contains "$ci_native_job" "runs-on: macos-26"
 }
 
 lint
