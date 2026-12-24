@@ -30,7 +30,7 @@ Pushing a `mobile-vX.Y.Z` tag (or running `.github/workflows/mobile-release.yml`
 1. **Pre-signing gates (no signing secrets exposed):**
    - Computes a shared monotonic build number via `mobile/scripts/compute-build-number.mjs`: `floor(UTC Unix seconds / 60)`, overridable with `OUTPOST_MOBILE_BUILD_NUMBER`. Both iOS `CFBundleVersion` and Android `versionCode` use this number.
    - Runs `make ci-mobile-checks` (`tsc`, ESLint, `jest-expo`, identity manifest check, license check) and `make check-vulns`.
-   - Runs native unit tests: `swift test --package-path mobile/modules/outpost-push/ios` on `macos-15` and Android Gradle JVM unit tests.
+   - Runs native unit tests: `swift test --package-path mobile/modules/outpost-push/ios` on `macos-26` and Android Gradle JVM unit tests.
    - Runs the post-prebuild native manifest guard (`mobile/scripts/check-prebuilt-manifest.mjs` with `OUTPOST_REQUIRE_TEAM_ID=1`) against generated `AndroidManifest.xml`, `Info.plist`, and iOS entitlements — checking zero banned Android permissions, `OutpostFirebaseMessagingService` priority `0`, Firebase config presence in release mode, allowed `UIBackgroundModes`, and App Group / Keychain Access Group parity between the main app and `OutpostNotificationService`.
    - Runs the live TLS Node integration suite (`npm --prefix mobile run test:integration`) and the `ADR-0037` app-edge compatibility check (`scripts/test-mobile-compat.sh --edge app` against `v1.0.4` once tagged).
 2. **Manual approval gate (`mobile-release` Environment) & signing/upload:**
@@ -140,7 +140,7 @@ Every step in `.github/workflows/mobile-release.yml` can be run locally from a m
 
 ### Prerequisites
 
-- macOS with Xcode matching the CI runner (`macos-15` Xcode version), CocoaPods, JDK 17+, Android SDK/NDK, and Node matching [`.node-version`](../../.node-version).
+- macOS with Xcode matching the CI runner (`macos-26` Xcode 26 / Swift 6.2+ version), CocoaPods, JDK 17+, Android SDK/NDK, and Node matching [`.node-version`](../../.node-version).
 - `publisher.iosTeamId` set in [`mobile/identity.manifest.json`](../identity.manifest.json) (or `APPLE_TEAM_ID` exported in your shell).
 - Local paths or environment variables for your Apple Distribution `.p12`, App Store Connect `.p8`, Google Play upload keystore, Play Developer API service account JSON, and Firebase `google-services.json` (kept outside the git checkout).
 

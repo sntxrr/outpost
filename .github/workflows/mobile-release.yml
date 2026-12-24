@@ -252,7 +252,7 @@ jobs:
   ios-native-checks:
     name: iOS native Swift tests and prebuilt manifest guard
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -394,7 +394,7 @@ jobs:
     name: Sign and upload iOS build to TestFlight Internal
     needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat, mobile-e2e]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     environment: mobile-release
     concurrency:
       group: mobile-release-ios-${{ needs.prepare.outputs.tag }}

@@ -726,6 +726,7 @@ test_release_workflows_wire_two_edge_compatibility_gates() {
     assert_contains "$mobile_e2e_job" "issues: write"
     assert_contains "$mobile_e2e_job" "actions: read"
     assert_contains "$mobile_e2e_job" "enable_flake_reporting: false"
+    assert_contains "$release_ios_job" "runs-on: macos-26"
     assert_contains "$release_ios_job" "mobile-compat"
     assert_contains "$release_ios_job" "mobile-e2e"
     assert_contains "$release_android_job" "mobile-compat"
@@ -769,7 +770,7 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_not_contains "$e2e_body" "github.event_name == 'workflow_call'"
     assert_not_contains "$e2e_body" "github.event_name != 'workflow_call'"
 
-    # Android KVM (ubuntu-latest) + iOS (macos-15) jobs invoke scripts/run-mobile-e2e.sh,
+    # Android KVM (ubuntu-latest) + iOS (macos-26, Xcode 26 / Swift 6.2+) jobs invoke scripts/run-mobile-e2e.sh,
     # check out inputs.ref directly, use shared scripts/write-maestro-flake-status.py,
     # and upload screenshots/logs on failure with 7-day retention.
     assert_contains "$android_job" "runs-on: ubuntu-latest"
@@ -784,7 +785,7 @@ test_maestro_and_ci_workflows_wire_e2e_flakes_and_fakes3() {
     assert_not_contains "$android_job" "script: |"
     assert_contains "$android_job" "script: bash -euo pipefail \"\${RUNNER_TEMP}/run-android-e2e.sh\""
 
-    assert_contains "$ios_job" "runs-on: macos-15"
+    assert_contains "$ios_job" "runs-on: macos-26"
     assert_contains "$ios_job" "ref: \${{ inputs.ref }}"
     assert_contains "$ios_job" "scripts/run-mobile-e2e.sh"
     assert_contains "$ios_job" "scripts/write-maestro-flake-status.py"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained iOS & iPadOS internal release script for Outpost (zero Expo EAS).
 #
-# Runs identically on a local macOS workstation and on GitHub Actions macos-15:
+# Runs identically on a local macOS workstation and on GitHub Actions macos-26:
 #   1. Resolves identity from mobile/identity.manifest.json and monotonic build
 #      number via mobile/scripts/compute-build-number.mjs.
 #   2. Runs `expo prebuild --platform ios --clean --no-install` (unless skipped),

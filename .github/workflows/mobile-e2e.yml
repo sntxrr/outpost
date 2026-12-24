@@ -2,7 +2,7 @@ name: Mobile Maestro E2E
 
 # Runs Outpost's real-server Showcase Maestro E2E suite (scripts/run-mobile-e2e.sh)
 # against a compiled local HTTPS `outpost` binary on both Android (ubuntu-latest
-# KVM emulator) and iOS (macos-15 simulator).
+# KVM emulator) and iOS (macos-26 simulator).
 #
 # Triggers:
 #   - Nightly schedule (10:00 UTC) with automatic `Flaky test:` issue reporting
@@ -244,7 +244,7 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mobile-e2e')) &&
       (inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'both' || inputs.platform == 'ios')
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -283,6 +283,8 @@ jobs:
           APP_VARIANT: development
         run: |
           mkdir -p "$ARTIFACTS_DIR"
+          xcodebuild -version
+          swift --version
           npm --prefix mobile ci
           (cd mobile && npx expo prebuild --platform ios --clean --no-install)
           (cd mobile/ios && pod install)
@@ -312,6 +314,7 @@ jobs:
           INCLUDE_TAGS: ${{ inputs.include_tags }}
           RUN_COMPAT_SMOKE: ${{ inputs.run_compat_smoke }}
         run: |
+          set -euo pipefail
           mkdir -p "$ARTIFACTS_DIR"
           args=(
             --platform ios
@@ -326,16 +329,18 @@ jobs:
           if [[ -n "${INCLUDE_TAGS:-}" ]]; then
             args+=(--include-tags "$INCLUDE_TAGS")
           fi
-          scripts/run-mobile-e2e.sh "${args[@]}"
-          if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
-            scripts/test-mobile-compat.sh \
-              --edge app \
-              --maestro-platform ios \
-              --maestro-only \
-              --maestro-app-path "$APP_BUNDLE" \
-              --maestro-artifacts-dir "${ARTIFACTS_DIR}/compat-smoke" \
-              --maestro-junit-out "${ARTIFACTS_DIR}/compat-smoke-junit.xml"
-          fi
+          {
+            scripts/run-mobile-e2e.sh "${args[@]}"
+            if [[ "${RUN_COMPAT_SMOKE:-false}" == "true" ]]; then
+              scripts/test-mobile-compat.sh \
+                --edge app \
+                --maestro-platform ios \
+                --maestro-only \
+                --maestro-app-path "$APP_BUNDLE" \
+                --maestro-artifacts-dir "${ARTIFACTS_DIR}/compat-smoke" \
+                --maestro-junit-out "${ARTIFACTS_DIR}/compat-smoke-junit.xml"
+            fi
+          } 2>&1 | tee "${ARTIFACTS_DIR}/e2e-runner.log"
       - name: Write flake shard status (nightly / dispatch)
         if: ${{ always() && (github.event_name == 'schedule' || inputs.enable_flake_reporting == true) }}
         env:
