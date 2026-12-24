@@ -7,6 +7,8 @@ Item {
   property string labelText: ""
   property string tooltipText: ""
   property bool active: false
+  property color foreground: "#ffffff"
+  property color activeColor: "#ff5555"
   property real iconSize: 16
   signal pressed(int mouseButton)
 }

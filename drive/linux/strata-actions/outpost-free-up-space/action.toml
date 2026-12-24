@@ -2,7 +2,7 @@
 
 schema_version = 1
 id = "outpost-free-up-space"
-name = "Free Up Space"
+name = "Outpost Drive: Free Up Space"
 description = "Remove local cached copies and Available Offline marks for selected Outpost Drive items."
 icon = "cloud"
 enabled = true

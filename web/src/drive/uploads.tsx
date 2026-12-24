@@ -438,9 +438,15 @@ export function DriveUploads({ userID, children }: { userID: string; children: R
         <div id={panelID} className="upload-tray-panel" hidden={!open}>
           {storageJobs.length > 0 && (
             <ul aria-label="Storage jobs">
-              {storageJobs.map((job) => <StorageJobRow key={job.id} job={job} canRetry={canWrite && !storageActive}
+              {storageJobs.map((job) => <StorageJobRow key={job.id} job={job}
+                canRetry={canWrite && !storageActive}
+                canDismiss={canWrite}
                 refresh={async () => {
                   batchStorageIDs.current.add(job.id);
+                  await storage.refetch();
+                }}
+                onDismissed={async () => {
+                  batchStorageIDs.current.delete(job.id);
                   await storage.refetch();
                 }} />)}
             </ul>
@@ -479,12 +485,15 @@ const operationLabel = {
   empty: 'Empty Trash',
 };
 
-function StorageJobRow({ job, canRetry, refresh }: {
+function StorageJobRow({ job, canRetry, canDismiss, refresh, onDismissed }: {
   job: components['schemas']['S3JobActivity'];
   canRetry: boolean;
+  canDismiss: boolean;
   refresh: () => Promise<void>;
+  onDismissed: () => Promise<void>;
 }) {
   const [retrying, setRetrying] = useState(false);
+  const [dismissing, setDismissing] = useState(false);
   const [error, setError] = useState('');
   const label = operationLabel[job.operation];
   const progressLabel = job.name ? label + ' progress for ' + job.name : label + ' progress';
@@ -509,6 +518,19 @@ function StorageJobRow({ job, canRetry, refresh }: {
     }
   }
 
+  async function dismiss() {
+    setDismissing(true);
+    setError('');
+    try {
+      checkResponse(await apiClient.POST('/api/v1/drive/jobs/{id}/dismiss', { params: { path: { id: job.id } } }));
+      await onDismissed();
+    } catch (reason) {
+      setError(reason instanceof APIError ? reason.message : 'Could not dismiss the storage job.');
+    } finally {
+      setDismissing(false);
+    }
+  }
+
   return (
     <li className="upload-entry">
       <div className="upload-entry-heading"><span>{label}</span><span>{status}</span></div>
@@ -525,9 +547,16 @@ function StorageJobRow({ job, canRetry, refresh }: {
       )}
       {(error || job.error) && <p className="upload-error" role={error ? 'alert' : undefined}>{error || job.error}</p>}
       {job.status === 'failed' && (
-        <button className="text-button" type="button" disabled={!canRetry || retrying} onClick={() => void retry()}>
-          Retry
-        </button>
+        <div className="upload-entry-actions">
+          <button className="text-button" type="button" disabled={!canRetry || retrying || dismissing} onClick={() => void retry()}>
+            Retry
+          </button>
+          {canDismiss && (
+            <button className="text-button" type="button" disabled={retrying || dismissing} onClick={() => void dismiss()}>
+              Dismiss
+            </button>
+          )}
+        </div>
       )}
     </li>
   );

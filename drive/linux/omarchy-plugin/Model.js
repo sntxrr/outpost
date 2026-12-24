@@ -19,6 +19,22 @@ var VALID_TABS = {
   shares: true
 }
 
+var BAR_ICON_GLYPHS = {
+  idle: "\udb80\udd5f",
+  syncing: "\udb81\ude3f",
+  paused: "\udb80\udd64",
+  conflict: "\udb82\udde0"
+}
+
+var SUPPORTED_FILE_MANAGERS = [
+  { key: "folio", name: "Folio" },
+  { key: "strata", name: "Strata" },
+  { key: "nautilus", name: "Files" },
+  { key: "dolphin", name: "Dolphin" },
+  { key: "nemo", name: "Nemo" },
+  { key: "caja", name: "Caja" }
+]
+
 var SUBSCRIBE_EVENTS = [
   "status_changed",
   "item_status_changed",
@@ -235,9 +251,48 @@ function buildConflictOpenArgv(conflictId, side) {
   return ["outpost-drive", "conflicts", "open", flag, "--", id]
 }
 
-function buildFolioOpenArgv(absPath) {
+function buildOpenFolderArgv(absPath) {
   if (!isSafeAbsPath(absPath)) return []
-  return ["folio", absPath]
+  return ["xdg-open", absPath]
+}
+
+function buildFolioOpenArgv(absPath) {
+  return buildOpenFolderArgv(absPath)
+}
+
+function buildDetectFileManagerArgv() {
+  return ["xdg-mime", "query", "default", "inode/directory"]
+}
+
+function classifyFileManagerDesktopId(rawDesktopId) {
+  var clean = stripTrailingNewlines(String(rawDesktopId || "")).trim()
+  if (!clean) {
+    return { desktopId: "", name: "", supported: true }
+  }
+  var lower = clean.toLowerCase()
+  for (var i = 0; i < SUPPORTED_FILE_MANAGERS.length; i++) {
+    if (lower.indexOf(SUPPORTED_FILE_MANAGERS[i].key) !== -1) {
+      return {
+        desktopId: boundedString(clean, 128),
+        name: SUPPORTED_FILE_MANAGERS[i].name,
+        supported: true
+      }
+    }
+  }
+  var base = clean.replace(/\.desktop$/i, "")
+  var dotIdx = base.lastIndexOf(".")
+  if (dotIdx !== -1 && dotIdx + 1 < base.length) {
+    base = base.slice(dotIdx + 1)
+  }
+  base = neutralizeMarkup(base, 64)
+  if (base.length > 0) {
+    base = base.charAt(0).toUpperCase() + base.slice(1)
+  }
+  return {
+    desktopId: boundedString(clean, 128),
+    name: base || boundedString(clean, 64),
+    supported: false
+  }
 }
 
 function buildWlCopyArgv(text) {
@@ -310,7 +365,7 @@ function buildConflictNotificationArgv(conflict, totalCount, mountpoint, labels)
   var safeBody = neutralizeMarkup(bodyRaw, 320)
 
   var resolveLabel = neutralizeMarkup(l.actionResolve || "Resolve Conflict", 64) || "Resolve Conflict"
-  var folioLabel = neutralizeMarkup(l.actionFolio || "Show in Folio", 64) || "Show in Folio"
+  var folderLabel = neutralizeMarkup(l.actionOpenFolder || l.actionFolio || "Open folder", 64) || "Open folder"
 
   var absPath = conflict && (conflict.localAbsPath || conflict.local_abs_path)
   var targetDir = parentDirOf(absPath, mountpoint)
@@ -326,7 +381,7 @@ function buildConflictNotificationArgv(conflict, totalCount, mountpoint, labels)
   ]
 
   if (isSafeAbsPath(targetDir)) {
-    argv.push("--action", folioLabel, "folio", targetDir)
+    argv.push("--action", folderLabel, "xdg-open", targetDir)
   }
   return argv
 }
@@ -446,6 +501,20 @@ function buildCliRevokeShareArgv(shareId) {
 function buildCliSyncArgv(action) {
   if (action !== "pause" && action !== "resume" && action !== "now") return []
   return ["outpost-drive", "--json", "sync", action]
+}
+
+function buildCliLoginArgv(serverUrl) {
+  var safe = safeHttpsUrl(serverUrl)
+  if (!safe) return []
+  return ["outpost-drive", "--json", "login", "--server", safe]
+}
+
+function buildCliLogoutArgv(mode) {
+  var m = String(mode || "normal").trim().toLowerCase()
+  if (m === "" || m === "normal") return ["outpost-drive", "--json", "logout"]
+  if (m === "export") return ["outpost-drive", "--json", "logout", "--export-unsaved"]
+  if (m === "discard") return ["outpost-drive", "--json", "logout", "--discard"]
+  return []
 }
 
 // Parses shorthand durations ("30m", "24h", "7d") or UTC RFC 3339 strings into
@@ -766,6 +835,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "stopped",
       iconVariant: "paused",
+      iconGlyph: BAR_ICON_GLYPHS.paused,
+      syncing: false,
       alarming: false,
       dimmed: true,
       active: false,
@@ -776,6 +847,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "locked",
       iconVariant: "conflict",
+      iconGlyph: BAR_ICON_GLYPHS.conflict,
+      syncing: false,
       alarming: true,
       dimmed: false,
       active: false,
@@ -786,6 +859,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "signedOut",
       iconVariant: "paused",
+      iconGlyph: BAR_ICON_GLYPHS.paused,
+      syncing: false,
       alarming: false,
       dimmed: true,
       active: false,
@@ -796,6 +871,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: conflicts > 0 ? "conflicts" : "error",
       iconVariant: "conflict",
+      iconGlyph: BAR_ICON_GLYPHS.conflict,
+      syncing: false,
       alarming: true,
       dimmed: false,
       active: !st.sync.paused,
@@ -806,6 +883,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "paused",
       iconVariant: "paused",
+      iconGlyph: BAR_ICON_GLYPHS.paused,
+      syncing: false,
       alarming: false,
       dimmed: true,
       active: false,
@@ -816,6 +895,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "offline",
       iconVariant: "paused",
+      iconGlyph: BAR_ICON_GLYPHS.paused,
+      syncing: false,
       alarming: false,
       dimmed: true,
       active: true,
@@ -826,6 +907,8 @@ function computeBarState(status, daemonReachable) {
     return {
       key: "syncing",
       iconVariant: "syncing",
+      iconGlyph: BAR_ICON_GLYPHS.syncing,
+      syncing: true,
       alarming: false,
       dimmed: false,
       active: true,
@@ -835,6 +918,8 @@ function computeBarState(status, daemonReachable) {
   return {
     key: "idle",
     iconVariant: "idle",
+    iconGlyph: BAR_ICON_GLYPHS.idle,
+    syncing: false,
     alarming: false,
     dimmed: false,
     active: true,
@@ -896,6 +981,7 @@ if (typeof module !== "undefined") {
     IPC_PROTOCOL_VERSION: IPC_PROTOCOL_VERSION,
     DEFAULT_LEASE_TTL_SECS: DEFAULT_LEASE_TTL_SECS,
     MAX_LIST_ITEMS: MAX_LIST_ITEMS,
+    BAR_ICON_GLYPHS: BAR_ICON_GLYPHS,
     SUBSCRIBE_EVENTS: SUBSCRIBE_EVENTS,
     boundedString: boundedString,
     formatTemplate: formatTemplate,
@@ -914,7 +1000,10 @@ if (typeof module !== "undefined") {
     parseIpcMessage: parseIpcMessage,
     buildOpenUiArgv: buildOpenUiArgv,
     buildConflictOpenArgv: buildConflictOpenArgv,
+    buildOpenFolderArgv: buildOpenFolderArgv,
     buildFolioOpenArgv: buildFolioOpenArgv,
+    buildDetectFileManagerArgv: buildDetectFileManagerArgv,
+    classifyFileManagerDesktopId: classifyFileManagerDesktopId,
     buildWlCopyArgv: buildWlCopyArgv,
     buildFolderPickerArgv: buildFolderPickerArgv,
     buildFilePickerArgv: buildFilePickerArgv,
@@ -934,6 +1023,8 @@ if (typeof module !== "undefined") {
     buildCliCreateShareArgv: buildCliCreateShareArgv,
     buildCliRevokeShareArgv: buildCliRevokeShareArgv,
     buildCliSyncArgv: buildCliSyncArgv,
+    buildCliLoginArgv: buildCliLoginArgv,
+    buildCliLogoutArgv: buildCliLogoutArgv,
     parseShareExpiresToIso: parseShareExpiresToIso,
     summarizeResolveResult: summarizeResolveResult,
     defaultStatus: defaultStatus,

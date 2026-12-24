@@ -101,11 +101,20 @@ TestCase {
     compare(Model.buildOpenUiArgv("conflicts"), ["outpost-drive", "open-ui", "--tab", "conflicts"])
     compare(Model.buildOpenUiArgv("bogus"), ["outpost-drive", "open-ui", "--tab", "status"])
 
-    // Folio requires safe absolute paths and preserves trailing spaces in folder names
-    compare(Model.buildFolioOpenArgv("/home/alice/Outpost Drive/Notes"), ["folio", "/home/alice/Outpost Drive/Notes"])
-    compare(Model.buildFolioOpenArgv("/home/alice/Outpost Drive/Trip "), ["folio", "/home/alice/Outpost Drive/Trip "])
-    compare(Model.buildFolioOpenArgv("--evil"), [])
-    compare(Model.buildFolioOpenArgv("relative/path"), [])
+    // Open folder uses xdg-open with safe absolute paths and preserves trailing spaces
+    compare(Model.buildOpenFolderArgv("/home/alice/Outpost Drive/Notes"), ["xdg-open", "/home/alice/Outpost Drive/Notes"])
+    compare(Model.buildOpenFolderArgv("/home/alice/Outpost Drive/Trip "), ["xdg-open", "/home/alice/Outpost Drive/Trip "])
+    compare(Model.buildOpenFolderArgv("--evil"), [])
+    compare(Model.buildOpenFolderArgv("relative/path"), [])
+    compare(Model.buildFolioOpenArgv("/home/alice/Outpost Drive/Notes"), ["xdg-open", "/home/alice/Outpost Drive/Notes"])
+
+    // File manager classification & auth CLI builders
+    compare(Model.classifyFileManagerDesktopId("io.github.lgse.Strata.desktop").supported, true)
+    compare(Model.classifyFileManagerDesktopId("thunar.desktop").supported, false)
+    compare(Model.buildCliLoginArgv("https://cloud.tumbleweedlabs.com"), ["outpost-drive", "--json", "login", "--server", "https://cloud.tumbleweedlabs.com"])
+    compare(Model.buildCliLoginArgv("http://evil.example"), [])
+    compare(Model.buildCliLogoutArgv("export"), ["outpost-drive", "--json", "logout", "--export-unsaved"])
+    compare(Model.buildCliLogoutArgv("discard"), ["outpost-drive", "--json", "logout", "--discard"])
 
     // wl-copy uses -- before payload
     compare(Model.buildWlCopyArgv("-n https://example.com/s/1"), ["wl-copy", "--", "-n https://example.com/s/1"])
@@ -149,8 +158,8 @@ TestCase {
 
     var secondAction = notif.indexOf("--action", firstAction + 1)
     verify(secondAction !== -1)
-    compare(notif[secondAction + 1], "Show in Folio")
-    compare(notif[secondAction + 2], "folio")
+    compare(notif[secondAction + 1], "Open folder")
+    compare(notif[secondAction + 2], "xdg-open")
     compare(notif[secondAction + 3], "/home/alice/Outpost Drive/Notes")
   }
 
@@ -223,6 +232,7 @@ TestCase {
     // Bar state highlights conflicts
     var barState = Model.computeBarState(st, true)
     compare(barState.iconVariant, "conflict")
+    compare(barState.iconGlyph, Model.BAR_ICON_GLYPHS.conflict)
     compare(barState.alarming, true)
     compare(barState.conflictCount, 1)
 

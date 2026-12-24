@@ -36,31 +36,20 @@ def test_manifest_schema_matches_folio_v1_and_excludes_sidebar_section() -> None
     assert details["under"] == ["~/Outpost Drive/"]
 
     actions_by_id = {entry["id"]: entry for entry in manifest["actions"]}
-    assert set(actions_by_id.keys()) == {
-        "make-available-offline",
-        "free-up-space",
-        "copy-share-link",
-        "resolve-conflicts",
-    }
+    assert set(actions_by_id.keys()) == {"outpost-drive"}
 
-    assert actions_by_id["make-available-offline"]["label"] == "Make Available Offline"
-    assert actions_by_id["make-available-offline"]["menu"] == "main"
-    assert actions_by_id["make-available-offline"]["under"] == ["~/Outpost Drive/"]
-    assert not actions_by_id["make-available-offline"].get("single", False)
-
-    assert actions_by_id["free-up-space"]["label"] == "Free Up Space"
-    assert actions_by_id["free-up-space"]["menu"] == "main"
-    assert actions_by_id["free-up-space"]["under"] == ["~/Outpost Drive/"]
-    assert not actions_by_id["free-up-space"].get("single", False)
-
-    assert actions_by_id["resolve-conflicts"]["label"] == "Resolve conflicts"
-    assert actions_by_id["resolve-conflicts"]["menu"] == "main"
-    assert actions_by_id["resolve-conflicts"]["under"] == ["~/Outpost Drive/"]
-
-    assert actions_by_id["copy-share-link"]["label"] == "Copy Share Link"
-    assert actions_by_id["copy-share-link"]["menu"] == "share"
-    assert actions_by_id["copy-share-link"]["under"] == ["~/Outpost Drive/"]
-    assert actions_by_id["copy-share-link"]["single"] is True
+    submenu = actions_by_id["outpost-drive"]
+    assert submenu["label"] == "Outpost Drive"
+    assert submenu["menu"] == "main"
+    assert submenu["command"] == ["./action"]
+    assert submenu["under"] == ["~/Outpost Drive/"]
+    assert not submenu.get("single", False)
+    assert submenu["targets"] == [
+        {"id": "make-available-offline", "name": "Make Available Offline"},
+        {"id": "free-up-space", "name": "Free Up Space"},
+        {"id": "copy-share-link", "name": "Create & Copy Share Link"},
+        {"id": "resolve-conflicts", "name": "Resolve Conflicts"},
+    ]
 
 
 def test_permissions_and_trusted_paths_match_folio_security_rules() -> None:
@@ -134,6 +123,8 @@ def test_i18n_en_catalog_covers_manifest_labels_and_busy_strings() -> None:
         assert action["label"] in catalog, f"missing i18n key for label {action['label']!r}"
         if "busy" in action:
             assert action["busy"] in catalog, f"missing i18n key for busy {action['busy']!r}"
+        for target in action.get("targets", []):
+            assert target["name"] in catalog, f"missing i18n key for target {target['name']!r}"
     assert "Outpost Drive" in catalog
 
 

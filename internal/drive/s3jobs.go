@@ -513,6 +513,35 @@ func (s *Service) RetryS3Job(ctx context.Context, workspaceID, jobID string, all
 	return nil
 }
 
+// DismissS3Job acknowledges and clears a failed S3 storage job from the
+// Workspace's Activity & Uploads list.
+func (s *Service) DismissS3Job(ctx context.Context, workspaceID, jobID string) error {
+	unlock := s.lockWorkspace(workspaceID)
+	defer unlock()
+	if s.jobs == nil {
+		return ErrUnavailable
+	}
+	job, err := s.jobs.GetJobForWorkspace(ctx, jobID, workspaceID)
+	if errors.Is(err, jobs.ErrJobNotFound) || (err == nil && job.Kind != s3MutationJobKind) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if job.Status != jobs.StatusFailed {
+		return ErrStorageBusy
+	}
+	if job.ClearedAt != nil {
+		return nil
+	}
+	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if _, err := s.jobs.ClearJobTx(ctx, q, job.ID); err != nil && !errors.Is(err, jobs.ErrJobNotClearable) {
+			return fmt.Errorf("dismiss Drive job: %w", err)
+		}
+		return nil
+	})
+}
+
 func (s *Service) queueS3Retention(ctx context.Context, workspaceID string, target s3WorkspaceTarget) error {
 	q := s.store.Queries()
 	rows, err := q.ListDriveTrashMaintenance(ctx, sqlcgen.ListDriveTrashMaintenanceParams{

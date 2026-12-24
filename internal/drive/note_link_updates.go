@@ -369,7 +369,7 @@ func (s *Service) collectS3LinkUpdates(ctx context.Context, workspaceID string, 
 	defer unlock()
 	m := &storageMutation{backend: remote, workspaceID: workspaceID, queries: s.store.Queries(), s3: remote}
 	for _, plan := range payload.Plans {
-		row, err := findVisibleItem(ctx, m.queries, workspaceID, plan.ItemID)
+		row, err := findActiveItem(ctx, m.queries, workspaceID, plan.ItemID)
 		if err != nil || row.RelPath != plan.Source {
 			return errors.Join(ErrSourceChanged, err)
 		}

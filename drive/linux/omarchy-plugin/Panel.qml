@@ -51,9 +51,6 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color barIconColor: barState.alarming
-    ? urgent
-    : (barState.dimmed ? Qt.darker(barForeground, 1.55) : barForeground)
 
   readonly property string tooltipString: {
     var key = barState.key
@@ -253,26 +250,16 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    active: root.barState.alarming
+    text: root.barState.iconGlyph
+    active: root.barState.alarming || root.barState.syncing
+    activeColor: root.barState.alarming ? root.urgent : Commons.Color.accent
+    foreground: root.barState.dimmed ? Qt.darker(root.barForeground, 1.55) : root.barForeground
+    opacity: root.barState.dimmed ? 0.65 : 1.0
     tooltipText: root.tooltipString
-    iconComponent: Component {
-      Item {
-        OutpostIcon {
-          x: (parent.width - width) / 2
-          y: (parent.height - height) / 2
-          iconSize: button.iconSize
-          color: root.barIconColor
-          urgentColor: root.urgent
-          accentColor: Commons.Color.accent
-          variant: root.barState.iconVariant
-          opacity: root.barState.dimmed ? 0.65 : 1.0
-          Behavior on opacity {
-            NumberAnimation {
-              duration: Style.duration(160)
-              easing.type: Easing.OutCubic
-            }
-          }
-        }
+    Behavior on opacity {
+      NumberAnimation {
+        duration: Style.duration(160)
+        easing.type: Easing.OutCubic
       }
     }
     onPressed: function(mouseButton) {
@@ -280,7 +267,7 @@ Panel {
         if (root.activeService) root.activeService.refreshAll()
       } else if (mouseButton === Qt.MiddleButton) {
         if (root.activeService && root.statusData.mountpoint) {
-          root.activeService.openInFolio(root.statusData.mountpoint)
+          root.activeService.openFolder(root.statusData.mountpoint)
         }
       } else {
         root.toggle()
@@ -304,7 +291,7 @@ Panel {
       property alias sharesTab: sharesView
       implicitHeight: mainColumn.implicitHeight
       anchors.fill: parent
-      blocked: offlineView.hasActiveInput || sharesView.hasActiveInput
+      blocked: statusView.hasActiveInput || offlineView.hasActiveInput || sharesView.hasActiveInput
 
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.stepTab(dx)
@@ -329,41 +316,65 @@ Panel {
         width: parent.width
         spacing: Style.space(10)
 
-        // Hero header with Pause/Resume toggle
-        PanelHero {
+        // Hero header with real Outpost watchtower logo, tight wordmark spacing, and Pause/Resume toggle
+        RowLayout {
           id: hero
           width: parent.width
-          title: i18nStrings.t("plugin.title")
-          meta: root.heroMeta
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          iconOpacity: root.barState.dimmed ? 0.6 : 1.0
-          iconComponent: Component {
-            OutpostIcon {
-              iconSize: Style.font.display
-              color: root.barState.alarming ? root.urgent : root.foreground
-              urgentColor: root.urgent
-              accentColor: Commons.Color.accent
-              variant: root.barState.iconVariant
+          spacing: Style.space(10)
+
+          OutpostIcon {
+            Layout.alignment: Qt.AlignVCenter
+            iconSize: Style.space(40)
+            color: root.foreground
+            urgentColor: root.urgent
+            accentColor: Commons.Color.accent
+            variant: root.barState.iconVariant
+            opacity: root.barState.dimmed ? 0.6 : 1.0
+          }
+
+          Column {
+            Layout.fillWidth: true
+            Layout.alignment: Qt.AlignVCenter
+            spacing: Style.space(1)
+
+            PlainText {
+              width: parent.width
+              text: i18nStrings.t("plugin.title")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.space(21)
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            PlainText {
+              width: parent.width
+              text: root.heroMeta.toUpperCase()
+              color: root.barState.alarming ? root.urgent : root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 1.1
+              elide: Text.ElideRight
             }
           }
-          trailingControl: Component {
-            ToggleSwitch {
-              id: pauseSwitch
-              visible: !!(root.activeService && root.activeService.daemonReachable && root.statusData.account.signedIn)
-              checked: !root.statusData.sync.paused
-              busy: !!(root.activeService && root.activeService.busy)
-              foreground: hero.foreground
-              onToggled: if (root.activeService) root.activeService.togglePause()
 
-              PanelToolTip {
-                visible: pauseSwitch.containsMouse
-                text: Model.neutralizeMarkup(
-                  root.statusData.sync.paused ? i18nStrings.t("hero.resumeHint") : i18nStrings.t("hero.pauseHint"),
-                  120
-                )
-                fontFamily: hero.fontFamily
-              }
+          ToggleSwitch {
+            id: pauseSwitch
+            Layout.alignment: Qt.AlignVCenter
+            visible: !!(root.activeService && root.activeService.daemonReachable && root.statusData.account.signedIn)
+            checked: !root.statusData.sync.paused
+            busy: !!(root.activeService && root.activeService.busy)
+            foreground: root.foreground
+            onToggled: if (root.activeService) root.activeService.togglePause()
+
+            PanelToolTip {
+              visible: pauseSwitch.containsMouse
+              text: Model.neutralizeMarkup(
+                root.statusData.sync.paused ? i18nStrings.t("hero.resumeHint") : i18nStrings.t("hero.pauseHint"),
+                120
+              )
+              fontFamily: root.fontFamily
             }
           }
         }

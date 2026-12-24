@@ -2,7 +2,7 @@
 
 schema_version = 1
 id = "outpost-make-available-offline"
-name = "Make Available Offline"
+name = "Outpost Drive: Make Available Offline"
 description = "Download selected Outpost Drive files or folders and keep them synced locally."
 icon = "download"
 enabled = true

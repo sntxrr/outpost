@@ -1102,7 +1102,7 @@ def run_verification(outpost_bin: Path, outpost_drive_bin: Path, repo_root: Path
         poll_json = json.loads(folio_poll.stdout)
         assert poll_json["places"][0]["icon"] == "outpost-drive-conflict.svg"
         assert poll_json["places"][0]["tone"] == "warning"
-        assert any(a == "resolve-conflicts" for a in poll_json["actions"])
+        assert "outpost-drive" in poll_json["actions"]
 
         folio_details_conflict = subprocess.run(
             [str(folio_dir / "details"), str(mountpoint / fixtures.CONFLICT_FILE_REL)],

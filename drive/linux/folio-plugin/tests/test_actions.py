@@ -488,3 +488,66 @@ def test_action_chunks_large_selections_by_byte_budget_and_handles_non_utf8(
     assert r_unk.returncode == 1
     assert json.loads(r_unk.stdout) == {"error": ["Unknown action: %1", "bogus-op"]}
 
+
+def test_folio_target_env_dispatches_submenu_actions(
+    tmp_path: Path,
+    make_ipc_server,
+) -> None:
+    mount = tmp_path / "Outpost Drive"
+    p_file = str(mount / "Spec.md")
+    performed: list[dict[str, Any]] = []
+
+    def handler(req: dict[str, Any]) -> dict[str, Any]:
+        if req["method"] == "get_status_batch":
+            return ok_response(
+                req,
+                {
+                    "mountpoint": str(mount),
+                    "state_token": 9,
+                    "items": [
+                        _status_entry(p, sync_state="online_only", available_offline=False)
+                        for p in req["params"]["paths"]
+                    ],
+                },
+            )
+        if req["method"] == "perform_action":
+            performed.append(req["params"])
+            if req["params"]["action"] == "copy_share_link":
+                return ok_response(
+                    req,
+                    {
+                        "action": "copy_share_link",
+                        "affected": 1,
+                        "share_url": "https://outpost.example.test/s/xyz789",
+                    },
+                )
+            return ok_response(
+                req,
+                {
+                    "action": req["params"]["action"],
+                    "affected": len(req["params"]["paths"]),
+                },
+            )
+        raise AssertionError(f"unexpected method: {req['method']}")
+
+    _, rt = make_ipc_server(handler)
+    base_env = {"XDG_RUNTIME_DIR": str(rt), "OUTPOST_DRIVE_SOCKET": None}
+
+    r_off = run_plugin_command(
+        ["./action", p_file],
+        env_overrides={**base_env, "FOLIO_TARGET": "make-available-offline"},
+    )
+    assert r_off.returncode == 0, r_off.stderr
+    assert json.loads(r_off.stdout) == {"notice": ["%1 marked Available Offline.", "Spec.md"]}
+    assert performed[-1] == {"action": "make_available_offline", "paths": [p_file]}
+
+    r_share = run_plugin_command(
+        ["./action", p_file],
+        env_overrides={**base_env, "FOLIO_TARGET": "copy-share-link"},
+    )
+    assert r_share.returncode == 0, r_share.stderr
+    assert json.loads(r_share.stdout) == {
+        "copy": "https://outpost.example.test/s/xyz789",
+        "notice": ["Share Link for %1 copied.", "Spec.md"],
+    }
+

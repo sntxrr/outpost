@@ -168,7 +168,8 @@ func (s *Service) indexItemTx(ctx context.Context, q *sqlcgen.Queries, workspace
 	fingerprint := selfWriteFingerprint(found.info)
 	externalEdit := kind == "file" && strings.HasPrefix(row.SelfWrite, "v1:") && row.SelfWrite != fingerprint
 	contentChanged := selfWrite || externalEdit || row.SizeBytes != size || row.ModifiedNs != modified
-	changed := created || contentChanged || row.Classification != found.class || row.ParentID != parentID
+	revived := !created && row.MissingSince != 0
+	changed := created || revived || contentChanged || row.Classification != found.class || row.ParentID != parentID
 	if created {
 		row.ID, err = id.New(id.PrefixItem)
 		if err != nil {

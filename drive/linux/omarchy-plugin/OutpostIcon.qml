@@ -3,24 +3,28 @@ import QtQuick.Shapes
 import qs.Commons
 import qs.Commons as Commons
 
-// Theme-following monochrome Outpost Drive vector mark with optional status badge.
+// Theme-aware Outpost watchtower brand mark matching web/public/favicon.svg
+// (32x32 coordinate system, ink follows theme foreground, beacon follows theme accent/urgent).
 Item {
   id: root
 
-  property real iconSize: Style.font.icon
+  property real iconSize: Style.space(40)
   property color color: Commons.Color.foreground
   property color urgentColor: Commons.Color.urgent
   property color accentColor: Commons.Color.accent
   // "idle" | "syncing" | "paused" | "conflict"
   property string variant: "idle"
 
+  readonly property color beaconColor: variant === "conflict"
+    ? urgentColor
+    : (variant === "paused" ? Qt.darker(color, 1.35) : accentColor)
+
   width: iconSize
   height: iconSize
   implicitWidth: iconSize
   implicitHeight: iconSize
 
-  readonly property real s: iconSize / 24.0
-  readonly property bool hasBadge: variant !== "idle"
+  readonly property real s: iconSize / 32.0
 
   Shape {
     anchors.fill: parent
@@ -28,121 +32,141 @@ Item {
     layer.enabled: true
     layer.samples: 4
 
-    // Outpost tower roof
+    // Roof pinnacle
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 15.15 * root.s; startY: 1.5 * root.s
+      PathLine { x: 16.85 * root.s; y: 1.5 * root.s }
+      PathLine { x: 16.85 * root.s; y: 3.4 * root.s }
+      PathLine { x: 15.15 * root.s; y: 3.4 * root.s }
+      PathLine { x: 15.15 * root.s; y: 1.5 * root.s }
+    }
+
+    // Sloped watchtower roof
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 16.0 * root.s; startY: 2.9 * root.s
+      PathLine { x: 7.2 * root.s; y: 6.8 * root.s }
+      PathLine { x: 7.2 * root.s; y: 8.2 * root.s }
+      PathLine { x: 24.8 * root.s; y: 8.2 * root.s }
+      PathLine { x: 24.8 * root.s; y: 6.8 * root.s }
+      PathLine { x: 16.0 * root.s; y: 2.9 * root.s }
+    }
+
+    // Left cab pillar
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 9.0 * root.s; startY: 8.0 * root.s
+      PathLine { x: 11.0 * root.s; y: 8.0 * root.s }
+      PathLine { x: 11.0 * root.s; y: 13.4 * root.s }
+      PathLine { x: 9.0 * root.s; y: 13.4 * root.s }
+      PathLine { x: 9.0 * root.s; y: 8.0 * root.s }
+    }
+
+    // Right cab pillar
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 21.0 * root.s; startY: 8.0 * root.s
+      PathLine { x: 23.0 * root.s; y: 8.0 * root.s }
+      PathLine { x: 23.0 * root.s; y: 13.4 * root.s }
+      PathLine { x: 21.0 * root.s; y: 13.4 * root.s }
+      PathLine { x: 21.0 * root.s; y: 8.0 * root.s }
+    }
+
+    // Center beacon window (theme accent, or urgent on error/conflict)
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.beaconColor
+      startX: 13.9 * root.s; startY: 9.6 * root.s
+      PathLine { x: 18.1 * root.s; y: 9.6 * root.s }
+      PathLine { x: 18.1 * root.s; y: 13.5 * root.s }
+      PathLine { x: 13.9 * root.s; y: 13.5 * root.s }
+      PathLine { x: 13.9 * root.s; y: 9.6 * root.s }
+    }
+
+    // Observation deck platform
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 7.0 * root.s; startY: 13.3 * root.s
+      PathLine { x: 25.0 * root.s; y: 13.3 * root.s }
+      PathLine { x: 25.0 * root.s; y: 15.9 * root.s }
+      PathLine { x: 7.0 * root.s; y: 15.9 * root.s }
+      PathLine { x: 7.0 * root.s; y: 13.3 * root.s }
+    }
+
+    // Left tapered leg
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 10.2 * root.s; startY: 15.9 * root.s
+      PathLine { x: 12.4 * root.s; y: 15.9 * root.s }
+      PathLine { x: 8.7 * root.s; y: 30.5 * root.s }
+      PathLine { x: 6.4 * root.s; y: 30.5 * root.s }
+      PathLine { x: 10.2 * root.s; y: 15.9 * root.s }
+    }
+
+    // Right tapered leg
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      startX: 19.6 * root.s; startY: 15.9 * root.s
+      PathLine { x: 21.8 * root.s; y: 15.9 * root.s }
+      PathLine { x: 25.6 * root.s; y: 30.5 * root.s }
+      PathLine { x: 23.3 * root.s; y: 30.5 * root.s }
+      PathLine { x: 19.6 * root.s; y: 15.9 * root.s }
+    }
+
+    // Upper-left to mid-right truss strut
     ShapePath {
       strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
+      strokeWidth: Math.max(1.0, 1.05 * root.s)
       fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      startX: (root.hasBadge ? 3.5 : 5.5) * root.s
-      startY: (root.hasBadge ? 7.0 : 7.5) * root.s
-      PathLine { x: (root.hasBadge ? 9.0 : 12.0) * root.s; y: 3.5 * root.s }
-      PathLine { x: (root.hasBadge ? 14.5 : 18.5) * root.s; y: (root.hasBadge ? 7.0 : 7.5) * root.s }
+      capStyle: ShapePath.FlatCap
+      startX: 11.2 * root.s; startY: 16.5 * root.s
+      PathLine { x: 22.4 * root.s; y: 22.8 * root.s }
     }
 
-    // Watchroom body + deck
+    // Upper-right to mid-left truss strut
     ShapePath {
       strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
+      strokeWidth: Math.max(1.0, 1.05 * root.s)
       fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      startX: (root.hasBadge ? 5.5 : 7.5) * root.s
-      startY: (root.hasBadge ? 7.0 : 7.5) * root.s
-      PathLine { x: (root.hasBadge ? 5.5 : 7.5) * root.s; y: (root.hasBadge ? 11.0 : 12.0) * root.s }
-      PathLine { x: (root.hasBadge ? 12.5 : 16.5) * root.s; y: (root.hasBadge ? 11.0 : 12.0) * root.s }
-      PathLine { x: (root.hasBadge ? 12.5 : 16.5) * root.s; y: (root.hasBadge ? 7.0 : 7.5) * root.s }
+      capStyle: ShapePath.FlatCap
+      startX: 20.8 * root.s; startY: 16.5 * root.s
+      PathLine { x: 9.6 * root.s; y: 22.8 * root.s }
     }
 
-    // Deck rail
+    // Mid-left to lower-right truss strut
     ShapePath {
       strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
+      strokeWidth: Math.max(1.0, 1.05 * root.s)
       fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      startX: (root.hasBadge ? 3.5 : 5.5) * root.s
-      startY: (root.hasBadge ? 11.0 : 12.0) * root.s
-      PathLine { x: (root.hasBadge ? 14.5 : 18.5) * root.s; y: (root.hasBadge ? 11.0 : 12.0) * root.s }
+      capStyle: ShapePath.FlatCap
+      startX: 9.6 * root.s; startY: 22.8 * root.s
+      PathLine { x: 24.0 * root.s; y: 29.2 * root.s }
     }
 
-    // Left leg
+    // Mid-right to lower-left truss strut
     ShapePath {
       strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
+      strokeWidth: Math.max(1.0, 1.05 * root.s)
       fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      startX: (root.hasBadge ? 6.8 : 9.0) * root.s
-      startY: (root.hasBadge ? 11.0 : 12.0) * root.s
-      PathLine { x: (root.hasBadge ? 4.5 : 6.5) * root.s; y: (root.hasBadge ? 19.5 : 20.5) * root.s }
-    }
-
-    // Right leg
-    ShapePath {
-      strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
-      fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      startX: (root.hasBadge ? 11.2 : 15.0) * root.s
-      startY: (root.hasBadge ? 11.0 : 12.0) * root.s
-      PathLine { x: (root.hasBadge ? 11.8 : 17.5) * root.s; y: (root.hasBadge ? 13.0 : 20.5) * root.s }
-    }
-
-    // Cross brace
-    ShapePath {
-      strokeColor: root.color
-      strokeWidth: Math.max(1.2, 1.6 * root.s)
-      fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      startX: (root.hasBadge ? 5.7 : 7.8) * root.s
-      startY: (root.hasBadge ? 15.5 : 16.5) * root.s
-      PathLine { x: (root.hasBadge ? 9.5 : 16.2) * root.s; y: (root.hasBadge ? 15.5 : 16.5) * root.s }
-    }
-
-    // Conflict warning triangle badge
-    ShapePath {
-      strokeColor: root.variant === "conflict" ? root.urgentColor : "transparent"
-      strokeWidth: Math.max(1.2, 1.5 * root.s)
-      fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      startX: 16.5 * root.s
-      startY: 10.8 * root.s
-      PathLine { x: 22.0 * root.s; y: 20.5 * root.s }
-      PathLine { x: 11.0 * root.s; y: 20.5 * root.s }
-      PathLine { x: 16.5 * root.s; y: 10.8 * root.s }
-    }
-
-    // Conflict exclamation line
-    ShapePath {
-      strokeColor: root.variant === "conflict" ? root.urgentColor : "transparent"
-      strokeWidth: Math.max(1.2, 1.5 * root.s)
-      fillColor: "transparent"
-      capStyle: ShapePath.RoundCap
-      startX: 16.5 * root.s
-      startY: 14.3 * root.s
-      PathLine { x: 16.5 * root.s; y: 17.2 * root.s }
-    }
-
-    // Paused / syncing indicator dot
-    ShapePath {
-      strokeColor: root.variant === "syncing" ? root.accentColor : (root.variant === "paused" ? root.color : "transparent")
-      strokeWidth: Math.max(1.2, 1.5 * root.s)
-      fillColor: root.variant === "syncing" ? root.accentColor : "transparent"
-      startX: 17.0 * root.s
-      startY: 13.5 * root.s
-      PathArc {
-        x: 17.0 * root.s
-        y: 20.5 * root.s
-        radiusX: 3.5 * root.s
-        radiusY: 3.5 * root.s
-      }
-      PathArc {
-        x: 17.0 * root.s
-        y: 13.5 * root.s
-        radiusX: 3.5 * root.s
-        radiusY: 3.5 * root.s
-      }
+      capStyle: ShapePath.FlatCap
+      startX: 22.4 * root.s; startY: 22.8 * root.s
+      PathLine { x: 8.0 * root.s; y: 29.2 * root.s }
     }
   }
 }

@@ -277,14 +277,14 @@ Column {
             Button {
               Layout.fillWidth: true
               focusable: true
-              text: root.strings.t("conflicts.showInFolio")
+              text: root.strings.t("conflicts.openFolder")
               bordered: true
               enabled: conflictCard.modelData.parentDir !== ""
               foreground: root.foreground
               accent: root.accentColor
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
-              onClicked: if (root.service) root.service.openInFolio(conflictCard.modelData.parentDir)
+              onClicked: if (root.service) root.service.openFolder(conflictCard.modelData.parentDir)
             }
           }
 

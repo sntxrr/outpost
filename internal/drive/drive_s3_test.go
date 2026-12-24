@@ -2001,3 +2001,62 @@ func TestDriveWriteETagMIMETypeAndDownloadHeaderS3(t *testing.T) {
 		t.Fatalf("S3 List with empty local_version triggered %d HEAD calls, want 0", heads)
 	}
 }
+
+func TestDriveS3CreateFolderReuseEnsuresPlaceholderAndRevivesMissing(t *testing.T) {
+	t.Parallel()
+	s3 := fakes3.New(t, fakes3.TestAccessKey, fakes3.TestSecretKey, fakes3.TestRegion, "reuse-bucket")
+	mod := time.Date(2026, 4, 6, 8, 0, 0, 0, time.UTC)
+	// Seed an excluded transient file under "new folder/" with no 0-byte
+	// folder placeholder. ListObjectsV2(delimiter="/") reports "new folder/" as
+	// a CommonPrefix while buildS3Discovery skips the excluded file.
+	s3.Put("reuse-bucket", "ws/new folder/.DS_Store", []byte("junk"), mod)
+
+	f := newDriveFixture(t, testutil.WithS3HTTPClient(s3.Client()))
+	attachWorkspaceS3(t, f.TI, f.AdminCookie, f.Alice.ID, s3, "reuse-bucket", "ws")
+	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", time.Time{})
+
+	// Create "new folder" with reuse_existing=true.
+	res, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/folders", map[string]any{
+		"name":           "new folder",
+		"reuse_existing": true,
+	}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	created := apiclient.Decode[drive.Item](t, raw)
+	if created.Name != "new folder" {
+		t.Fatalf("created folder = %+v, want name %q", created, "new folder")
+	}
+
+	// Trigger a full S3 rescan: the 0-byte placeholder must keep "new folder" alive.
+	beforeRescan := f.TI.Clock.Now().UTC()
+	f.TI.Clock.Advance(time.Second)
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveRescanPath, nil, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusAccepted, "")
+	waitDriveWatch(t, f.TI, f.AliceCookie, "polling", "ready", beforeRescan)
+	surviving := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "new folder")
+	if surviving.ID != created.ID {
+		t.Fatalf("rescan changed folder ID from %q to %q", created.ID, surviving.ID)
+	}
+
+	// Simulate the folder entering the missing grace window, then reviving it
+	// via reuse_existing=true; indexItemTx must emit an upsert change.
+	if _, err := f.TI.DB.Writer().ExecContext(t.Context(),
+		`UPDATE drive_items SET missing_since = ? WHERE workspace_id = ? AND id = ?`,
+		f.TI.Clock.Now().Unix(), f.Alice.WorkspaceID, created.ID,
+	); err != nil {
+		t.Fatalf("mark missing_since: %v", err)
+	}
+	beforeRevive := apiclient.LatestWorkspaceChange(t, f.TI, f.Alice.WorkspaceID)
+	res, raw = apiclient.DoJSON(t, f.TI, http.MethodPost, driveItemsPath+"/folders", map[string]any{
+		"name":           "new folder",
+		"reuse_existing": true,
+	}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, res, raw, http.StatusOK, "")
+	afterRevive := apiclient.LatestWorkspaceChange(t, f.TI, f.Alice.WorkspaceID)
+	if afterRevive <= beforeRevive {
+		t.Fatalf("reviving missing folder did not emit a workspace change (before=%d after=%d)", beforeRevive, afterRevive)
+	}
+	revived := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "new folder")
+	if revived.ID != created.ID {
+		t.Fatalf("revived folder ID = %q, want %q", revived.ID, created.ID)
+	}
+}

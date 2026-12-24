@@ -781,3 +781,37 @@ func TestUnifiedMutationsS3StorageBusyRejectsConcurrentJob(t *testing.T) {
 		t.Fatalf("second S3 Rename while job active = %v, want ErrStorageBusy", err)
 	}
 }
+
+func TestUnifiedMutationsS3RenameHiddenDotfileWithUpdateLinks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	reader := func(context.Context, string) (bool, error) { return true, nil }
+	h := newDispatchHarness(t, true, reader)
+	folder := h.createFolder(t, "", "Important")
+
+	hiddenFile, err := h.svc.CommitFile(ctx, h.workspaceID, folder.ID, ".strata-copy-test-uuid", bytes.NewReader([]byte("secret-payload")), FileCommitOptions{})
+	if err != nil {
+		t.Fatalf("CommitFile(hidden dotfile): %v", err)
+	}
+
+	ren, err := h.svc.Rename(ctx, h.workspaceID, hiddenFile.ID, "renamed-target.pdf")
+	if err != nil {
+		t.Fatalf("S3 Rename(hidden dotfile): %v", err)
+	}
+	if !ren.Queued() || ren.JobID == "" {
+		t.Fatalf("expected queued S3 Rename outcome, got %+v", ren)
+	}
+	if payload := h.jobPayload(t, ren.JobID); payload.Action != S3Rename || !payload.UpdateLinks {
+		t.Fatalf("S3 Rename payload = (action=%q, updateLinks=%v), want (rename, true)", payload.Action, payload.UpdateLinks)
+	}
+	h.waitForJobID(t, ren.JobID)
+
+	got, err := h.svc.GetBrowsable(ctx, h.workspaceID, hiddenFile.ID, false)
+	if err != nil {
+		t.Fatalf("GetBrowsable after hidden dotfile S3 Rename: %v", err)
+	}
+	if got.Path != "Important/renamed-target.pdf" || got.Name != "renamed-target.pdf" {
+		t.Fatalf("renamed item = (path=%q, name=%q), want (Important/renamed-target.pdf, renamed-target.pdf)", got.Path, got.Name)
+	}
+}

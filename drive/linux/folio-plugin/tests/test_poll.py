@@ -127,18 +127,13 @@ def test_poll_idle_syncing_offline_conflicts_and_monotonic_state_invalidation(
         "OUTPOST_DRIVE_SOCKET": None,
     }
 
-    # 1. Idle (no conflicts): calm monochrome icon, no status clutter, no resolve-conflicts.
+    # 1. Idle (no conflicts): calm monochrome icon, no status clutter, Outpost Drive submenu enabled.
     r_idle = run_plugin_command(["./poll"], env_overrides=env)
     assert r_idle.returncode == 0, r_idle.stderr
     idle_body = json.loads(r_idle.stdout)
     assert "items" not in idle_body
     assert idle_body["places"] == [{"path": "~/Outpost Drive", "icon": "outpost-drive.svg"}]
-    assert idle_body["actions"] == [
-        "make-available-offline",
-        "free-up-space",
-        "copy-share-link",
-    ]
-    assert "resolve-conflicts" not in idle_body["actions"]
+    assert idle_body["actions"] == ["outpost-drive"]
 
     # 2. Monotonic state_token bump while still idle changes raw poll stdout bytes so
     #    Folio invalidates its details cache immediately.
@@ -198,7 +193,7 @@ def test_poll_idle_syncing_offline_conflicts_and_monotonic_state_invalidation(
             "tone": "warning",
         }
     ]
-    assert "resolve-conflicts" in one_body["actions"]
+    assert one_body["actions"] == ["outpost-drive"]
 
     # 6. Multiple conflicts (even while syncing) keep warning-triangle badge & plural status.
     current_status = _daemon_status(
@@ -215,7 +210,7 @@ def test_poll_idle_syncing_offline_conflicts_and_monotonic_state_invalidation(
             "tone": "warning",
         }
     ]
-    assert "resolve-conflicts" in multi_body["actions"]
+    assert multi_body["actions"] == ["outpost-drive"]
     assert multi_body["state"] != one_body["state"]
 
 

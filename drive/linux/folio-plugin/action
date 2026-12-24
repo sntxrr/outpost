@@ -312,11 +312,15 @@ def _handle_resolve_conflicts() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
-        return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
-
-    action = argv[1]
-    paths = argv[2:]
+    folio_target = os.environ.get("FOLIO_TARGET", "").strip()
+    if folio_target:
+        action = folio_target
+        paths = argv[1:]
+    else:
+        if len(argv) < 2:
+            return _emit({"error": "Selected items are not in Outpost Drive."}, 1)
+        action = argv[1]
+        paths = argv[2:]
 
     if action == "resolve-conflicts":
         return _handle_resolve_conflicts()

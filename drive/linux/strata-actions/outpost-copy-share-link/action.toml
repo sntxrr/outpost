@@ -2,7 +2,7 @@
 
 schema_version = 1
 id = "outpost-copy-share-link"
-name = "Copy Share Link"
+name = "Outpost Drive: Create & Copy Share Link"
 description = "Create a read-only Outpost Drive Share Link and copy it to the clipboard."
 icon = "external-link"
 enabled = true
