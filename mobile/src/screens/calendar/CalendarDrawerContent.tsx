@@ -59,6 +59,7 @@ export interface CalendarDrawerContentProps {
   readonly tasksEnabled?: boolean;
   readonly showTasks: boolean;
   readonly inTrash: boolean;
+  readonly trashRetentionDays?: number;
   readonly busy?: boolean;
   readonly isOffline?: boolean;
   readonly pendingCalendarIds?: ReadonlySet<string>;
@@ -99,6 +100,7 @@ export function CalendarDrawerContent({
   tasksEnabled = true,
   showTasks,
   inTrash,
+  trashRetentionDays = 30,
   busy = false,
   isOffline = false,
   pendingCalendarIds,
@@ -307,7 +309,7 @@ export function CalendarDrawerContent({
               ? `Rename ${activeForm.calendar.name}`
               : activeForm.mode === 'edit-color'
                 ? `Color for ${activeForm.calendar.name}`
-                : `Delete ${activeForm.calendar.name}?`}
+                : `Move "${activeForm.calendar.name}" to Trash?`}
         </Text>
         <Pressable
           testID="calendar-drawer-form-cancel-icon"
@@ -351,7 +353,7 @@ export function CalendarDrawerContent({
 
       {activeForm.mode === 'confirm-delete' ? (
         <Text style={[typography.caption, { color: colors.textSecondary }]}>
-          This removes the local calendar and its events. This cannot be undone.
+          {`This calendar and its events will move to Trash for ${trashRetentionDays} days. You can restore them together from Trash.`}
         </Text>
       ) : null}
 
@@ -393,7 +395,7 @@ export function CalendarDrawerContent({
           ]}
         >
           <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-            {activeForm.mode === 'confirm-delete' ? 'Delete' : 'Save'}
+            {activeForm.mode === 'confirm-delete' ? 'Move to Trash' : 'Save'}
           </Text>
         </Pressable>
       </View>
@@ -546,7 +548,7 @@ export function CalendarDrawerContent({
                 disabled={mutationsDisabled}
                 onPress={() => setFormState({ mode: 'confirm-delete', calendar })}
                 accessibilityRole="button"
-                accessibilityLabel={`Delete ${calendar.name}`}
+                accessibilityLabel={`Move ${calendar.name} to Trash`}
                 style={({ pressed }) => [
                   styles.inlineActionChip,
                   { borderRadius: radii.xs, opacity: mutationsDisabled ? 0.5 : 1 },
@@ -554,7 +556,7 @@ export function CalendarDrawerContent({
                 ]}
               >
                 <Trash2 size={13} color={colors.statusErr} strokeWidth={1.9} />
-                <Text style={[typography.caption, { color: colors.statusErr }]}>Delete</Text>
+                <Text style={[typography.caption, { color: colors.statusErr }]}>Move to Trash</Text>
               </Pressable>
             ) : null}
           </View>

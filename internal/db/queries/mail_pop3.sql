@@ -113,3 +113,45 @@ UPDATE mail_pop3_seen
 SET uidl = sqlc.arg(uidl), server_deleted_at = ''
 WHERE workspace_id = sqlc.arg(workspace_id) AND mail_account_id = sqlc.arg(mail_account_id)
   AND id = sqlc.arg(id);
+
+-- name: ListPOP3TrashSpamUsageForWorkspace :many
+-- Combined local Trash + Spam storage (SUM(size_bytes) across RoleTrash and
+-- RoleSpam) for every POP3 Mail Account in a Workspace. Accounts with no
+-- messages in Trash or Spam still return a row with 0 bytes.
+SELECT
+    a.id AS mail_account_id,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'trash' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS trash_bytes,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'spam' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS spam_bytes,
+    CAST(COALESCE(SUM(CASE WHEN m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS used_bytes
+FROM mail_accounts a
+LEFT JOIN mail_folders f
+  ON f.workspace_id = a.workspace_id
+ AND f.mail_account_id = a.id
+ AND f.role IN ('trash', 'spam')
+LEFT JOIN mail_messages m
+  ON m.workspace_id = f.workspace_id
+ AND m.folder_id = f.id
+WHERE a.workspace_id = sqlc.arg(workspace_id)
+  AND a.protocol = 'pop3'
+GROUP BY a.id;
+
+-- name: GetPOP3TrashSpamUsageForAccount :one
+-- Combined local Trash + Spam storage for one POP3 Mail Account in a Workspace.
+-- Returns no rows when the account does not exist or is not a POP3 account.
+SELECT
+    a.id AS mail_account_id,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'trash' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS trash_bytes,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'spam' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS spam_bytes,
+    CAST(COALESCE(SUM(CASE WHEN m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS used_bytes
+FROM mail_accounts a
+LEFT JOIN mail_folders f
+  ON f.workspace_id = a.workspace_id
+ AND f.mail_account_id = a.id
+ AND f.role IN ('trash', 'spam')
+LEFT JOIN mail_messages m
+  ON m.workspace_id = f.workspace_id
+ AND m.folder_id = f.id
+WHERE a.workspace_id = sqlc.arg(workspace_id)
+  AND a.id = sqlc.arg(mail_account_id)
+  AND a.protocol = 'pop3'
+GROUP BY a.id;

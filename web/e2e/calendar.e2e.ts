@@ -252,13 +252,13 @@ test('creates, renames and uses a local Calendar in Agenda', async ({ page, cont
   await page.getByLabel('Event title').fill('Plant seedlings');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByRole('button', { name: 'Plant seedlings' }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByText('No events in this period.')).toBeVisible();
   await expect(page.locator('dialog[open]')).toHaveCount(0);
   await page.getByTestId('toast').filter({ hasText: 'Moved "Plant seedlings" to Trash' }).getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByRole('button', { name: 'Plant seedlings' })).toBeVisible();
   await page.getByRole('button', { name: 'Plant seedlings' }).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByText('No events in this period.')).toBeVisible();
 });
 
@@ -536,10 +536,10 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   const workout = page.getByRole('button', { name: 'Workout', exact: true });
   await expect(workout).toHaveCount(3);
   await workout.nth(1).click();
-  await page.getByRole('button', { name: 'Delete event' }).click();
-  const confirm = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  await page.getByRole('button', { name: 'Move to Trash' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
-  const remove = confirm.getByRole('button', { name: 'Delete series', exact: true });
+  const remove = confirm.getByRole('button', { name: 'Move to Trash', exact: true });
   await expect(remove).toHaveAttribute('data-tone', 'danger');
   await remove.click();
   await expect(workout).toHaveCount(0);
@@ -563,12 +563,13 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await workout.nth(0).focus();
   await page.keyboard.press('Backspace');
   await confirm.locator('input[value="occurrence"]').check();
-  await confirm.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await confirm.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(workout).toHaveCount(2);
   await expect(page.locator('.calendar-event[data-occurrence^="2027-03-15"]')).toHaveCount(0);
+  await expect(toast('Moved "Workout" to Trash')).toBeVisible();
   await page.keyboard.press('z');
   await expect(workout).toHaveCount(3);
-  await expect(toast('Event deleted')).toHaveCount(0);
+  await expect(toast('Moved "Workout" to Trash')).toHaveCount(0);
 
   // The Delete key does nothing once the selected event is out of view.
   await workout.nth(0).click();
@@ -579,7 +580,7 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await expect(page.locator(openOverlays)).toHaveCount(0);
   await expect(page.getByTestId('toast')).toHaveCount(0);
   await page.getByRole('button', { name: 'Previous period' }).click();
-  expect(deletes).toHaveLength(3);
+  expect(deletes).toHaveLength(4);
 
   // Nothing asked for the deleted event again.
   await page.reload();
@@ -758,11 +759,11 @@ test('authors and changes a recurring Calendar series from a later occurrence', 
   await expect(occurrence).toHaveCount(4);
 
   await occurrence.nth(3).click();
-  await details.getByRole('button', { name: 'Delete event', exact: true }).click();
-  const confirm = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  await details.getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await confirm.getByRole('radio', { name: 'Entire series' }).check();
-  await expect(confirm.getByText('This deletes every occurrence in the series.')).toBeVisible();
-  await confirm.getByRole('button', { name: 'Delete series', exact: true }).click();
+  await expect(confirm.getByText('This moves every occurrence in the series to Trash for 30 days.')).toBeVisible();
+  await confirm.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(occurrence).toHaveCount(0);
 });
 
@@ -805,17 +806,17 @@ test('changes and removes single and following Calendar occurrences', async ({ p
   await expect(workshop).toHaveCount(2);
   await expect(exception).toHaveCount(1);
 
-  const remove = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  const remove = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await exception.click();
-  await page.getByRole('dialog', { name: 'Workshop exception' }).getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('dialog', { name: 'Workshop exception' }).getByRole('button', { name: 'Move to Trash' }).click();
   await expect(remove.getByRole('radio', { name: 'This occurrence', exact: true })).toBeChecked();
-  await remove.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(exception).toHaveCount(0);
 
   await future.nth(1).click();
-  await page.getByRole('dialog', { name: 'Future workshop' }).getByRole('button', { name: 'Delete event' }).click();
+  await page.getByRole('dialog', { name: 'Future workshop' }).getByRole('button', { name: 'Move to Trash' }).click();
   await remove.getByRole('radio', { name: 'This and following occurrences' }).check();
-  await remove.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await remove.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(future).toHaveCount(1);
   await expect(workshop).toHaveCount(2);
 });
@@ -856,7 +857,7 @@ test('manages a read-only Calendar subscription from Sync & DAV', async ({ page,
   const details = page.getByRole('dialog', { name: 'Community concert' });
   await expect(details.getByText('Published schedule · Read only')).toBeVisible();
   await expect(details.getByRole('button', { name: 'Edit event' })).toHaveCount(0);
-  await expect(details.getByRole('button', { name: 'Delete event' })).toHaveCount(0);
+  await expect(details.getByRole('button', { name: 'Move to Trash' })).toHaveCount(0);
   await details.getByRole('button', { name: 'More event actions' }).click();
   await page.getByRole('menuitem', { name: 'Copy to Calendar' }).click();
   const copy = page.getByRole('dialog', { name: 'Copy to Calendar' });
@@ -1122,7 +1123,7 @@ test('names the period in one toolbar row, flags another time zone, and moves ar
     // Every Calendar key is in the shortcuts help.
     await page.keyboard.press('?');
     const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
-    for (const label of ['New event', 'Today', 'Previous period', 'Next period', 'Day view', 'Week view', 'Month view', 'Agenda view', 'Delete event', 'Focus filter']) {
+    for (const label of ['New event', 'Today', 'Previous period', 'Next period', 'Day view', 'Week view', 'Month view', 'Agenda view', 'Move to Trash', 'Focus filter']) {
       await expect(help.getByText(label, { exact: true })).toBeVisible();
     }
     await page.keyboard.press('Escape');
@@ -1297,7 +1298,7 @@ test.describe('on a phone', () => {
     const first = page.locator('.calendar-agenda .calendar-event').first();
     await expect(first).toBeVisible();
     await expect(first).toContainText('Team standup');
-    expect((await first.boundingBox())!.y).toBeLessThan(844 / 4 + 16);
+    await expect.poll(async () => (await first.boundingBox())?.y ?? Number.POSITIVE_INFINITY).toBeLessThan(844 / 4 + 16);
 
     // Month, Today and the view button share one row.
     const month = page.getByRole('button', { name: /show month and calendars$/ });
@@ -1490,6 +1491,95 @@ test.describe('on a phone', () => {
     await back.move(200);
     await back.up();
     await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-01-05');
+  });
+
+  test('steps one day on Month agenda swipe across month boundaries, keeps MonthGrid month swipe, and snaps active view re-tap to today', async ({ page, context, origin }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+    const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+    for (const [summary, start, end] of [
+      ['March Finale', '2027-03-31T10:00:00', '2027-03-31T11:00:00'],
+      ['April Launch', '2027-04-01T14:00:00', '2027-04-01T15:00:00'],
+    ] as const) {
+      await post(context, origin, '/calendar/events', {
+        calendar_id: calendar.id, summary, start, end, timezone: 'UTC',
+      });
+    }
+
+    await page.clock.setFixedTime(new Date('2027-03-14T12:00:00Z'));
+    await page.goto('/calendar?view=month&date=2027-03-31');
+
+    const monthGrid = page.locator('.calendar-month-grid');
+    const monthAgenda = page.locator('.calendar-month-agenda');
+    await expect(monthGrid).toBeVisible();
+    await expect(monthAgenda).toBeVisible();
+    await expect(monthAgenda.getByRole('button', { name: 'March Finale' })).toBeVisible();
+
+    // Split layout keeps .calendar-month-agenda below <MonthGrid>.
+    let gridBox: Awaited<ReturnType<typeof monthGrid.boundingBox>> = null;
+    let agendaBox: Awaited<ReturnType<typeof monthAgenda.boundingBox>> = null;
+    await expect.poll(async () => {
+      [gridBox, agendaBox] = await Promise.all([monthGrid.boundingBox(), monthAgenda.boundingBox()]);
+      return Boolean(gridBox && agendaBox);
+    }).toBe(true);
+    expect(agendaBox!.y).toBeGreaterThanOrEqual(gridBox!.y + gridBox!.height - 1);
+
+    // Horizontal swipe LEFT inside .calendar-month-agenda steps +1 day across March -> April.
+    const agendaSwipeY = agendaBox!.y + Math.min(36, agendaBox!.height / 2);
+    const swipeNextDay = await finger(page, 310, agendaSwipeY);
+    await swipeNextDay.down();
+    await swipeNextDay.move(-100);
+    await swipeNextDay.move(-190);
+    await swipeNextDay.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-04-01');
+    await expect(page.getByRole('button', { name: /April 2027, show month and calendars$/ })).toBeVisible();
+    await expect(monthGrid.getByRole('button', { name: 'Thursday, April 1, 2027' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(monthAgenda.getByRole('button', { name: 'April Launch' })).toBeVisible();
+
+    // Horizontal swipe RIGHT inside .calendar-month-agenda steps -1 day back across April -> March.
+    const swipePrevDay = await finger(page, 80, agendaSwipeY);
+    await swipePrevDay.down();
+    await swipePrevDay.move(100);
+    await swipePrevDay.move(190);
+    await swipePrevDay.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-03-31');
+    await expect(page.getByRole('button', { name: /March 2027, show month and calendars$/ })).toBeVisible();
+    await expect(monthAgenda.getByRole('button', { name: 'March Finale' })).toBeVisible();
+
+    // Horizontal swipe LEFT on <MonthGrid> itself keeps month-level stepping (March -> April).
+    const gridSwipeY = gridBox!.y + gridBox!.height / 2;
+    const swipeNextMonth = await finger(page, 310, gridSwipeY);
+    await swipeNextMonth.down();
+    await swipeNextMonth.move(-100);
+    await swipeNextMonth.move(-190);
+    await swipeNextMonth.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-04-30');
+    await expect(page.getByRole('button', { name: /April 2027, show month and calendars$/ })).toBeVisible();
+
+    // Horizontal swipe RIGHT on <MonthGrid> steps back one full month (April -> March).
+    const swipePrevMonth = await finger(page, 80, gridSwipeY);
+    await swipePrevMonth.down();
+    await swipePrevMonth.move(100);
+    await swipePrevMonth.move(190);
+    await swipePrevMonth.up();
+    await expect(page).toHaveURL((url) => url.searchParams.get('date') === '2027-03-30');
+
+    // Switching to a different view in the phone view menu preserves the browsed date (2027-03-30).
+    await page.getByRole('button', { name: 'View: Month' }).click();
+    await page.getByRole('menuitemradio', { name: '3 days' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === '3day' && url.searchParams.get('date') === '2027-03-30');
+
+    // Re-tapping the currently active view (3 days) snaps back to today (2027-03-14).
+    await page.getByRole('button', { name: 'View: 3 days' }).click();
+    await page.getByRole('menuitemradio', { name: '3 days' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === '3day' && url.searchParams.get('date') === '2027-03-14');
+
+    // Active Month re-tap also snaps back to today.
+    await page.goto('/calendar?view=month&date=2027-05-20');
+    await expect(page.getByRole('button', { name: 'View: Month' })).toBeVisible();
+    await page.getByRole('button', { name: 'View: Month' }).click();
+    await page.getByRole('menuitemradio', { name: 'Month' }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'month' && url.searchParams.get('date') === '2027-03-14');
   });
 
   test('flattens Calendar containers on upright and landscape phones', async ({ page, context, origin }) => {
@@ -2113,7 +2203,7 @@ test('supports right-click actions on Calendar events across views with read-onl
   await expect(exportItem).toBeVisible();
   await expect(exportItem).toHaveAttribute('href', /\/api\/v1\/calendar\/events\/[^/]+\/export$/);
   await expect(exportItem).toHaveAttribute('download', '');
-  await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Move to Trash', exact: true })).toBeVisible();
   const joinItem = menu.getByRole('menuitem', { name: 'Join meeting', exact: true });
   await expect(joinItem).toBeVisible();
   await expect(joinItem).toHaveAttribute('href', 'https://video.selfhosted.test/design');
@@ -2154,7 +2244,7 @@ test('supports right-click actions on Calendar events across views with read-onl
 
   // Delete plain event immediately removes it with an Undo toast.
   await timed.getByRole('button', { name: 'Docs polish' }).first().click({ button: 'right' });
-  await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   await expect(timed.getByRole('button', { name: 'Docs polish' })).toHaveCount(1);
   const undoToast = page.getByTestId('toast').filter({ hasText: 'Moved "Docs polish" to Trash' });
   await expect(undoToast).toBeVisible();
@@ -2168,7 +2258,7 @@ test('supports right-click actions on Calendar events across views with read-onl
   await expect(roMenu).toBeVisible();
   await expect(roMenu.getByRole('menuitem', { name: 'Open', exact: true })).toBeVisible();
   await expect(roMenu.getByRole('menuitem', { name: 'Edit', exact: true })).toHaveCount(0);
-  await expect(roMenu.getByRole('menuitem', { name: 'Delete', exact: true })).toHaveCount(0);
+  await expect(roMenu.getByRole('menuitem', { name: 'Move to Trash', exact: true })).toHaveCount(0);
   const roJoin = roMenu.getByRole('menuitem', { name: 'Join meeting', exact: true });
   await expect(roJoin).toBeVisible();
   await expect(roJoin).toHaveAttribute('href', 'https://meet.google.com/abc-defg-hij');
@@ -2192,11 +2282,11 @@ test('supports right-click actions on Calendar events across views with read-onl
     'href',
     'https://us02web.zoom.us/j/555444333',
   );
-  await seriesMenu.getByRole('menuitem', { name: 'Delete', exact: true }).click();
-  const deleteScope = page.getByRole('dialog', { name: 'Delete recurring event?' });
+  await seriesMenu.getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
+  const deleteScope = page.getByRole('dialog', { name: 'Move recurring event to Trash?' });
   await expect(deleteScope).toBeVisible();
   await expect(deleteScope.getByRole('radio', { name: 'This occurrence' })).toBeChecked();
-  await deleteScope.getByRole('button', { name: 'Delete event', exact: true }).click();
+  await deleteScope.getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(deleteScope).toBeHidden();
   await expect(syncCards).toHaveCount(2);
 
@@ -3086,4 +3176,42 @@ test('renders continuous multi-day Month bars across week rows with continuation
   await expect(page.locator('.calendar-month-day[data-calendar-day="2027-03-19"] .calendar-month-more')).toHaveText('+3');
   const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(phoneOverflow, 'Month phone overflow').toBeLessThanOrEqual(1);
+});
+
+test('re-clicking the active Calendar view tab snaps back to todayForView while switching views preserves the browsing date', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  await setPreferences(context, origin, { calendar_timezone: 'UTC' });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  // Fixed Sunday (2027-03-14) so Work Week todayForView lands on upcoming Monday (2027-03-15).
+  await page.clock.setFixedTime(new Date('2027-03-14T12:00:00Z'));
+  await page.goto('/calendar?view=month&date=2027-05-20');
+  await expect(page.getByRole('button', { name: 'Month', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  // Switching to a different view preserves the current browsing date (2027-05-20).
+  await page.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'week' && url.searchParams.get('date') === '2027-05-20');
+
+  // Re-clicking the active Week view tab snaps back to today (2027-03-14).
+  await page.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'week' && url.searchParams.get('date') === '2027-03-14');
+
+  // Re-clicking active Work Week on a Sunday snaps to upcoming Monday (2027-03-15).
+  await page.goto('/calendar?view=work-week&date=2027-05-20');
+  await expect(page.getByRole('button', { name: 'Work Week', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Work Week', exact: true }).click();
+  await expect(page).toHaveURL((url) => url.searchParams.get('view') === 'work-week' && url.searchParams.get('date') === '2027-03-15');
+
+  // Re-clicking active Day, Month, and Agenda tabs each snap back to today (2027-03-14).
+  for (const [view, label] of [
+    ['day', 'Day'],
+    ['month', 'Month'],
+    ['agenda', 'Agenda'],
+  ] as const) {
+    await page.goto(`/calendar?view=${view}&date=2027-05-20`);
+    const tab = page.getByRole('button', { name: label, exact: true });
+    await expect(tab).toHaveAttribute('aria-pressed', 'true');
+    await tab.click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('view') === view && url.searchParams.get('date') === '2027-03-14');
+  }
 });

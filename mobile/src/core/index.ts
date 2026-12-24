@@ -74,8 +74,15 @@ export {
   type MobileRuntimeContextValue,
   type MobileRuntimeProviderProps,
   type MobileUserProfile,
+  type StartupStorageError,
+  type StartupStorageErrorStage,
 } from './mobile-runtime-context';
 export {
+  StorageStartupErrorBanner,
+  type StorageStartupErrorBannerProps,
+} from './StorageStartupErrorBanner';
+export {
+  COLD_LAUNCH_HYDRATION_TIMEOUT_MS,
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   createReactNativeForegroundLifecycleSource,
@@ -94,8 +101,12 @@ export {
   type RootProvidersProps,
 } from './root-providers';
 export {
+  DEFAULT_PULL_TO_REFRESH_TAIL_RESERVE_MS,
   DEFAULT_PULL_TO_REFRESH_TIMEOUT_MS,
+  DEFAULT_QUEUE_FLUSH_WAIT_MS,
+  DEFAULT_UPSTREAM_SYNC_WAIT_MS,
   usePullToRefresh,
   type PullToRefreshResult,
+  type PullToRefreshUpstreamSyncContext,
   type UsePullToRefreshOptions,
 } from './use-pull-to-refresh';

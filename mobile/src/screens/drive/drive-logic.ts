@@ -283,7 +283,7 @@ const JOB_VERBS: Readonly<Record<DriveS3Job['operation'], { readonly active: str
   rename: { active: 'Renaming', done: 'Renamed' },
   trash: { active: 'Moving to Trash', done: 'Moved to Trash' },
   restore: { active: 'Restoring', done: 'Restored' },
-  purge: { active: 'Deleting forever', done: 'Deleted forever' },
+  purge: { active: 'Deleting permanently', done: 'Deleted permanently' },
   empty: { active: 'Emptying Trash', done: 'Emptied Trash' },
 };
 

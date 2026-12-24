@@ -250,10 +250,10 @@ test('creates, validates, edits, toggles, reorders, detects missing folders, and
   await expect(dialog).toBeHidden();
 
   // 8. Delete a rule via ConfirmDialog and verify removal persists across reload.
-  await page.getByRole('button', { name: 'Delete Archive mailing lists' }).click();
+  await page.getByRole('button', { name: 'Delete Archive mailing lists permanently' }).click();
   const confirmDialog = page.getByTestId('confirm-dialog');
   await expect(confirmDialog).toBeVisible();
-  await confirmDialog.getByRole('button', { name: 'Delete rule' }).click();
+  await confirmDialog.getByRole('button', { name: 'Delete rule permanently' }).click();
   await expect(confirmDialog).toBeHidden();
   await expect.poll(() => ruleNames(page.getByTestId('mail-rules'))).toEqual([
     'Pin VIP',

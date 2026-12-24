@@ -1,9 +1,10 @@
 import {
   clearNativeDurableIntake,
   copyAndroidContentUriToDurableIntake,
+  readAndroidNoBackupText,
   type NativeCopiedIntakeFile,
 } from '../../modules/outpost-auth-store/src';
-import { joinStoragePath } from '../storage/paths';
+import { isAndroidNoBackupPath, joinStoragePath } from '../storage/paths';
 import type { StorageFilesystem, TextFileStore } from '../storage/types';
 import {
   MAX_ICS_IMPORT_BYTES,
@@ -112,9 +113,23 @@ function toFileUri(rawPath: string): string {
   return `file://${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;
 }
 
-async function defaultReadSourceText(uri: string): Promise<string | null> {
+async function defaultReadSourceText(
+  uri: string,
+  textFiles?: TextFileStore,
+): Promise<string | null> {
+  const fileUri = toFileUri(uri);
+  if (isAndroidNoBackupPath(fileUri)) {
+    const nativeRead = await readAndroidNoBackupText(fileUri);
+    if (nativeRead.handled) {
+      return nativeRead.value;
+    }
+    if (textFiles) {
+      return textFiles.readText(fileUri);
+    }
+    return null;
+  }
   const { File } = await import('expo-file-system');
-  const file = new File(toFileUri(uri));
+  const file = new File(fileUri);
   if (!file.exists) {
     return null;
   }
@@ -239,7 +254,7 @@ export function createDurableIntakeStore(
     intakeDir,
     filesystem,
     textFiles,
-    readSourceText = defaultReadSourceText,
+    readSourceText = (uri: string) => defaultReadSourceText(uri, textFiles),
     nativeCopyContentUri = copyAndroidContentUriToDurableIntake,
     generateId = defaultGenerateId,
     now = () => new Date().toISOString(),

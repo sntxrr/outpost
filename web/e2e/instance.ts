@@ -1054,6 +1054,61 @@ export function previewPDF(): Buffer {
   return Buffer.from(pdf + `xref\n0 ${size}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`);
 }
 
+export type SearchablePDFPageSpec =
+  | string
+  | { lines: readonly string[]; rotate?: 0 | 90 | 180 | 270 };
+
+/** Builds a valid multi-page Letter-sized (612×792 pt) PDF with searchable Helvetica text on every page. */
+export function searchableMultiPagePDF(pages: readonly SearchablePDFPageSpec[]): Buffer {
+  const escapePdfText = (value: string) =>
+    value.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)');
+
+  // Object numbering:
+  // 1 = Catalog, 2 = Pages, 3 = Helvetica font
+  // For page i (0-based): pageObj = 4 + i*2, contentObj = 5 + i*2
+  const fontObjId = 3;
+  const kids: string[] = [];
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '', // filled below once kids are built
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+
+  pages.forEach((spec, index) => {
+    const pageObjId = 4 + index * 2;
+    const contentObjId = 5 + index * 2;
+    kids.push(`${pageObjId} 0 R`);
+    const lines = typeof spec === 'string' ? [spec] : spec.lines;
+    const rotate = typeof spec === 'string' ? 0 : (spec.rotate ?? 0);
+    const commands = lines
+      .map((line, lineIndex) => {
+        const y = 700 - lineIndex * 28;
+        return `BT /F1 18 Tf 72 ${y} Td (${escapePdfText(line)}) Tj ET`;
+      })
+      .join(' ');
+    const streamData = `0 0 0 rg ${commands}`;
+    const rotateEntry = rotate ? ` /Rotate ${rotate}` : '';
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]${rotateEntry} /Resources << /Font << /F1 ${fontObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>`,
+    );
+    objects.push(`<< /Length ${streamData.length} >>\nstream\n${streamData}\nendstream`);
+  });
+
+  objects[1] = `<< /Type /Pages /Count ${pages.length} /Kids [${kids.join(' ')}] >>`;
+
+  let pdf = '%PDF-1.7\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return offset.toString().padStart(10, '0') + ' 00000 n \n';
+  });
+  const size = objects.length + 1;
+  return Buffer.from(
+    pdf +
+      `xref\n0 ${size}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`,
+  );
+}
+
 /** Opens a User's details sheet from Admin → Users & invites. */
 export async function openAdminUser(page: Page, email: string) {
   if (!new URL(page.url()).pathname.startsWith('/admin')) await page.goto('/admin/users');

@@ -387,6 +387,30 @@ func (s *Service) disconnectSubscriptionCalendarTx(ctx context.Context, q *sqlcg
 			return err
 		}
 	}
+	// Explicitly purge this Calendar's calendar_event_trash rows so "Remove synced
+	// data" leaves zero orphaned Trash or calendar_trash_fts rows now that
+	// calendar_event_trash.calendar_id is ON DELETE SET NULL.
+	calIDNull := sql.NullString{String: calendarID, Valid: true}
+	purgedTrashIDs, err := q.ListCalendarEventTrashIDsByCalendar(ctx, sqlcgen.ListCalendarEventTrashIDsByCalendarParams{
+		WorkspaceID: workspace,
+		CalendarID:  calIDNull,
+	})
+	if err != nil {
+		return err
+	}
+	if len(purgedTrashIDs) > 0 {
+		if _, err := q.DeleteCalendarEventTrashByCalendar(ctx, sqlcgen.DeleteCalendarEventTrashByCalendarParams{
+			WorkspaceID: workspace,
+			CalendarID:  calIDNull,
+		}); err != nil {
+			return err
+		}
+		for _, trashID := range purgedTrashIDs {
+			if err := s.recordChangeTx(ctx, q, workspace, "calendar_trash", trashID, "", "", wsync.OpDelete); err != nil {
+				return err
+			}
+		}
+	}
 	if err := q.DeleteSubscriptionCalendar(ctx, sqlcgen.DeleteSubscriptionCalendarParams{WorkspaceID: workspace, ID: calendarID}); err != nil {
 		return err
 	}

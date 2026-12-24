@@ -13,6 +13,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 type ResetKind string
@@ -829,11 +830,13 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 	}
 	var revokedAPI []RevokedOAuthFamily
 	var revokedMCP []string
+	var pushChanges []wsync.Change
 	reason := OAuthTeardownReasonPasswordReset
 	if kind == ResetTOTP {
 		reason = OAuthTeardownReasonTOTPReset
 	}
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		now := db.FormatTime(s.clock.Now())
 		link, err := q.ConsumeResetLink(ctx, sqlcgen.ConsumeResetLinkParams{TokenHash: hash, Kind: string(kind), ExpiresAt: now})
 		if errors.Is(err, sql.ErrNoRows) {
@@ -857,6 +860,8 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 			Reason:      reason,
 			ClientIP:    clientIP,
 			NowStr:      now,
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		if err != nil {
@@ -870,6 +875,7 @@ func (s *Service) RedeemResetLink(ctx context.Context, kind ResetKind, token, pa
 			s.disconnectCredential(fam, reason)
 		}
 		s.disconnectWorkspace(workspaceID)
+		s.notifyWorkspaceChanges(pushChanges)
 	}
 	return err
 }

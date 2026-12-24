@@ -101,7 +101,6 @@ export default ({ config }: ConfigContext): ExpoConfig => {
           enableBackgroundRemoteNotifications: true,
         },
       ],
-      'expo-background-task',
       'expo-sharing',
       [
         'expo-sqlite',

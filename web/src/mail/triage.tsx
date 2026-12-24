@@ -230,7 +230,7 @@ export const mailMessageContextActions = defineContextMenuActions<MailContextMen
   },
   {
     id: 'trash',
-    label: 'Trash',
+    label: 'Move to Trash',
     scope: 'batch',
     tone: 'danger',
     visible: ({ target }) => target.allowed.has('trash'),
@@ -239,7 +239,7 @@ export const mailMessageContextActions = defineContextMenuActions<MailContextMen
   },
   {
     id: 'delete',
-    label: 'Delete forever',
+    label: 'Delete permanently',
     scope: 'batch',
     tone: 'danger',
     visible: ({ target }) => target.allowed.has('delete'),

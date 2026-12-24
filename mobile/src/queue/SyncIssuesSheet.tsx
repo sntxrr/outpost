@@ -917,7 +917,7 @@ export interface SyncIssuesSheetProps {
  *   **Overwrite**, and **Copy unsaved text** (Scratchpad: **Save local copy as Note**).
  * - Note `404` edits: **Save as new** & **Discard**; offline renames that lost a race:
  *   **Rename anyway** / **Use suggested title** & **Discard**; deletes that would break an
- *   active Share Link: **Delete anyway** & **Keep note**.
+ *   active Share Link: **Move to Trash anyway** & **Keep note**.
  * - Presented on the shared `SwipeDismissSheet` (swipe down, backdrop, Back, or Close).
  * - Full surface parity across all 3 tablet `Surface style`s (`inset`, `hybrid`, `flat`)
  *   and single `Phone look` in Light & Dark modes.
@@ -2574,8 +2574,8 @@ export function SyncIssuesSheet({
             <>
               {renderActionButton({
                 testID: `sync-issue-delete-anyway-${record.id}`,
-                label: 'Delete anyway',
-                accessibilityLabel: `Delete ${title} anyway`,
+                label: 'Move to Trash anyway',
+                accessibilityLabel: `Move ${title} to Trash anyway`,
                 variant: 'danger',
                 disabled: isBusy || !engine,
                 busy: busyKey === 'delete_anyway',

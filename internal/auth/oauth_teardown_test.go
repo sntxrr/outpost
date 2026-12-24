@@ -30,6 +30,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const testOAuthVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -89,6 +90,10 @@ type teardownFixture struct {
 }
 
 func newTeardownFixture(t *testing.T) *teardownFixture {
+	return newTeardownFixtureWithChanges(t, nil)
+}
+
+func newTeardownFixtureWithChanges(t *testing.T, onWorkspaceChange func(wsync.Change)) *teardownFixture {
 	t.Helper()
 	dir := t.TempDir()
 	clk := clock.NewFake(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
@@ -101,6 +106,7 @@ func newTeardownFixture(t *testing.T) *teardownFixture {
 	if err != nil {
 		t.Fatalf("crypto.NewService: %v", err)
 	}
+	t.Cleanup(cryptoSvc.Close)
 	if err := cryptoSvc.EnsureInstanceDEK(t.Context()); err != nil {
 		t.Fatalf("EnsureInstanceDEK: %v", err)
 	}
@@ -119,12 +125,13 @@ func newTeardownFixture(t *testing.T) *teardownFixture {
 		pushHook: &recordedPushRelayHook{},
 	}
 	svc, err := auth.NewService(auth.Options{
-		Store:          store,
-		Crypto:         cryptoSvc,
-		Clock:          clk,
-		Config:         func() *config.Config { return cfg },
-		Argon2Params:   auth.Argon2Params{Memory: 64, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
-		OAuthPushRelay: f.pushHook,
+		Store:             store,
+		Crypto:            cryptoSvc,
+		Clock:             clk,
+		Config:            func() *config.Config { return cfg },
+		Argon2Params:      auth.Argon2Params{Memory: 64, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
+		OAuthPushRelay:    f.pushHook,
+		OnWorkspaceChange: onWorkspaceChange,
 		OnSessionRevoked: func(id string, reason auth.OAuthTeardownReason) {
 			f.mu.Lock()
 			f.revokedIDs = append(f.revokedIDs, id)

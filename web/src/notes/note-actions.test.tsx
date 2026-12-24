@@ -101,7 +101,7 @@ describe('Notes Share menu action', () => {
       'Add to Tasks: New task',
       'Add to a task…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
 
     const shareEntry = single.find((entry) => entry.kind === 'item' && entry.id === 'share');
@@ -120,7 +120,7 @@ describe('Notes Share menu action', () => {
       'Unpin',
       'Move…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
   });
 
@@ -139,7 +139,7 @@ describe('Notes Share menu action', () => {
       'Add to Tasks: New task',
       'Add to a task…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
   });
 
@@ -157,7 +157,7 @@ describe('Notes Share menu action', () => {
   });
 });
 
-describe('Notes Share visibility policy (Admin pause and Recently deleted)', () => {
+describe('Notes Share visibility policy (Admin pause and Trash)', () => {
   it('allows sharing only for active notes when Admin has not paused sharing', () => {
     expect(canShareNote({ sharingEnabled: true, deleted: false })).toBe(true);
     expect(canShareNote({ sharingEnabled: true })).toBe(true);
@@ -205,7 +205,7 @@ describe('Notes Share visibility policy (Admin pause and Recently deleted)', () 
     expect(deletedHtml).not.toContain('|Share|');
   });
 
-  it('never includes Share in Recently deleted row context menu', () => {
+  it('never includes Share in Trash row context menu', () => {
     const target: DeletedMenuTarget = {
       item: {
         id: 'trash-1',

@@ -33,7 +33,7 @@ const {
   ANDROID_REQUIRED_PERMISSIONS,
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
-  IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_BACKGROUND_TASK_IDENTIFIERS,
   IOS_IMPORT_DOCUMENT_TYPES,
   IOS_MAPS_QUERY_SCHEMES,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
@@ -61,7 +61,6 @@ const REQUIRED_STAGE_B_PACKAGES = [
   'expo-application',
   'expo-audio',
   'expo-auth-session',
-  'expo-background-task',
   'expo-camera',
   'expo-clipboard',
   'expo-crypto',
@@ -441,9 +440,16 @@ function validateIosWave1InfoPlist(infoPlist, variant) {
   const permittedIds = Array.isArray(infoPlist?.BGTaskSchedulerPermittedIdentifiers)
     ? infoPlist.BGTaskSchedulerPermittedIdentifiers
     : [];
-  if (!permittedIds.includes(IOS_BACKGROUND_MAIL_TASK_IDENTIFIER)) {
+  for (const requiredId of IOS_BACKGROUND_TASK_IDENTIFIERS) {
+    if (!permittedIds.includes(requiredId)) {
+      errors.push(
+        `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must include "${requiredId}"`,
+      );
+    }
+  }
+  if (permittedIds.includes('com.expo.modules.backgroundtask.processing')) {
     errors.push(
-      `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must include "${IOS_BACKGROUND_MAIL_TASK_IDENTIFIER}"`,
+      `${variant} iOS Info.plist BGTaskSchedulerPermittedIdentifiers must not include legacy "com.expo.modules.backgroundtask.processing"`,
     );
   }
 

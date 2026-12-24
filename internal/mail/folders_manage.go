@@ -1042,6 +1042,13 @@ func (s *Service) folderResourceTx(ctx context.Context, q *sqlcgen.Queries, work
 	assignFolderParents(items)
 	for _, it := range items {
 		if it.ID == folderID {
+			if it.Role == RoleTrash || it.Role == RoleSpam {
+				usage, err := pop3TrashUsageForAccountTx(ctx, q, workspaceID, accountID)
+				if err != nil {
+					return MailFolderResource{}, err
+				}
+				it.POP3TrashUsage = usage
+			}
 			return it, nil
 		}
 	}

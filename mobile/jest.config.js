@@ -18,6 +18,7 @@ module.exports = {
     '^@outpost/mail-composer-core/(.*)$': '<rootDir>/../packages/mail-composer-core/src/$1',
     '^@outpost/notes-editor-core$': '<rootDir>/../packages/notes-editor-core/src/index.ts',
     '^@outpost/notes-editor-core/text$': '<rootDir>/../packages/notes-editor-core/src/text.ts',
+    '^@outpost/notes-editor-core/tags$': '<rootDir>/../packages/notes-editor-core/src/tags.ts',
     '^@outpost/notes-editor-core/emoji$': '<rootDir>/../packages/notes-editor-core/src/emoji-data.ts',
     '^@outpost/notes-editor-core/codemirror-emoji$': '<rootDir>/../packages/notes-editor-core/src/codemirror-emoji.ts',
     '^@outpost/notes-editor-core/session$': '<rootDir>/../packages/notes-editor-core/src/note-session.ts',

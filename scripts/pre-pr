@@ -447,6 +447,9 @@ while IFS= read -r file; do
                     shares)
                         add_e2e_patterns 'share*.e2e.ts'
                         ;;
+                    preview)
+                        add_e2e_patterns 'drive.e2e.ts' 'mail-attachments.e2e.ts' 'shares.e2e.ts' 'settings.e2e.ts'
+                        ;;
                     workbench)
                         add_e2e_patterns 'workbench*.e2e.ts'
                         ;;

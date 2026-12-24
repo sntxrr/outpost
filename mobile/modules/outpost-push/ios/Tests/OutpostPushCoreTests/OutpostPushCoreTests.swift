@@ -1183,6 +1183,436 @@ final class OutpostPushCoreTests: XCTestCase {
     )
     XCTAssertNil(pendingStore.load())
   }
+
+  func testChallengeVerificationEmitsOnChallengeVerifiedForDirectAndBufferedReplay() throws {
+    let now = Date(timeIntervalSince1970: 1_760_005_000)
+    let instanceHash = PushWireSigning.sha256Hex("rli_live_confirm_1")
+    let keychain = FakeKeychainOperations()
+    let keyStore = PushDeviceKeyStore(operations: keychain, preferSecureEnclave: false)
+    let pendingStore = PushPendingChallengeStore(operations: FakeKeychainOperations())
+    let authStore = makeTestAuthStore(
+      credential: makeValidCredential(expiresAt: now.addingTimeInterval(3600)),
+      now: now
+    )
+    let router = PushEventRouter(apnsEnvironment: .production, clock: { now })
+    let verifiedEvents = ValueBox<[[String: Any]]>([])
+    router.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: { payload in
+        var list = verifiedEvents.get()
+        list.append(payload)
+        verifiedEvents.set(list)
+      },
+      onPushToken: nil,
+      onPushTokenError: nil
+    )
+
+    let core = OutpostPushCore(
+      authStore: authStore,
+      keyStore: keyStore,
+      pendingChallengeStore: pendingStore,
+      notificationCenter: FakeDeliveredNotificationCenter(),
+      httpClient: StubPushHttpClient { _ in
+        PushHttpResponse(statusCode: 200, body: Data(#"{"status":"active"}"#.utf8))
+      },
+      eventRouter: router,
+      clock: { now }
+    )
+
+    // 1. Direct challenge verification emits onChallengeVerified with deviceId + verifiedAt.
+    try core.setPendingChallengeContext(
+      PendingChallengeContext(
+        deviceId: "mpd_ios_direct",
+        instanceIdHash: instanceHash,
+        deviceToken: "aabbcc112233"
+      )
+    )
+    let directOutcome = core.handleSilentRemoteNotification(userInfo: [
+      "op": "challenge",
+      "challenge_nonce": "nonce-direct-001",
+      "instance_id_hash": instanceHash,
+    ])
+    XCTAssertEqual(directOutcome, .challenge(.verified))
+    XCTAssertEqual(verifiedEvents.get().count, 1)
+    XCTAssertEqual(verifiedEvents.get().first?["deviceId"] as? String, "mpd_ios_direct")
+    XCTAssertEqual(
+      verifiedEvents.get().first?["verifiedAt"] as? String,
+      OutpostAuthStoreCore.formatISO8601(now)
+    )
+
+    // 2. Early challenge buffered before setPendingChallengeContext emits onChallengeVerified on replay.
+    let earlyOutcome = core.handleSilentRemoteNotification(userInfo: [
+      "op": "challenge",
+      "challenge_nonce": "nonce-early-002",
+      "instance_id_hash": instanceHash,
+    ])
+    XCTAssertEqual(earlyOutcome, .challenge(.bufferedAwaitingPendingContext))
+    XCTAssertEqual(verifiedEvents.get().count, 1)
+
+    try core.setPendingChallengeContext(
+      PendingChallengeContext(
+        deviceId: "mpd_ios_early",
+        instanceIdHash: instanceHash,
+        deviceToken: "aabbcc112233"
+      )
+    )
+    XCTAssertEqual(core.replayBufferedChallengeIfMatched(), .verified)
+    XCTAssertEqual(verifiedEvents.get().count, 2)
+    XCTAssertEqual(verifiedEvents.get().last?["deviceId"] as? String, "mpd_ios_early")
+  }
+
+  func testEventRouterEmitsPushTokenClassifiesPermanentVsTransientApnsErrorsAndRecoversOnManualRetry() {
+    let now = Date(timeIntervalSince1970: 1_760_006_000)
+    let router = PushEventRouter(apnsEnvironment: .development, clock: { now })
+    let tokenEvents = ValueBox<[[String: Any]]>([])
+    let errorEvents = ValueBox<[[String: Any]]>([])
+    router.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: nil,
+      onPushToken: { payload in
+        var list = tokenEvents.get()
+        list.append(payload)
+        tokenEvents.set(list)
+      },
+      onPushTokenError: { payload in
+        var list = errorEvents.get()
+        list.append(payload)
+        errorEvents.set(list)
+      }
+    )
+
+    // Initial state before APNs callback -> pending (non-permanent).
+    let initialStatus = router.getPushTokenStatus()
+    guard case .unavailable(let pendingFailure) = initialStatus else {
+      return XCTFail("Expected .unavailable before APNs callback, got \(initialStatus)")
+    }
+    XCTAssertEqual(pendingFailure.reason, .apnsTokenPending)
+    XCTAssertFalse(pendingFailure.permanent)
+
+    // Permanent environment limits: Simulator (3010) and missing entitlement (3000).
+    let simulatorError = NSError(
+      domain: NSCocoaErrorDomain,
+      code: 3010,
+      userInfo: [NSLocalizedDescriptionKey: "remote notifications are not supported in the simulator"]
+    )
+    router.recordApnsRegistrationError(simulatorError)
+    guard case .unavailable(let simFailure) = router.getPushTokenStatus() else {
+      return XCTFail("Expected permanent simulator failure")
+    }
+    XCTAssertEqual(simFailure.reason, .apnsEnvironmentUnsupported)
+    XCTAssertTrue(simFailure.permanent)
+    XCTAssertEqual(errorEvents.get().count, 1)
+    XCTAssertEqual(errorEvents.get().last?["reason"] as? String, "apns_environment_unsupported")
+    XCTAssertEqual(errorEvents.get().last?["permanent"] as? Bool, true)
+
+    let entitlementError = NSError(
+      domain: NSCocoaErrorDomain,
+      code: 3000,
+      userInfo: [NSLocalizedDescriptionKey: "no valid 'aps-environment' entitlement string found for application"]
+    )
+    let classifiedEntitlement = PushAPNsErrorClassifier.classify(entitlementError)
+    XCTAssertEqual(classifiedEntitlement.reason, .apnsEnvironmentUnsupported)
+    XCTAssertTrue(classifiedEntitlement.permanent)
+
+    // Transient APNs error (e.g. launch-time offline failure).
+    let transientRouter = PushEventRouter(apnsEnvironment: .production, clock: { now })
+    let transientTokens = ValueBox<[[String: Any]]>([])
+    transientRouter.setEventSink(
+      onForegroundAlert: nil,
+      onNotificationTap: nil,
+      onChallengeVerified: nil,
+      onPushToken: { payload in
+        var list = transientTokens.get()
+        list.append(payload)
+        transientTokens.set(list)
+      },
+      onPushTokenError: nil
+    )
+
+    let offlineError = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorNotConnectedToInternet,
+      userInfo: [NSLocalizedDescriptionKey: "The Internet connection appears to be offline."]
+    )
+    transientRouter.recordApnsRegistrationError(offlineError)
+    guard case .unavailable(let transientFailure) = transientRouter.getPushTokenStatus() else {
+      return XCTFail("Expected transient APNs failure")
+    }
+    XCTAssertEqual(transientFailure.reason, .apnsRegistrationFailed)
+    XCTAssertFalse(transientFailure.permanent)
+    XCTAssertTrue(transientFailure.message.contains("offline"))
+
+    // Manual retry re-invokes registerForRemoteNotifications() and recovers when APNs delivers a token.
+    let retryExpectation = expectation(description: "manual APNs retry resolves with token")
+    let triggerCount = AtomicCounter()
+    let retryResult = ValueBox<PushTokenStatus?>(nil)
+    transientRouter.requestApnsTokenRegistration(
+      timeoutSeconds: 2,
+      triggerRegistration: {
+        triggerCount.increment()
+        // Simulate asynchronous APNs callback delivering the device token after retry.
+        DispatchQueue.global().async {
+          transientRouter.updateApnsToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        }
+      },
+      completion: { status in
+        retryResult.set(status)
+        retryExpectation.fulfill()
+      }
+    )
+    wait(for: [retryExpectation], timeout: 2)
+    XCTAssertEqual(triggerCount.value(), 1)
+    XCTAssertEqual(
+      retryResult.get(),
+      .ok(PushTokenInfo(platform: .ios, token: "deadbeef", apnsEnvironment: .production))
+    )
+    XCTAssertEqual(
+      transientRouter.getPushTokenStatus(),
+      .ok(PushTokenInfo(platform: .ios, token: "deadbeef", apnsEnvironment: .production))
+    )
+    XCTAssertEqual(transientTokens.get().count, 1)
+    XCTAssertEqual(transientTokens.get().first?["token"] as? String, "deadbeef")
+    XCTAssertEqual(transientTokens.get().first?["platform"] as? String, "ios")
+    XCTAssertEqual(transientTokens.get().first?["apnsEnvironment"] as? String, "production")
+  }
+
+  func testNewMailNotifyPushRoutesToHeadlessBackgroundSyncWakeIndependentlyOfSweep() {
+    let ref1 = "prf_AAAAAAAAAAAAAAAAAAAAAAAA"
+    let ref2 = "prf_BBBBBBBBBBBBBBBBBBBBBBBB"
+    let collapse1 = "op_AAAAAAAAAAAAAAAAAAAAAAAA"
+    let collapse2 = "op_BBBBBBBBBBBBBBBBBBBBBBBB"
+
+    // 1. Visible new-mail op="notify" with valid prf_... reference routes to .newMailSyncWake
+    //    and carries canonical task userInfo for the headless JS handler.
+    let mailUserInfo: [AnyHashable: Any] = [
+      "aps": [
+        "alert": ["title": "New mail", "body": "Open Outpost to view."],
+        "mutable-content": 1,
+        "content-available": 1,
+      ],
+      "op": "notify",
+      "event_type": "mail",
+      "reference": ref1,
+      "collapse_id": collapse1,
+    ]
+    let expected1 = PushNewMailWakeRequest(
+      reference: ref1,
+      collapseId: collapse1,
+      eventType: PushEventType.mail.rawValue
+    )
+    XCTAssertEqual(PushEventRouter.newMailWakeRequest(from: mailUserInfo), expected1)
+    XCTAssertEqual(
+      PushEventRouter.routeRemoteNotification(from: mailUserInfo),
+      .newMailSyncWake(expected1)
+    )
+    let taskInfo = expected1.toTaskUserInfo(platform: "ios")
+    XCTAssertEqual(taskInfo["trigger"] as? String, PushNewMailWakeRequest.taskTrigger)
+    XCTAssertEqual(taskInfo["platform"] as? String, "ios")
+    XCTAssertEqual(taskInfo["reference"] as? String, ref1)
+    XCTAssertEqual(taskInfo["collapseId"] as? String, collapse1)
+    XCTAssertEqual(taskInfo["eventType"] as? String, "mail")
+
+    // 2. Non-mail notify event types must NEVER wake headless background mail sync.
+    for nonMailEvent in ["mail_followup", "calendar_reminder", "task_reminder"] {
+      let otherNotify: [AnyHashable: Any] = [
+        "op": "notify",
+        "event_type": nonMailEvent,
+        "reference": ref1,
+        "collapse_id": collapse1,
+      ]
+      XCTAssertNil(PushEventRouter.newMailWakeRequest(from: otherNotify))
+      XCTAssertEqual(PushEventRouter.routeRemoteNotification(from: otherNotify), .ignored)
+    }
+
+    // 3. Invalid or missing reference is ignored safely.
+    XCTAssertNil(
+      PushEventRouter.newMailWakeRequest(from: [
+        "op": "notify",
+        "event_type": "mail",
+        "reference": "msg_raw_not_a_push_ref",
+      ])
+    )
+    XCTAssertNil(
+      PushEventRouter.newMailWakeRequest(from: [
+        "op": "notify",
+        "event_type": "mail",
+      ])
+    )
+
+    // 4. Silent operations stay on their dedicated native routes (distinct from new-mail wake).
+    XCTAssertEqual(
+      PushEventRouter.routeRemoteNotification(from: ["op": "sweep"]),
+      .silentSweep
+    )
+    XCTAssertEqual(
+      PushEventRouter.routeRemoteNotification(from: [
+        "op": "challenge",
+        "challenge_nonce": "nonce-123",
+        "instance_id_hash": String(repeating: "a", count: 64),
+      ]),
+      .silentChallenge
+    )
+
+    // 5. Consecutive new-mail wakes are never throttled by ADR-0026's 20-min sweep cooldown
+    //    and never invoke deliveredSweeper.
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let httpClient = StubPushHttpClient { _ in
+      PushHttpResponse(statusCode: 200, body: Data(#"{"statuses":{},"badge":0}"#.utf8))
+    }
+    let authStore = makeTestAuthStore(
+      credential: makeValidCredential(expiresAt: now.addingTimeInterval(900)),
+      now: now
+    )
+    let core = OutpostPushCore(
+      authStore: authStore,
+      keyStore: PushDeviceKeyStore(
+        accessGroup: nil,
+        operations: FakeKeychainOperations(),
+        preferSecureEnclave: false
+      ),
+      pendingChallengeStore: PushPendingChallengeStore(
+        accessGroup: nil,
+        operations: FakeKeychainOperations()
+      ),
+      notificationCenter: FakeDeliveredNotificationCenter(),
+      httpClient: httpClient,
+      clock: { now }
+    )
+
+    let mailUserInfo2: [AnyHashable: Any] = [
+      "op": "notify",
+      "event_type": "mail",
+      "reference": ref2,
+      "collapse_id": collapse2,
+    ]
+    XCTAssertEqual(
+      core.routeRemoteNotification(userInfo: mailUserInfo),
+      .newMailSyncWake(expected1)
+    )
+    XCTAssertEqual(
+      core.routeRemoteNotification(userInfo: mailUserInfo2),
+      .newMailSyncWake(
+        PushNewMailWakeRequest(
+          reference: ref2,
+          collapseId: collapse2,
+          eventType: PushEventType.mail.rawValue
+        )
+      )
+    )
+    XCTAssertTrue(httpClient.recordedRequests().isEmpty)
+  }
+
+  func testNewMailWakeQueueSerializesOverlappingWakesAndScopesExpiration() {
+    let ref1 = "prf_AAAAAAAAAAAAAAAAAAAAAAAA"
+    let ref2 = "prf_BBBBBBBBBBBBBBBBBBBBBBBB"
+    let ref3 = "prf_CCCCCCCCCCCCCCCCCCCCCCCC"
+
+    let started = ValueBox<[String]>([])
+    let activeCount = AtomicCounter()
+    let maxActive = ValueBox<Int>(0)
+    let pendingFinish = ValueBox<[String: @Sendable (PushNewMailWakeFetchResult) -> Void]>([:])
+    let startedSecondExp = expectation(description: "second wake starts only after first finishes")
+    let startedThirdExp = expectation(description: "third wake starts after second expires")
+
+    let queue = PushNewMailWakeQueue(
+      execute: { request, finish in
+        let cur = activeCount.increment()
+        if cur > maxActive.get() {
+          maxActive.set(cur)
+        }
+        var s = started.get()
+        s.append(request.reference)
+        started.set(s)
+
+        var map = pendingFinish.get()
+        map[request.reference] = { result in
+          _ = activeCount.decrement()
+          finish(result)
+        }
+        pendingFinish.set(map)
+
+        if request.reference == ref2 {
+          startedSecondExp.fulfill()
+        } else if request.reference == ref3 {
+          startedThirdExp.fulfill()
+        }
+      }
+    )
+
+    let firstDone = expectation(description: "first wake finishes")
+    let secondDone = expectation(description: "second wake finishes")
+    let thirdDone = expectation(description: "third wake finishes")
+    let firstResult = ValueBox<PushNewMailWakeFetchResult?>(nil)
+    let secondResult = ValueBox<PushNewMailWakeFetchResult?>(nil)
+    let thirdResult = ValueBox<PushNewMailWakeFetchResult?>(nil)
+    let expiredRefs = ValueBox<[String]>([])
+
+    queue.enqueue(
+      request: PushNewMailWakeRequest(reference: ref1),
+      budgetSeconds: 10,
+      onExpire: { req in
+        _ = activeCount.decrement()
+        var list = expiredRefs.get()
+        list.append(req.reference)
+        expiredRefs.set(list)
+      },
+      completion: { res in
+        firstResult.set(res)
+        firstDone.fulfill()
+      }
+    )
+    queue.enqueue(
+      request: PushNewMailWakeRequest(reference: ref2),
+      budgetSeconds: 0.05,
+      onExpire: { req in
+        _ = activeCount.decrement()
+        var list = expiredRefs.get()
+        list.append(req.reference)
+        expiredRefs.set(list)
+      },
+      completion: { res in
+        secondResult.set(res)
+        secondDone.fulfill()
+      }
+    )
+    queue.enqueue(
+      request: PushNewMailWakeRequest(reference: ref3),
+      budgetSeconds: 10,
+      onExpire: { req in
+        _ = activeCount.decrement()
+        var list = expiredRefs.get()
+        list.append(req.reference)
+        expiredRefs.set(list)
+      },
+      completion: { res in
+        thirdResult.set(res)
+        thirdDone.fulfill()
+      }
+    )
+
+    // While first wake is still active, second and third must NOT have started.
+    XCTAssertEqual(started.get(), [ref1])
+    XCTAssertNil(secondResult.get())
+
+    // Completing first wake completes ONLY first wake and kicks off second.
+    pendingFinish.get()[ref1]?(.newData)
+    wait(for: [firstDone, startedSecondExp], timeout: 2)
+    XCTAssertEqual(firstResult.get(), .newData)
+    XCTAssertEqual(started.get(), [ref1, ref2])
+
+    // Second wake expires cleanly on its own 50ms budget, records its reference, and drains third wake.
+    wait(for: [secondDone, startedThirdExp], timeout: 2)
+    XCTAssertEqual(secondResult.get(), .failed)
+    XCTAssertEqual(expiredRefs.get(), [ref2])
+
+    pendingFinish.get()[ref3]?(.noData)
+    wait(for: [thirdDone], timeout: 2)
+    XCTAssertEqual(thirdResult.get(), .noData)
+    XCTAssertEqual(maxActive.get(), 1)
+    XCTAssertEqual(started.get(), [ref1, ref2, ref3])
+  }
 }
 
 // MARK: - Test helpers
@@ -1196,6 +1626,14 @@ private final class AtomicCounter: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     count += 1
+    return count
+  }
+
+  @discardableResult
+  func decrement() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    count -= 1
     return count
   }
 

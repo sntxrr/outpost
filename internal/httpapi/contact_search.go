@@ -20,16 +20,17 @@ type contactSearchInput struct {
 }
 
 type contactSearchHit struct {
-	ID            string               `json:"id"`
-	AddressBookID string               `json:"address_book_id"`
-	AddressBook   string               `json:"address_book"`
-	Organization  string               `json:"organization" doc:"The Contact's company, or empty, so a hit can show it as the Contact list does."`
-	NameHighlight fts.HighlightedText  `json:"name_highlight"`
-	Snippet       *fts.HighlightedText `json:"snippet,omitempty"`
-	Emails        []string             `json:"emails" nullable:"false" doc:"The Contact's usable email addresses in card order, without duplicates."`
-	Trashed       bool                 `json:"trashed,omitempty" doc:"True when this match came from Contacts Trash (via in:trash)."`
-	DeletedAt     string               `json:"deleted_at,omitempty" doc:"UTC timestamp when the Contact was moved to Trash."`
-	PhotoURL      string               `json:"photo_url,omitempty" doc:"Same-origin URL of the Contact's embedded photo. Omitted when the Contact has no supported photo or the match came from Trash."`
+	ID                 string               `json:"id"`
+	AddressBookID      string               `json:"address_book_id"`
+	AddressBook        string               `json:"address_book"`
+	AddressBookTrashID string               `json:"address_book_trash_id,omitempty" doc:"Trashed Address Book bundle ID when this match belongs to a trashed local Address Book."`
+	Organization       string               `json:"organization" doc:"The Contact's company, or empty, so a hit can show it as the Contact list does."`
+	NameHighlight      fts.HighlightedText  `json:"name_highlight"`
+	Snippet            *fts.HighlightedText `json:"snippet,omitempty"`
+	Emails             []string             `json:"emails" nullable:"false" doc:"The Contact's usable email addresses in card order, without duplicates."`
+	Trashed            bool                 `json:"trashed,omitempty" doc:"True when this match came from Contacts Trash (via in:trash)."`
+	DeletedAt          string               `json:"deleted_at,omitempty" doc:"UTC timestamp when the Contact was moved to Trash."`
+	PhotoURL           string               `json:"photo_url,omitempty" doc:"Same-origin URL of the Contact's embedded photo. Omitted when the Contact has no supported photo or the match came from Trash."`
 }
 
 type contactSearchResults struct {
@@ -65,16 +66,17 @@ func contactSearchResultsFromDomain(res contacts.SearchResults) contactSearchRes
 	items := make([]contactSearchHit, 0, len(res.Items))
 	for _, hit := range res.Items {
 		items = append(items, contactSearchHit{
-			ID:            hit.ID,
-			AddressBookID: hit.AddressBookID,
-			AddressBook:   hit.AddressBook,
-			Organization:  hit.Organization,
-			NameHighlight: hit.NameHighlight,
-			Snippet:       hit.Snippet,
-			Emails:        hit.Emails,
-			Trashed:       hit.Trashed,
-			DeletedAt:     hit.DeletedAt,
-			PhotoURL:      hit.PhotoURL,
+			ID:                 hit.ID,
+			AddressBookID:      hit.AddressBookID,
+			AddressBook:        hit.AddressBook,
+			AddressBookTrashID: hit.AddressBookTrashID,
+			Organization:       hit.Organization,
+			NameHighlight:      hit.NameHighlight,
+			Snippet:            hit.Snippet,
+			Emails:             hit.Emails,
+			Trashed:            hit.Trashed,
+			DeletedAt:          hit.DeletedAt,
+			PhotoURL:           hit.PhotoURL,
 		})
 	}
 	return contactSearchResults{

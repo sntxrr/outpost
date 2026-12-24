@@ -241,4 +241,35 @@ describe('DevSyncDiagnosticsScreen', () => {
     );
     expect(flush).toHaveBeenCalledWith({ ignoreBackoff: true });
   });
+
+  it('displays startup and storage error diagnostics and triggers retry callback (#1308)', async () => {
+    const onRetryStartupStorage = jest.fn();
+    const activeError = {
+      message: 'InvalidPermissionException(WRITE) on /no_backup/outpost-handoff',
+      code: 'ERR_NO_BACKUP_WRITE',
+      stage: 'open_storage' as const,
+      occurredAt: '2026-12-22T12:00:00.000Z',
+      attemptCount: 2,
+    };
+
+    await renderWithTheme(
+      <DevSyncDiagnosticsScreen
+        enabled
+        syncSnapshot={makeSyncSnapshot()}
+        queueSnapshot={makeQueueSnapshot([])}
+        startupStorageError={activeError}
+        startupStorageErrors={[activeError]}
+        onRetryStartupStorage={onRetryStartupStorage}
+      />,
+    );
+
+    expect(screen.getByTestId('diag-storage-status')).toHaveTextContent(/open_storage/i);
+    expect(screen.getByTestId('diag-startup-error-0')).toBeTruthy();
+    expect(screen.getByText(/ERR_NO_BACKUP_WRITE/)).toBeTruthy();
+    expect(screen.getByText(/InvalidPermissionException\(WRITE\)/)).toBeTruthy();
+    expect(screen.getByText(/Attempts: 2/)).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('diag-retry-startup-storage'));
+    expect(onRetryStartupStorage).toHaveBeenCalledTimes(1);
+  });
 });

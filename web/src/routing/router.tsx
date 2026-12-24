@@ -383,23 +383,31 @@ const contacts = createRoute({
   pendingComponent: WorkspacePending,
   component: withPreload(function ContactsRoute() {
     const navigate = contacts.useNavigate();
-    const { contact, q, books, reveal, view } = contacts.useSearch();
-    return <LazyContactsPage userID={contacts.useRouteContext().user.id} contactID={contact ?? ''} query={q ?? ''}
+    const { contact, book, q, books, reveal, view } = contacts.useSearch();
+    return <LazyContactsPage userID={contacts.useRouteContext().user.id} contactID={contact ?? ''} trashBookID={book ?? ''} query={q ?? ''}
       allBooks={books === 'all'}
       reveal={reveal === '1'}
       onRevealTaken={() => {
         void navigate({ search: (current) => ({ ...current, reveal: undefined }), replace: true, resetScroll: false });
       }}
       trashView={view === 'trash'}
-      onTrashViewChange={(inTrash, selectedID) => {
+      onTrashViewChange={(inTrash, selectedID, selectedBookID) => {
         void navigate({
           search: (current) => ({
             ...current,
             view: inTrash ? 'trash' : undefined,
-            contact: inTrash ? (selectedID || undefined) : undefined,
+            contact: inTrash && !selectedBookID ? (selectedID || undefined) : undefined,
+            book: inTrash ? (selectedBookID || undefined) : undefined,
             q: inTrash ? undefined : current.q,
             reveal: undefined,
           }),
+          replace: true,
+          resetScroll: false,
+        });
+      }}
+      onSelectTrashBook={(id) => {
+        void navigate({
+          search: (current) => ({ ...current, book: id || undefined, contact: id ? undefined : current.contact, reveal: undefined }),
           replace: true,
           resetScroll: false,
         });
@@ -408,7 +416,7 @@ const contacts = createRoute({
         void navigate({ search: (current) => ({ ...current, books: undefined }), replace: true, resetScroll: false });
       }}
       onSelectContact={(id) => {
-        void navigate({ search: (current) => ({ ...current, contact: id || undefined, reveal: undefined }), replace: true, resetScroll: false });
+        void navigate({ search: (current) => ({ ...current, contact: id || undefined, book: id ? undefined : current.book, reveal: undefined }), replace: true, resetScroll: false });
       }}
       onQueryChange={(query) => {
         void navigate({ search: (current) => ({ ...current, q: query || undefined, reveal: undefined }), replace: true, resetScroll: false });

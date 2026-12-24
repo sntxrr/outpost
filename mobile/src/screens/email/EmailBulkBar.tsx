@@ -161,7 +161,7 @@ export function EmailBulkBar({
       folderRole === 'trash' || folderRole === 'spam'
         ? {
             actionKind: 'delete',
-            label: 'Delete forever',
+            label: 'Delete permanently',
             onlineOnly: true,
             tone: 'danger',
           }
@@ -379,7 +379,7 @@ export function EmailBulkBar({
         id: 'delete',
         scope: 'both',
         placement: 'overflow',
-        label: isOffline ? 'Delete forever (online only)' : 'Delete forever',
+        label: isOffline ? 'Delete permanently (online only)' : 'Delete permanently',
         icon: Trash2,
         tone: 'danger',
         destructive: true,

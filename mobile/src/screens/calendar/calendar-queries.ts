@@ -1,5 +1,6 @@
 import {
   checkResponse,
+  isAPIError,
   newIdempotencyKey,
   requireData,
   type components,
@@ -24,14 +25,16 @@ import {
   useSyncExternalStore,
 } from 'react';
 
+import type { CapabilitySource } from '@/auth/capabilities';
 import {
   addCivilDays,
   fetchCalendars,
   isValidCivilDate,
+  wallClockToInstant,
   type CalendarResource,
   type ServerPreferences,
 } from '@/calendar-primitives';
-import { useOptionalMobileRuntime } from '@/core';
+import { isAbortError, useOptionalMobileRuntime } from '@/core';
 import {
   EMPTY_SENDER_PHOTOS,
   lookupMailSenderPhotosBatch,
@@ -40,10 +43,18 @@ import {
 import {
   buildStorageLayout,
   createExpoTextFileStore,
+  getCachedCalendarEvent,
   joinStoragePath,
+  listCachedCalendarOccurrences,
+  replaceCachedCalendarOccurrencesInRange,
+  runWithDiskFullGuard,
+  upsertCachedCalendarEvents,
+  upsertCachedCalendarOccurrences,
   upsertCalendarOccurrences,
   upsertTasksFromResources,
   type CacheStore,
+  type CalendarCachedOccurrenceInput,
+  type DiskFullGuard,
   type NormalizedStorageScope,
   type SqliteRow,
   type StorageLayout,
@@ -51,6 +62,11 @@ import {
   type StorageScope,
   type TextFileStore,
 } from '@/storage';
+import {
+  runUpstreamSyncAndWaitForJobs,
+  type MobileSyncEngine,
+  type UpstreamSyncJobsResult,
+} from '@/sync';
 
 import {
   CALENDAR_COLOR_PALETTE,
@@ -67,6 +83,29 @@ import {
 } from './calendar-projection';
 
 import { CALENDAR_QUERY_KEYS } from './query-keys';
+import {
+  fetchCalendarCollectionTrashListIfSupported,
+  supportsCalendarTrash,
+  type CalendarCollectionTrashListBody,
+} from './calendar-collection-trash';
+
+export {
+  deleteCalendarCollectionTrashItem,
+  deleteLocalCalendar,
+  fetchCalendarCollectionTrashDetail,
+  fetchCalendarCollectionTrashList,
+  fetchCalendarCollectionTrashListIfSupported,
+  mergeCalendarTrashEntries,
+  resolveRecurringDeleteScopeCopy,
+  restoreCalendarCollectionTrashItem,
+  supportsCalendarTrash,
+  type CalendarCollectionTrashDetailResource,
+  type CalendarCollectionTrashListBody,
+  type CalendarCollectionTrashRestoreOutputBody,
+  type CalendarCollectionTrashSummaryResource,
+  type CalendarTrashEntry,
+  type RecurringDeleteScopeCopy,
+} from './calendar-collection-trash';
 
 export { CALENDAR_QUERY_KEYS };
 
@@ -220,10 +259,46 @@ export async function fetchCalendarOccurrencesRange(
     } while (after);
   }
 
-  if (options.cacheStore && items.length > 0) {
-    await upsertCalendarOccurrences(options.cacheStore, items, {
-      calendarNameById: options.calendarNameById,
-    }).catch(() => undefined);
+  if (options.cacheStore) {
+    if (typeof options.cacheStore.withTransaction === 'function') {
+      const mapped = items.map((item) => toCalendarCachedOccurrenceInput(item, options.timezone));
+      if (!incomplete && !options.signal?.aborted) {
+        const utcStartMs = Date.parse(`${options.start}T00:00:00.000Z`);
+        const utcEndMs = Date.parse(`${options.end}T00:00:00.000Z`);
+        let zonedStartMs = utcStartMs;
+        let zonedEndMs = utcEndMs;
+        try {
+          const zs = wallClockToInstant(`${options.start}T00:00:00`, options.timezone);
+          const ze = wallClockToInstant(`${options.end}T00:00:00`, options.timezone);
+          if (Number.isFinite(zs)) zonedStartMs = zs;
+          if (Number.isFinite(ze)) zonedEndMs = ze;
+        } catch {
+          // Fallback to UTC bounds on invalid timezone.
+        }
+        const safeStartMs = Math.max(utcStartMs, zonedStartMs);
+        const safeEndMs = Math.min(utcEndMs, zonedEndMs);
+        const rangeStartMs = safeEndMs > safeStartMs ? safeStartMs : utcStartMs;
+        const rangeEndMs = safeEndMs > safeStartMs ? safeEndMs : utcEndMs;
+        await runWithDiskFullGuard(() =>
+          replaceCachedCalendarOccurrencesInRange(options.cacheStore!, mapped, {
+            rangeStartMs,
+            rangeEndMs,
+            priority: 'background',
+          }),
+        ).catch(() => undefined);
+      } else if (mapped.length > 0) {
+        await runWithDiskFullGuard(() =>
+          upsertCachedCalendarOccurrences(options.cacheStore!, mapped, {
+            priority: 'background',
+          }),
+        ).catch(() => undefined);
+      }
+    }
+    if (items.length > 0) {
+      await upsertCalendarOccurrences(options.cacheStore, items, {
+        calendarNameById: options.calendarNameById,
+      }).catch(() => undefined);
+    }
   }
 
   return { items, incomplete };
@@ -590,7 +665,11 @@ export async function emptyCalendarTrash(apiClient: OutpostApiClient): Promise<v
 export async function fetchCalendarEventDetail(
   apiClient: OutpostApiClient,
   eventId: string,
-  options?: { readonly recurrenceId?: string | null; readonly signal?: AbortSignal },
+  options?: {
+    readonly recurrenceId?: string | null;
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+  },
 ): Promise<CalendarEventDocument> {
   const result = await apiClient.GET('/api/v1/calendar/events/{id}', {
     signal: options?.signal,
@@ -599,7 +678,25 @@ export async function fetchCalendarEventDetail(
       ...(options?.recurrenceId ? { query: { recurrence_id: options.recurrenceId } } : {}),
     },
   });
-  return requireData(result);
+  const doc = requireData(result);
+  if (options?.cacheStore && typeof options.cacheStore.withTransaction === 'function') {
+    await runWithDiskFullGuard(() =>
+      upsertCachedCalendarEvents(
+        options.cacheStore!,
+        [
+          {
+            eventId: doc.id,
+            recurrenceId: options.recurrenceId ?? doc.recurrence_id ?? '',
+            calendarId: doc.calendar_id,
+            payload: doc,
+            etag: doc.etag || null,
+          },
+        ],
+        { priority: 'background' },
+      ),
+    ).catch(() => undefined);
+  }
+  return doc;
 }
 
 /** Creates a Calendar event online (`POST /api/v1/calendar/events`) with `Idempotency-Key`. */
@@ -685,7 +782,7 @@ export async function deleteCalendarEvent(
     readonly sendInvitationsFrom?: string;
     readonly sendInvitationsTo?: readonly string[];
   },
-): Promise<void> {
+): Promise<{ readonly trashId: string | null }> {
   const query: {
     scope?: CalendarEventEditScope;
     recurrence_id?: string;
@@ -714,6 +811,8 @@ export async function deleteCalendarEvent(
     },
   });
   checkResponse(result);
+  const trashId = result.response?.headers?.get?.('X-Outpost-Trash-Id')?.trim() || null;
+  return { trashId };
 }
 
 /** Answers a Calendar invitation online (`POST /api/v1/calendar/events/{id}/response`). */
@@ -883,17 +982,76 @@ export async function fetchCalendarSendingIdentities(
 export function useCalendarEventDetailQuery(
   apiClient: OutpostApiClient | null,
   eventId: string | null | undefined,
-  options?: { readonly recurrenceId?: string | null; readonly enabled?: boolean },
+  options?: {
+    readonly recurrenceId?: string | null;
+    readonly enabled?: boolean;
+    readonly cacheStore?: CacheStore | null;
+    readonly isOffline?: boolean;
+  },
 ): UseQueryResult<CalendarEventDocument, Error> {
-  const enabled = Boolean(apiClient && eventId) && (options?.enabled ?? true);
+  const cacheStore = options?.cacheStore ?? null;
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled =
+    (Boolean(apiClient) || Boolean(cacheStore)) &&
+    Boolean(eventId) &&
+    (options?.enabled ?? true);
+
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.eventDetail(eventId ?? '', options?.recurrenceId),
     enabled,
-    queryFn: ({ signal }) =>
-      fetchCalendarEventDetail(apiClient!, eventId!, {
-        recurrenceId: options?.recurrenceId,
-        signal,
-      }),
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
+    queryFn: async ({ signal }) => {
+      const readCachedDetail = async (): Promise<CalendarEventDocument | null> => {
+        if (!cacheStore || typeof cacheStore.withDatabase !== 'function') {
+          return null;
+        }
+        const exact = await getCachedCalendarEvent<CalendarEventDocument>(
+          cacheStore,
+          eventId!,
+          options?.recurrenceId ?? '',
+        ).catch(() => null);
+        if (exact?.payload) {
+          return exact.payload;
+        }
+        if (options?.recurrenceId) {
+          const master = await getCachedCalendarEvent<CalendarEventDocument>(
+            cacheStore,
+            eventId!,
+            '',
+          ).catch(() => null);
+          if (master?.payload) {
+            return master.payload;
+          }
+        }
+        return null;
+      };
+
+      const offline = isEffectivelyOffline(explicitOffline);
+      if (offline || !apiClient) {
+        const cached = await readCachedDetail();
+        if (cached) {
+          return cached;
+        }
+        throw new Error('Event details are not available offline.');
+      }
+
+      try {
+        return await fetchCalendarEventDetail(apiClient, eventId!, {
+          recurrenceId: options?.recurrenceId,
+          signal,
+          cacheStore,
+        });
+      } catch (err) {
+        if (isCalendarNetworkFallbackError(err, explicitOffline)) {
+          const cached = await readCachedDetail();
+          if (cached) {
+            return cached;
+          }
+        }
+        throw err;
+      }
+    },
   });
 }
 
@@ -933,6 +1091,13 @@ export function useCalendarSendingIdentitiesQuery(
 
 function isEffectivelyOffline(explicitOffline?: boolean): boolean {
   return Boolean(explicitOffline) || !onlineManager.isOnline();
+}
+
+function isCalendarNetworkFallbackError(error: unknown, explicitOffline?: boolean): boolean {
+  if (isEffectivelyOffline(explicitOffline)) {
+    return true;
+  }
+  return !isAPIError(error) && !isAbortError(error);
 }
 
 function occurrenceDedupeKey(item: Pick<CalendarEventResource, 'id' | 'recurrence_id' | 'start'>): string {
@@ -1135,13 +1300,119 @@ interface RawCachedCalendarRow extends SqliteRow {
   readonly calendar_name: string;
 }
 
+export const CALENDAR_CACHED_CALENDARS_KEY = 'calendar:cached:calendars';
+const CALENDAR_DAY_MS = 24 * 60 * 60 * 1000;
+
+interface CachedCalendarsEnvelope {
+  readonly calendars: readonly CalendarResource[];
+  readonly cachedAt: string;
+}
+
 /**
- * Reads distinct cached Calendars from `cache.db`'s `calendar_search_items`
- * table so offline Calendar views remain hydrated even without a `calendars` query snapshot.
+ * Persists the full `CalendarResource[]` list into `cache_values` so an unvisited
+ * Calendar tab opens with real colors, visibility, and read-only flags while offline.
+ * Returns `false` if halted by a disk-full error.
+ */
+export async function writeCachedCalendarsToDb(
+  cacheStore: CacheStore,
+  calendars: readonly CalendarResource[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const payload: CachedCalendarsEnvelope = { calendars, cachedAt: now };
+  const write = () => cacheStore.setValue(CALENDAR_CACHED_CALENDARS_KEY, payload, now);
+  if (options?.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+/**
+ * Converts a live `CalendarEventResource` into a `calendar_cached_occurrences`
+ * bulk-cache row with deterministic epoch-ms bounds for range indexing.
+ */
+export function toCalendarCachedOccurrenceInput(
+  item: CalendarEventResource,
+  timezone: string,
+): CalendarCachedOccurrenceInput {
+  const rawStart = item.start.trim();
+  const rawEnd = item.end.trim();
+  const allDay = isValidCivilDate(rawStart);
+
+  let startMs: number;
+  let endMs: number;
+  if (allDay) {
+    startMs = Date.parse(`${rawStart}T00:00:00.000Z`);
+    endMs = isValidCivilDate(rawEnd)
+      ? Date.parse(`${rawEnd}T00:00:00.000Z`)
+      : startMs + CALENDAR_DAY_MS;
+  } else if (ZONED_TIMESTAMP_SUFFIX_RE.test(rawStart)) {
+    startMs = Date.parse(rawStart);
+    endMs = ZONED_TIMESTAMP_SUFFIX_RE.test(rawEnd) ? Date.parse(rawEnd) : startMs + 1;
+  } else {
+    const zone = item.start_zone?.trim() || timezone;
+    let parsedStart = Number.NaN;
+    let parsedEnd = Number.NaN;
+    try {
+      parsedStart = wallClockToInstant(rawStart, zone);
+      parsedEnd = rawEnd ? wallClockToInstant(rawEnd, zone) : Number.NaN;
+    } catch {
+      parsedStart = Number.NaN;
+      parsedEnd = Number.NaN;
+    }
+    startMs = Number.isFinite(parsedStart) ? parsedStart : Date.parse(`${rawStart}Z`);
+    endMs = Number.isFinite(parsedEnd)
+      ? parsedEnd
+      : rawEnd
+        ? Date.parse(`${rawEnd}Z`)
+        : startMs + 1;
+  }
+
+  const safeStartMs = Number.isFinite(startMs) ? Math.floor(startMs) : 0;
+  const safeEndMs =
+    Number.isFinite(endMs) && endMs > safeStartMs ? Math.floor(endMs) : safeStartMs + 1;
+
+  return {
+    eventId: item.id,
+    recurrenceId: item.recurrence_id ?? '',
+    calendarId: item.calendar_id,
+    startIso: rawStart,
+    endIso: rawEnd || rawStart,
+    startMs: safeStartMs,
+    endMs: safeEndMs,
+    allDay,
+    payload: item,
+    etag: item.etag || null,
+  };
+}
+
+/**
+ * Reads cached Calendars from `cache.db`: prefers the full-fidelity list persisted
+ * in `cache_values` (`calendar:cached:calendars`), falling back to distinct calendars
+ * observed in `calendar_search_items` for legacy/partial caches.
  */
 export async function readCachedCalendarsFromDb(
   cacheStore: CacheStore,
 ): Promise<readonly CalendarResource[]> {
+  if (typeof cacheStore.getValue === 'function') {
+    const stored = await cacheStore
+      .getValue<CachedCalendarsEnvelope | readonly CalendarResource[]>(
+        CALENDAR_CACHED_CALENDARS_KEY,
+      )
+      .catch(() => null);
+    if (Array.isArray(stored)) {
+      return stored;
+    }
+    if (stored && typeof stored === 'object' && 'calendars' in stored && Array.isArray(stored.calendars)) {
+      return stored.calendars;
+    }
+  }
+
   return cacheStore.withDatabase(async (db) => {
     const rows = await db.getAll<RawCachedCalendarRow>(
       `SELECT calendar_id, MAX(calendar_name) AS calendar_name
@@ -1185,9 +1456,10 @@ interface RawCachedOccurrenceRow extends SqliteRow {
 const ZONED_TIMESTAMP_SUFFIX_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
 
 /**
- * Reads persisted Calendar occurrences from `cache.db`'s `calendar_search_items`
- * table using a ±2-day SQL pre-filter (covering all UTC offsets and multi-day spans)
- * and filters them cleanly to `[start, end)` in `timezone`.
+ * Reads persisted Calendar occurrences from `cache.db`: prefers full-fidelity
+ * indexed rows in `calendar_cached_occurrences` (`#1326`), merged with legacy
+ * `calendar_search_items` rows, using a ±2-day SQL pre-filter (covering all UTC
+ * offsets and multi-day spans) and filtering cleanly to `[start, end)` in `timezone`.
  */
 export async function readCachedOccurrencesFromDb(
   cacheStore: CacheStore,
@@ -1206,6 +1478,27 @@ export async function readCachedOccurrencesFromDb(
   }
   const sqlStart = addCivilDays(options.start, -2);
   const sqlEnd = addCivilDays(options.end, 2);
+
+  let bulkItems: readonly CalendarEventResource[] = [];
+  if (typeof cacheStore.withDatabase === 'function') {
+    const startMs = Date.parse(`${sqlStart}T00:00:00.000Z`);
+    const endMs = Date.parse(`${sqlEnd}T00:00:00.000Z`);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      const bulkRecords = await listCachedCalendarOccurrences<CalendarEventResource>(cacheStore, {
+        startMs,
+        endMs,
+      }).catch(() => []);
+      if (bulkRecords.length > 0) {
+        bulkItems = filterOccurrencesForRange(
+          bulkRecords.map((rec) => rec.payload),
+          options.start,
+          options.end,
+          options.timezone,
+        );
+      }
+    }
+  }
+
   const rows = await cacheStore.withDatabase((db) =>
     db.getAll<RawCachedOccurrenceRow>(
       `SELECT
@@ -1300,8 +1593,9 @@ export async function readCachedOccurrencesFromDb(
     });
   }
 
+  const fromSearch = filterOccurrencesForRange(mapped, options.start, options.end, options.timezone);
   return {
-    items: filterOccurrencesForRange(mapped, options.start, options.end, options.timezone),
+    items: mergeCalendarOccurrences(bulkItems, fromSearch),
     incomplete: false,
   };
 }
@@ -1395,26 +1689,34 @@ export async function readCachedCalendarTasksFromDb(
 
 export function useCalendarSyncConnectionsQuery(
   apiClient: OutpostApiClient | null,
-  enabledOrOptions: boolean | { readonly enabled?: boolean; readonly isOffline?: boolean } = true,
+  enabledOrOptions:
+    | boolean
+    | {
+        readonly enabled?: boolean;
+        readonly isOffline?: boolean;
+        readonly cacheStore?: CacheStore | null;
+      } = true,
 ): UseQueryResult<readonly CalendarSyncConnection[], Error> {
   const queryClient = useQueryClient();
   const enabled = typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
   const explicitOffline = typeof enabledOrOptions === 'boolean' ? false : Boolean(enabledOrOptions.isOffline);
+  const cacheStore = typeof enabledOrOptions === 'boolean' ? null : (enabledOrOptions.cacheStore ?? null);
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.syncConnections,
     enabled: Boolean(apiClient) && enabled,
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal }) => {
       const cached = queryClient.getQueryData<readonly CalendarSyncConnection[]>(
         CALENDAR_QUERY_KEYS.syncConnections,
       );
-      if (isEffectivelyOffline(explicitOffline) && cached !== undefined) {
-        return cached;
+      if (isEffectivelyOffline(explicitOffline) && (cached !== undefined || Boolean(cacheStore))) {
+        return cached ?? [];
       }
       try {
         return await fetchCalendarSyncConnections(apiClient!, { signal });
       } catch (err) {
-        if (isEffectivelyOffline(explicitOffline)) {
+        if (isCalendarNetworkFallbackError(err, explicitOffline)) {
           return cached ?? [];
         }
         throw err;
@@ -1434,6 +1736,19 @@ export function useCalendarTrashQuery(
     queryFn: ({ pageParam, signal }) =>
       fetchCalendarTrashPage(apiClient!, { cursor: pageParam, signal }),
     getNextPageParam: (page) => (page.hasMore && page.nextCursor ? page.nextCursor : undefined),
+  });
+}
+
+export function useCalendarCollectionTrashQuery(
+  apiClient: OutpostApiClient | null,
+  capabilities: CapabilitySource,
+  enabled = true,
+): UseQueryResult<CalendarCollectionTrashListBody, Error> {
+  const supported = supportsCalendarTrash(capabilities);
+  return useQuery({
+    queryKey: [...CALENDAR_QUERY_KEYS.calendarTrash, supported ? 'enabled' : 'disabled'],
+    enabled: Boolean(apiClient) && enabled && supported,
+    queryFn: () => fetchCalendarCollectionTrashListIfSupported(apiClient!, capabilities),
   });
 }
 
@@ -1459,13 +1774,23 @@ export function useCalendarCalendarsQuery(
     queryKey: CALENDAR_QUERY_KEYS.calendars,
     enabled: (Boolean(apiClient) || Boolean(cacheStore)) && enabled,
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal }) => {
       const cached = queryClient.getQueryData<readonly CalendarResource[]>(
         CALENDAR_QUERY_KEYS.calendars,
       );
       const offline = isEffectivelyOffline(explicitOffline);
-      if (offline && cached && cached.length > 0) {
-        return cached;
+      if (offline) {
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        if (cacheStore) {
+          const fromDb = await readCachedCalendarsFromDb(cacheStore).catch(() => []);
+          if (fromDb.length > 0) {
+            return fromDb;
+          }
+          return cached ?? [];
+        }
       }
       if (!apiClient) {
         if (cacheStore) {
@@ -1474,9 +1799,13 @@ export function useCalendarCalendarsQuery(
         return cached ?? [];
       }
       try {
-        return await fetchCalendars(apiClient, { signal });
+        const calendars = await fetchCalendars(apiClient, { signal });
+        if (cacheStore) {
+          await writeCachedCalendarsToDb(cacheStore, calendars).catch(() => undefined);
+        }
+        return calendars;
       } catch (err) {
-        if (offline) {
+        if (isCalendarNetworkFallbackError(err, explicitOffline)) {
           if (cached && cached.length > 0) {
             return cached;
           }
@@ -1486,7 +1815,9 @@ export function useCalendarCalendarsQuery(
               return fromDb;
             }
           }
-          return cached ?? [];
+          if (offline) {
+            return cached ?? [];
+          }
         }
         throw err;
       }
@@ -1496,18 +1827,27 @@ export function useCalendarCalendarsQuery(
 
 export function useCalendarPreferencesQuery(
   apiClient: OutpostApiClient | null,
-  enabledOrOptions: boolean | { readonly enabled?: boolean; readonly isOffline?: boolean } = true,
+  enabledOrOptions:
+    | boolean
+    | {
+        readonly enabled?: boolean;
+        readonly isOffline?: boolean;
+        readonly cacheStore?: CacheStore | null;
+      } = true,
 ): UseQueryResult<ServerPreferences, Error> {
   const queryClient = useQueryClient();
   const enabled =
     typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
   const explicitOffline =
     typeof enabledOrOptions === 'boolean' ? false : Boolean(enabledOrOptions.isOffline);
+  const cacheStore =
+    typeof enabledOrOptions === 'boolean' ? null : (enabledOrOptions.cacheStore ?? null);
 
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.preferences,
-    enabled: Boolean(apiClient) && enabled,
+    enabled: Boolean(apiClient) && enabled && !(explicitOffline && Boolean(cacheStore)),
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal }) => {
       const cached = queryClient.getQueryData<ServerPreferences>(CALENDAR_QUERY_KEYS.preferences);
       if (isEffectivelyOffline(explicitOffline) && cached !== undefined) {
@@ -1516,7 +1856,7 @@ export function useCalendarPreferencesQuery(
       try {
         return await fetchCalendarPreferences(apiClient!, { signal });
       } catch (err) {
-        if (isEffectivelyOffline(explicitOffline) && cached !== undefined) {
+        if (isCalendarNetworkFallbackError(err, explicitOffline) && cached !== undefined) {
           return cached;
         }
         throw err;
@@ -1557,6 +1897,7 @@ export function useCalendarOccurrencesQuery(
       isValidCivilDate(end) &&
       start < end,
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: (previousData) =>
       collectOverlappingCachedOccurrences(queryClient, { start, end, timezone }) ?? previousData,
     queryFn: async ({ signal }) => {
@@ -1584,7 +1925,7 @@ export function useCalendarOccurrencesQuery(
       const offline = isEffectivelyOffline(isOffline);
       if (offline) {
         const fallback = await readOfflineFallback();
-        if (fallback && (fallback.items.length > 0 || !apiClient)) {
+        if (fallback && (fallback.items.length > 0 || Boolean(cacheStore) || !apiClient)) {
           return fallback;
         }
         if (!apiClient) {
@@ -1608,14 +1949,24 @@ export function useCalendarOccurrencesQuery(
         return (await readOfflineFallback()) ?? { items: [], incomplete: false };
       }
 
-      return fetchCalendarOccurrencesRange(apiClient, {
-        start,
-        end,
-        timezone,
-        signal,
-        cacheStore,
-        calendarNameById,
-      });
+      try {
+        return await fetchCalendarOccurrencesRange(apiClient, {
+          start,
+          end,
+          timezone,
+          signal,
+          cacheStore,
+          calendarNameById,
+        });
+      } catch (err) {
+        if (isCalendarNetworkFallbackError(err, isOffline)) {
+          const fallback = await readOfflineFallback();
+          if (fallback && (fallback.items.length > 0 || Boolean(cacheStore))) {
+            return fallback;
+          }
+        }
+        throw err;
+      }
     },
   });
 }
@@ -1625,12 +1976,13 @@ export function useCalendarBirthdaysQuery(
   options: {
     readonly from: string;
     readonly to: string;
+    readonly cacheStore?: CacheStore | null;
     readonly isOffline?: boolean;
     readonly enabled?: boolean;
   },
 ): UseQueryResult<readonly BirthdayOccurrence[], Error> {
   const queryClient = useQueryClient();
-  const { from, to, isOffline = false, enabled = true } = options;
+  const { from, to, cacheStore, isOffline = false, enabled = true } = options;
 
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.birthdays(from, to),
@@ -1641,6 +1993,7 @@ export function useCalendarBirthdaysQuery(
       isValidCivilDate(to) &&
       from <= to,
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: (previousData) =>
       collectOverlappingCachedBirthdays(queryClient, { from, to }) ?? previousData,
     queryFn: async ({ signal }) => {
@@ -1650,8 +2003,8 @@ export function useCalendarBirthdaysQuery(
         if (overlapping && (overlapping.length > 0 || !apiClient)) {
           return overlapping;
         }
-        if (!apiClient) {
-          return [];
+        if (cacheStore || !apiClient) {
+          return overlapping ?? [];
         }
         try {
           return await fetchBirthdayOccurrencesRange(apiClient, { from, to, signal });
@@ -1690,6 +2043,7 @@ export function useCalendarTasksQuery(
       isValidCivilDate(to) &&
       from <= to,
     networkMode: 'always',
+    refetchOnReconnect: 'always',
     placeholderData: (previousData) =>
       collectOverlappingCachedTasks(queryClient, { from, to }) ?? previousData,
     queryFn: async ({ signal }) => {
@@ -1724,7 +2078,7 @@ export function useCalendarTasksQuery(
       const offline = isEffectivelyOffline(isOffline);
       if (offline) {
         const fallback = await readOfflineTasksFallback();
-        if (fallback && (fallback.length > 0 || !apiClient)) {
+        if (fallback && (fallback.length > 0 || Boolean(cacheStore) || !apiClient)) {
           return fallback;
         }
         if (!apiClient) {
@@ -1997,4 +2351,138 @@ export function useCalendarViewPreference(
     view,
     setView: (next: CalendarViewMode) => setRememberedCalendarView(isTablet, next),
   };
+}
+
+const REFRESHABLE_CALENDAR_CONNECTION_KINDS: ReadonlySet<string> = new Set([
+  'ical_feed',
+  'caldav',
+  'google',
+]);
+
+/**
+ * Returns true when a Sync Connection is a refreshable calendar-bearing
+ * connection (`ical_feed`, `caldav`, `google`) whose state is not
+ * `reauthorization_required`.
+ */
+export function isRefreshableCalendarConnection(
+  connection: CalendarSyncConnection,
+  calendarConnectionIds?: ReadonlySet<string>,
+): boolean {
+  if (!connection.refreshable) {
+    return false;
+  }
+  if (connection.state === 'reauthorization_required') {
+    return false;
+  }
+  if (!REFRESHABLE_CALENDAR_CONNECTION_KINDS.has(connection.kind)) {
+    return false;
+  }
+  if (connection.kind === 'ical_feed') {
+    return true;
+  }
+  if (connection.calendar_id.trim().length > 0) {
+    return true;
+  }
+  if (calendarConnectionIds?.has(connection.id)) {
+    return true;
+  }
+  const collections = connection.collections;
+  if (Array.isArray(collections) && collections.length > 0) {
+    return collections.some(
+      (collection) =>
+        collection.pillar === 'calendar' ||
+        Boolean(collection.calendar_id && collection.calendar_id.trim().length > 0),
+    );
+  }
+  return true;
+}
+
+/**
+ * Filters Sync Connections down to every unique refreshable calendar-bearing
+ * connection eligible for `POST /api/v1/sync/connections/{id}/refresh`.
+ */
+export function selectRefreshableCalendarConnections(
+  connections: readonly CalendarSyncConnection[],
+  calendars?: readonly CalendarResource[],
+): readonly CalendarSyncConnection[] {
+  const calendarConnectionIds = new Set<string>();
+  for (const cal of calendars ?? []) {
+    if (cal.sync_connection_id) {
+      calendarConnectionIds.add(cal.sync_connection_id);
+    }
+  }
+  const selected: CalendarSyncConnection[] = [];
+  const seen = new Set<string>();
+  for (const conn of connections) {
+    if (seen.has(conn.id)) {
+      continue;
+    }
+    if (isRefreshableCalendarConnection(conn, calendarConnectionIds)) {
+      seen.add(conn.id);
+      selected.push(conn);
+    }
+  }
+  return selected;
+}
+
+export interface TriggerCalendarUpstreamSyncOptions {
+  readonly apiClient: OutpostApiClient | null;
+  readonly isOffline: boolean;
+  readonly connections: readonly CalendarSyncConnection[];
+  readonly calendars?: readonly CalendarResource[];
+  readonly syncEngine: Pick<
+    MobileSyncEngine,
+    'getSnapshot' | 'subscribe' | 'subscribeEvents'
+  > | null;
+  readonly maxWaitMs: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Triggers upstream Calendar sync (`POST /api/v1/sync/connections/{id}/refresh`,
+ * `202 Accepted` `{ job_id }`) for every refreshable calendar-bearing connection
+ * whose state is not `reauthorization_required`. Subscribes to SSE `job.updated`
+ * strictly before issuing any POST and degrades non-fatally on offline,
+ * per-connection, and `409` Conflict errors.
+ */
+export async function triggerCalendarUpstreamSync(
+  options: TriggerCalendarUpstreamSyncOptions,
+): Promise<UpstreamSyncJobsResult> {
+  const { apiClient, isOffline, connections, calendars, syncEngine, maxWaitMs, signal } =
+    options;
+  if (isOffline || !apiClient || signal?.aborted) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  const targets = selectRefreshableCalendarConnections(connections, calendars);
+  if (targets.length === 0) {
+    return { enqueuedJobIds: [], completedJobIds: [], timedOut: false };
+  }
+
+  return runUpstreamSyncAndWaitForJobs({
+    syncEngine,
+    maxWaitMs,
+    signal,
+    enqueue: async (enqueueSignal) => {
+      const settled = await Promise.allSettled(
+        targets.map(async (conn) => {
+          const res = await apiClient.POST('/api/v1/sync/connections/{id}/refresh', {
+            params: { path: { id: conn.id } },
+            signal: enqueueSignal,
+          });
+          if (res.response.ok && typeof res.data?.job_id === 'string' && res.data.job_id.trim()) {
+            return res.data.job_id.trim();
+          }
+          return null;
+        }),
+      );
+      const jobIds: string[] = [];
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value) {
+          jobIds.push(entry.value);
+        }
+      }
+      return jobIds;
+    },
+  });
 }

@@ -34,6 +34,10 @@ export const MOBILE_CAPABILITIES = {
   // Wave 5 additive server capabilities
   DRIVE_WRITE_ETAG: 'drive_write_etag',
   SCRATCHPAD_APPEND: 'scratchpad_append',
+  // Spec #1276 additive server capabilities
+  ADDRESS_BOOK_TRASH: 'address_book_trash',
+  CALENDAR_TRASH: 'calendar_trash',
+  POP3_TRASH_USAGE: 'pop3_trash_usage',
   // Outpost Drive Wave 1 additive server capabilities
   DRIVE_OAUTH: 'drive_oauth',
   DRIVE_RECURSIVE_LIST: 'drive_recursive_list',
@@ -76,6 +80,9 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW]: '1.0.4',
   [MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG]: '1.0.5',
   [MOBILE_CAPABILITIES.SCRATCHPAD_APPEND]: '1.0.5',
+  [MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]: '1.0.5',
+  [MOBILE_CAPABILITIES.CALENDAR_TRASH]: '1.0.5',
+  [MOBILE_CAPABILITIES.POP3_TRASH_USAGE]: '1.0.5',
   [MOBILE_CAPABILITIES.DRIVE_OAUTH]: '1.1.0',
   [MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST]: '1.1.0',
   [MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS]: '1.1.0',
@@ -218,6 +225,14 @@ export function createCapabilityGate(capabilities: CapabilitySource): Capability
     canUseMobilePairing: () => set.has(MOBILE_CAPABILITIES.MOBILE_PAIRING),
     canUseUnifiedDevices: () => set.has(MOBILE_CAPABILITIES.UNIFIED_DEVICES),
   };
+}
+
+/**
+ * Returns whether the server supports the unified All Contacts endpoint.
+ * Treats an empty (not-yet-loaded) capability list as optimistic `true`.
+ */
+export function supportsUnifiedContacts(caps: readonly string[]): boolean {
+  return caps.length === 0 || caps.includes(MOBILE_CAPABILITIES.UNIFIED_CONTACTS);
 }
 
 /**

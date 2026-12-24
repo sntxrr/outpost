@@ -7,7 +7,7 @@ import type {
   SqliteTransaction,
 } from './types';
 
-export const CACHE_SCHEMA_VERSION = 4;
+export const CACHE_SCHEMA_VERSION = 5;
 /**
  * Maximum FTS5 rows written per SQLite transaction during bulk catch-up/hydration
  * bursts so foreground UI reads (`normal` priority) can interleave immediately
@@ -40,6 +40,13 @@ const REQUIRED_CACHE_TABLES = [
   'automatic_cache_entries',
   'recent_searches',
   'recent_opened_items',
+  'mail_cached_conversations',
+  'mail_cached_conversation_folders',
+  'mail_cached_messages',
+  'calendar_cached_occurrences',
+  'calendar_cached_events',
+  'contacts_cached_items',
+  'drive_cached_items',
 ] as const;
 
 const CACHE_SCHEMA_SQL = `
@@ -438,6 +445,7 @@ CREATE TABLE IF NOT EXISTS notes_offline_text (
   etag TEXT NOT NULL DEFAULT '',
   modified_at TEXT NOT NULL DEFAULT '',
   modified_ms INTEGER NOT NULL DEFAULT 0,
+  last_opened_ms INTEGER NOT NULL DEFAULT 0,
   indexed_at TEXT NOT NULL
 );
 
@@ -449,6 +457,9 @@ CREATE INDEX IF NOT EXISTS idx_notes_offline_text_folder
 
 CREATE INDEX IF NOT EXISTS idx_notes_offline_text_pinned
   ON notes_offline_text (pinned DESC, modified_ms DESC, note_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_notes_offline_text_lru
+  ON notes_offline_text (last_opened_ms ASC, modified_ms ASC, note_id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_search_fts USING fts5(
   title,
@@ -595,6 +606,177 @@ CREATE INDEX IF NOT EXISTS idx_recent_opened_items_order
 
 CREATE INDEX IF NOT EXISTS idx_recent_opened_items_pillar_item
   ON recent_opened_items (pillar, item_id);
+
+CREATE TABLE IF NOT EXISTS mail_cached_conversations (
+  thread_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  primary_folder_id TEXT NOT NULL DEFAULT '',
+  folder_ids_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  latest_at TEXT NOT NULL DEFAULT '',
+  latest_at_ms INTEGER NOT NULL DEFAULT 0,
+  is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+  is_flagged INTEGER NOT NULL DEFAULT 0 CHECK (is_flagged IN (0, 1)),
+  summary_json TEXT,
+  detail_json TEXT,
+  cached_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_conversations_account_date
+  ON mail_cached_conversations (account_id, latest_at_ms DESC, thread_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_conversations_folder_date
+  ON mail_cached_conversations (primary_folder_id, latest_at_ms DESC, thread_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_conversations_date
+  ON mail_cached_conversations (latest_at_ms DESC, thread_id ASC);
+
+CREATE TABLE IF NOT EXISTS mail_cached_conversation_folders (
+  thread_id TEXT NOT NULL,
+  folder_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  latest_at_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (thread_id, folder_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_conv_folders_lookup
+  ON mail_cached_conversation_folders (folder_id, latest_at_ms DESC, thread_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_conv_folders_account
+  ON mail_cached_conversation_folders (account_id, folder_id, latest_at_ms DESC, thread_id ASC);
+
+CREATE TABLE IF NOT EXISTS mail_cached_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  folder_id TEXT NOT NULL,
+  date_iso TEXT NOT NULL DEFAULT '',
+  date_ms INTEGER NOT NULL DEFAULT 0,
+  is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+  is_flagged INTEGER NOT NULL DEFAULT 0 CHECK (is_flagged IN (0, 1)),
+  summary_json TEXT,
+  detail_json TEXT,
+  safe_html_json TEXT,
+  cached_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_messages_thread
+  ON mail_cached_messages (thread_id, date_ms ASC, message_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_messages_account_folder_date
+  ON mail_cached_messages (account_id, folder_id, date_ms DESC, message_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_messages_folder_date
+  ON mail_cached_messages (folder_id, date_ms DESC, message_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_mail_cached_messages_date
+  ON mail_cached_messages (date_ms DESC, message_id ASC);
+
+CREATE TABLE IF NOT EXISTS calendar_cached_occurrences (
+  occurrence_key TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL,
+  recurrence_id TEXT NOT NULL DEFAULT '',
+  calendar_id TEXT NOT NULL,
+  start_iso TEXT NOT NULL,
+  end_iso TEXT NOT NULL,
+  start_ms INTEGER NOT NULL,
+  end_ms INTEGER NOT NULL,
+  all_day INTEGER NOT NULL DEFAULT 0 CHECK (all_day IN (0, 1)),
+  payload_json TEXT NOT NULL,
+  etag TEXT,
+  sync_generation TEXT NOT NULL DEFAULT '',
+  cached_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_cached_occurrences_range
+  ON calendar_cached_occurrences (start_ms, end_ms, calendar_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_cached_occurrences_end_start
+  ON calendar_cached_occurrences (end_ms, start_ms);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_cached_occurrences_calendar
+  ON calendar_cached_occurrences (calendar_id, start_ms);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_cached_occurrences_event
+  ON calendar_cached_occurrences (event_id, recurrence_id);
+
+CREATE TABLE IF NOT EXISTS calendar_cached_events (
+  event_id TEXT NOT NULL,
+  recurrence_id TEXT NOT NULL DEFAULT '',
+  calendar_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  etag TEXT,
+  cached_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, recurrence_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_cached_events_calendar
+  ON calendar_cached_events (calendar_id);
+
+CREATE TABLE IF NOT EXISTS contacts_cached_items (
+  contact_id TEXT PRIMARY KEY,
+  address_book_id TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  first_name TEXT NOT NULL DEFAULT '',
+  last_name TEXT NOT NULL DEFAULT '',
+  sort_first TEXT NOT NULL DEFAULT '',
+  sort_last TEXT NOT NULL DEFAULT '',
+  group_ids_json TEXT NOT NULL DEFAULT '[]',
+  summary_json TEXT NOT NULL,
+  detail_json TEXT,
+  etag TEXT,
+  cached_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_cached_items_book_first
+  ON contacts_cached_items (address_book_id, sort_first ASC, contact_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_cached_items_book_last
+  ON contacts_cached_items (address_book_id, sort_last ASC, contact_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_cached_items_first
+  ON contacts_cached_items (sort_first ASC, contact_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_cached_items_last
+  ON contacts_cached_items (sort_last ASC, contact_id ASC);
+
+CREATE TABLE IF NOT EXISTS drive_cached_items (
+  item_id TEXT PRIMARY KEY,
+  parent_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'file' CHECK (kind IN ('file', 'folder')),
+  name TEXT NOT NULL DEFAULT '',
+  name_lower TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+  starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+  hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+  modified_at TEXT NOT NULL DEFAULT '',
+  modified_ms INTEGER NOT NULL DEFAULT 0,
+  etag TEXT,
+  write_etag TEXT,
+  sync_generation TEXT NOT NULL DEFAULT '',
+  item_json TEXT NOT NULL,
+  cached_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_parent_name
+  ON drive_cached_items (parent_id, hidden, kind, name_lower ASC, item_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_parent_modified
+  ON drive_cached_items (parent_id, hidden, modified_ms DESC, item_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_parent_size
+  ON drive_cached_items (parent_id, hidden, size_bytes DESC, item_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_starred
+  ON drive_cached_items (starred, hidden, name_lower ASC, item_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_recent
+  ON drive_cached_items (kind, hidden, modified_ms DESC, item_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_drive_cached_items_path
+  ON drive_cached_items (path);
 `;
 
 export interface QuerySnapshotRecord {
@@ -644,6 +826,10 @@ export interface CacheStore {
   getQuerySnapshot(queryHash: string): Promise<QuerySnapshotRecord | null>;
   listQuerySnapshots(): Promise<QuerySnapshotRecord[]>;
   deleteQuerySnapshot(queryHash: string, options?: CacheOperationOptions): Promise<void>;
+  deleteQuerySnapshots(
+    queryHashes: readonly string[],
+    options?: CacheOperationOptions,
+  ): Promise<void>;
   clearQuerySnapshots(): Promise<void>;
   getSyncCursor(): Promise<SyncCursorRecord | null>;
   setSyncCursor(lastSeq: string | bigint, updatedAt?: string): Promise<void>;
@@ -1108,6 +1294,22 @@ class SqliteCacheStore implements CacheStore {
   deleteQuerySnapshot(queryHash: string, options?: CacheOperationOptions): Promise<void> {
     return this.runSerialized(async (db) => {
       await db.run('DELETE FROM query_snapshots WHERE query_hash = ?', [queryHash]);
+    }, options);
+  }
+
+  deleteQuerySnapshots(
+    queryHashes: readonly string[],
+    options?: CacheOperationOptions,
+  ): Promise<void> {
+    if (queryHashes.length === 0) {
+      return Promise.resolve();
+    }
+    return this.runSerialized(async (db) => {
+      await db.transaction(async (tx) => {
+        for (const queryHash of queryHashes) {
+          await tx.run('DELETE FROM query_snapshots WHERE query_hash = ?', [queryHash]);
+        }
+      });
     }, options);
   }
 

@@ -1,19 +1,36 @@
-import type { components, OutpostApiClient } from '@outpost/api-client';
+import { parseLatestSeq, type components, type OutpostApiClient } from '@outpost/api-client';
 import {
+  onlineManager,
   useInfiniteQuery,
   useQuery,
+  useQueryClient,
   type InfiniteData,
   type QueryClient,
   type UseInfiniteQueryResult,
   type UseQueryResult,
 } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef } from 'react';
 
+import { isAbortError } from '../../core/http';
 import { useOptionalMobileRuntime } from '../../core/mobile-runtime-context';
-import { upsertDriveItemsFromListing, type CacheStore } from '../../storage';
+import {
+  getCachedDriveBreadcrumbs,
+  getCachedDriveFolderStats,
+  listCachedDriveChildren,
+  listCachedDriveRecent,
+  listCachedDriveStarred,
+  runWithDiskFullGuard,
+  upsertCachedDriveItems,
+  upsertDriveItemsFromListing,
+  type CacheStore,
+  type DiskFullGuard,
+  type DriveCachedItemInput,
+} from '../../storage';
 
 import {
   acceptedJobId,
   searchHitToDriveItem,
+  sortDriveItems,
   type DriveFolderLayout,
   type DriveItem,
   type DriveListing,
@@ -125,6 +142,601 @@ function outcome<T>(data: unknown, value: T): DriveWriteOutcome<T> {
 
 // --- Reads -----------------------------------------------------------------
 
+export const DEFAULT_DRIVE_LISTING_LIMIT = 50;
+export const DRIVE_RECURSIVE_DEFAULT_LIMIT = 500;
+export const DRIVE_RECURSIVE_MAX_LIMIT = 1000;
+
+export const DRIVE_CACHED_TREE_META_KEY = 'drive:cached:tree:meta';
+export const DRIVE_CACHED_TAGS_KEY = 'drive:cached:tags';
+const CACHE_DRIVE_CURSOR_PREFIX = 'cache:';
+
+export function isCacheDriveCursor(cursor: string | null | undefined): boolean {
+  return typeof cursor === 'string' && cursor.startsWith(CACHE_DRIVE_CURSOR_PREFIX);
+}
+
+export function driveCachedViewKey(view: 'recent' | 'starred', showHidden: boolean): string {
+  return `drive:cached:view:${view}:${showHidden ? 'hidden' : 'visible'}`;
+}
+
+export function driveCachedFolderLayoutKey(folderId: string): string {
+  return `drive:cached:folder-layout:${folderId}`;
+}
+
+export function driveCachedFolderListedKey(folderId: string | null): string {
+  return `drive:cached:folder-listed:${folderId?.trim() || 'root'}`;
+}
+
+export async function markCachedDriveFolderListed(
+  cacheStore: CacheStore,
+  folderId: string | null,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeDriveCacheValue(
+    cacheStore,
+    driveCachedFolderListedKey(folderId),
+    { listedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function isCachedDriveFolderListed(
+  cacheStore: CacheStore,
+  folderId: string | null,
+): Promise<boolean> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return false;
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly listedAt?: string }>(driveCachedFolderListedKey(folderId))
+    .catch(() => null);
+  return Boolean(stored && typeof stored.listedAt === 'string');
+}
+
+export interface CachedDriveTreeMeta {
+  readonly complete: boolean;
+  readonly strategy: 'recursive' | 'bfs';
+  readonly syncedAt: string;
+  readonly itemCount: number;
+}
+
+export function driveItemToCachedInput(item: DriveItem): DriveCachedItemInput {
+  return {
+    itemId: item.id,
+    parentId: item.parent_id ?? null,
+    kind: item.kind,
+    name: item.name,
+    path: item.path,
+    mimeType: item.mime_type ?? null,
+    sizeBytes: item.size_bytes ?? 0,
+    starred: Boolean(item.starred),
+    hidden: Boolean(item.hidden),
+    modifiedAt: item.modified_at ?? null,
+    writeEtag: item.write_etag ?? null,
+    item,
+  };
+}
+
+function isDriveEffectivelyOffline(explicitOffline?: boolean): boolean {
+  return Boolean(explicitOffline) || !onlineManager.isOnline();
+}
+
+function isDriveNetworkFallbackError(error: unknown, explicitOffline?: boolean): boolean {
+  if (isDriveEffectivelyOffline(explicitOffline)) {
+    return true;
+  }
+  return !(error instanceof DriveRequestError) && !isAbortError(error);
+}
+
+async function writeDriveCacheValue(
+  cacheStore: CacheStore,
+  key: string,
+  value: unknown,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  if (typeof cacheStore.setValue !== 'function') {
+    return true;
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const write = () => cacheStore.setValue(key, value, now);
+  if (options?.diskFullGuard) {
+    const res = await options.diskFullGuard.run(write);
+    return res.ok;
+  }
+  const res = await runWithDiskFullGuard(write);
+  return res.ok;
+}
+
+export async function writeCachedDriveTreeMetaToDb(
+  cacheStore: CacheStore,
+  meta: CachedDriveTreeMeta,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeDriveCacheValue(cacheStore, DRIVE_CACHED_TREE_META_KEY, meta, options);
+}
+
+export async function readCachedDriveTreeMetaFromDb(
+  cacheStore: CacheStore,
+): Promise<CachedDriveTreeMeta | null> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return null;
+  }
+  const stored = await cacheStore
+    .getValue<CachedDriveTreeMeta>(DRIVE_CACHED_TREE_META_KEY)
+    .catch(() => null);
+  if (!stored || typeof stored !== 'object' || typeof stored.complete !== 'boolean') {
+    return null;
+  }
+  return stored;
+}
+
+export async function writeCachedDriveViewListingToDb(
+  cacheStore: CacheStore,
+  view: 'recent' | 'starred',
+  showHidden: boolean,
+  listing: DriveListing,
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeDriveCacheValue(
+    cacheStore,
+    driveCachedViewKey(view, showHidden),
+    {
+      items: listing.items ?? [],
+      hasMore: Boolean(listing.has_more),
+      cachedAt: options?.now ?? new Date().toISOString(),
+    },
+    options,
+  );
+}
+
+export interface CachedDriveViewListingSnapshot {
+  readonly items: DriveItem[];
+  readonly hasMore: boolean;
+}
+
+export async function readCachedDriveViewListingWithMetaFromDb(
+  cacheStore: CacheStore,
+  view: 'recent' | 'starred',
+  showHidden: boolean,
+): Promise<CachedDriveViewListingSnapshot | null> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return null;
+  }
+  const stored = await cacheStore
+    .getValue<
+      { readonly items?: readonly DriveItem[]; readonly hasMore?: boolean } | readonly DriveItem[]
+    >(driveCachedViewKey(view, showHidden))
+    .catch(() => null);
+  if (Array.isArray(stored)) {
+    return { items: [...stored], hasMore: false };
+  }
+  if (stored && typeof stored === 'object' && 'items' in stored && Array.isArray(stored.items)) {
+    return { items: [...stored.items], hasMore: Boolean(stored.hasMore) };
+  }
+  if (!showHidden) {
+    // If only the `showHidden: true` snapshot was prefetched, filter hidden rows out cleanly.
+    const withHidden = await cacheStore
+      .getValue<
+        { readonly items?: readonly DriveItem[]; readonly hasMore?: boolean } | readonly DriveItem[]
+      >(driveCachedViewKey(view, true))
+      .catch(() => null);
+    const hiddenItems = Array.isArray(withHidden)
+      ? withHidden
+      : withHidden &&
+          typeof withHidden === 'object' &&
+          'items' in withHidden &&
+          Array.isArray(withHidden.items)
+        ? withHidden.items
+        : null;
+    if (hiddenItems) {
+      const hasMore =
+        !Array.isArray(withHidden) &&
+        withHidden !== null &&
+        typeof withHidden === 'object' &&
+        'hasMore' in withHidden
+          ? Boolean(withHidden.hasMore)
+          : false;
+      return { items: hiddenItems.filter((item) => !item.hidden), hasMore };
+    }
+  }
+  return null;
+}
+
+export async function readCachedDriveViewListingFromDb(
+  cacheStore: CacheStore,
+  view: 'recent' | 'starred',
+  showHidden: boolean,
+): Promise<DriveItem[] | null> {
+  const snapshot = await readCachedDriveViewListingWithMetaFromDb(cacheStore, view, showHidden);
+  return snapshot ? snapshot.items : null;
+}
+
+export async function writeCachedDriveTagsToDb(
+  cacheStore: CacheStore,
+  tags: readonly DriveTag[],
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  return writeDriveCacheValue(
+    cacheStore,
+    DRIVE_CACHED_TAGS_KEY,
+    { items: tags, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedDriveTagsFromDb(
+  cacheStore: CacheStore,
+): Promise<DriveTag[] | null> {
+  if (typeof cacheStore.getValue !== 'function') {
+    return null;
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly items?: readonly DriveTag[] } | readonly DriveTag[]>(DRIVE_CACHED_TAGS_KEY)
+    .catch(() => null);
+  if (Array.isArray(stored)) {
+    return [...stored];
+  }
+  if (stored && typeof stored === 'object' && 'items' in stored && Array.isArray(stored.items)) {
+    return [...stored.items];
+  }
+  return null;
+}
+
+export async function writeCachedDriveFolderLayoutToDb(
+  cacheStore: CacheStore,
+  folderId: string,
+  layout: 'list' | 'grid',
+  options?: { readonly diskFullGuard?: DiskFullGuard; readonly now?: string },
+): Promise<boolean> {
+  const trimmed = folderId.trim();
+  if (!trimmed) {
+    return true;
+  }
+  return writeDriveCacheValue(
+    cacheStore,
+    driveCachedFolderLayoutKey(trimmed),
+    { layout, cachedAt: options?.now ?? new Date().toISOString() },
+    options,
+  );
+}
+
+export async function readCachedDriveFolderLayoutFromDb(
+  cacheStore: CacheStore,
+  folderId: string,
+): Promise<'list' | 'grid' | undefined> {
+  const trimmed = folderId.trim();
+  if (!trimmed || typeof cacheStore.getValue !== 'function') {
+    return undefined;
+  }
+  const stored = await cacheStore
+    .getValue<{ readonly layout?: unknown }>(driveCachedFolderLayoutKey(trimmed))
+    .catch(() => null);
+  return stored?.layout === 'list' || stored?.layout === 'grid' ? stored.layout : undefined;
+}
+
+/**
+ * Enriches folder `DriveItem`s with derived `item_count`, `has_subfolders`, and
+ * `modified_at` computed from `drive_cached_items` (matching `#1284`'s
+ * `recursive=true` contract where the server omits per-folder summary subqueries).
+ */
+export async function enrichDriveItemsWithCachedFolderStats(
+  cacheStore: CacheStore,
+  items: readonly DriveItem[],
+  options: {
+    readonly showHidden: boolean;
+    readonly hasCompleteTree?: boolean;
+  },
+): Promise<DriveItem[]> {
+  if (items.length === 0 || typeof cacheStore.withDatabase !== 'function') {
+    return [...items];
+  }
+  const folderIds = items.filter((item) => item.kind === 'folder').map((item) => item.id);
+  if (folderIds.length === 0) {
+    return [...items];
+  }
+  const [stats, hasCompleteTree] = await Promise.all([
+    getCachedDriveFolderStats(cacheStore, folderIds, { showHidden: options.showHidden }).catch(
+      () => new Map(),
+    ),
+    options.hasCompleteTree !== undefined
+      ? Promise.resolve(options.hasCompleteTree)
+      : readCachedDriveTreeMetaFromDb(cacheStore).then((meta) => Boolean(meta?.complete)),
+  ]);
+
+  return items.map((item) => {
+    if (item.kind !== 'folder') {
+      return item;
+    }
+    const stat = stats.get(item.id);
+    if (!stat) {
+      return item;
+    }
+    // Only override an existing server-provided count once the full tree is cached
+    // (or when `item_count` was omitted, e.g., from `#1284`'s `recursive=true` endpoint).
+    const shouldOverride = hasCompleteTree || typeof item.item_count !== 'number';
+    if (!shouldOverride) {
+      return item;
+    }
+    const derivedModifiedAt =
+      stat.latestModifiedMs > 0
+        ? new Date(stat.latestModifiedMs).toISOString()
+        : item.modified_at;
+    return {
+      ...item,
+      item_count: stat.itemCount,
+      has_subfolders: stat.hasSubfolders,
+      ...(derivedModifiedAt ? { modified_at: derivedModifiedAt } : {}),
+    };
+  });
+}
+
+export interface ReadCachedDriveListingOptions {
+  readonly view: 'folder' | 'recent' | 'starred';
+  readonly folderId: string | null;
+  readonly sort: DriveSort;
+  readonly order: DriveOrder;
+  readonly showHidden: boolean;
+  readonly cursor?: string | null;
+  readonly loadedItemCount?: number;
+  readonly limit?: number;
+}
+
+export interface ReadCachedDriveListingResult {
+  readonly listing: DriveListing;
+  readonly hasCachedData: boolean;
+}
+
+function resolveCachedDriveOffset(
+  cursor: string | null | undefined,
+  loadedItemCount?: number,
+): number {
+  if (isCacheDriveCursor(cursor)) {
+    const parsed = Number.parseInt(cursor!.slice(CACHE_DRIVE_CURSOR_PREFIX.length), 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  } else if (
+    cursor &&
+    cursor.trim().length > 0 &&
+    loadedItemCount !== undefined &&
+    Number.isFinite(loadedItemCount) &&
+    loadedItemCount > 0
+  ) {
+    return Math.floor(loadedItemCount);
+  }
+  return 0;
+}
+
+/**
+ * Reads a Drive directory, Recent, or Starred listing directly from `cache.db`
+ * (`drive_cached_items` + dedicated Recent/Starred snapshots), sorting locally
+ * and deriving per-folder counts and root-to-folder breadcrumbs (#1327).
+ */
+export async function readCachedDriveListingWithMetaFromDb(
+  cacheStore: CacheStore,
+  options: ReadCachedDriveListingOptions,
+): Promise<ReadCachedDriveListingResult> {
+  const limit = Math.max(1, Math.floor(options.limit ?? DEFAULT_DRIVE_LISTING_LIMIT));
+  const offset = resolveCachedDriveOffset(options.cursor, options.loadedItemCount);
+
+  if (options.view === 'recent' || options.view === 'starred') {
+    const [dedicated, treeMeta] = await Promise.all([
+      readCachedDriveViewListingWithMetaFromDb(cacheStore, options.view, options.showHidden),
+      readCachedDriveTreeMetaFromDb(cacheStore),
+    ]);
+    const hasCompleteTree = Boolean(treeMeta?.complete);
+
+    // For Starred, if the dedicated snapshot was truncated (`hasMore: true`) and we
+    // have a complete cached tree in `drive_cached_items`, read all starred rows from
+    // `drive_cached_items` so later starred items are never silently omitted.
+    const useDedicatedSnapshot =
+      dedicated !== null && !(options.view === 'starred' && dedicated.hasMore && hasCompleteTree);
+
+    if (useDedicatedSnapshot) {
+      const enriched = await enrichDriveItemsWithCachedFolderStats(cacheStore, dedicated.items, {
+        showHidden: options.showHidden,
+        hasCompleteTree,
+      });
+      const isDefaultRecent =
+        options.view === 'recent' && options.sort === 'modified' && options.order === 'desc';
+      const sorted = isDefaultRecent
+        ? enriched
+        : sortDriveItems(enriched, options.sort, options.order);
+      const pageItems = sorted.slice(offset, offset + limit);
+      const hasMore = offset + limit < sorted.length;
+      return {
+        listing: {
+          items: pageItems,
+          breadcrumbs: [],
+          has_more: hasMore,
+          next_cursor: hasMore ? `${CACHE_DRIVE_CURSOR_PREFIX}${offset + limit}` : null,
+        },
+        hasCachedData: true,
+      };
+    }
+
+    if (typeof cacheStore.withDatabase !== 'function') {
+      return {
+        listing: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+        hasCachedData: false,
+      };
+    }
+
+    const records =
+      options.view === 'recent'
+        ? await listCachedDriveRecent<DriveItem>(cacheStore, {
+            showHidden: options.showHidden,
+            limit: limit + 1,
+            offset,
+          }).catch(() => [])
+        : await listCachedDriveStarred<DriveItem>(cacheStore, {
+            showHidden: options.showHidden,
+            sort: options.sort,
+            order: options.order,
+            limit: limit + 1,
+            offset,
+          }).catch(() => []);
+
+    const hasMore = records.length > limit;
+    const rawItems = (hasMore ? records.slice(0, limit) : records).map((rec) => rec.item);
+    const enriched = await enrichDriveItemsWithCachedFolderStats(cacheStore, rawItems, {
+      showHidden: options.showHidden,
+      hasCompleteTree,
+    });
+    const isDefaultRecent =
+      options.view === 'recent' && options.sort === 'modified' && options.order === 'desc';
+    const items =
+      options.view === 'recent' && !isDefaultRecent
+        ? sortDriveItems(enriched, options.sort, options.order)
+        : options.sort === 'type'
+          ? sortDriveItems(enriched, options.sort, options.order)
+          : enriched;
+    return {
+      listing: {
+        items,
+        breadcrumbs: [],
+        has_more: hasMore,
+        next_cursor: hasMore ? `${CACHE_DRIVE_CURSOR_PREFIX}${offset + limit}` : null,
+      },
+      hasCachedData: items.length > 0 || hasCompleteTree,
+    };
+  }
+
+  // Folder view (`view === 'folder'`)
+  if (typeof cacheStore.withDatabase !== 'function') {
+    return {
+      listing: { items: [], breadcrumbs: [], has_more: false, next_cursor: null },
+      hasCachedData: false,
+    };
+  }
+
+  const [treeMeta, rawBreadcrumbs, folderLayout, folderListed] = await Promise.all([
+    readCachedDriveTreeMetaFromDb(cacheStore),
+    options.folderId
+      ? getCachedDriveBreadcrumbs(cacheStore, options.folderId).catch(() => [])
+      : Promise.resolve([]),
+    options.folderId
+      ? readCachedDriveFolderLayoutFromDb(cacheStore, options.folderId)
+      : Promise.resolve(undefined),
+    isCachedDriveFolderListed(cacheStore, options.folderId),
+  ]);
+  const breadcrumbs = rawBreadcrumbs.map((crumb) => ({
+    id: crumb.id,
+    name: crumb.name,
+    hidden: crumb.name.startsWith('.'),
+  }));
+  const hasCompleteTree = Boolean(treeMeta?.complete);
+
+  // `type` sorts by file extension (`driveItemExtension`) and `modified` sorts folders by
+  // derived `latestModifiedMs`, so load all children of this folder and sort locally when
+  // either sort is active; otherwise use SQLite's indexed ORDER BY + LIMIT/OFFSET directly.
+  const needsInMemorySort = options.sort === 'type' || options.sort === 'modified';
+  let pageItems: DriveItem[];
+  let hasMore: boolean;
+
+  if (needsInMemorySort) {
+    const allRecords = await listCachedDriveChildren<DriveItem>(cacheStore, {
+      parentId: options.folderId,
+      showHidden: options.showHidden,
+      sort: options.sort,
+      order: options.order,
+    }).catch(() => []);
+    const enriched = await enrichDriveItemsWithCachedFolderStats(
+      cacheStore,
+      allRecords.map((rec) => rec.item),
+      { showHidden: options.showHidden, hasCompleteTree },
+    );
+    const sorted = sortDriveItems(enriched, options.sort, options.order);
+    pageItems = sorted.slice(offset, offset + limit);
+    hasMore = offset + limit < sorted.length;
+  } else {
+    const records = await listCachedDriveChildren<DriveItem>(cacheStore, {
+      parentId: options.folderId,
+      showHidden: options.showHidden,
+      sort: options.sort,
+      order: options.order,
+      limit: limit + 1,
+      offset,
+    }).catch(() => []);
+    hasMore = records.length > limit;
+    const rawItems = (hasMore ? records.slice(0, limit) : records).map((rec) => rec.item);
+    pageItems = await enrichDriveItemsWithCachedFolderStats(cacheStore, rawItems, {
+      showHidden: options.showHidden,
+      hasCompleteTree,
+    });
+  }
+
+  // Only treat an empty child query as cached when the full tree is complete (and the
+  // folder itself exists) or this specific folder was previously listed; otherwise an
+  // unlisted folder from an incomplete cache would falsely claim "This folder is empty".
+  const hasCachedData =
+    pageItems.length > 0 ||
+    folderListed ||
+    (hasCompleteTree && (options.folderId === null || breadcrumbs.length > 0));
+
+  return {
+    listing: {
+      items: pageItems,
+      breadcrumbs,
+      ...(folderLayout ? { folder_layout: folderLayout } : {}),
+      has_more: hasMore,
+      next_cursor: hasMore ? `${CACHE_DRIVE_CURSOR_PREFIX}${offset + limit}` : null,
+    },
+    hasCachedData,
+  };
+}
+
+export async function readCachedDriveListingFromDb(
+  cacheStore: CacheStore,
+  options: ReadCachedDriveListingOptions,
+): Promise<DriveListing> {
+  const { listing } = await readCachedDriveListingWithMetaFromDb(cacheStore, options);
+  return listing;
+}
+
+export async function readCachedDriveFolderChildrenFromDb(
+  cacheStore: CacheStore,
+  options: {
+    readonly parentId: string | null;
+    readonly showHidden: boolean;
+  },
+): Promise<{ readonly items: DriveItem[]; readonly hasCachedData: boolean }> {
+  if (typeof cacheStore.withDatabase !== 'function') {
+    return { items: [], hasCachedData: false };
+  }
+  const [records, treeMeta, folderListed] = await Promise.all([
+    listCachedDriveChildren<DriveItem>(cacheStore, {
+      parentId: options.parentId,
+      showHidden: options.showHidden,
+      foldersOnly: true,
+      sort: 'name',
+      order: 'asc',
+    }).catch(() => []),
+    readCachedDriveTreeMetaFromDb(cacheStore),
+    isCachedDriveFolderListed(cacheStore, options.parentId),
+  ]);
+  const hasCompleteTree = Boolean(treeMeta?.complete);
+  const items = await enrichDriveItemsWithCachedFolderStats(
+    cacheStore,
+    records.map((rec) => rec.item),
+    { showHidden: options.showHidden, hasCompleteTree },
+  );
+  const hasCachedData = items.length > 0 || hasCompleteTree || folderListed;
+  return { items, hasCachedData };
+}
+
+function upsertDriveItemsToBulkCache(
+  cacheStore: CacheStore | null | undefined,
+  items: readonly DriveItem[],
+): void {
+  if (!cacheStore || items.length === 0 || typeof cacheStore.withTransaction !== 'function') {
+    return;
+  }
+  const inputs = items.map(driveItemToCachedInput);
+  void runWithDiskFullGuard(() =>
+    upsertCachedDriveItems(cacheStore, inputs, { priority: 'background' }),
+  ).catch(() => undefined);
+}
+
 export interface FetchDriveListingOptions {
   readonly view?: 'folder' | 'recent' | 'starred';
   readonly parentId?: string | null;
@@ -137,10 +749,15 @@ export interface FetchDriveListingOptions {
   readonly signal?: AbortSignal;
 }
 
-export async function fetchDriveListing(
+export interface DriveListingWithSeqResult {
+  readonly listing: DriveListing;
+  readonly latestSeq: bigint | undefined;
+}
+
+export async function fetchDriveListingWithSeq(
   apiClient: OutpostApiClient,
   options: FetchDriveListingOptions = {},
-): Promise<DriveListing> {
+): Promise<DriveListingWithSeqResult> {
   const result = await apiClient.GET('/api/v1/drive/items', {
     signal: options.signal,
     params: {
@@ -156,7 +773,69 @@ export async function fetchDriveListing(
       },
     },
   });
-  return unwrap(result, 'Could not load this folder.');
+  const listing = unwrap(result, 'Could not load this folder.');
+  const latestSeq = parseLatestSeq(result.response.headers.get('X-Outpost-Latest-Seq'));
+  return { listing, latestSeq };
+}
+
+export async function fetchDriveListing(
+  apiClient: OutpostApiClient,
+  options: FetchDriveListingOptions = {},
+): Promise<DriveListing> {
+  const { listing } = await fetchDriveListingWithSeq(apiClient, options);
+  return listing;
+}
+
+export interface FetchDriveRecursivePageOptions {
+  readonly showHidden?: boolean;
+  readonly cursor?: string | null;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface DriveRecursivePageResult {
+  readonly listing: DriveListing;
+  /** `X-Outpost-Latest-Seq` header emitted on every recursive page (#1284). */
+  readonly latestSeq: bigint | undefined;
+}
+
+/**
+ * Fetches one page of `#1284`'s flat ID-keyset recursive Drive tree snapshot
+ * (`GET /api/v1/drive/items?recursive=true`), strictly honoring `#1284`'s
+ * query contract (never passing `parent_id`, `view`, `folders_only`, `sort`,
+ * or `order`).
+ */
+export async function fetchDriveRecursivePage(
+  apiClient: OutpostApiClient,
+  options: FetchDriveRecursivePageOptions = {},
+): Promise<DriveRecursivePageResult> {
+  const rawLimit = options.limit ?? DRIVE_RECURSIVE_DEFAULT_LIMIT;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(DRIVE_RECURSIVE_MAX_LIMIT, Math.floor(rawLimit)))
+    : DRIVE_RECURSIVE_DEFAULT_LIMIT;
+
+  const query = {
+    recursive: true,
+    ...(options.showHidden ? { show_hidden: true } : {}),
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+    limit,
+  };
+
+  const result = await apiClient.GET('/api/v1/drive/items', {
+    signal: options.signal,
+    params: {
+      // `recursive` is advertised via `drive_recursive_list` (#1284) and may not
+      // be present in older generated OpenAPI query types yet.
+      query: query as unknown as {
+        readonly show_hidden?: boolean;
+        readonly cursor?: string;
+        readonly limit?: number;
+      },
+    },
+  });
+  const listing = unwrap(result, 'Could not load Drive tree.');
+  const latestSeq = parseLatestSeq(result.response.headers.get('X-Outpost-Latest-Seq'));
+  return { listing, latestSeq };
 }
 
 /** Indexes fetched rows into `cache.db` so offline Drive search finds them. Never throws. */
@@ -195,15 +874,99 @@ export interface UseDriveListingOptions {
   readonly order: DriveOrder;
   readonly showHidden: boolean;
   readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
   readonly enabled?: boolean;
 }
 
-/** Paged `GET /api/v1/drive/items` for a folder, Recent or Starred. */
+/**
+ * Paged `GET /api/v1/drive/items` for a folder, Recent or Starred.
+ *
+ * Renders cached directory listings immediately from `cache.db` on open while
+ * refreshing quietly behind the screen, and opens unvisited cached folders
+ * offline with zero network calls (#1327).
+ */
 export function useDriveListingQuery(
   options: UseDriveListingOptions,
 ): UseInfiniteQueryResult<InfiniteData<DriveListing>, Error> {
-  const { apiClient, view, folderId, sort, order, showHidden, cacheStore } = options;
+  const { apiClient, view, folderId, sort, order, showHidden } = options;
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const explicitOffline = Boolean(options.isOffline);
+  const enabled =
+    (options.enabled ?? true) &&
+    (apiClient !== null || Boolean(cacheStore)) &&
+    (!explicitOffline || Boolean(cacheStore));
+  const queryKey = useMemo(
+    () => driveQueryKeys.listing(view, folderId, sort, order, showHidden),
+    [view, folderId, sort, order, showHidden],
+  );
+  const effectiveFolderId = view === 'folder' ? folderId : null;
+
+  const prevOfflineRef = useRef(explicitOffline);
+  useEffect(() => {
+    const wasOffline = prevOfflineRef.current;
+    prevOfflineRef.current = explicitOffline;
+    if (wasOffline && !explicitOffline && enabled && apiClient) {
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+    }
+  }, [apiClient, enabled, explicitOffline, queryClient, queryKey]);
+
+  // Instant online open for unvisited folders/views: if QueryClient has no pages yet
+  // while the live network fetch is in flight, seed page 1 from `cache.db` with
+  // `updatedAt: 0` so the screen renders immediately while still refreshing quietly.
+  useEffect(() => {
+    if (!enabled || !cacheStore || isDriveEffectivelyOffline(explicitOffline)) {
+      return;
+    }
+    if (queryClient.getQueryData(queryKey) !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void readCachedDriveListingWithMetaFromDb(cacheStore, {
+      view,
+      folderId: effectiveFolderId,
+      sort,
+      order,
+      showHidden,
+    })
+      .then((cached) => {
+        if (
+          cancelled ||
+          !cached.hasCachedData ||
+          queryClient.getQueryData(queryKey) !== undefined
+        ) {
+          return;
+        }
+        queryClient.setQueryData<InfiniteData<DriveListing, string | null>>(
+          queryKey,
+          {
+            pages: [cached.listing],
+            pageParams: [null],
+          },
+          { updatedAt: 0 },
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cacheStore,
+    effectiveFolderId,
+    enabled,
+    explicitOffline,
+    order,
+    queryClient,
+    queryKey,
+    showHidden,
+    sort,
+    view,
+  ]);
+
   return useInfiniteQuery<
     DriveListing,
     Error,
@@ -211,24 +974,99 @@ export function useDriveListingQuery(
     ReturnType<typeof driveQueryKeys.listing>,
     string | null
   >({
-    queryKey: driveQueryKeys.listing(view, folderId, sort, order, showHidden),
-    enabled: (options.enabled ?? true) && apiClient !== null,
+    queryKey,
+    enabled,
     initialPageParam: null,
     staleTime: 15_000,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal, pageParam }) => {
-      if (!apiClient) {
-        throw new Error('Not signed in');
+      const existingData = queryClient.getQueryData<InfiniteData<DriveListing>>(queryKey);
+      let loadedItemCount = 0;
+      if (existingData && pageParam !== null) {
+        const paramIndex = existingData.pageParams.findIndex((p) => p === pageParam);
+        const pagesBefore =
+          paramIndex >= 0 ? existingData.pages.slice(0, paramIndex) : existingData.pages;
+        loadedItemCount = pagesBefore.reduce((sum, p) => sum + (p.items?.length ?? 0), 0);
       }
-      const page = await fetchDriveListing(apiClient, {
-        view,
-        parentId: view === 'folder' ? folderId : null,
-        sort,
-        order,
-        showHidden,
-        cursor: pageParam,
-        signal,
-      });
-      indexDriveItems(cacheStore, page.items ?? []);
+      const offline = isDriveEffectivelyOffline(explicitOffline);
+
+      if (offline || !apiClient) {
+        if (cacheStore) {
+          const cached = await readCachedDriveListingWithMetaFromDb(cacheStore, {
+            view,
+            folderId: effectiveFolderId,
+            sort,
+            order,
+            showHidden,
+            cursor: pageParam,
+            loadedItemCount,
+          });
+          if (cached.hasCachedData || !existingData?.pages?.[0]) {
+            return cached.listing;
+          }
+        }
+        if (existingData && existingData.pages.length > 0 && pageParam === null) {
+          return existingData.pages[0]!;
+        }
+        return { items: [], breadcrumbs: [], has_more: false, next_cursor: null };
+      }
+
+      const serverCursor = pageParam && !isCacheDriveCursor(pageParam) ? pageParam : null;
+      let page: DriveListing;
+      try {
+        page = await fetchDriveListing(apiClient, {
+          view,
+          parentId: effectiveFolderId,
+          sort,
+          order,
+          showHidden,
+          cursor: serverCursor,
+          signal,
+        });
+      } catch (err) {
+        if (isDriveNetworkFallbackError(err, explicitOffline) && cacheStore) {
+          const cached = await readCachedDriveListingWithMetaFromDb(cacheStore, {
+            view,
+            folderId: effectiveFolderId,
+            sort,
+            order,
+            showHidden,
+            cursor: pageParam,
+            loadedItemCount,
+          });
+          if (cached.hasCachedData) {
+            return cached.listing;
+          }
+        }
+        throw err;
+      }
+
+      const pageItems = page.items ?? [];
+      indexDriveItems(cacheStore, pageItems);
+      upsertDriveItemsToBulkCache(cacheStore, pageItems);
+
+      if (cacheStore && pageParam === null) {
+        if (view === 'recent' && sort === 'modified' && order === 'desc') {
+          void writeCachedDriveViewListingToDb(cacheStore, 'recent', showHidden, page).catch(
+            () => undefined,
+          );
+        } else if (view === 'starred' && sort === 'name' && order === 'asc') {
+          void writeCachedDriveViewListingToDb(cacheStore, 'starred', showHidden, page).catch(
+            () => undefined,
+          );
+        } else if (view === 'folder') {
+          void markCachedDriveFolderListed(cacheStore, folderId).catch(() => undefined);
+          if (folderId && page.folder_layout) {
+            void writeCachedDriveFolderLayoutToDb(
+              cacheStore,
+              folderId,
+              page.folder_layout,
+            ).catch(() => undefined);
+          }
+        }
+      }
+
       if (view === 'folder' && pageParam === null) {
         const authState = mobileRuntime?.authStore?.getState();
         const storageScope = mobileRuntime?.storage?.layout.scope;
@@ -243,7 +1081,7 @@ export function useDriveListingQuery(
           void publisher
             .publishFoldersFromItems(
               { instanceUrl, userId },
-              page.items ?? [],
+              pageItems,
               {
                 mode: 'merge',
                 ...(!page.has_more ? { refreshedParentId: folderId } : {}),
@@ -263,37 +1101,116 @@ export function useDriveFolderChildrenQuery(options: {
   readonly apiClient: OutpostApiClient | null;
   readonly parentId: string | null;
   readonly showHidden: boolean;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
   readonly enabled?: boolean;
 }): UseQueryResult<DriveItem[], Error> {
   const { apiClient, parentId, showHidden } = options;
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const explicitOffline = Boolean(options.isOffline);
+  const enabled =
+    (options.enabled ?? true) &&
+    (apiClient !== null || Boolean(cacheStore)) &&
+    (!explicitOffline || Boolean(cacheStore));
+  const queryKey = useMemo(
+    () => driveQueryKeys.folders(parentId, showHidden),
+    [parentId, showHidden],
+  );
+
+  const prevOfflineRef = useRef(explicitOffline);
+  useEffect(() => {
+    const wasOffline = prevOfflineRef.current;
+    prevOfflineRef.current = explicitOffline;
+    if (wasOffline && !explicitOffline && enabled && apiClient) {
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+    }
+  }, [apiClient, enabled, explicitOffline, queryClient, queryKey]);
+
+  useEffect(() => {
+    if (!enabled || !cacheStore || isDriveEffectivelyOffline(explicitOffline)) {
+      return;
+    }
+    if (queryClient.getQueryData(queryKey) !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void readCachedDriveFolderChildrenFromDb(cacheStore, { parentId, showHidden })
+      .then((cached) => {
+        if (
+          cancelled ||
+          !cached.hasCachedData ||
+          queryClient.getQueryData(queryKey) !== undefined
+        ) {
+          return;
+        }
+        queryClient.setQueryData<DriveItem[]>(queryKey, cached.items, { updatedAt: 0 });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheStore, enabled, explicitOffline, parentId, queryClient, queryKey, showHidden]);
+
   return useQuery<DriveItem[], Error>({
-    queryKey: driveQueryKeys.folders(parentId, showHidden),
-    enabled: (options.enabled ?? true) && apiClient !== null,
+    queryKey,
+    enabled,
     staleTime: 30_000,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        throw new Error('Not signed in');
+      const offline = isDriveEffectivelyOffline(explicitOffline);
+      if (offline || !apiClient) {
+        if (cacheStore) {
+          const cached = await readCachedDriveFolderChildrenFromDb(cacheStore, {
+            parentId,
+            showHidden,
+          });
+          return cached.items;
+        }
+        return queryClient.getQueryData<DriveItem[]>(queryKey) ?? [];
       }
+
       const items: DriveItem[] = [];
       let cursor: string | null = null;
-      // Folder trees are small; page through so deep folders are never cut off.
-      for (let page = 0; page < 20; page += 1) {
-        const listing = await fetchDriveListing(apiClient, {
-          parentId,
-          foldersOnly: true,
-          sort: 'name',
-          order: 'asc',
-          showHidden,
-          cursor,
-          signal,
-        });
-        items.push(...(listing.items ?? []));
-        if (!listing.has_more || !listing.next_cursor) {
-          break;
+      try {
+        // Folder trees are small; page through so deep folders are never cut off.
+        for (let page = 0; page < 20; page += 1) {
+          const listing = await fetchDriveListing(apiClient, {
+            parentId,
+            foldersOnly: true,
+            sort: 'name',
+            order: 'asc',
+            showHidden,
+            cursor,
+            signal,
+          });
+          items.push(...(listing.items ?? []));
+          if (!listing.has_more || !listing.next_cursor) {
+            break;
+          }
+          cursor = listing.next_cursor;
         }
-        cursor = listing.next_cursor;
+      } catch (err) {
+        if (isDriveNetworkFallbackError(err, explicitOffline) && cacheStore) {
+          const cached = await readCachedDriveFolderChildrenFromDb(cacheStore, {
+            parentId,
+            showHidden,
+          });
+          if (cached.hasCachedData) {
+            return cached.items;
+          }
+        }
+        throw err;
       }
+
+      indexDriveItems(cacheStore, items);
+      upsertDriveItemsToBulkCache(cacheStore, items);
+
       const authState = mobileRuntime?.authStore?.getState();
       const storageScope = mobileRuntime?.storage?.layout.scope;
       const publisher = mobileRuntime?.driveFolderSnapshotPublisher;
@@ -317,20 +1234,85 @@ export function useDriveFolderChildrenQuery(options: {
   });
 }
 
-export function useDriveTagsQuery(apiClient: OutpostApiClient | null): UseQueryResult<DriveTag[], Error> {
+export async function fetchDriveTags(
+  apiClient: OutpostApiClient,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly diskFullGuard?: DiskFullGuard;
+  },
+): Promise<DriveTag[]> {
+  const result = await apiClient.GET('/api/v1/drive/tags', {
+    signal: options?.signal,
+    params: { query: { sort: 'name', limit: 200 } },
+  });
+  const items = unwrap(result, 'Could not load Drive tags.').items ?? [];
+  if (options?.cacheStore) {
+    await writeCachedDriveTagsToDb(options.cacheStore, items, {
+      diskFullGuard: options.diskFullGuard,
+    }).catch(() => undefined);
+  }
+  return items;
+}
+
+export function useDriveTagsQuery(
+  apiClient: OutpostApiClient | null,
+  options?: {
+    readonly cacheStore?: CacheStore | null;
+    readonly isOffline?: boolean;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<DriveTag[], Error> {
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
+  const cacheStore =
+    options?.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const explicitOffline = Boolean(options?.isOffline);
+  const enabled =
+    (options?.enabled ?? true) &&
+    (apiClient !== null || Boolean(cacheStore)) &&
+    (!explicitOffline || Boolean(cacheStore));
+
+  const prevOfflineRef = useRef(explicitOffline);
+  useEffect(() => {
+    const wasOffline = prevOfflineRef.current;
+    prevOfflineRef.current = explicitOffline;
+    if (wasOffline && !explicitOffline && enabled && apiClient) {
+      void queryClient.invalidateQueries({ queryKey: driveQueryKeys.tags, exact: true });
+    }
+  }, [apiClient, enabled, explicitOffline, queryClient]);
+
   return useQuery<DriveTag[], Error>({
     queryKey: driveQueryKeys.tags,
-    enabled: apiClient !== null,
+    enabled,
     staleTime: 60_000,
+    networkMode: 'always',
+    refetchOnReconnect: 'always',
     queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        throw new Error('Not signed in');
+      const cachedInMemory = queryClient.getQueryData<DriveTag[]>(driveQueryKeys.tags);
+      const offline = isDriveEffectivelyOffline(explicitOffline);
+      if (offline || !apiClient) {
+        if (cacheStore) {
+          const fromDb = await readCachedDriveTagsFromDb(cacheStore);
+          if (fromDb !== null) {
+            return fromDb;
+          }
+        }
+        return cachedInMemory ?? [];
       }
-      const result = await apiClient.GET('/api/v1/drive/tags', {
-        signal,
-        params: { query: { sort: 'name', limit: 200 } },
-      });
-      return unwrap(result, 'Could not load Drive tags.').items ?? [];
+      try {
+        return await fetchDriveTags(apiClient, { signal, cacheStore });
+      } catch (err) {
+        if (isDriveNetworkFallbackError(err, explicitOffline) && cacheStore) {
+          const fromDb = await readCachedDriveTagsFromDb(cacheStore);
+          if (fromDb !== null) {
+            return fromDb;
+          }
+        }
+        throw err;
+      }
     },
   });
 }
@@ -428,14 +1410,17 @@ export async function fetchDriveItem(
 
 export function useDrivePreferencesQuery(
   apiClient: OutpostApiClient | null,
+  options?: { readonly isOffline?: boolean },
 ): UseQueryResult<DrivePreferences | null, Error> {
+  const queryClient = useQueryClient();
+  const explicitOffline = Boolean(options?.isOffline);
   return useQuery<DrivePreferences | null, Error>({
     queryKey: DRIVE_PREFERENCES_QUERY_KEY,
-    enabled: apiClient !== null,
+    enabled: apiClient !== null && !explicitOffline,
     staleTime: 30_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        return null;
+      if (!apiClient || isDriveEffectivelyOffline(explicitOffline)) {
+        return queryClient.getQueryData<DrivePreferences | null>(DRIVE_PREFERENCES_QUERY_KEY) ?? null;
       }
       const result = await apiClient.GET('/api/v1/me/preferences', { signal });
       return unwrap(result, 'Could not load preferences.');
@@ -585,7 +1570,7 @@ export async function restoreDriveTrashItem(
 
 export async function deleteDriveTrashItem(apiClient: OutpostApiClient, id: string): Promise<DriveWriteOutcome> {
   const result = await apiClient.DELETE('/api/v1/drive/trash/{id}', { params: { path: { id } } });
-  requireOk(result, 'Could not delete this item forever.');
+  requireOk(result, 'Could not delete this item permanently.');
   return outcome(result.data, undefined);
 }
 

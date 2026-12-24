@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { admin, blockExternalRequests, expect, expireStepUp, newTestContext, openAdminUser, post, regularUser, test } from './instance';
@@ -107,9 +107,9 @@ test.describe('Users & invites at desktop size', () => {
     await expect(rows.filter({ hasText: second.email })).toContainText('Suspended');
 
     // Delete is confirmed by typing the email.
-    await sheet.getByRole('button', { name: 'Delete' }).click();
-    const remove = page.getByRole('alertdialog', { name: 'Delete Second Person?' });
-    const confirm = remove.getByRole('button', { name: 'Delete user' });
+    await sheet.getByRole('button', { name: 'Delete permanently' }).click();
+    const remove = page.getByRole('alertdialog', { name: 'Delete Second Person permanently?' });
+    const confirm = remove.getByRole('button', { name: 'Delete user permanently' });
     await expect(confirm).toBeDisabled();
     await remove.getByLabel(/Type .* to confirm/).fill(second.email);
     await confirm.click();
@@ -124,7 +124,7 @@ test.describe('Users & invites at desktop size', () => {
 
     const self = await openAdminUser(page, admin.email);
     await expect(self.getByRole('button', { name: 'Suspend' })).toBeDisabled();
-    await expect(self.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    await expect(self.getByRole('button', { name: 'Delete permanently' })).toBeDisabled();
     await expect(self.getByRole('button', { name: 'Revoke admin' })).toBeDisabled();
     await expect(self.getByTestId('admin-user-danger-locked')).toHaveText(/your account/);
 
@@ -138,7 +138,7 @@ test.describe('Users & invites at desktop size', () => {
 
   test('assigns Local and S3 storage on invites, handles step-up, renews without losing storage, and redeems onto pre-populated files', async ({ page, context, browser, origin, dataDir }) => {
     await post(context, origin, '/auth/setup', admin);
-    const localDir = await mkdtemp(join(tmpdir(), 'outpost-invite-local-'));
+    const localDir = await realpath(await mkdtemp(join(tmpdir(), 'outpost-invite-local-')));
     const s3 = new FakeS3Fixture();
     await s3.start();
     const localUserContext = await newTestContext(browser, { baseURL: origin, serviceWorkers: 'block' });
@@ -526,7 +526,7 @@ test.describe('Users & invites at desktop size', () => {
     await userLink.click();
     const sheet = page.getByTestId('admin-user-sheet');
     await expect(sheet).toBeVisible();
-    const deleteBtn = sheet.getByRole('button', { name: 'Delete', exact: true });
+    const deleteBtn = sheet.getByRole('button', { name: 'Delete permanently', exact: true });
     await deleteBtn.click();
     const deleteDialog = page.getByRole('alertdialog', { name: /^Delete / });
     await expect(deleteDialog).toBeVisible();
@@ -536,7 +536,7 @@ test.describe('Users & invites at desktop size', () => {
 
     await deleteBtn.click();
     await deleteDialog.getByLabel(/Type .* to confirm/).fill(regularUser.email);
-    await deleteDialog.getByRole('button', { name: 'Delete user', exact: true }).click();
+    await deleteDialog.getByRole('button', { name: 'Delete user permanently', exact: true }).click();
     await expect(sheet).toHaveCount(0);
     await expect(page).toHaveURL(origin + '/admin/users');
     await expect(userRow).toHaveCount(0);

@@ -11,10 +11,14 @@ import {
   BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
   createBackgroundReplayGate,
   isSafeBackgroundReplay,
+  parseBackgroundRefreshTrigger,
+  resolveBackgroundRefreshBudget,
   runBackgroundRefresh,
+  type BackgroundRefreshBudget,
   type BackgroundRefreshConditions,
   type BackgroundRefreshStepHandlers,
   type BackgroundRefreshStepName,
+  type BackgroundRefreshTrigger,
 } from './background-refresh';
 import { CALENDAR_PENDING_ACTIONS } from './calendar-replay-rules';
 import { DRIVE_PENDING_ACTIONS } from './drive-replay-rules';
@@ -77,7 +81,7 @@ const GOOD_CONDITIONS: BackgroundRefreshConditions = {
 };
 
 describe('runBackgroundRefresh', () => {
-  it('runs catch-up, prefetch, safe flush and mail send in that order with a 3-second lock limit on every refresh', async () => {
+  it('runs catch-up, safe flush, mail send, and prefetch in that order with a 3-second lock limit on every refresh', async () => {
     const { session, refreshCalls } = createAuth();
     const { steps, ran } = recordingSteps();
 
@@ -87,7 +91,7 @@ describe('runBackgroundRefresh', () => {
       readConditions: async () => GOOD_CONDITIONS,
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
     expect(result).toMatchObject({ taskResult: 'success', skippedReason: null, lowPower: false });
     expect(result.steps.map((step) => step.status)).toEqual([
       'completed',
@@ -134,9 +138,9 @@ describe('runBackgroundRefresh', () => {
     expect(result.lowPower).toBe(true);
     expect(result.steps).toEqual([
       { name: 'delta_catch_up', status: 'skipped', reason: 'low_power' },
-      { name: 'read_prefetch', status: 'skipped', reason: 'low_power' },
       { name: 'pending_flush', status: 'completed' },
       { name: 'mail_send', status: 'completed' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'low_power' },
     ]);
   });
 
@@ -150,7 +154,7 @@ describe('runBackgroundRefresh', () => {
       readConditions: async () => ({ ...GOOD_CONDITIONS, batteryLevel: 0.05, charging: true }),
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
   });
 
   it('skips cleanly (success) when the foreground app holds the sign-in lock past 3 seconds', async () => {
@@ -210,7 +214,7 @@ describe('runBackgroundRefresh', () => {
 
     const result = await runBackgroundRefresh({ authSession: session, steps });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch', 'pending_flush', 'mail_send']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush', 'mail_send', 'read_prefetch']);
     expect(result.taskResult).toBe('failed');
     expect(result.steps[0]).toEqual({
       name: 'delta_catch_up',
@@ -219,11 +223,11 @@ describe('runBackgroundRefresh', () => {
     });
   });
 
-  it('stops before the next step when the OS ends the task', async () => {
+  it('stops before the next step when the OS ends the task (without starving pending_flush or mail_send when read_prefetch aborts)', async () => {
     const { session } = createAuth();
     const osExpiry = new AbortController();
     const { steps, ran } = recordingSteps({
-      read_prefetch: async () => {
+      pending_flush: async () => {
         osExpiry.abort();
       },
     });
@@ -234,12 +238,129 @@ describe('runBackgroundRefresh', () => {
       signal: osExpiry.signal,
     });
 
-    expect(ran).toEqual(['delta_catch_up', 'read_prefetch']);
+    expect(ran).toEqual(['delta_catch_up', 'pending_flush']);
     expect(result.skippedReason).toBe('aborted');
     expect(result.taskResult).toBe('failed');
     expect(result.steps.slice(2)).toEqual([
-      { name: 'pending_flush', status: 'skipped', reason: 'aborted' },
       { name: 'mail_send', status: 'skipped', reason: 'aborted' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'aborted' },
+    ]);
+  });
+
+  it('defers to the active foreground sync engine when the app is already open (ADR-0036)', async () => {
+    const { session, refreshCalls } = createAuth();
+    const { steps, ran } = recordingSteps();
+    const onDeferToForeground = jest.fn();
+
+    const result = await runBackgroundRefresh({
+      authSession: session,
+      steps,
+      trigger: 'periodic',
+      isForeground: () => true,
+      onDeferToForeground,
+      readConditions: async () => GOOD_CONDITIONS,
+    });
+
+    expect(result).toMatchObject({
+      taskResult: 'success',
+      skippedReason: 'foreground_active',
+      lowPower: false,
+      trigger: 'periodic',
+      budget: 'full',
+    });
+    expect(onDeferToForeground).toHaveBeenCalledTimes(1);
+    expect(ran).toEqual([]);
+    expect(refreshCalls).toEqual([]);
+  });
+
+  it('stops remaining steps and defers to foreground if the app opens mid-pass', async () => {
+    let foreground = false;
+    const { session } = createAuth();
+    const onDeferToForeground = jest.fn();
+    const { steps, ran } = recordingSteps({
+      delta_catch_up: async () => {
+        foreground = true;
+      },
+    });
+
+    const result = await runBackgroundRefresh({
+      authSession: session,
+      steps,
+      trigger: 'processing',
+      isForeground: () => foreground,
+      onDeferToForeground,
+      readConditions: async () => GOOD_CONDITIONS,
+    });
+
+    expect(ran).toEqual(['delta_catch_up']);
+    expect(onDeferToForeground).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      taskResult: 'success',
+      skippedReason: 'foreground_active',
+      trigger: 'processing',
+      budget: 'full',
+    });
+    expect(result.steps).toEqual([
+      { name: 'delta_catch_up', status: 'completed' },
+      { name: 'pending_flush', status: 'skipped', reason: 'foreground_active' },
+      { name: 'mail_send', status: 'skipped', reason: 'foreground_active' },
+      { name: 'read_prefetch', status: 'skipped', reason: 'foreground_active' },
+    ]);
+  });
+
+  it('propagates daytime app_refresh short budget vs overnight processing/periodic full budget to step handlers', async () => {
+    const observed: {
+      readonly step: BackgroundRefreshStepName;
+      readonly trigger: BackgroundRefreshTrigger;
+      readonly budget: BackgroundRefreshBudget;
+    }[] = [];
+    const { session } = createAuth();
+
+    const appRefreshResult = await runBackgroundRefresh({
+      authSession: session,
+      trigger: parseBackgroundRefreshTrigger({ trigger: 'app_refresh', platform: 'ios' }),
+      readConditions: async () => GOOD_CONDITIONS,
+      steps: {
+        delta_catch_up: async (ctx) => {
+          observed.push({ step: 'delta_catch_up', trigger: ctx.trigger, budget: ctx.budget });
+        },
+        read_prefetch: async (ctx) => {
+          observed.push({ step: 'read_prefetch', trigger: ctx.trigger, budget: ctx.budget });
+        },
+      },
+    });
+    expect(appRefreshResult).toMatchObject({
+      taskResult: 'success',
+      trigger: 'app_refresh',
+      budget: 'short',
+    });
+
+    const processingResult = await runBackgroundRefresh({
+      authSession: session,
+      trigger: parseBackgroundRefreshTrigger({ trigger: 'processing', platform: 'ios' }),
+      readConditions: async () => GOOD_CONDITIONS,
+      steps: {
+        read_prefetch: async (ctx) => {
+          observed.push({ step: 'read_prefetch', trigger: ctx.trigger, budget: ctx.budget });
+        },
+      },
+    });
+    expect(processingResult).toMatchObject({
+      taskResult: 'success',
+      trigger: 'processing',
+      budget: 'full',
+    });
+
+    expect(resolveBackgroundRefreshBudget('app_refresh')).toBe('short');
+    expect(resolveBackgroundRefreshBudget('processing')).toBe('full');
+    expect(resolveBackgroundRefreshBudget('periodic')).toBe('full');
+    expect(resolveBackgroundRefreshBudget('unknown')).toBe('full');
+    expect(parseBackgroundRefreshTrigger(null)).toBe('unknown');
+    expect(parseBackgroundRefreshTrigger({ trigger: 'periodic' })).toBe('periodic');
+    expect(observed).toEqual([
+      { step: 'delta_catch_up', trigger: 'app_refresh', budget: 'short' },
+      { step: 'read_prefetch', trigger: 'app_refresh', budget: 'short' },
+      { step: 'read_prefetch', trigger: 'processing', budget: 'full' },
     ]);
   });
 });

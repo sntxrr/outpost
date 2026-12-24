@@ -339,7 +339,7 @@ export function useTasksLifecycleMutations({
   const handlePermanentDeleteTask = useCallback(
     async (task: Task) => {
       await permanentDeleteTask.mutateAsync({ task });
-      showToast({ message: `Deleted ${task.ref} forever` });
+      showToast({ message: `Deleted ${task.ref} permanently` });
     },
     [permanentDeleteTask],
   );

@@ -29,6 +29,11 @@ import { MailListEnd } from './list-end';
 import type { MailListSectionKind } from './mail-list-groups';
 import type { ListRow } from './mail-list-rows';
 import { MailDensityMenu, MailLayoutPicker, type useMailDensity, type useMailLayout } from './reading-layout';
+import {
+  formatPOP3StorageBytes,
+  resolveAccountPOP3TrashUsage,
+  selectPOP3TrashWarningBanners,
+} from './pop3-trash-usage';
 import type { CreateRuleFromMessageRequest } from './rule-prefill';
 import { useRowGestures } from './row-gestures';
 import { MailFilterButton, MailSearchResults } from './search';
@@ -108,6 +113,7 @@ export function MailListPane({
     handleSyncAll,
     accounts,
     accountsByID,
+    foldersByAccount,
     canEmptySelectedFolder,
     selectedFolder,
     search,
@@ -165,6 +171,36 @@ export function MailListPane({
 
   const canSend = accounts.some((account) => account.has_smtp);
   const addMailToCalendar = useAddMailToCalendar();
+
+  const pop3TrashBanners = useMemo(
+    () =>
+      search.active
+        ? []
+        : selectPOP3TrashWarningBanners({
+            selection,
+            selectedFolder,
+            accounts,
+            accountsByID,
+            foldersByAccount,
+          }),
+    [search.active, selection, selectedFolder, accounts, accountsByID, foldersByAccount],
+  );
+  const selectedFolderPOP3Usage = useMemo(() => {
+    if (!selectedFolder || (selectedFolder.role !== 'trash' && selectedFolder.role !== 'spam')) {
+      return null;
+    }
+    const acct = accountsByID.get(selectedFolder.account_id);
+    return resolveAccountPOP3TrashUsage(acct, foldersByAccount.get(selectedFolder.account_id) ?? [], selectedFolder);
+  }, [selectedFolder, accountsByID, foldersByAccount]);
+  const selectedFolderCoveredByPOP3Banner = Boolean(
+    selectedFolder &&
+      pop3TrashBanners.some(
+        (banner) =>
+          banner.account.id === selectedFolder.account_id &&
+          ((selectedFolder.role === 'trash' && banner.canEmptyTrash) ||
+            (selectedFolder.role === 'spam' && banner.canEmptySpam)),
+      ),
+  );
 
   function startContextReply(row: ListRow, kind: ReplyKind) {
     skipContextFinalFocusRef.current = true;
@@ -321,12 +357,98 @@ export function MailListPane({
         />
       </PillarBar>
 
-      {canEmptySelectedFolder && selectedFolder && (
+      {pop3TrashBanners.map((banner) => {
+        const isExceeded = banner.level === 'exceeded';
+        const isStrictlyOver = banner.usage.used_bytes > banner.usage.cap_bytes;
+        const showAccountPrefix = selection.kind !== 'folder' && accounts.length > 1;
+        const usedLabel = formatPOP3StorageBytes(banner.usage.used_bytes, banner.usage.cap_bytes);
+        const capLabel = formatPOP3StorageBytes(banner.usage.cap_bytes);
+        const dialogAccountName = showAccountPrefix ? banner.account.name : undefined;
+        return (
+          <div
+            key={banner.account.id}
+            className="mail-pop3-usage-banner"
+            data-testid="mail-pop3-trash-usage-banner"
+            data-severity={banner.level}
+            data-account-id={banner.account.id}
+            role={isExceeded ? 'alert' : 'status'}
+          >
+            <div className="mail-pop3-usage-copy">
+              <AlertTriangle
+                size={isExceeded ? 15 : 14}
+                strokeWidth={1.75}
+                className="mail-pop3-usage-icon"
+                aria-hidden="true"
+              />
+              <div className="mail-pop3-usage-text">
+                <span className="mail-pop3-usage-title">
+                  {showAccountPrefix ? `${banner.account.name}: ` : ''}
+                  {isExceeded
+                    ? isStrictlyOver
+                      ? `POP3 Trash & Spam over ${capLabel} (${usedLabel}, ${banner.percent}%)`
+                      : `POP3 Trash & Spam limit reached (${usedLabel} of ${capLabel}, ${banner.percent}%)`
+                    : `POP3 Trash & Spam using ${usedLabel} of ${capLabel} (${banner.percent}%)`}
+                </span>
+                <span className="mail-pop3-usage-detail">
+                  {isExceeded
+                    ? 'Outpost never auto-deletes POP3 mail or blocks moves. Empty Trash or Spam to free local space.'
+                    : 'Outpost never auto-deletes POP3 mail. Empty Trash or Spam to free local space.'}
+                </span>
+              </div>
+            </div>
+            {(banner.canEmptyTrash || banner.canEmptySpam) && (
+              <div className="mail-pop3-usage-actions">
+                {banner.canEmptyTrash && banner.trashFolder && (
+                  <button
+                    type="button"
+                    className={
+                      isExceeded
+                        ? 'primary-button mail-pop3-usage-empty-button'
+                        : 'secondary-button mail-empty-folder-button'
+                    }
+                    data-tone={isExceeded ? 'danger' : undefined}
+                    data-testid="mail-pop3-empty-trash"
+                    aria-label={showAccountPrefix ? `Empty Trash for ${banner.account.name}` : undefined}
+                    onClick={() =>
+                      onOpenFolderDialog({ kind: 'empty', folder: banner.trashFolder!, accountName: dialogAccountName })
+                    }
+                  >
+                    Empty Trash
+                  </button>
+                )}
+                {banner.canEmptySpam && banner.spamFolder && (
+                  <button
+                    type="button"
+                    className={
+                      isExceeded
+                        ? 'primary-button mail-pop3-usage-empty-button'
+                        : 'secondary-button mail-empty-folder-button'
+                    }
+                    data-tone={isExceeded ? 'danger' : undefined}
+                    data-testid="mail-pop3-empty-spam"
+                    aria-label={showAccountPrefix ? `Empty Spam for ${banner.account.name}` : undefined}
+                    onClick={() =>
+                      onOpenFolderDialog({ kind: 'empty', folder: banner.spamFolder!, accountName: dialogAccountName })
+                    }
+                  >
+                    Empty Spam
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {canEmptySelectedFolder && selectedFolder && !selectedFolderCoveredByPOP3Banner && (
         <div className="mail-empty-folder-bar" data-testid="mail-empty-folder-bar">
           <span className="mail-empty-folder-summary">
             {selectedFolder.total_count === 1
               ? `1 message in ${selectedFolder.role === 'spam' ? 'Spam' : 'Trash'}`
               : `${selectedFolder.total_count} messages in ${selectedFolder.role === 'spam' ? 'Spam' : 'Trash'}`}
+            {selectedFolderPOP3Usage
+              ? ` · ${formatPOP3StorageBytes(selectedFolderPOP3Usage.used_bytes, selectedFolderPOP3Usage.cap_bytes)} of ${formatPOP3StorageBytes(selectedFolderPOP3Usage.cap_bytes)}`
+              : ''}
           </span>
           <button
             type="button"

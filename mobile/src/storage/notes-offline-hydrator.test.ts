@@ -17,6 +17,7 @@ import {
   getOfflineNoteText,
   listOfflineNotes,
   searchNotesOffline,
+  touchOfflineNoteOpened,
   upsertDriveItemsFromListing,
   upsertNotesOfflineText,
 } from './search-index';
@@ -464,6 +465,124 @@ describe('Offline 500 MiB Note Text Hydrator (Ticket #1141)', () => {
       expect(mockApi.batchCalls).toEqual([['nt_a', 'nt_b']]);
       expect((await getOfflineNoteText(storage.cache, 'nt_a'))?.content).toBe('Alpha body');
       expect((await getOfflineNoteText(storage.cache, 'nt_b'))?.content).toBe('Beta body');
+    } finally {
+      await storage.close();
+    }
+  });
+
+  it('evicts never-opened notes oldest-modified first, then least-recently-opened first, and protects recently-opened notes during full hydration (#1331)', async () => {
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    const storage = await openMobileStorage({
+      roots,
+      scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_lru' },
+      driver,
+      filesystem,
+    });
+
+    try {
+      // Seed an old-modified note that the user opened recently (last_opened_ms = 5_000),
+      // and a slightly newer-modified note opened earlier (last_opened_ms = 2_000).
+      await upsertNotesOfflineText(storage.cache, [
+        {
+          noteId: 'nt_old_opened_recent',
+          title: 'Old Opened Recent',
+          name: 'Old Opened Recent.md',
+          path: 'Notes/Old Opened Recent.md',
+          relPath: 'Old Opened Recent.md',
+          parentId: 'fld_notes',
+          noteFolderId: 'fld_notes',
+          inNoteFolder: true,
+          content: 'A'.repeat(100),
+          etag: '"e1"',
+          modifiedAt: '2026-01-01T00:00:00Z',
+        },
+        {
+          noteId: 'nt_mid_opened_earlier',
+          title: 'Mid Opened Earlier',
+          name: 'Mid Opened Earlier.md',
+          path: 'Notes/Mid Opened Earlier.md',
+          relPath: 'Mid Opened Earlier.md',
+          parentId: 'fld_notes',
+          noteFolderId: 'fld_notes',
+          inNoteFolder: true,
+          content: 'B'.repeat(100),
+          etag: '"e2"',
+          modifiedAt: '2026-06-01T00:00:00Z',
+        },
+      ]);
+      expect(await touchOfflineNoteOpened(storage.cache, 'nt_old_opened_recent', 5_000)).toBe(true);
+      expect(await touchOfflineNoteOpened(storage.cache, 'nt_mid_opened_earlier', 2_000)).toBe(true);
+
+      // Server has:
+      // - nt_old_opened_recent updated on server (still oldest modified, 100B)
+      // - nt_mid_opened_earlier unchanged (100B)
+      // - nt_new_unopened_1 (newest modified, 100B, never opened)
+      // - nt_new_unopened_2 (2nd newest modified, 100B, never opened)
+      const notes = new Map<string, MockNoteRecord>([
+        [
+          'nt_old_opened_recent',
+          makeNote('nt_old_opened_recent', 'Old Opened Recent', 'X'.repeat(100), '2026-01-02T00:00:00Z', {
+            etag: '"e1-v2"',
+          }),
+        ],
+        [
+          'nt_mid_opened_earlier',
+          makeNote('nt_mid_opened_earlier', 'Mid Opened Earlier', 'B'.repeat(100), '2026-06-01T00:00:00Z', {
+            etag: '"e2"',
+          }),
+        ],
+        [
+          'nt_new_unopened_1',
+          makeNote('nt_new_unopened_1', 'Newest Unopened 1', 'C'.repeat(100), '2026-12-20T00:00:00Z'),
+        ],
+        [
+          'nt_new_unopened_2',
+          makeNote('nt_new_unopened_2', 'Newest Unopened 2', 'D'.repeat(100), '2026-12-19T00:00:00Z'),
+        ],
+      ]);
+      const mockApi = createMockNotesApiClient({ notes });
+
+      // Budget fits 3 notes (300B): both opened notes MUST survive + newest unopened note;
+      // the older never-opened note (`nt_new_unopened_2`) is evicted first!
+      const hydrator = createOfflineNotesHydrator({
+        cacheStore: storage.cache,
+        apiClient: mockApi.client,
+        getCapabilities: () => ['notes_batch_content'],
+        maxBytes: 300,
+      });
+
+      await hydrator.hydrateAll();
+
+      // Recently-opened note must be fetched FIRST (prioritized ahead of never-opened notes)
+      // so its server edit is refreshed even when budget is tight.
+      expect(mockApi.batchCalls[0]?.[0]).toBe('nt_old_opened_recent');
+
+      const survivors = (await listOfflineNotes(storage.cache)).map((n) => n.noteId).sort();
+      expect(survivors).toEqual([
+        'nt_mid_opened_earlier',
+        'nt_new_unopened_1',
+        'nt_old_opened_recent',
+      ]);
+      const refreshedOpened = await getOfflineNoteText(storage.cache, 'nt_old_opened_recent');
+      expect(refreshedOpened?.content).toBe('X'.repeat(100));
+      expect(refreshedOpened?.lastOpenedMs).toBe(5_000);
+      expect(await getOfflineNoteText(storage.cache, 'nt_new_unopened_2')).toBeNull();
+
+      // Now tighten the cap to 100B: never-opened (`nt_new_unopened_1`) evicts first,
+      // then least-recently-opened (`nt_mid_opened_earlier`, 2_000) evicts next,
+      // leaving only the most-recently-opened note (`nt_old_opened_recent`, 5_000).
+      const tightHydrator = createOfflineNotesHydrator({
+        cacheStore: storage.cache,
+        apiClient: mockApi.client,
+        getCapabilities: () => ['notes_batch_content'],
+        maxBytes: 100,
+      });
+      const tightRes = await tightHydrator.hydrateAll();
+      expect(tightRes.evictedIds).toEqual(['nt_new_unopened_1', 'nt_mid_opened_earlier']);
+      expect((await listOfflineNotes(storage.cache)).map((n) => n.noteId)).toEqual([
+        'nt_old_opened_recent',
+      ]);
     } finally {
       await storage.close();
     }

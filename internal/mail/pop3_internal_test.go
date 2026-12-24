@@ -1080,3 +1080,261 @@ func TestPOP3SnoozeStaysLocal(t *testing.T) {
 		t.Fatalf("account error = %q", acct.LastError)
 	}
 }
+
+func TestPOP3TrashUsageThresholdBoundaries(t *testing.T) {
+	t.Parallel()
+	const (
+		cap500 = DefaultPOP3TrashCapBytes
+		warn75 = 375 << 20
+	)
+	cases := []struct {
+		name string
+		used int64
+		want string
+	}{
+		{"negative clamped", -10, POP3TrashUsageLevelNormal},
+		{"zero", 0, POP3TrashUsageLevelNormal},
+		{"just below 75%", warn75 - 1, POP3TrashUsageLevelNormal},
+		{"exact 75%", warn75, POP3TrashUsageLevelWarning},
+		{"just below 100%", cap500 - 1, POP3TrashUsageLevelWarning},
+		{"exact 100%", cap500, POP3TrashUsageLevelExceeded},
+		{"above 100%", cap500 + (64 << 20), POP3TrashUsageLevelExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := pop3TrashUsageLevel(tc.used, cap500); got != tc.want {
+				t.Fatalf("pop3TrashUsageLevel(%d, %d) = %q, want %q", tc.used, cap500, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPOP3TrashSpamUsageAccountingAndNeverBlocksOrAutoDeletes(t *testing.T) {
+	t.Parallel()
+	h := newPOP3Harness(t, pop3HarnessOptions{})
+	ctx := t.Context()
+
+	for _, subj := range []string{"Alpha", "Beta", "Gamma", "Delta"} {
+		h.deliver(subj)
+	}
+	h.mustSync()
+
+	// Create a local Spam folder and assign RoleSpam.
+	spamCreated, err := h.svc.CreateFolder(ctx, h.ws, h.userID, CreateFolderParams{AccountID: h.acctID, Name: "Spam"})
+	if err != nil {
+		t.Fatalf("CreateFolder(Spam): %v", err)
+	}
+	if _, err := h.svc.SetFolderRoles(ctx, h.ws, h.userID, h.acctID, []FolderRoleChoice{
+		{Role: RoleSpam, FolderID: spamCreated.ID},
+	}); err != nil {
+		t.Fatalf("SetFolderRoles(spam): %v", err)
+	}
+
+	// Also add an IMAP account and a second POP3 account in the same Workspace
+	// to prove IMAP never reports POP3 usage and POP3 accounts are accounted
+	// independently per account (never summed across accounts).
+	imapAcct, err := h.svc.CreateAccount(ctx, h.ws, h.userID, CreateAccountParams{
+		Name: "Work IMAP", Email: "work@example.test", Provider: ProviderGeneric,
+		IMAPHost: pop3TestHost, IMAPPort: 993, IMAPSecurity: SecurityTLS,
+		IMAPUsername: "work", IMAPPassword: "pw",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount(IMAP): %v", err)
+	}
+	if imapAcct.POP3 != nil {
+		t.Fatalf("IMAP account unexpectedly has POP3 block: %+v", imapAcct.POP3)
+	}
+	secondBox, err := h.fake.AddAccount("second-pop3", "second-pw")
+	if err != nil {
+		t.Fatalf("AddAccount(second-pop3): %v", err)
+	}
+	secondBox.DeliverPOP3Message(fakemail.SeedMessage{
+		From: "bob@example.test", To: []string{"second@example.test"},
+		Subject: "Second POP3 trash", Body: "Isolated POP3 account message",
+	})
+	secondPOP3, err := h.svc.CreateAccount(ctx, h.ws, h.userID, CreateAccountParams{
+		Name: "Backup POP3", Email: "second@example.test", Provider: "pop3",
+		IMAPHost: pop3TestHost, IMAPPort: 995, IMAPSecurity: SecurityTLS,
+		IMAPUsername: "second-pop3", IMAPPassword: "second-pw",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount(second POP3): %v", err)
+	}
+	secondRow, err := h.store.Queries().GetMailAccountForSync(ctx, sqlcgen.GetMailAccountForSyncParams{WorkspaceID: h.ws, ID: secondPOP3.ID})
+	if err != nil {
+		t.Fatalf("GetMailAccountForSync(second POP3): %v", err)
+	}
+	secondCreds, err := h.svc.AccountCredentials(ctx, h.ws, h.userID, secondPOP3.ID)
+	if err != nil {
+		t.Fatalf("AccountCredentials(second POP3): %v", err)
+	}
+	if _, err := h.svc.runSyncAccountPOP3(ctx, secondRow, secondCreds); err != nil {
+		t.Fatalf("sync second POP3: %v", err)
+	}
+	var secondMsgID string
+	if err := h.store.Reader().QueryRowContext(ctx,
+		`SELECT id FROM mail_messages WHERE workspace_id = ? AND mail_account_id = ?`, h.ws, secondPOP3.ID).Scan(&secondMsgID); err != nil {
+		t.Fatalf("find second POP3 message: %v", err)
+	}
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`UPDATE mail_messages SET size_bytes = ? WHERE workspace_id = ? AND id = ?`, int64(380<<20), h.ws, secondMsgID); err != nil {
+		t.Fatalf("set second POP3 message size: %v", err)
+	}
+	h.act(ActionTrash, "", secondMsgID)
+	secondAfterTrash, err := h.svc.GetAccount(ctx, h.ws, secondPOP3.ID)
+	if err != nil {
+		t.Fatalf("GetAccount(second POP3): %v", err)
+	}
+	if secondAfterTrash.POP3 == nil || secondAfterTrash.POP3.TrashUsage == nil || secondAfterTrash.POP3.TrashUsage.UsedBytes != 380<<20 || secondAfterTrash.POP3.TrashUsage.Level != POP3TrashUsageLevelWarning {
+		t.Fatalf("second POP3 TrashUsage = %+v, want 380 MiB warning", secondAfterTrash.POP3)
+	}
+
+	bySubject := map[string]sqlcgen.MailMessage{}
+	for _, m := range h.messages() {
+		bySubject[m.Subject] = m
+	}
+	trashFolder := h.folder(RoleTrash)
+	spamFolder := h.folder(RoleSpam)
+
+	assertUsage := func(wantTrash, wantSpam, wantUsed int64, wantLevel string) {
+		t.Helper()
+		acct, err := h.svc.GetAccount(ctx, h.ws, h.acctID)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if acct.POP3 == nil || acct.POP3.TrashUsage == nil {
+			t.Fatalf("GetAccount POP3.TrashUsage is nil: %+v", acct.POP3)
+		}
+		u := acct.POP3.TrashUsage
+		if u.TrashBytes != wantTrash || u.SpamBytes != wantSpam || u.UsedBytes != wantUsed || u.CapBytes != DefaultPOP3TrashCapBytes || u.Level != wantLevel {
+			t.Fatalf("GetAccount TrashUsage = %+v, want trash=%d spam=%d used=%d cap=%d level=%q",
+				u, wantTrash, wantSpam, wantUsed, DefaultPOP3TrashCapBytes, wantLevel)
+		}
+
+		page, err := h.svc.ListAccounts(ctx, h.ws, "", 50)
+		if err != nil {
+			t.Fatalf("ListAccounts: %v", err)
+		}
+		var listed *MailAccountResource
+		for i := range page.Items {
+			if page.Items[i].ID == h.acctID {
+				listed = &page.Items[i]
+			}
+			if page.Items[i].ID == imapAcct.ID && page.Items[i].POP3 != nil {
+				t.Fatalf("ListAccounts IMAP account has POP3 block: %+v", page.Items[i].POP3)
+			}
+		}
+		if listed == nil || listed.POP3 == nil || listed.POP3.TrashUsage == nil || *listed.POP3.TrashUsage != *u {
+			t.Fatalf("ListAccounts TrashUsage mismatch: got %+v, want %+v", listed, u)
+		}
+
+		folders, err := h.svc.ListFolders(ctx, h.ws, h.acctID)
+		if err != nil {
+			t.Fatalf("ListFolders: %v", err)
+		}
+		seenTrash, seenSpam := false, false
+		for _, f := range folders {
+			switch f.Role {
+			case RoleTrash:
+				seenTrash = true
+				if f.POP3TrashUsage == nil || *f.POP3TrashUsage != *u {
+					t.Fatalf("Trash folder POP3TrashUsage = %+v, want %+v", f.POP3TrashUsage, u)
+				}
+			case RoleSpam:
+				seenSpam = true
+				if f.POP3TrashUsage == nil || *f.POP3TrashUsage != *u {
+					t.Fatalf("Spam folder POP3TrashUsage = %+v, want %+v", f.POP3TrashUsage, u)
+				}
+			default:
+				if f.POP3TrashUsage != nil {
+					t.Fatalf("non-Trash/Spam folder %q (%s) unexpectedly has POP3TrashUsage: %+v", f.DisplayName, f.Role, f.POP3TrashUsage)
+				}
+			}
+		}
+		if !seenTrash || !seenSpam {
+			t.Fatalf("expected both Trash and Spam folders in ListFolders, got %+v", folders)
+		}
+	}
+
+	setSize := func(msgID string, size int64) {
+		t.Helper()
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`UPDATE mail_messages SET size_bytes = ? WHERE workspace_id = ? AND id = ?`,
+			size, h.ws, msgID); err != nil {
+			t.Fatalf("update size_bytes: %v", err)
+		}
+	}
+
+	// Initially empty Trash and Spam -> 0 bytes, normal.
+	assertUsage(0, 0, 0, POP3TrashUsageLevelNormal)
+
+	// Inbox messages are excluded even when large.
+	setSize(bySubject["Alpha"].ID, 200<<20)
+	setSize(bySubject["Beta"].ID, 175<<20)
+	setSize(bySubject["Gamma"].ID, 125<<20)
+	setSize(bySubject["Delta"].ID, 25<<20)
+	assertUsage(0, 0, 0, POP3TrashUsageLevelNormal)
+
+	// Move Alpha (200 MiB) to Trash -> 200 MiB (40%, normal).
+	h.act(ActionTrash, "", bySubject["Alpha"].ID)
+	assertUsage(200<<20, 0, 200<<20, POP3TrashUsageLevelNormal)
+
+	// Move Beta (175 MiB) to Spam -> combined 375 MiB (75%, warning).
+	h.act(ActionSpam, "", bySubject["Beta"].ID)
+	assertUsage(200<<20, 175<<20, 375<<20, POP3TrashUsageLevelWarning)
+
+	// Move Gamma (125 MiB) to Trash -> combined 500 MiB (100%, exceeded).
+	h.act(ActionTrash, "", bySubject["Gamma"].ID)
+	assertUsage(325<<20, 175<<20, 500<<20, POP3TrashUsageLevelExceeded)
+
+	// Moving Delta (25 MiB) to Trash and then to Spam is NEVER blocked above 100%.
+	h.act(ActionTrash, "", bySubject["Delta"].ID)
+	assertUsage(350<<20, 175<<20, 525<<20, POP3TrashUsageLevelExceeded)
+	if _, err := h.svc.ActOnMessages(ctx, h.ws, h.userID, MessageActionParams{
+		Action: ActionMove, MessageIDs: []string{bySubject["Delta"].ID}, DestinationFolderID: spamFolder.ID,
+	}); err != nil {
+		t.Fatalf("move to Spam above 100%% cap failed: %v", err)
+	}
+	assertUsage(325<<20, 200<<20, 525<<20, POP3TrashUsageLevelExceeded)
+
+	// Advancing time (60 days), syncing, and running cache eviction NEVER auto-delete POP3 Trash/Spam mail.
+	h.clk.Advance(60 * 24 * time.Hour)
+	h.mustSync()
+	if err := h.svc.enforceCacheLimit(ctx, h.ws); err != nil {
+		t.Fatalf("enforceCacheLimit: %v", err)
+	}
+	if len(h.messages()) != 4 {
+		t.Fatalf("POP3 messages auto-deleted above cap: got %d, want 4", len(h.messages()))
+	}
+	assertUsage(325<<20, 200<<20, 525<<20, POP3TrashUsageLevelExceeded)
+
+	// Emptying Trash updates returned folder usage immediately while preserving Spam bytes.
+	emptyTrashRes, err := h.svc.EmptyFolder(ctx, h.ws, h.userID, trashFolder.ID)
+	if err != nil {
+		t.Fatalf("EmptyFolder(Trash): %v", err)
+	}
+	if emptyTrashRes.Folder.POP3TrashUsage == nil || emptyTrashRes.Folder.POP3TrashUsage.TrashBytes != 0 || emptyTrashRes.Folder.POP3TrashUsage.SpamBytes != 200<<20 || emptyTrashRes.Folder.POP3TrashUsage.UsedBytes != 200<<20 || emptyTrashRes.Folder.POP3TrashUsage.Level != POP3TrashUsageLevelNormal {
+		t.Fatalf("EmptyFolder(Trash) POP3TrashUsage = %+v, want 200 MiB Spam / normal", emptyTrashRes.Folder.POP3TrashUsage)
+	}
+	assertUsage(0, 200<<20, 200<<20, POP3TrashUsageLevelNormal)
+
+	// Emptying Spam drops usage to 0.
+	emptySpamRes, err := h.svc.EmptyFolder(ctx, h.ws, h.userID, spamFolder.ID)
+	if err != nil {
+		t.Fatalf("EmptyFolder(Spam): %v", err)
+	}
+	if emptySpamRes.Folder.POP3TrashUsage == nil || emptySpamRes.Folder.POP3TrashUsage.UsedBytes != 0 || emptySpamRes.Folder.POP3TrashUsage.Level != POP3TrashUsageLevelNormal {
+		t.Fatalf("EmptyFolder(Spam) POP3TrashUsage = %+v, want 0 / normal", emptySpamRes.Folder.POP3TrashUsage)
+	}
+	assertUsage(0, 0, 0, POP3TrashUsageLevelNormal)
+
+	// Confirm the second POP3 account's usage remained isolated and untouched.
+	secondFinal, err := h.svc.GetAccount(ctx, h.ws, secondPOP3.ID)
+	if err != nil {
+		t.Fatalf("GetAccount(second POP3 final): %v", err)
+	}
+	if secondFinal.POP3 == nil || secondFinal.POP3.TrashUsage == nil || secondFinal.POP3.TrashUsage.UsedBytes != 380<<20 || secondFinal.POP3.TrashUsage.Level != POP3TrashUsageLevelWarning {
+		t.Fatalf("second POP3 final TrashUsage = %+v, want 380 MiB warning untouched", secondFinal.POP3)
+	}
+}

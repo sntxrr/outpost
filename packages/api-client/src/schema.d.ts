@@ -32,7 +32,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete a local Address Book with its Contacts and Contact Groups */
+        /** Move a local Address Book with its Contacts and Contact Groups to Trash */
         delete: operations["deleteAddressBook"];
         options?: never;
         head?: never;
@@ -1590,6 +1590,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/calendar/trash/calendars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List trashed local Calendar bundles */
+        get: operations["listCalendarCollectionTrash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/calendar/trash/calendars/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a trashed local Calendar bundle's read-only details */
+        get: operations["getCalendarCollectionTrashItem"];
+        put?: never;
+        post?: never;
+        /** Permanently delete a trashed local Calendar bundle */
+        delete: operations["deleteCalendarCollectionTrashItem"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/calendar/trash/calendars/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Atomically restore a trashed local Calendar bundle */
+        post: operations["restoreCalendarCollectionTrashItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/calendar/trash/empty": {
         parameters: {
             query?: never;
@@ -1599,7 +1651,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Permanently delete all trashed Calendar events */
+        /** Permanently delete all trashed Calendar events and Calendars */
         post: operations["emptyCalendarTrash"];
         delete?: never;
         options?: never;
@@ -1670,7 +1722,8 @@ export interface paths {
         get: operations["getCalendar"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Move a local Calendar and its events to Trash */
+        delete: operations["deleteCalendar"];
         options?: never;
         head?: never;
         /** Update a Calendar's local display or DAV settings */
@@ -1849,6 +1902,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/contacts/trash/address-books": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List trashed local Address Book bundles */
+        get: operations["listAddressBookTrash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contacts/trash/address-books/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a trashed local Address Book bundle's read-only details */
+        get: operations["getAddressBookTrashItem"];
+        put?: never;
+        post?: never;
+        /** Permanently delete a trashed local Address Book bundle */
+        delete: operations["deleteAddressBookTrashItem"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contacts/trash/address-books/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Atomically restore a trashed local Address Book bundle */
+        post: operations["restoreAddressBookTrashItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/contacts/trash/empty": {
         parameters: {
             query?: never;
@@ -1858,7 +1963,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Permanently delete all trashed Contacts */
+        /** Permanently delete all trashed Contacts and Address Books */
         post: operations["emptyContactsTrash"];
         delete?: never;
         options?: never;
@@ -6826,6 +6931,52 @@ export interface components {
             /** @description Whether this Address Book accepts Contact mutations */
             writable: boolean;
         };
+        AddressBookTrashDetailResource: {
+            color: string;
+            /** Format: int64 */
+            contact_count: number;
+            contacts: components["schemas"]["ContactsTrashSummaryResource"][];
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            group_count: number;
+            groups: components["schemas"]["TrashAddressBookGroupSummary"][];
+            id: string;
+            name: string;
+            slug: string;
+        };
+        AddressBookTrashListBody: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["AddressBookTrashSummaryResource"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Days trashed Address Books are kept before automatic permanent deletion.
+             */
+            retention_days: number;
+        };
+        AddressBookTrashRestoreOutputBody: {
+            address_book: components["schemas"]["AddressBook"];
+            /** Format: int64 */
+            restored_contacts: number;
+            /** Format: int64 */
+            restored_groups: number;
+        };
+        AddressBookTrashSummaryResource: {
+            color: string;
+            /** Format: int64 */
+            contact_count: number;
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            group_count: number;
+            id: string;
+            name: string;
+            slug: string;
+        };
         AdminAuditLogEntry: {
             /** @description Audited security or administration action name. */
             action: string;
@@ -7501,6 +7652,47 @@ export interface components {
             /** @description Allow indexed items shown only when hidden files are included. */
             show_hidden?: boolean;
         };
+        CalendarCollectionTrashDetailResource: {
+            color: string;
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            event_count: number;
+            events: components["schemas"]["CalendarTrashItemResource"][];
+            hidden: boolean;
+            id: string;
+            name: string;
+            slug: string;
+        };
+        CalendarCollectionTrashListBody: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["CalendarCollectionTrashSummaryResource"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Days trashed Calendars are kept before automatic permanent deletion.
+             */
+            retention_days: number;
+        };
+        CalendarCollectionTrashRestoreOutputBody: {
+            calendar: components["schemas"]["CalendarResource"];
+            /** Format: int64 */
+            restored_events: number;
+        };
+        CalendarCollectionTrashSummaryResource: {
+            color: string;
+            dav_exposed: boolean;
+            deleted_at: string;
+            /** Format: int64 */
+            event_count: number;
+            hidden: boolean;
+            id: string;
+            name: string;
+            slug: string;
+        };
         CalendarEmptyTrashOutputBody: {
             /** Format: int64 */
             deleted_count: number;
@@ -7699,6 +7891,8 @@ export interface components {
         CalendarSearchHit: {
             calendar: string;
             calendar_id: string;
+            /** @description Trashed local Calendar bundle ID when this match belongs to a trashed Calendar. */
+            calendar_trash_id?: string;
             /** @description UTC timestamp when the event was moved to Trash. */
             deleted_at?: string;
             id: string;
@@ -7726,14 +7920,19 @@ export interface components {
             calendar_color: string;
             calendar_id: string;
             calendar_name: string;
+            calendar_trash_id?: string;
             deleted_at: string;
             description?: string;
             ends_at?: string;
             id: string;
             location?: string;
+            parent_event_id?: string;
+            recurrence_id?: string;
             recurring?: boolean;
             starts_at: string;
             summary: string;
+            /** @enum {string} */
+            trash_kind?: "event" | "occurrence" | "following";
         };
         CalendarTrashListBody: {
             /** @description True when additional items exist beyond this page. */
@@ -8029,6 +8228,8 @@ export interface components {
         ContactSearchHit: {
             address_book: string;
             address_book_id: string;
+            /** @description Trashed Address Book bundle ID when this match belongs to a trashed local Address Book. */
+            address_book_trash_id?: string;
             /** @description UTC timestamp when the Contact was moved to Trash. */
             deleted_at?: string;
             /** @description The Contact's usable email addresses in card order, without duplicates. */
@@ -8096,6 +8297,7 @@ export interface components {
         ContactsTrashDetailResource: {
             address_book_id: string;
             address_book_name: string;
+            address_book_trash_id?: string;
             addresses: components["schemas"]["TrashAddressValue"][];
             birthday?: string;
             deleted_at: string;
@@ -8129,6 +8331,7 @@ export interface components {
         ContactsTrashSummaryResource: {
             address_book_id: string;
             address_book_name: string;
+            address_book_trash_id?: string;
             deleted_at: string;
             display_name: string;
             first_name?: string;
@@ -10011,6 +10214,8 @@ export interface components {
              * @description Days mail stays on the server when retention is days.
              */
             retention_days: number;
+            /** @description Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap. */
+            readonly trash_usage?: components["schemas"]["MailPOP3TrashUsage"];
         };
         MailAccountRemovalPreview: {
             /**
@@ -10435,6 +10640,8 @@ export interface components {
             last_synced_at?: string;
             /** @description Parent folder (mfl_...) in the account's folder tree, if any. */
             parent_id?: string;
+            /** @description Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap, set on Trash and Spam folders of POP3 Mail Accounts. */
+            readonly pop3_trash_usage?: components["schemas"]["MailPOP3TrashUsage"];
             role?: string;
             /** @description False for folders that only hold other folders (\Noselect). */
             selectable: boolean;
@@ -10976,6 +11183,33 @@ export interface components {
             /** @description To recipients of the outgoing message. */
             to?: components["schemas"]["MailAddress"][] | null;
             updated_at: string;
+        };
+        MailPOP3TrashUsage: {
+            /**
+             * Format: int64
+             * @description Combined Trash and Spam warning threshold in bytes (500 MiB default). Reaching or exceeding this cap never auto-deletes mail or blocks moves.
+             */
+            cap_bytes: number;
+            /**
+             * @description normal below 75% of cap_bytes, warning from 75% to under 100% (375 MiB+), exceeded at 100% or above (500 MiB+).
+             * @enum {string}
+             */
+            level: "normal" | "warning" | "exceeded";
+            /**
+             * Format: int64
+             * @description Size in bytes of messages currently in the local Spam folder.
+             */
+            spam_bytes: number;
+            /**
+             * Format: int64
+             * @description Size in bytes of messages currently in the local Trash folder.
+             */
+            trash_bytes: number;
+            /**
+             * Format: int64
+             * @description Combined size in bytes of messages currently in local Trash and Spam folders for this POP3 Mail Account.
+             */
+            used_bytes: number;
         };
         MailPurchaseSenderFeedbackPreviousState: {
             /**
@@ -12278,14 +12512,6 @@ export interface components {
             has_more: boolean;
             /** @description Items in this page. */
             items: components["schemas"]["TaskReminderItem"][] | null;
-            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
-            next_cursor: string | null;
-        };
-        PageTaskResource: {
-            /** @description True when additional items exist beyond this page. */
-            has_more: boolean;
-            /** @description Items in this page. */
-            items: components["schemas"]["TaskResource"][] | null;
             /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
             next_cursor: string | null;
         };
@@ -14670,6 +14896,19 @@ export interface components {
             /** @description Current live title (or last-known title snapshot when in Trash or deleted). */
             title: string;
         };
+        TaskPageResult: {
+            /** @description True when additional items exist beyond this page. */
+            has_more: boolean;
+            /** @description Items in this page. */
+            items: components["schemas"]["TaskResource"][] | null;
+            /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Days trashed Tasks are kept before automatic permanent deletion (returned on view=trash).
+             */
+            retention_days?: number;
+        };
         TaskRecurrence: {
             /**
              * @description Repeat frequency (daily, weekly, monthly, yearly).
@@ -15054,6 +15293,12 @@ export interface components {
              * @description Entries omitted while copying, including ignored subdirectories counted once each.
              */
             skipped_entries?: number;
+        };
+        TrashAddressBookGroupSummary: {
+            id: string;
+            /** Format: int64 */
+            member_count: number;
+            name: string;
         };
         TrashAddressValue: {
             city?: string;
@@ -21651,6 +21896,7 @@ export interface operations {
             /** @description No Content */
             204: {
                 headers: {
+                    "X-Outpost-Trash-Id"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -23301,6 +23547,492 @@ export interface operations {
             };
         };
     };
+    listCalendarCollectionTrash: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarCollectionTrashListBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getCalendarCollectionTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarCollectionTrashDetailResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCalendarCollectionTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreCalendarCollectionTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarCollectionTrashRestoreOutputBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     emptyCalendarTrash: {
         parameters: {
             query?: never;
@@ -23542,7 +24274,10 @@ export interface operations {
     };
     restoreCalendarTrashItem: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional writable destination Calendar ID when restoring an event whose original Calendar was deleted. */
+                calendar_id?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -23935,6 +24670,127 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CalendarResource"];
                 };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Failed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteCalendar: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Bad Request */
             400: {
@@ -25335,6 +26191,348 @@ export interface operations {
             };
         };
     };
+    listAddressBookTrash: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashListBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashDetailResource"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    restoreAddressBookTrashItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddressBookTrashRestoreOutputBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     emptyContactsTrash: {
         parameters: {
             query?: never;
@@ -25581,7 +26779,10 @@ export interface operations {
     };
     restoreContactsTrashItem: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional writable destination Address Book ID when restoring a Contact whose original Address Book was deleted. */
+                address_book_id?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -53280,7 +54481,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PageTaskResource"];
+                    "application/json": components["schemas"]["TaskPageResult"];
                 };
             };
             /** @description Bad Request */

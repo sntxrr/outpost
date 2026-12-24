@@ -63,14 +63,17 @@ export interface CreateOfflineNotesHydratorOptions {
 export interface OfflineNotesHydrator {
   readonly maxBytes: number;
   /**
-   * Full hydration in `modified DESC` order via `POST /api/v1/notes/batch` (or
-   * bounded single-note fallback when `notes_batch_content` is absent), committing
-   * each batch independently so large notebooks never buffer 500 MiB on the JS heap.
+   * Full hydration in retention-priority order (`last_opened_ms DESC`, then
+   * `modified DESC`) via `POST /api/v1/notes/batch` (or bounded single-note
+   * fallback when `notes_batch_content` is absent), committing each batch
+   * independently so large notebooks never buffer 500 MiB on the JS heap and
+   * recently-opened notes stay protected during hydration.
    */
   hydrateAll(options?: { readonly signal?: AbortSignal }): Promise<HydrateNotesResult>;
   /**
    * Incrementally fetches and updates a set of note IDs (e.g. from delta sync),
-   * pruning missing/non-note IDs and evicting oldest-modified bodies past `maxBytes`.
+   * pruning missing/non-note IDs and evicting least-recently-opened bodies past
+   * `maxBytes` (never-opened oldest-modified first, then least-recently-opened).
    */
   refreshNoteIds(
     noteIds: readonly string[],
@@ -508,32 +511,34 @@ export function createOfflineNotesHydrator(
       cursor = res.data.next_cursor;
     }
 
-    // Order strictly `modified DESC` (newest-edited first, tie-broken by ID ASC)
-    // matching `evictOfflineNotesToBudgetTx` (`modified_ms ASC, note_id DESC`).
-    const sortedNotes = [...listedNotes].sort((a, b) => {
-      const diff = Date.parse(b.modified_at || '') - Date.parse(a.modified_at || '');
-      if (Number.isFinite(diff) && diff !== 0) {
-        return diff;
-      }
-      return a.id.localeCompare(b.id);
-    });
-
-    const listedIdSet = new Set(sortedNotes.map((n) => n.id));
+    const listedIdSet = new Set(listedNotes.map((n) => n.id));
     const pinnedById = new Map<string, boolean>();
-    for (const note of sortedNotes) {
+    for (const note of listedNotes) {
       pinnedById.set(note.id, Boolean(note.pinned));
     }
 
-    // Prune any cached notes that no longer appear in the complete Workspace Notes listing.
+    // Prune any cached notes that no longer appear in the complete Workspace Notes listing,
+    // and read `last_opened_ms` so recently-opened notes stay protected during full hydration.
     const existingRows = await cacheStore.withDatabase((db) =>
-      db.getAll<{ note_id: string; modified_at: string; content_bytes: number; pinned: number }>(
-        'SELECT note_id, modified_at, content_bytes, pinned FROM notes_offline_text',
+      db.getAll<{
+        note_id: string;
+        modified_at: string;
+        content_bytes: number;
+        pinned: number;
+        last_opened_ms: number;
+      }>(
+        'SELECT note_id, modified_at, content_bytes, pinned, last_opened_ms FROM notes_offline_text',
       ),
     );
     const staleIds: string[] = [];
     const existingById = new Map<
       string,
-      { readonly modifiedAt: string; readonly contentBytes: number; readonly pinned: boolean }
+      {
+        readonly modifiedAt: string;
+        readonly contentBytes: number;
+        readonly pinned: boolean;
+        readonly lastOpenedMs: number;
+      }
     >();
     for (const row of existingRows) {
       if (!listedIdSet.has(row.note_id)) {
@@ -543,12 +548,31 @@ export function createOfflineNotesHydrator(
           modifiedAt: row.modified_at,
           contentBytes: Number(row.content_bytes),
           pinned: row.pinned === 1,
+          lastOpenedMs: Number(row.last_opened_ms ?? 0),
         });
       }
     }
     if (staleIds.length > 0) {
       await evictOfflineNotes(cacheStore, staleIds);
     }
+
+    // Order strictly in reverse eviction order (`last_opened_ms DESC, modified_ms DESC, id ASC`),
+    // matching the inverse of `evictOfflineNotesToBudgetTx` (`last_opened_ms ASC, modified_ms ASC, note_id DESC`),
+    // so recently-opened notes are always protected and refreshed first even under a tight cap.
+    const sortedNotes = [...listedNotes].sort((a, b) => {
+      const aOpened = existingById.get(a.id)?.lastOpenedMs ?? 0;
+      const bOpened = existingById.get(b.id)?.lastOpenedMs ?? 0;
+      if (aOpened !== bOpened) {
+        return bOpened - aOpened;
+      }
+      const aMod = Date.parse(a.modified_at || '');
+      const bMod = Date.parse(b.modified_at || '');
+      const diff = (Number.isFinite(bMod) ? bMod : 0) - (Number.isFinite(aMod) ? aMod : 0);
+      if (diff !== 0) {
+        return diff;
+      }
+      return a.id.localeCompare(b.id);
+    });
 
     const idsToFetch: string[] = [];
     const pinUpdates: { readonly noteId: string; readonly pinned: boolean }[] = [];

@@ -58,6 +58,7 @@ function conflictError(detail = 'This note changed in storage.'): APIError {
 
 function createTestHarness(options: {
   itemID?: string;
+  initialDoc?: NoteDocument | null;
   initialDraft?: NoteDraft;
   now?: () => Date;
   transport?: Partial<NoteSessionTransport>;
@@ -155,6 +156,7 @@ function createTestHarness(options: {
 
   const session: NoteSession = createNoteSession({
     itemID,
+    initialDoc: options.initialDoc,
     transport,
     recovery,
     timers,
@@ -538,15 +540,13 @@ describe('NoteSession — operation mutex, abortable reads, serialized flushSave
     const harness = createTestHarness();
     await harness.open(makeDoc());
 
-    // 412 conflict on rename -> enters conflict and refreshes latest.
+    // 412 conflict on rename with overlapping edits -> immediately surfaces populated conflict.
     const latestDoc = makeDoc({ content: 'Remote change', etag: '"etag-remote"' });
     harness.session.onChange('Local draft before rename');
     harness.renameNote.mockRejectedValueOnce(conflictError());
     harness.getNote.mockResolvedValueOnce(latestDoc);
 
     await expect(harness.session.rename('Renamed.md')).resolves.toBe(false);
-    expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict' });
-    await vi.advanceTimersByTimeAsync(50);
     expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict', latest: latestDoc });
 
     // Clear conflict via reloadLatest, then test 404 missing on rename.
@@ -583,12 +583,9 @@ describe('NoteSession — 412 conflict paths and recovery actions', () => {
     harness.session.onChange('Local edits');
     await vi.advanceTimersByTimeAsync(450);
 
-    expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict' });
-    expect(harness.getStoredDraft()?.conflicted).toBe(true);
-
-    // Follow-up refresh fetches latest for diff comparison.
-    await vi.advanceTimersByTimeAsync(50);
+    // 412 immediately fetches latest and runs 3-way merge before surfacing conflict.
     expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict', latest: serverLatest });
+    expect(harness.getStoredDraft()?.conflicted).toBe(true);
     expect(harness.session.getSnapshot().comparisonDraft).toBe('Local edits');
 
     // Editing while conflicted updates comparisonDraft and does NOT autosave.
@@ -1516,5 +1513,471 @@ describe('createNoteSessionRegistry', () => {
     env.registry.evictMatching('user-a', (entry) => entry.itemID === 'note-in-folder');
     expect(env.registry.peek('user-a', 'note-in-folder')).toBeUndefined();
     expect(env.registry.peek('user-a', 'note-other')).toBeDefined();
+  });
+});
+
+describe('NoteSession — initialDoc cache-seed seam', () => {
+  it('renders immediately as ready without an opening spinner and validates quietly in the background', async () => {
+    const cached = makeDoc({ content: 'Line 1\nLine 2\nLine 3\n', etag: '"etag-1"' });
+    const harness = createTestHarness({ initialDoc: cached });
+
+    // Before start() or any network call, snapshot is already ready with cached content.
+    const initial = harness.session.getSnapshot();
+    expect(initial.loading).toBe('ready');
+    expect(initial.doc).toEqual(cached);
+    expect(initial.draftContent).toBe(cached.content);
+    expect(initial.source).toEqual({ content: cached.content, revision: 1 });
+    expect(initial.isDirty).toBe(false);
+
+    // Server confirms identical bytes with refreshed metadata -> no editor reset (revision stays 1).
+    const confirmed = makeDoc({ content: cached.content, etag: '"etag-1b"', modified_at: '2026-12-05T10:05:00Z' });
+    await harness.open(confirmed);
+
+    expect(harness.getNote).toHaveBeenCalledTimes(1);
+    expect(harness.session.getSnapshot().doc).toEqual(confirmed);
+    expect(harness.session.getSnapshot().source).toEqual({ content: cached.content, revision: 1 });
+    expect(harness.session.getSnapshot().notice).toBe('');
+  });
+
+  it('quietly adopts newer server content on initial hydration without flashing Updated from storage', async () => {
+    const cached = makeDoc({ content: 'Cached body\n', etag: '"etag-1"' });
+    const latest = makeDoc({ content: 'Fresh server body\n', etag: '"etag-2"' });
+    const harness = createTestHarness({ initialDoc: cached });
+
+    await harness.open(latest);
+
+    expect(harness.session.draft()).toBe('Fresh server body\n');
+    expect(harness.session.getSnapshot().doc).toEqual(latest);
+    expect(harness.session.getSnapshot().source).toEqual({ content: 'Fresh server body\n', revision: 2 });
+    expect(harness.session.getSnapshot().notice).toBe('');
+
+    // Subsequent external edits AFTER initial hydration still announce normally.
+    const later = makeDoc({ content: 'Later SSE edit\n', etag: '"etag-3"' });
+    harness.getNote.mockResolvedValueOnce(later);
+    harness.emitRefresh(false);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(harness.session.draft()).toBe('Later SSE edit\n');
+    expect(harness.session.getSnapshot().notice).toBe('Updated from storage');
+  });
+
+  it('waits for initial validation when user types immediately on initialDoc, then auto-merges non-overlapping edits', async () => {
+    const cached = makeDoc({ content: 'Section A\n\nSection B\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Section A\n\nSection B (remote)\n', etag: '"etag-2"' });
+    const harness = createTestHarness({ initialDoc: cached });
+
+    const initialRead = createDeferred<NoteDocument>();
+    harness.getNote.mockReturnValueOnce(initialRead.promise);
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+
+    harness.session.start();
+    // User edits line 1 immediately before the initial getNote even resolves.
+    harness.session.onChange('Section A (local)\n\nSection B\n');
+    await vi.advanceTimersByTimeAsync(500);
+
+    // Must not PUT with stale cached ETag before initial validation completes.
+    expect(harness.saveNote).not.toHaveBeenCalled();
+
+    // Server responds with non-overlapping edit on Section B -> silent auto-merge + autosave.
+    initialRead.resolve(remote);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('Section A (local)\n\nSection B (remote)\n');
+    expect(harness.session.getSnapshot().source).toEqual({
+      content: 'Section A (local)\n\nSection B (remote)\n',
+      revision: 2,
+    });
+    expect(harness.session.getSnapshot().doc?.etag).toBe('"etag-2"');
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledTimes(1);
+    expect(harness.saveNote).toHaveBeenCalledWith(
+      'note-1',
+      'Section A (local)\n\nSection B (remote)\n',
+      '"etag-2"',
+    );
+    expect(harness.session.dirty()).toBe(false);
+  });
+
+  it('stays ready offline when initialDoc is provided and restores persisted recovery drafts when user has not edited', async () => {
+    const cached = makeDoc({ content: 'Cached offline\n\nTail\n', etag: '"etag-1"' });
+    const harness = createTestHarness({
+      initialDoc: cached,
+      initialDraft: {
+        base: cached,
+        content: 'Recovered crash edit\n\nTail\n',
+        conflicted: false,
+      },
+    });
+
+    harness.getNote.mockRejectedValueOnce(new TypeError('Offline'));
+    harness.session.start();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(harness.session.getSnapshot().loading).toBe('ready');
+    expect(harness.session.getSnapshot().offline).toBe(true);
+    expect(harness.session.draft()).toBe('Recovered crash edit\n\nTail\n');
+    expect(harness.session.dirty()).toBe(true);
+
+    // On reconnect, remote edited Tail -> auto-merges cleanly with recovered draft.
+    const remote = makeDoc({ content: 'Cached offline\n\nTail remote\n', etag: '"etag-2"' });
+    harness.getNote.mockResolvedValueOnce(remote);
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+
+    harness.emitOnline();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('Recovered crash edit\n\nTail remote\n');
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledWith('note-1', 'Recovered crash edit\n\nTail remote\n', '"etag-2"');
+    expect(harness.session.dirty()).toBe(false);
+  });
+});
+
+describe('NoteSession — silent 3-way auto-merge vs overlapping conflicts', () => {
+  it('silently auto-merges non-overlapping edits on 412 without ever flashing conflict state', async () => {
+    const base = makeDoc({ content: 'Line 1\nLine 2\nLine 3\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Line 1\nLine 2\nLine 3 remote\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    const seenProblems: Array<unknown> = [];
+    harness.session.subscribe(() => {
+      seenProblems.push(harness.session.getSnapshot().problem);
+    });
+
+    harness.saveNote
+      .mockRejectedValueOnce(conflictError())
+      .mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+    harness.getNote.mockResolvedValueOnce(remote);
+
+    harness.session.onChange('Line 1 local\nLine 2\nLine 3\n');
+    await vi.advanceTimersByTimeAsync(450);
+
+    expect(seenProblems.every((p) => p === null)).toBe(true);
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('Line 1 local\nLine 2\nLine 3 remote\n');
+    expect(harness.session.getSnapshot().source).toEqual({
+      content: 'Line 1 local\nLine 2\nLine 3 remote\n',
+      revision: 2,
+    });
+    // resetRevision stays unchanged on silent 3-way auto-merge so editors patch in place.
+    expect(harness.session.getSnapshot().resetRevision).toBe(1);
+    expect(harness.saveNote).toHaveBeenCalledTimes(2);
+    expect(harness.saveNote).toHaveBeenNthCalledWith(1, 'note-1', 'Line 1 local\nLine 2\nLine 3\n', '"etag-1"');
+    expect(harness.saveNote).toHaveBeenNthCalledWith(2, 'note-1', 'Line 1 local\nLine 2\nLine 3 remote\n', '"etag-2"');
+    expect(harness.session.getSnapshot().doc?.etag).toBe('"etag-3"');
+    expect(harness.session.getSnapshot().status).toBe('saved');
+    expect(harness.session.dirty()).toBe(false);
+    expect(harness.getStoredDraft()).toBeUndefined();
+  });
+
+  it('auto-merges identical edits on 412 cleanly with no redundant PUT', async () => {
+    const base = makeDoc({ content: 'Line 1\nLine 2\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Line 1 shared\nLine 2\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    harness.saveNote.mockRejectedValueOnce(conflictError());
+    harness.getNote.mockResolvedValueOnce(remote);
+
+    harness.session.onChange('Line 1 shared\nLine 2\n');
+    await vi.advanceTimersByTimeAsync(450);
+
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.saveNote).toHaveBeenCalledTimes(1);
+    expect(harness.session.getSnapshot().doc).toEqual(remote);
+    expect(harness.session.dirty()).toBe(false);
+    expect(harness.getStoredDraft()).toBeUndefined();
+  });
+
+  it('auto-merges non-overlapping edits on live SSE refresh before autosave fires', async () => {
+    const base = makeDoc({ content: 'Top\nMiddle\nBottom\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Top\nMiddle\nBottom remote\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    harness.session.onChange('Top local\nMiddle\nBottom\n');
+    harness.getNote.mockResolvedValueOnce(remote);
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+
+    // SSE refresh arrives 100ms after edit, before 450ms autosave timer.
+    await vi.advanceTimersByTimeAsync(100);
+    harness.emitRefresh(false);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('Top local\nMiddle\nBottom remote\n');
+    expect(harness.session.getSnapshot().doc?.etag).toBe('"etag-2"');
+    expect(harness.saveNote).not.toHaveBeenCalled();
+
+    // Autosave writes merged content against fresh ETag on the very first PUT.
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledTimes(1);
+    expect(harness.saveNote).toHaveBeenCalledWith('note-1', 'Top local\nMiddle\nBottom remote\n', '"etag-2"');
+    expect(harness.session.dirty()).toBe(false);
+  });
+
+  it('bounds repeated 412 auto-merge retries and falls back to conflict banner', async () => {
+    const base = makeDoc({ content: 'Top\nMiddle\nBottom\n', etag: '"etag-1"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    let remoteCounter = 1;
+    harness.saveNote.mockRejectedValue(conflictError());
+    harness.getNote.mockImplementation(async () => {
+      remoteCounter += 1;
+      return makeDoc({
+        content: `Top\nMiddle\nBottom v${remoteCounter}\n`,
+        etag: `"etag-${remoteCounter}"`,
+      });
+    });
+
+    harness.session.onChange('Top local\nMiddle\nBottom\n');
+    await vi.advanceTimersByTimeAsync(450);
+
+    // Must stop retrying after bounded attempts and surface conflict with latest.
+    expect(harness.saveNote.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(harness.session.getSnapshot().problem?.kind).toBe('conflict');
+    expect(harness.session.getSnapshot().problem).toEqual(
+      expect.objectContaining({ kind: 'conflict', latest: expect.objectContaining({ etag: `"etag-${remoteCounter}"` }) }),
+    );
+  });
+
+  it('falls back safely to conflict state if GET fails with 500 while reconciling a 412, then recovers via 3-way merge on retry', async () => {
+    const base = makeDoc({ content: 'Top\nMiddle\nBottom\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Top\nMiddle\nBottom remote\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    harness.saveNote
+      .mockRejectedValueOnce(conflictError())
+      .mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+    harness.getNote
+      .mockRejectedValueOnce(new APIError(500, 'internal', 'Storage error'))
+      .mockResolvedValueOnce(remote);
+
+    harness.session.onChange('Top local\nMiddle\nBottom\n');
+    await vi.advanceTimersByTimeAsync(450);
+
+    expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict' });
+    expect(harness.session.getSnapshot().error).toBe('Storage error');
+    expect(harness.getStoredDraft()?.conflicted).toBe(true);
+
+    // Retry refresh recovers from transient 500 and silently auto-merges.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.getSnapshot().error).toBe('');
+    expect(harness.session.draft()).toBe('Top local\nMiddle\nBottom remote\n');
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenLastCalledWith('note-1', 'Top local\nMiddle\nBottom remote\n', '"etag-2"');
+    expect(harness.session.dirty()).toBe(false);
+  });
+
+  it('re-merges stale pre-merge debounced onChange edits without erasing merged remote lines', async () => {
+    const base = makeDoc({ content: 'Top\nMiddle\nBottom\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Top\nMiddle\nBottom remote\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    const preMergeRev = harness.session.getSnapshot().source.revision;
+    harness.session.onChange('Top local\nMiddle\nBottom\n', null, preMergeRev);
+
+    // Remote edit merges while a debounced pre-merge keystroke is still buffered.
+    harness.getNote.mockResolvedValueOnce(remote);
+    harness.emitRefresh(false);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(harness.session.draft()).toBe('Top local\nMiddle\nBottom remote\n');
+    expect(harness.session.getSnapshot().source.revision).toBe(preMergeRev + 1);
+
+    // Delayed pre-merge onChange arrives carrying the older sourceRevision + one more keystroke.
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+    harness.session.onChange('Top local!\nMiddle\nBottom\n', null, preMergeRev);
+
+    // Both the late keystroke AND the merged remote line must survive.
+    expect(harness.session.draft()).toBe('Top local!\nMiddle\nBottom remote\n');
+    expect(harness.session.getSnapshot().problem).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledWith('note-1', 'Top local!\nMiddle\nBottom remote\n', '"etag-2"');
+
+    // A stale pre-merge edit that collides with the merged remote line opens conflict instead of overwriting.
+    const remote2 = makeDoc({ content: 'Top local!\nMiddle\nBottom remote 2\n', etag: '"etag-4"' });
+    const revBefore2 = harness.session.getSnapshot().source.revision;
+    harness.session.onChange('Top local!!\nMiddle\nBottom remote\n', null, revBefore2);
+    harness.getNote.mockResolvedValueOnce(remote2);
+    harness.emitRefresh(false);
+    await vi.advanceTimersByTimeAsync(50);
+
+    // Late pre-merge edit modified Bottom (same line as remote2) -> must conflict, not overwrite remote2.
+    harness.session.onChange('Top local!!\nMiddle\nBottom local collision\n', null, revBefore2);
+    expect(harness.session.getSnapshot().problem?.kind).toBe('conflict');
+    expect(harness.session.getSnapshot().doc?.etag).toBe('"etag-3"');
+  });
+
+  it('preserves unread crash-recovery drafts when user types immediately onto initialDoc', async () => {
+    const cached = makeDoc({ content: 'Line 1\n\nLine 3\n', etag: '"etag-1"' });
+    const readDeferred = createDeferred<NoteDraft | undefined>();
+    const harness = createTestHarness({
+      initialDoc: cached,
+      recovery: {
+        readDraft: () => readDeferred.promise,
+      },
+    });
+    const serverRead = createDeferred<NoteDocument>();
+    harness.getNote.mockReturnValueOnce(serverRead.promise);
+
+    harness.session.start();
+    // User types immediately on Line 1 before recovery.readDraft() finishes.
+    harness.session.onChange('Line 1 typed early\n\nLine 3\n');
+    await vi.advanceTimersByTimeAsync(200);
+    // Must not overwrite unread crash-recovery draft before readDraft settles.
+    expect(harness.writeDraft).not.toHaveBeenCalled();
+
+    // Crash-recovery draft edited Line 3 -> merges cleanly with early Line 1 typing.
+    readDeferred.resolve({
+      base: cached,
+      content: 'Line 1\n\nLine 3 crash recovery\n',
+      conflicted: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(harness.session.draft()).toBe('Line 1 typed early\n\nLine 3 crash recovery\n');
+    expect(harness.session.getSnapshot().problem).toBeNull();
+
+    // Also verify overlapping early typing surfaces conflict without clobbering stored draft.
+    const overlapRead = createDeferred<NoteDraft | undefined>();
+    const overlapHarness = createTestHarness({
+      initialDoc: cached,
+      recovery: { readDraft: () => overlapRead.promise },
+    });
+    overlapHarness.getNote.mockReturnValueOnce(createDeferred<NoteDocument>().promise);
+    overlapHarness.session.start();
+    overlapHarness.session.onChange('Line 1 typed early\n\nLine 3\n');
+    overlapRead.resolve({
+      base: cached,
+      content: 'Line 1 crash draft\n\nLine 3\n',
+      conflicted: false,
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(overlapHarness.session.getSnapshot().problem).toEqual({
+      kind: 'conflict',
+      latest: expect.objectContaining({ content: 'Line 1 crash draft\n\nLine 3\n' }),
+    });
+    expect(overlapHarness.writeDraft).not.toHaveBeenCalled();
+  });
+
+  it('auto-merges non-overlapping body edits on rename 412 and retries rename cleanly', async () => {
+    const base = makeDoc({ content: 'Line 1\n\nLine 3\n', etag: '"etag-1"' });
+    const remote = makeDoc({ content: 'Line 1\n\nLine 3 remote\n', etag: '"etag-2"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    harness.session.onChange('Line 1 local\n\nLine 3\n');
+    harness.renameNote
+      .mockRejectedValueOnce(conflictError())
+      .mockResolvedValueOnce(makeRenameResult(
+        makeDoc({ name: 'Renamed.md', title: 'Renamed', path: '/Notes/Renamed.md', etag: '"etag-3"' }),
+      ));
+    harness.getNote.mockResolvedValueOnce(remote);
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-4"' })));
+
+    await expect(harness.session.rename('Renamed.md')).resolves.toBe(true);
+    expect(harness.renameNote).toHaveBeenCalledTimes(2);
+    expect(harness.renameNote).toHaveBeenNthCalledWith(2, 'note-1', 'Renamed.md', '"etag-2"');
+    expect(harness.session.getSnapshot().doc?.name).toBe('Renamed.md');
+    expect(harness.session.draft()).toBe('Line 1 local\n\nLine 3 remote\n');
+    expect(harness.session.getSnapshot().problem).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledWith('note-1', 'Line 1 local\n\nLine 3 remote\n', '"etag-3"');
+  });
+
+  it('clears stored recovery draft when rename rewritten content converges with local edits', async () => {
+    const base = makeDoc({ content: '[[Project Plan]]\n\nBody\n', etag: '"etag-1"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    harness.session.onChange('[[Roadmap]]\n\nBody\n');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(harness.getStoredDraft()?.content).toBe('[[Roadmap]]\n\nBody\n');
+
+    harness.renameNote.mockResolvedValueOnce(makeRenameResult(
+      makeDoc({ name: 'Roadmap.md', title: 'Roadmap', path: '/Notes/Roadmap.md', etag: '"etag-2"' }),
+      { content: '[[Roadmap]]\n\nBody\n' },
+    ));
+    await expect(harness.session.rename('Roadmap.md')).resolves.toBe(true);
+    expect(harness.session.dirty()).toBe(false);
+    expect(harness.getStoredDraft()).toBeUndefined();
+  });
+
+  it('auto-merges non-overlapping edits when rename returns rewritten content', async () => {
+    const base = makeDoc({ content: '[[Project Plan]]\n\nBody paragraph\n', etag: '"etag-1"' });
+    const harness = createTestHarness();
+    await harness.open(base);
+
+    const renameDeferred = createDeferred<NoteRenameResult>();
+    harness.renameNote.mockReturnValueOnce(renameDeferred.promise);
+    harness.saveNote.mockResolvedValueOnce(makeSaveResult(makeDoc({ etag: '"etag-3"' })));
+
+    const renamePromise = harness.session.rename('Roadmap.md');
+    // User edits line 3 while rename is in flight; server rewrites line 1 self-link.
+    harness.session.onChange('[[Project Plan]]\n\nBody paragraph local\n');
+    renameDeferred.resolve(makeRenameResult(
+      makeDoc({ name: 'Roadmap.md', title: 'Roadmap', path: '/Notes/Roadmap.md', etag: '"etag-2"' }),
+      { content: '[[Roadmap]]\n\nBody paragraph\n' },
+    ));
+
+    await expect(renamePromise).resolves.toBe(true);
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('[[Roadmap]]\n\nBody paragraph local\n');
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(harness.saveNote).toHaveBeenCalledWith('note-1', '[[Roadmap]]\n\nBody paragraph local\n', '"etag-2"');
+  });
+
+  it('auto-merges non-overlapping edits on Scratchpad sessions and surfaces conflict on same-line edits', async () => {
+    const base = makeDoc({
+      id: 'scratchpad',
+      name: 'Scratchpad.md',
+      title: 'Scratchpad',
+      path: 'Scratchpad.md',
+      in_note_folder: false,
+      content: 'Todo 1\n\nTodo 2\n',
+      etag: '"sp-1"',
+    });
+    const harness = createTestHarness({ itemID: 'scratchpad' });
+    await harness.open(base);
+
+    // Non-overlapping concurrent edit on Scratchpad -> silent auto-merge via flushSave.
+    const remoteClean = makeDoc({ ...base, content: 'Todo 1\n\nTodo 2 (phone)\n', etag: '"sp-2"' });
+    harness.saveNote
+      .mockRejectedValueOnce(conflictError('Scratchpad changed in storage.'))
+      .mockResolvedValueOnce(makeSaveResult(makeDoc({ ...base, etag: '"sp-3"' })));
+    harness.getNote.mockResolvedValueOnce(remoteClean);
+
+    harness.session.onChange('Todo 1 (web)\n\nTodo 2\n');
+    await harness.session.flushSave();
+
+    expect(harness.session.getSnapshot().problem).toBeNull();
+    expect(harness.session.draft()).toBe('Todo 1 (web)\n\nTodo 2 (phone)\n');
+    expect(harness.session.dirty()).toBe(false);
+    expect(harness.session.getSnapshot().doc?.etag).toBe('"sp-3"');
+
+    // Overlapping same-line edit on Scratchpad -> opens conflict compare state.
+    const remoteOverlap = makeDoc({ ...base, content: 'Todo 1 (phone)\n\nTodo 2 (phone)\n', etag: '"sp-4"' });
+    harness.saveNote.mockRejectedValueOnce(conflictError('Scratchpad changed in storage.'));
+    harness.getNote.mockResolvedValueOnce(remoteOverlap);
+
+    harness.session.onChange('Todo 1 (web again)\n\nTodo 2 (phone)\n');
+    await harness.session.flushSave();
+
+    expect(harness.session.getSnapshot().problem).toEqual({ kind: 'conflict', latest: remoteOverlap });
+    expect(harness.session.getSnapshot().comparisonDraft).toBe('Todo 1 (web again)\n\nTodo 2 (phone)\n');
   });
 });

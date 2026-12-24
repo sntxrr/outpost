@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
@@ -32,10 +32,13 @@ import {
   MAIL_PENDING_ACTIONS,
   registerMailReplayRules,
 } from '@/queue';
+import { prepareMailHtmlDocument } from '@/mail';
 import {
   createDurableMailStagingStore,
   openCacheDatabase,
   openDurableDatabase,
+  upsertCachedMailConversations,
+  upsertCachedMailMessages,
   type CacheStore,
 } from '@/storage';
 import {
@@ -60,12 +63,13 @@ import {
   resetSessionDismissedUnsubscribes,
 } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
-import type {
-  MailAttachmentMeta,
-  MailInvitation,
-  MailMessageDetail,
-  SenderPhoto,
-  SenderPhotoRecord,
+import {
+  MAIL_QUERY_KEYS,
+  type MailAttachmentMeta,
+  type MailInvitation,
+  type MailMessageDetail,
+  type SenderPhoto,
+  type SenderPhotoRecord,
 } from './mail-queries';
 
 jest.mock('expo-clipboard', () => ({
@@ -2471,6 +2475,314 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       await view.unmount();
       resetToastStore();
       qc.clear();
+    }
+  });
+
+  it('opens an unvisited conversation and its indexed safe HTML instantaneously while offline', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-reader-offline-'));
+    const driver = createNodeSqliteDriver();
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    const qc = createTestQueryClient();
+
+    try {
+      const cachedHtml = prepareMailHtmlDocument(
+        {
+          id: 'msg_offline_1',
+          html: '<!DOCTYPE html><html><head></head><body><p>Prefetched safe offline body</p></body></html>',
+          content_security_policy: "default-src 'none'; img-src data:; script-src 'none'",
+          remote_content_blocked: true,
+          blocked_remote_count: 1,
+          inline_images: [],
+          remote_images_loaded: false,
+          remote_image_count: 1,
+          sender_address: 'alice@example.com',
+          sender_always_loads: false,
+        },
+        { instanceUrl: 'https://mail.outpost.test' },
+      );
+
+      await upsertCachedMailConversations(cacheStore, [
+        {
+          threadId: 'thr_offline_1',
+          accountId: 'mac_1',
+          primaryFolderId: 'mfl_inbox',
+          folderIds: ['mfl_inbox'],
+          subject: 'Offline Thread Subject',
+          latestAt: '2026-12-20T10:00:00.000Z',
+          detail: {
+            id: 'thr_offline_1',
+            account_id: 'mac_1',
+            subject: 'Offline Thread Subject',
+            drafts: [],
+            messages: [
+              {
+                id: 'msg_offline_1',
+                thread_id: 'thr_offline_1',
+                account_id: 'mac_1',
+                folder_id: 'mfl_inbox',
+                etag: 'etag_off_1',
+                subject: 'Offline Thread Subject',
+                snippet: 'Prefetched snippet',
+                from: { name: 'Alice Chen', address: 'alice@example.com' },
+                to: [{ name: 'Alex', address: 'alex@example.com' }],
+                received_at: '2026-12-20T10:00:00.000Z',
+                sort_at: '2026-12-20T10:00:00.000Z',
+                size_bytes: 1200,
+                uid: 1,
+                is_read: false,
+                is_flagged: false,
+                is_pinned: false,
+                is_answered: false,
+                is_draft: false,
+                is_sent: false,
+                has_attachments: false,
+                has_html: true,
+                copy_ids: ['msg_offline_1'],
+              },
+            ],
+          },
+        },
+      ]);
+
+      await upsertCachedMailMessages(cacheStore, [
+        {
+          messageId: 'msg_offline_1',
+          threadId: 'thr_offline_1',
+          accountId: 'mac_1',
+          folderId: 'mfl_inbox',
+          dateIso: '2026-12-20T10:00:00.000Z',
+          detail: makeMessageDetail({
+            id: 'msg_offline_1',
+            thread_id: 'thr_offline_1',
+            subject: 'Offline Thread Subject',
+            has_html: true,
+          }),
+          safeHtml: cachedHtml as unknown as Parameters<typeof upsertCachedMailMessages>[1][number]['safeHtml'],
+        },
+      ]);
+
+      const networkSpy = jest.fn(async () => {
+        throw new Error('Must not hit network offline');
+      });
+      const offlineApi = { GET: networkSpy } as unknown as OutpostApiClient;
+
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+
+      const view = await render(
+        <QueryClientProvider client={qc}>
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <ThemeProvider initialMode="light">
+              <EmailThreadView
+                mode="grouped"
+                threadId="thr_offline_1"
+                apiClient={offlineApi}
+                cacheStore={cacheStore}
+                isOffline
+                markReadDelay="manual"
+                instanceUrl="https://mail.outpost.test"
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        await waitFor(() => {
+          expect(screen.getByText('Offline Thread Subject')).toBeTruthy();
+          expect(screen.getByTestId('mail-html-webview')).toBeTruthy();
+        });
+        expect(networkSpy).not.toHaveBeenCalled();
+      } finally {
+        await view.unmount();
+        await act(async () => {
+          onlineManager.setOnline(true);
+        });
+      }
+    } finally {
+      qc.clear();
+      await cacheStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires ConfirmSheet before standalone EmailThreadView executes permanent delete in Trash and snapshots targets when opened (#1330)', async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const actionPosts: unknown[] = [];
+    const conversationQueries: unknown[] = [];
+    const onClose = jest.fn();
+
+    const apiClient = {
+      GET: jest.fn(async (path: string, init?: { params?: { query?: unknown } }) => {
+        if (path === '/api/v1/mail/conversations/{id}') {
+          conversationQueries.push(init?.params?.query);
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              id: 'thr_standalone_trash',
+              subject: 'Trashed Conversation',
+              messages: [
+                makeMessageDetail({
+                  id: 'msg_standalone_trash',
+                  thread_id: 'thr_standalone_trash',
+                  folder_id: 'mfl_trash_1',
+                  subject: 'Trashed Conversation',
+                  is_read: true,
+                }),
+              ],
+              drafts: [],
+            },
+          };
+        }
+        if (path === '/api/v1/mail/messages/{id}') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: makeMessageDetail({
+              id: 'msg_flat_trash_1',
+              thread_id: 'thr_flat_trash',
+              folder_id: 'mfl_trash_1',
+              subject: 'Flat Trashed Message',
+              is_read: true,
+            }),
+          };
+        }
+        if (path === '/api/v1/mail/vips') {
+          return { response: new Response(null, { status: 200 }), data: { items: [] } };
+        }
+        if (path === '/api/v1/mail/folders/suggestions') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: { suggested: [], recent: [] },
+          };
+        }
+        return { response: new Response(null, { status: 200 }), data: {} };
+      }),
+      POST: jest.fn(async (path: string, init?: { body?: unknown }) => {
+        if (path === '/api/v1/mail/messages/actions') {
+          actionPosts.push(init?.body);
+        }
+        return {
+          response: new Response(null, { status: 200 }),
+          data: { message_ids: ['msg_standalone_trash'], moved: [] },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_standalone_trash"
+              folderId="mfl_trash_1"
+              folderRole="trash"
+              apiClient={apiClient}
+              isOffline={false}
+              markReadDelay="manual"
+              onClose={onClose}
+              instanceUrl="https://mail.outpost.test"
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText('Trashed Conversation')).toBeTruthy();
+      });
+      // Grouped Trash reader fetches conversation with include_trash=true.
+      expect(conversationQueries).toContainEqual({ include_trash: true });
+
+      const deleteBtn = screen.getByTestId('email-reader-slot-trash');
+      expect(deleteBtn.props.accessibilityLabel).toBe('Delete permanently');
+      expect(within(deleteBtn).getByText('Delete permanently')).toBeTruthy();
+      await fireEvent.press(deleteBtn);
+
+      expect(await screen.findByTestId('email-reader-permanent-delete-confirm')).toBeTruthy();
+      expect(screen.getByTestId('email-reader-permanent-delete-confirm-grab-handle')).toBeTruthy();
+      expect(actionPosts).toHaveLength(0);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByTestId('email-reader-permanent-delete-confirm-cancel'));
+      expect(screen.queryByTestId('email-reader-permanent-delete-confirm')).toBeNull();
+      expect(actionPosts).toHaveLength(0);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await fireEvent.press(deleteBtn);
+      await fireEvent.press(await screen.findByTestId('email-reader-permanent-delete-confirm-confirm'));
+      await waitFor(() => {
+        expect(actionPosts).toEqual([
+          {
+            action: 'delete',
+            conversation_ids: ['thr_standalone_trash'],
+            folder_id: 'mfl_trash_1',
+          },
+        ]);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+
+      // Flat-mode standalone reader snapshots message_ids when ConfirmSheet opens
+      // so a later message arrival/prop update cannot change what gets deleted.
+      await view.rerender(
+        <QueryClientProvider client={qc}>
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <ThemeProvider initialMode="light">
+              <EmailThreadView
+                mode="flat"
+                messageId="msg_flat_trash_1"
+                folderId="mfl_trash_1"
+                folderRole="trash"
+                apiClient={apiClient}
+                isOffline={false}
+                markReadDelay="manual"
+                onClose={onClose}
+                instanceUrl="https://mail.outpost.test"
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Flat Trashed Message')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('email-reader-slot-trash'));
+      expect(await screen.findByTestId('email-reader-permanent-delete-confirm')).toBeTruthy();
+
+      // Simulate a new message replacing the query cache while ConfirmSheet is still open
+      await act(async () => {
+        qc.setQueryData(
+          MAIL_QUERY_KEYS.message('msg_flat_trash_1'),
+          makeMessageDetail({
+            id: 'msg_arrived_later',
+            thread_id: 'thr_flat_trash',
+            folder_id: 'mfl_trash_1',
+            subject: 'Flat Trashed Message',
+            is_read: true,
+          }),
+        );
+      });
+
+      await fireEvent.press(screen.getByTestId('email-reader-permanent-delete-confirm-confirm'));
+      await waitFor(() => {
+        expect(actionPosts).toHaveLength(2);
+        expect(actionPosts[1]).toEqual({
+          action: 'delete',
+          message_ids: ['msg_flat_trash_1'],
+        });
+      });
+    } finally {
+      qc.clear();
+      await view.unmount();
     }
   });
 });

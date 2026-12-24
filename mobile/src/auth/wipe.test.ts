@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { QueryClient } from '@tanstack/react-query';
 
+import * as outpostAuthStore from '../../modules/outpost-auth-store/src';
 import * as outpostDocumentsProvider from '../../modules/outpost-documents-provider/src';
 import * as outpostFileProvider from '../../modules/outpost-file-provider/src';
 import * as outpostTus from '../../modules/outpost-tus/src';
@@ -18,6 +19,7 @@ import type {
 } from '../core/contracts';
 import {
   attachQueryCachePersistence,
+  createExpoStorageFilesystem,
   openMobileStorage,
   type StorageRootPaths,
 } from '../storage';
@@ -1199,6 +1201,80 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       mockIosAvail.mockReturnValue(false);
       mockAndroidAvail.mockReturnValue(false);
       await temp.cleanup();
+    }
+  });
+
+  it('routes Android no_backup wipe cleanup and leftover detection through native helpers without expo-file-system (#1308)', async () => {
+    const androidBase = 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup';
+    const androidRoots: StorageRootPaths = {
+      persistentBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/files',
+      cacheBaseDir: 'file:///data/user/0/com.tumbleweedlabs.outpost/cache',
+      handoffBaseDir: androidBase,
+      sharedTransferStagingDir: `${androidBase}/outpost-transfers`,
+      sharedMetadataDir: `${androidBase}/outpost-shared-meta`,
+      intakeDir: `${androidBase}/outpost-intake`,
+    };
+
+    const existingNoBackup = new Set<string>([
+      `${androidBase}/outpost-intake`,
+      `${androidBase}/outpost-handoff`,
+      `${androidBase}/outpost-transfers`,
+      `${androidBase}/outpost-shared-meta`,
+      `${androidBase}/outpost-offline`,
+    ]);
+
+    const existsSpy = jest
+      .spyOn(outpostAuthStore, 'androidNoBackupExists')
+      .mockImplementation(async (target) => ({
+        handled: true,
+        value: existingNoBackup.has(target),
+      }));
+    const removeSpy = jest
+      .spyOn(outpostAuthStore, 'removeAndroidNoBackupPath')
+      .mockImplementation(async (target) => {
+        existingNoBackup.delete(target);
+        return true;
+      });
+
+    try {
+      const expoFs = createExpoStorageFilesystem();
+      const hybridFs: typeof expoFs = {
+        ...expoFs,
+        exists: async (targetPath) =>
+          targetPath.includes('/no_backup') ? expoFs.exists(targetPath) : false,
+        remove: async (targetPath) => {
+          if (targetPath.includes('/no_backup')) {
+            await expoFs.remove(targetPath);
+          }
+        },
+      };
+      const textFiles = createMemoryTextFileStore();
+
+      expect(await hasLeftoverLocalData(androidRoots, hybridFs, textFiles)).toBe(true);
+      expect(existsSpy).toHaveBeenCalledWith(`${androidBase}/outpost-intake`);
+
+      const coordinator = createTestWipeCoordinator();
+      const unreg = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: androidRoots,
+        filesystem: hybridFs,
+        getTransferStagingDirs: () => [`${androidBase}/outpost-offline`],
+        clearDurableIntake: async () => undefined,
+        clearShareHandoff: async () => undefined,
+      });
+
+      await coordinator.triggerWipe({ reason: 'user_sign_out' });
+      unreg();
+
+      expect(removeSpy).toHaveBeenCalledWith(`${androidBase}/outpost-intake`);
+      expect(removeSpy).toHaveBeenCalledWith(`${androidBase}/outpost-handoff`);
+      expect(removeSpy).toHaveBeenCalledWith(`${androidBase}/outpost-transfers`);
+      expect(removeSpy).toHaveBeenCalledWith(`${androidBase}/outpost-shared-meta`);
+      expect(removeSpy).toHaveBeenCalledWith(`${androidBase}/outpost-offline`);
+      expect(await hasLeftoverLocalData(androidRoots, hybridFs, textFiles)).toBe(false);
+    } finally {
+      existsSpy.mockRestore();
+      removeSpy.mockRestore();
     }
   });
 });

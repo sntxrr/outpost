@@ -87,7 +87,7 @@ describe('mailMessageContextActions', () => {
       'Create rule…',
       'Print',
       'Spam',
-      'Trash',
+      'Move to Trash',
     ]);
     expect(labels).not.toContain('View source');
     expect(labels).not.toContain('Move to Inbox');
@@ -100,7 +100,7 @@ describe('mailMessageContextActions', () => {
     });
     expect(entries[0]?.kind).toBe('item');
     const labels = entries.filter((e) => e.kind === 'item').map((e) => e.label);
-    expect(labels).toEqual(['Archive', 'Unpin', 'Unstar', 'Mark unread', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Trash']);
+    expect(labels).toEqual(['Archive', 'Unpin', 'Unstar', 'Mark unread', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Move to Trash']);
   });
 
   it('offers Remove from <View> in right-click menu when viewing an override-capable Mail View', () => {
@@ -156,7 +156,7 @@ describe('mailMessageContextActions', () => {
       'Create rule…',
       'Print',
       'Spam',
-      'Delete forever',
+      'Delete permanently',
     ]);
 
     const archiveEntries = resolveContextMenuEntries(mailMessageContextActions, {
@@ -164,21 +164,21 @@ describe('mailMessageContextActions', () => {
       count: 2,
     });
     const archiveLabels = archiveEntries.filter((e) => e.kind === 'item').map((e) => e.label);
-    expect(archiveLabels).toEqual(['Move to Inbox', 'Pin', 'Star', 'Mark read', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Trash']);
+    expect(archiveLabels).toEqual(['Move to Inbox', 'Pin', 'Star', 'Mark read', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Move to Trash']);
 
     const customEntries = resolveContextMenuEntries(mailMessageContextActions, {
       target: makeTarget({ allowed: availableActions('') }),
       count: 2,
     });
     const customLabels = customEntries.filter((e) => e.kind === 'item').map((e) => e.label);
-    expect(customLabels).toEqual(['Archive', 'Move to Inbox', 'Pin', 'Star', 'Mark read', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Trash']);
+    expect(customLabels).toEqual(['Archive', 'Move to Inbox', 'Pin', 'Star', 'Mark read', 'Snooze', 'Move', 'Mail views…', 'Spam', 'Move to Trash']);
 
     const spamEntries = resolveContextMenuEntries(mailMessageContextActions, {
       target: makeTarget({ allowed: availableActions('spam'), canSnooze: false, canEditViews: false }),
       count: 2,
     });
     const spamLabels = spamEntries.filter((e) => e.kind === 'item').map((e) => e.label);
-    expect(spamLabels).toEqual(['Pin', 'Star', 'Mark read', 'Move', 'Not spam', 'Trash', 'Delete forever']);
+    expect(spamLabels).toEqual(['Pin', 'Star', 'Mark read', 'Move', 'Not spam', 'Move to Trash', 'Delete permanently']);
 
     const draftEntries = resolveContextMenuEntries(mailMessageContextActions, {
       target: makeTarget({
@@ -193,7 +193,7 @@ describe('mailMessageContextActions', () => {
       count: 1,
     });
     const draftLabels = draftEntries.filter((e) => e.kind === 'item').map((e) => e.label);
-    expect(draftLabels).toEqual(['Pin', 'Star', 'Mark read', 'Move', 'Print', 'Trash']);
+    expect(draftLabels).toEqual(['Pin', 'Star', 'Mark read', 'Move', 'Print', 'Move to Trash']);
 
     const snoozedEntries = resolveContextMenuEntries(mailMessageContextActions, {
       target: makeTarget({ allowed: availableActions('snoozed') }),

@@ -13,6 +13,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 var (
@@ -308,7 +309,9 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 	var adminRevoked bool
 	var revokedAPI []RevokedOAuthFamily
 	var revokedMCP []string
+	var pushChanges []wsync.Change
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if err := s.AuthorizeMutation(ctx, q, p, true, true); err != nil {
 			return err
 		}
@@ -361,6 +364,8 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 				ActorID:     p.UserID,
 				Reason:      OAuthTeardownReasonUserSuspended,
 				NowStr:      now,
+				Clock:       s.clock,
+				PushChanges: &pushChanges,
 				TxHook:      s.pushRelayTxHook(),
 			})
 			if err != nil {
@@ -409,6 +414,7 @@ func (s *Service) UpdateUser(ctx context.Context, p *authctx.Principal, userID s
 			s.disconnectCredential(fam, OAuthTeardownReasonUserSuspended)
 		}
 		s.disconnectWorkspace(user.WorkspaceID)
+		s.notifyWorkspaceChanges(pushChanges)
 	}
 	if err == nil && adminRevoked {
 		s.disconnectAdmin(user.WorkspaceID)
@@ -449,6 +455,7 @@ func (s *Service) DeleteUser(ctx context.Context, p *authctx.Principal, userID, 
 			ActorID:     p.UserID,
 			Reason:      OAuthTeardownReasonUserDeleted,
 			NowStr:      nowStr,
+			Clock:       s.clock,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		if err != nil {
@@ -565,7 +572,7 @@ func revokeAccountCredentials(ctx context.Context, q *sqlcgen.Queries, userID, w
 	if _, err := q.DeleteUserPendingMCPCodes(ctx, userID); err != nil {
 		return nil, nil, err
 	}
-	if err := deletePushSubscriptionsForUserTx(ctx, q, userID); err != nil {
+	if err := deletePushSubscriptionsForUserTx(ctx, q, teardown.Clock, userID, teardown.PushChanges); err != nil {
 		return nil, nil, err
 	}
 	if err := q.DeleteWorkspaceIdempotencyKeys(ctx, workspaceID); err != nil {

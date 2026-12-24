@@ -894,9 +894,10 @@ export function TaskDetailPane({
         : null,
     timezone,
     cacheStore,
+    isOffline,
     enabled:
-      Boolean(apiClient) &&
-      !isOffline &&
+      (Boolean(apiClient) || Boolean(cacheStore)) &&
+      (!isOffline || Boolean(cacheStore)) &&
       Boolean(currentNavTargetId) &&
       currentNavTargetId !== '__draft__' &&
       (navStack.length > 0 || !externalTask),
@@ -3453,7 +3454,7 @@ export function TaskDetailPane({
                 onPress={() => void handleDeleteTask()}
                 hitSlop={8}
                 accessibilityRole="button"
-                accessibilityLabel="Delete task"
+                accessibilityLabel="Move to Trash"
                 style={styles.iconBtn}
               >
                 <Trash2 size={17} color={colors.statusErr} strokeWidth={2} />

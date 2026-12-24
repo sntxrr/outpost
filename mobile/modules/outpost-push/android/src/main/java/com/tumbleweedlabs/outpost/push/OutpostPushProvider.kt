@@ -19,6 +19,8 @@ object OutpostPushProvider {
   @Volatile
   private var authBridge: OutpostPushAuthBridge? = null
 
+  val challengeBuffer: OutpostPushChallengeBuffer = OutpostPushChallengeBuffer()
+
   fun stateStorage(context: Context): FilePushStateStorage {
     stateStorage?.let { return it }
     synchronized(this) {

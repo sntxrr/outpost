@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	"github.com/tumbleweedlabs/outpost/internal/pagination"
 )
 
 // FormatRef formats a workspace-scoped sequential task number as T-01..T-99,
@@ -93,6 +94,13 @@ type TaskResource struct {
 	ETag               string                  `json:"etag" doc:"Opaque strong ETag for If-Match."`
 	CreatedAt          time.Time               `json:"created_at"`
 	UpdatedAt          time.Time               `json:"updated_at"`
+}
+
+// TaskPageResult is a cursor-paginated page of Tasks. RetentionDays is
+// populated on view=trash and omitted on all other views.
+type TaskPageResult struct {
+	pagination.Page[TaskResource]
+	RetentionDays int `json:"retention_days,omitempty" doc:"Days trashed Tasks are kept before automatic permanent deletion (returned on view=trash)."`
 }
 
 // CompleteTaskResource is the response body of POST /api/v1/tasks/{id}/complete.

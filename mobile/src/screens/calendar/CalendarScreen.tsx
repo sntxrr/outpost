@@ -63,6 +63,7 @@ import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
   usePullToRefresh,
+  type PullToRefreshUpstreamSyncContext,
 } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
@@ -95,6 +96,7 @@ import {
 } from '@/queue';
 import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import { setTabFocused } from '@/sync';
 import {
   removeScopedCacheFile,
   writeScopedCacheFile,
@@ -187,21 +189,28 @@ import {
 import {
   CALENDAR_QUERY_KEYS,
   createLocalCalendar,
+  deleteCalendarCollectionTrashItem,
   deleteCalendarEvent,
   deleteCalendarTrashItem,
+  deleteLocalCalendar,
   duplicateCalendarEvent,
   editCalendarEvent,
   emptyCalendarTrash,
   exportCalendarEventIcs,
+  fetchCalendarCollectionTrashDetail,
   fetchCalendarEventDetail,
   filterSendingIdentitiesForOrganizer,
   patchCalendarBuiltInVisibility,
+  restoreCalendarCollectionTrashItem,
   restoreCalendarTrashItem,
   snoozeCalendarTask,
+  supportsCalendarTrash,
   toggleCalendarTaskCompletion,
+  triggerCalendarUpstreamSync,
   updateCalendar,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
+  useCalendarCollectionTrashQuery,
   useCalendarOccurrencesQuery,
   useCalendarPreferencesQuery,
   useCalendarSendingIdentitiesQuery,
@@ -210,6 +219,7 @@ import {
   useCalendarTrashQuery,
   useCalendarViewPreference,
   useLiveCalendarConnection,
+  type CalendarCollectionTrashSummaryResource,
   type CalendarEditEventBody,
   type CalendarEventDocument,
   type CalendarEventEditScope,
@@ -711,6 +721,12 @@ function CalendarScreenInner({
   const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
   const surfaceMetrics = theme.surfaceMetrics;
   const isRouteActive = useIsShellRouteActive('calendar');
+  useEffect(() => {
+    setTabFocused('calendar', isRouteActive);
+    return () => {
+      setTabFocused('calendar', false);
+    };
+  }, [isRouteActive]);
   const canOpenSyncSettings = Boolean(buildCalendarSyncSettingsUrl(instanceUrl));
 
   const [inTrash, setInTrash] = useState(false);
@@ -759,6 +775,7 @@ function CalendarScreenInner({
   );
   const [agendaMoveEvent, setAgendaMoveEvent] = useState<ProjectedEventItem | null>(null);
   const activeGestureLockRef = useRef(false);
+  const monthDaySheetOpenRef = useRef(false);
   const [editEventState, setEditEventState] = useState<{
     readonly eventDocument: CalendarEventDocument;
     readonly recurrenceId?: string | null;
@@ -772,10 +789,26 @@ function CalendarScreenInner({
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
 
-  const preferencesQuery = useCalendarPreferencesQuery(apiClient, { isOffline });
+  const sessionCapabilities =
+    coreRuntime?.authSession.state.status === 'signed_in'
+      ? coreRuntime.authSession.state.capabilities
+      : undefined;
+  const effectiveCapabilities =
+    explicitCapabilities !== undefined ? explicitCapabilities : sessionCapabilities;
+  const canUseCalendarTrash = supportsCalendarTrash(effectiveCapabilities);
+
+  const preferencesQuery = useCalendarPreferencesQuery(apiClient, { isOffline, cacheStore });
   const calendarsQuery = useCalendarCalendarsQuery(apiClient, { isOffline, cacheStore });
-  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient, { isOffline });
+  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient, {
+    isOffline,
+    cacheStore,
+  });
   const trashQuery = useCalendarTrashQuery(apiClient, inTrash);
+  const calendarTrashQuery = useCalendarCollectionTrashQuery(
+    apiClient,
+    effectiveCapabilities,
+    inTrash,
+  );
 
   const trashItems = useMemo<readonly CalendarTrashItemResource[]>(() => {
     const pages = trashQuery.data?.pages ?? [];
@@ -791,7 +824,12 @@ function CalendarScreenInner({
     }
     return out;
   }, [trashQuery.data?.pages]);
-  const trashRetentionDays = trashQuery.data?.pages[0]?.retentionDays ?? 30;
+  const trashCalendars = useMemo<readonly CalendarCollectionTrashSummaryResource[]>(
+    () => calendarTrashQuery.data?.items ?? [],
+    [calendarTrashQuery.data?.items],
+  );
+  const trashRetentionDays =
+    trashQuery.data?.pages[0]?.retentionDays ?? calendarTrashQuery.data?.retention_days ?? 30;
 
   const serverPrefs = preferencesQuery.data;
   const dateTimePrefs = useMemo<CalendarDateTimePreferences>(
@@ -1046,6 +1084,41 @@ function CalendarScreenInner({
 
   useShellRouteReselect('calendar', handleJumpToday);
 
+  const handlePressViewTab = useCallback(
+    (tab: CalendarViewMode) => {
+      const normalized = resolveCalendarViewForLayout(tab, isTabletCalendar);
+      if (!inTrash && normalized === activeView) {
+        handleJumpToday();
+        return;
+      }
+      handleSelectView(normalized);
+    },
+    [activeView, handleJumpToday, handleSelectView, inTrash, isTabletCalendar],
+  );
+
+  const handleMonthDayAnchorChange = useCallback(
+    (nextDate: string) => {
+      if (!isValidCivilDate(nextDate)) {
+        return;
+      }
+      setPendingFocusEvent(null);
+      setAnchorDate(nextDate);
+      setVisibleAgendaDate(null);
+      ensureAgendaCoversDate(nextDate);
+    },
+    [ensureAgendaCoversDate],
+  );
+
+  const handleMonthDaySheetOpenChange = useCallback((open: boolean) => {
+    monthDaySheetOpenRef.current = open;
+  }, []);
+
+  useEffect(() => {
+    if (activeView !== 'month') {
+      monthDaySheetOpenRef.current = false;
+    }
+  }, [activeView]);
+
   const handleStepPeriod = useCallback(
     (direction: -1 | 1) => {
       setPendingFocusEvent(null);
@@ -1164,6 +1237,7 @@ function CalendarScreenInner({
   const birthdaysQuery = useCalendarBirthdaysQuery(apiClient, {
     from: queryRange.from,
     to: queryRange.to,
+    cacheStore,
     isOffline,
     enabled: showBirthdays && !inTrash,
   });
@@ -2232,9 +2306,18 @@ function CalendarScreenInner({
     );
   }, []);
 
+  const restoreOptimisticHideKey = useCallback((hideKey: string) => {
+    setOptimisticEventHides((prev) =>
+      prev.some((entry) => entry.key === hideKey)
+        ? prev.filter((entry) => entry.key !== hideKey)
+        : prev,
+    );
+  }, []);
+
   const handleEventDeleted = useCallback(
     (info: {
       readonly eventId: string;
+      readonly trashId?: string | null;
       readonly title?: string;
       readonly series?: boolean;
       readonly scope?: CalendarEventEditScope;
@@ -2264,11 +2347,12 @@ function CalendarScreenInner({
         hideEntry,
       ]);
 
+      const restoreTargetId = info.trashId ?? info.eventId;
       const restoreOnServer = async () => {
-        restoreOptimisticallyDeletedEvent(info.eventId);
+        restoreOptimisticHideKey(hideEntry.key);
         const live = getLiveConnection();
         if (!live.apiClient || live.isOffline) return;
-        await restoreCalendarTrashItem(live.apiClient, info.eventId);
+        await restoreCalendarTrashItem(live.apiClient, restoreTargetId);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
@@ -2278,14 +2362,14 @@ function CalendarScreenInner({
       if (info.queuedOffline) {
         if (info.mutationId && queueEngine) {
           showOfflineDeleteToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
             queueEngine,
             mutationIds: info.mutationId,
             onCancelled: () => {
-              restoreOptimisticallyDeletedEvent(info.eventId);
+              restoreOptimisticHideKey(hideEntry.key);
             },
             onNeedsServerRestore: restoreOnServer,
             onUndoError: (err) => {
@@ -2298,7 +2382,7 @@ function CalendarScreenInner({
           return;
         }
         showTrashToast({
-          id: `calendar-delete-${info.eventId}`,
+          id: `calendar-delete-${restoreTargetId}`,
           title: info.title,
           series: info.series,
           singularLabel: 'event',
@@ -2311,14 +2395,14 @@ function CalendarScreenInner({
         if (info.notifyAttendees) {
           // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
           showTrashToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
           });
         } else if (getLiveConnection().apiClient) {
           showTrashToast({
-            id: `calendar-delete-${info.eventId}`,
+            id: `calendar-delete-${restoreTargetId}`,
             title: info.title,
             series: info.series,
             singularLabel: 'event',
@@ -2335,6 +2419,10 @@ function CalendarScreenInner({
             },
           });
         }
+      } else if (info.scope === 'occurrence' || info.scope === 'following') {
+        showToast({
+          message: info.scope === 'following' ? 'Following events deleted' : 'Event deleted',
+        });
       }
     },
     [
@@ -2342,7 +2430,7 @@ function CalendarScreenInner({
       occurrencesQuery.dataUpdatedAt,
       queryClient,
       queueEngine,
-      restoreOptimisticallyDeletedEvent,
+      restoreOptimisticHideKey,
     ],
   );
 
@@ -2708,7 +2796,7 @@ function CalendarScreenInner({
     if (!ev.readOnly) {
       actions.push({
         id: 'delete',
-        label: 'Delete',
+        label: 'Move to Trash',
         icon: Trash2,
         tone: 'danger',
         onPress: () => void handleAgendaDeleteEvent(ev),
@@ -2800,6 +2888,21 @@ function CalendarScreenInner({
   // Universal Create (long-press `+ New` in any App) → New Event opens Quick Create here.
   useAppCreateRequest('calendar', handlePressNew);
 
+  const handleUpstreamCalendarSync = useCallback(
+    async ({ signal, maxWaitMs, syncEngine }: PullToRefreshUpstreamSyncContext) => {
+      await triggerCalendarUpstreamSync({
+        apiClient,
+        isOffline,
+        connections: syncConnections,
+        calendars,
+        syncEngine,
+        maxWaitMs,
+        signal,
+      });
+    },
+    [apiClient, calendars, isOffline, syncConnections],
+  );
+
   const handleRefreshCalendar = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
@@ -2810,6 +2913,7 @@ function CalendarScreenInner({
 
   const { refreshControl } = usePullToRefresh({
     testID: 'calendar-refresh-control',
+    onUpstreamSync: handleUpstreamCalendarSync,
     onRefresh: handleRefreshCalendar,
   });
 
@@ -2827,6 +2931,11 @@ function CalendarScreenInner({
   }, []);
 
   const handleTouchStart = useCallback((evt: GestureResponderEvent) => {
+    if (activeGestureLockRef.current || monthDaySheetOpenRef.current) {
+      swipeStartRef.current = null;
+      swipeLastRef.current = null;
+      return;
+    }
     const { pageX, pageY, timestamp } = evt.nativeEvent;
     swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
     swipeLastRef.current = { x: pageX, y: pageY, time: timestamp };
@@ -2838,7 +2947,7 @@ function CalendarScreenInner({
   }, []);
 
   const handleMoveShouldSetResponder = useCallback((evt: GestureResponderEvent) => {
-    if (activeGestureLockRef.current) {
+    if (activeGestureLockRef.current || monthDaySheetOpenRef.current) {
       return false;
     }
     const { pageX, pageY, timestamp } = evt.nativeEvent;
@@ -2878,7 +2987,7 @@ function CalendarScreenInner({
       const endTime = evt.nativeEvent?.timestamp ?? swipeLastRef.current?.time ?? 0;
       swipeStartRef.current = null;
       swipeLastRef.current = null;
-      if (!start || inTrash || activeGestureLockRef.current) {
+      if (!start || inTrash || activeGestureLockRef.current || monthDaySheetOpenRef.current) {
         return;
       }
       const dx = endX - start.x;
@@ -3066,6 +3175,50 @@ function CalendarScreenInner({
     [apiClient, isOffline, queryClient],
   );
 
+  const handleDeleteCalendar = useCallback(
+    async (calendar: CalendarResource): Promise<boolean> => {
+      if (!apiClient || isOffline || !canUseCalendarTrash) {
+        return false;
+      }
+      setDrawerBusy(true);
+      setDrawerError(null);
+      try {
+        await deleteLocalCalendar(apiClient, calendar.id, { ifMatch: calendar.etag });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+        ]);
+        showTrashToast({
+          id: `calendar-delete-${calendar.id}`,
+          title: calendar.name,
+          singularLabel: 'calendar',
+          onUndo: async () => {
+            try {
+              await restoreCalendarCollectionTrashItem(apiClient, calendar.id);
+              await Promise.all([
+                queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+                queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.preferences }),
+                queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+              ]);
+            } catch (undoErr) {
+              showToast({
+                message: getErrorMessage(undoErr, `Could not restore "${calendar.name}".`),
+                tone: 'error',
+              });
+            }
+          },
+        });
+        return true;
+      } catch (error) {
+        setDrawerError(getErrorMessage(error, 'Could not move calendar to Trash.'));
+        return false;
+      } finally {
+        setDrawerBusy(false);
+      }
+    },
+    [apiClient, canUseCalendarTrash, isOffline, queryClient],
+  );
+
   const handleOpenExternalUrl = useOpenExternalLink({
     instanceUrl,
     openBrowser: openWebBrowser,
@@ -3129,6 +3282,62 @@ function CalendarScreenInner({
     [apiClient, isOffline, queryClient],
   );
 
+  const handleRestoreTrashCalendar = useCallback(
+    async (calendar: CalendarCollectionTrashSummaryResource) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setTrashBusy(true);
+      setTrashError(null);
+      try {
+        const res = await restoreCalendarCollectionTrashItem(apiClient, calendar.id);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.preferences }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+        ]);
+        showToast({ message: `Restored "${res.calendar.name}"` });
+      } catch (error) {
+        setTrashError(getErrorMessage(error, 'Could not restore calendar.'));
+      } finally {
+        setTrashBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleDeleteTrashCalendar = useCallback(
+    async (calendar: CalendarCollectionTrashSummaryResource) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setTrashBusy(true);
+      setTrashError(null);
+      try {
+        await deleteCalendarCollectionTrashItem(apiClient, calendar.id);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.calendarTrash }),
+          queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.trash }),
+        ]);
+      } catch (error) {
+        setTrashError(getErrorMessage(error, 'Could not permanently delete calendar.'));
+      } finally {
+        setTrashBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleLoadTrashCalendarDetail = useCallback(
+    async (trashCalendarId: string) => {
+      if (!apiClient) {
+        throw new Error('Not connected to server.');
+      }
+      return fetchCalendarCollectionTrashDetail(apiClient, trashCalendarId);
+    },
+    [apiClient],
+  );
+
   const handleEmptyTrash = useCallback(async () => {
     if (!apiClient || isOffline) {
       return;
@@ -3137,7 +3346,10 @@ function CalendarScreenInner({
     setTrashError(null);
     try {
       await emptyCalendarTrash(apiClient);
-      await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.trash });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.trash }),
+        queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.calendarTrash }),
+      ]);
     } catch (error) {
       setTrashError(getErrorMessage(error, 'Could not empty Calendar Trash.'));
     } finally {
@@ -3167,6 +3379,7 @@ function CalendarScreenInner({
         tasksEnabled={tasksEnabled}
         showTasks={showTasks}
         inTrash={inTrash}
+        trashRetentionDays={trashRetentionDays}
         busy={drawerBusy}
         isOffline={isOffline}
         pendingCalendarIds={pendingCalendarIds}
@@ -3177,7 +3390,12 @@ function CalendarScreenInner({
         onToggleTasks={handleToggleTasks}
         onCreateCalendar={apiClient ? handleCreateCalendar : undefined}
         onUpdateCalendar={apiClient && typeof apiClient.PATCH === 'function' ? handleUpdateCalendar : undefined}
-        onDeleteCalendar={onDeleteCalendar}
+        onDeleteCalendar={
+          onDeleteCalendar ??
+          (apiClient && canUseCalendarTrash && typeof apiClient.DELETE === 'function'
+            ? handleDeleteCalendar
+            : undefined)
+        }
         onOpenSyncSettings={canOpenSyncSettings ? handleOpenSyncSettings : undefined}
         onOpenTrash={handleOpenTrash}
       />
@@ -3186,10 +3404,12 @@ function CalendarScreenInner({
     apiClient,
     birthdaysEnabled,
     canOpenSyncSettings,
+    canUseCalendarTrash,
     drawerBusy,
     drawerError,
     effectiveCalendars,
     handleCreateCalendar,
+    handleDeleteCalendar,
     handleOpenSyncSettings,
     handleOpenTrash,
     handleToggleBirthdays,
@@ -3209,6 +3429,7 @@ function CalendarScreenInner({
     showTasks,
     syncConnections,
     tasksEnabled,
+    trashRetentionDays,
   ]);
 
   const viewTabs = isTabletCalendar ? TABLET_CALENDAR_VIEWS : PHONE_CALENDAR_VIEWS;
@@ -3260,21 +3481,30 @@ function CalendarScreenInner({
       return (
         <CalendarTrashView
           items={trashItems}
+          calendars={trashCalendars}
+          supportsCalendarTrash={canUseCalendarTrash}
           retentionDays={trashRetentionDays}
           timezone={dualTimeZone.deviceZone}
           dateTimePrefs={dateTimePrefs}
-          isLoading={trashQuery.isLoading}
+          isLoading={trashQuery.isLoading || (canUseCalendarTrash && calendarTrashQuery.isLoading)}
           hasMore={Boolean(trashQuery.hasNextPage)}
           isLoadingMore={trashQuery.isFetchingNextPage}
           isOffline={isOffline}
           busy={trashBusy}
           errorMessage={
             trashError ??
-            (trashQuery.isError ? 'Could not load Calendar Trash.' : null)
+            (trashQuery.isError || calendarTrashQuery.isError
+              ? 'Could not load Calendar Trash.'
+              : null)
           }
           refreshControl={refreshControl}
           onBack={() => setInTrash(false)}
-          onRetry={() => void trashQuery.refetch()}
+          onRetry={() => {
+            void trashQuery.refetch();
+            if (canUseCalendarTrash) {
+              void calendarTrashQuery.refetch();
+            }
+          }}
           onLoadMore={() => {
             if (trashQuery.hasNextPage && !trashQuery.isFetchingNextPage) {
               void trashQuery.fetchNextPage();
@@ -3282,6 +3512,9 @@ function CalendarScreenInner({
           }}
           onRestore={handleRestoreTrashItem}
           onPermanentDelete={handleDeleteTrashItem}
+          onRestoreCalendar={canUseCalendarTrash ? handleRestoreTrashCalendar : undefined}
+          onPermanentDeleteCalendar={canUseCalendarTrash ? handleDeleteTrashCalendar : undefined}
+          onLoadCalendarDetail={canUseCalendarTrash ? handleLoadTrashCalendarDetail : undefined}
           onEmptyTrash={handleEmptyTrash}
         />
       );
@@ -3336,6 +3569,8 @@ function CalendarScreenInner({
           onDropTaskDay={handleDropDayToDayTask}
           onLongPressCreate={handleLongPressMonthCreate}
           onDragActiveChange={handleDragActiveChange}
+          onAnchorDateChange={handleMonthDayAnchorChange}
+          onDaySheetOpenChange={handleMonthDaySheetOpenChange}
         />
       );
     }
@@ -3590,7 +3825,7 @@ function CalendarScreenInner({
                     <Pressable
                       key={tab}
                       testID={`calendar-view-tab-${tab}`}
-                      onPress={() => handleSelectView(tab)}
+                      onPress={() => handlePressViewTab(tab)}
                       accessibilityRole="tab"
                       accessibilityState={{ selected }}
                       accessibilityLabel={CALENDAR_VIEW_LABELS[tab]}

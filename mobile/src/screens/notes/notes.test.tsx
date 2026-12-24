@@ -29,7 +29,13 @@ import { ThemeProvider, type SurfaceStyle } from '@/theme';
 import { NotesScreen, type NotesScreenProps } from './NotesScreen';
 import type { NoteShareActions } from './note-share';
 import { requestNotesCreate, requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
-import { NOTES_LAST_NOTE_KEY, NOTES_LAST_SCOPE_KEY, type ListedNote, type NoteFolder } from './notes-queries';
+import {
+  NOTES_FOLDERS_SNAPSHOT_KEY,
+  NOTES_LAST_NOTE_KEY,
+  NOTES_LAST_SCOPE_KEY,
+  type ListedNote,
+  type NoteFolder,
+} from './notes-queries';
 
 // The Expo "use dom" editor is a WebView on device; here it is a plain view whose
 // document changes the tests drive through `mockNoteDom.type`.
@@ -664,8 +670,13 @@ describe('NotesScreen (live Notes App)', () => {
     expect(screen.getByTestId('notes-view-all')).toBeTruthy();
     expect(screen.getByTestId('notes-view-scratchpad')).toBeTruthy();
     expect(screen.getByTestId('notes-view-deleted')).toBeTruthy();
-    await waitFor(() => expect(screen.getByTestId('notes-view-pinned-badge')).toBeTruthy());
-    expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+    expect(within(screen.getByTestId('notes-view-deleted')).getByText('Trash')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('notes-view-pinned-count')).toBeTruthy());
+    expect(screen.queryByTestId('notes-view-pinned-badge')).toBeNull();
+    expect(screen.getByTestId('notes-view-pinned-count').props.children).toBe(1);
+    expect(StyleSheet.flatten(screen.getByTestId('notes-view-pinned-count').props.style)).toEqual(
+      StyleSheet.flatten(screen.getByTestId('notes-folder-itm_work-count').props.style),
+    );
     expect(screen.getByTestId('notes-view-all-count').props.children).toBe(3);
     // Folders inside the Notes folder (not the Notes folder itself) with counts.
     expect(screen.queryByTestId('notes-folder-itm_root')).toBeNull();
@@ -832,7 +843,7 @@ describe('NotesScreen (live Notes App)', () => {
     );
   });
 
-  it('shows Recently deleted online with Restore and a shared ConfirmSheet for Delete forever', async () => {
+  it('shows Trash online with Restore and a shared ConfirmSheet for Delete permanently', async () => {
     const server = createFakeNotesServer();
     await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
     await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
@@ -847,6 +858,9 @@ describe('NotesScreen (live Notes App)', () => {
     await fireEvent.press(screen.getByTestId('notes-trash-delete-nte_old'));
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(0);
     await waitFor(() => expect(screen.getByTestId('notes-trash-delete-confirm-sheet')).toBeTruthy());
+    expect(
+      within(screen.getByTestId('notes-trash-delete-confirm-sheet-confirm')).getByText('Delete permanently'),
+    ).toBeTruthy();
     await fireEvent.press(screen.getByTestId('notes-trash-delete-confirm-sheet-confirm'));
     await waitFor(() => expect(screen.queryByTestId('notes-trash-row-nte_old')).toBeNull());
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(1);
@@ -888,7 +902,8 @@ describe('NotesScreen (live Notes App)', () => {
 
       // Offline counts and tags come from the store too.
       await fireEvent.press(screen.getByTestId('notes-folder-picker'));
-      expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+      expect(screen.queryByTestId('notes-view-pinned-badge')).toBeNull();
+      expect(screen.getByTestId('notes-view-pinned-count').props.children).toBe(1);
       await fireEvent.press(screen.getByTestId('notes-drawer-tag-work'));
       await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_pitch']));
       // Folder management needs a connection.
@@ -1434,41 +1449,39 @@ describe('NotesScreen (live Notes App)', () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+      expect(screen.getByText('Moving "Pitch ideas" to Trash…')).toBeTruthy(),
     );
     expect(screen.queryByTestId('toast-action')).toBeNull();
     // Row is restored (not left collapsed at height 0 while the S3 job runs).
     const afterJobStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
     expect(afterJobStyle.height).not.toBe(0);
 
-    // Folder delete returning 202 also shows Activity & Uploads notice with NO Undo.
+    // Folder delete returning 202 also shows ADR-0038 moving-to-Trash notice with NO Undo.
     await act(async () => resetToastStore());
     await fireEvent.press(screen.getByTestId('notes-folder-picker'));
     await fireEvent(screen.getByTestId('notes-folder-itm_ideas'), 'longPress');
     await fireEvent.press(screen.getByTestId('notes-folder-delete-itm_ideas'));
     await waitFor(() =>
-      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+      expect(screen.getByText('Moving "Ideas" to Trash…')).toBeTruthy(),
     );
     expect(screen.queryByTestId('toast-action')).toBeNull();
   });
 
   it('wires Notes pull-to-refresh through shared usePullToRefresh to trigger live syncEngine catch-up and queue flush', async () => {
     const server = createFakeNotesServer();
-    let listeners: ((snapshot: { sseState: string }) => void)[] = [];
     const syncEngine = {
       getSnapshot: jest.fn(() => ({ sseState: 'connected' })),
-      subscribe: jest.fn((cb: (snapshot: { sseState: string }) => void) => {
-        listeners.push(cb);
-        return () => {
-          listeners = listeners.filter((l) => l !== cb);
-        };
-      }),
-      triggerSyncNow: jest.fn(() => {
-        for (const l of listeners) {
-          l({ sseState: 'catching_up' });
-          l({ sseState: 'connected' });
-        }
-      }),
+      subscribe: jest.fn(() => () => undefined),
+      subscribeEvents: jest.fn(() => () => undefined),
+      triggerSyncNow: jest.fn(),
+      catchUpNow: jest.fn(async () => ({
+        status: 'caught_up' as const,
+        previousCursor: '1',
+        cursor: '2',
+        changesApplied: 0,
+        pagesFetched: 1,
+        changes: [],
+      })),
     };
     const emptyQueueSnapshot = {
       items: [],
@@ -1509,8 +1522,167 @@ describe('NotesScreen (live Notes App)', () => {
       refreshControl.props.onRefresh();
     });
 
-    await waitFor(() => expect(syncEngine.triggerSyncNow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(syncEngine.catchUpNow).toHaveBeenCalledTimes(1));
+    expect(syncEngine.triggerSyncNow).not.toHaveBeenCalled();
     expect(queueEngine.flush).toHaveBeenCalledWith({ ignoreBackoff: true });
     await waitFor(() => expect(server.count('GET', '/api/v1/notes')).toBeGreaterThan(listFetchesBefore));
+  });
+
+  it('opens Notes list and folders instantaneously from cache.db even when online, then reconciles quietly once the server responds (#1331)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-instant-list-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    let releaseLiveRequests: (() => void) | undefined;
+    try {
+      await cacheStore.setValue(NOTES_FOLDERS_SNAPSHOT_KEY, {
+        items: [
+          { id: 'itm_notes', name: 'Notes', path: 'Notes' },
+          { id: 'itm_ideas', name: 'Ideas', path: 'Notes/Ideas' },
+        ],
+        note_counts: [
+          { folder_id: 'itm_notes', count: 1 },
+          { folder_id: 'itm_ideas', count: 1 },
+        ],
+        pinned_count: 1,
+      });
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_cached_1',
+          title: 'Cached Draft',
+          name: 'Cached Draft.md',
+          path: 'Notes/Cached Draft.md',
+          relPath: 'Cached Draft.md',
+          parentId: 'itm_notes',
+          noteFolderId: 'itm_notes',
+          inNoteFolder: true,
+          pinned: true,
+          tags: ['cached'],
+          content: 'Cached preview line',
+          etag: '"e1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+        {
+          noteId: 'nte_cached_2',
+          title: 'Cached Idea',
+          name: 'Cached Idea.md',
+          path: 'Notes/Ideas/Cached Idea.md',
+          relPath: 'Ideas/Cached Idea.md',
+          parentId: 'itm_ideas',
+          noteFolderId: 'itm_notes',
+          inNoteFolder: true,
+          pinned: false,
+          tags: ['idea'],
+          content: 'Idea preview',
+          etag: '"e2"',
+          modifiedAt: '2026-12-19T09:00:00Z',
+        },
+      ]);
+
+      const server = createFakeNotesServer();
+      const gate = new Promise<void>((resolve) => {
+        releaseLiveRequests = resolve;
+      });
+      const gatedApiClient = {
+        ...server.apiClient,
+        GET: jest.fn(async (route: string, init?: unknown) => {
+          if (route === '/api/v1/notes' || route === '/api/v1/notes/folders') {
+            await gate;
+          }
+          return (server.apiClient.GET as (r: string, i?: unknown) => Promise<unknown>)(route, init);
+        }),
+      } as unknown as NotesScreenProps['apiClient'];
+
+      await renderNotes(
+        { width: 390, height: 844 },
+        { apiClient: gatedApiClient, cacheStore, isOffline: false },
+      );
+
+      // Cached rows appear immediately even though online GET /api/v1/notes & /notes/folders are still pending!
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_cached_1')).toBeTruthy());
+      expect(screen.getByTestId('note-row-nte_cached_2')).toBeTruthy();
+
+      // Release network requests -> live server rows quietly replace cached list!
+      releaseLiveRequests?.();
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+      expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy();
+    } finally {
+      releaseLiveRequests?.();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not flash a false empty state for an undownloaded folder while online list fetch is still pending (L4)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-undownloaded-folder-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    let releaseFolderList: (() => void) | undefined;
+    try {
+      await cacheStore.setValue(NOTES_FOLDERS_SNAPSHOT_KEY, {
+        items: [
+          { id: 'itm_notes', name: 'Notes', path: 'Notes' },
+          { id: 'itm_ideas', name: 'Ideas', path: 'Notes/Ideas' },
+        ],
+        note_counts: [
+          { folder_id: 'itm_notes', count: 1 },
+          { folder_id: 'itm_ideas', count: 1 },
+        ],
+        pinned_count: 0,
+      });
+      // Only root note is cached; `itm_ideas` has no downloaded notes in `cache.db` yet.
+      await upsertNotesOfflineText(cacheStore, [
+        {
+          noteId: 'nte_cached_root',
+          title: 'Root Note',
+          name: 'Root Note.md',
+          path: 'Notes/Root Note.md',
+          relPath: 'Root Note.md',
+          parentId: 'itm_notes',
+          noteFolderId: 'itm_notes',
+          inNoteFolder: true,
+          pinned: false,
+          tags: [],
+          content: 'Root body',
+          etag: '"e1"',
+          modifiedAt: '2026-12-20T09:00:00Z',
+        },
+      ]);
+
+      const server = createFakeNotesServer();
+      const folderGate = new Promise<void>((resolve) => {
+        releaseFolderList = resolve;
+      });
+      const gatedApiClient = {
+        ...server.apiClient,
+        GET: jest.fn(async (route: string, init?: { params?: { query?: { parent_id?: string } } }) => {
+          if (route === '/api/v1/notes' && init?.params?.query?.parent_id === 'itm_ideas') {
+            await folderGate;
+          }
+          return (server.apiClient.GET as (r: string, i?: unknown) => Promise<unknown>)(route, init);
+        }),
+      } as unknown as NotesScreenProps['apiClient'];
+
+      await renderNotes(
+        { width: 390, height: 844 },
+        { apiClient: gatedApiClient, cacheStore, isOffline: false },
+      );
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+
+      // Switch to `Ideas` folder whose notes aren't in cache.db yet: should stay loading (no false empty state).
+      await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+      await fireEvent.press(screen.getByTestId('notes-folder-itm_ideas'));
+      await waitFor(() => expect(screen.queryByTestId('notes-empty-state')).toBeNull());
+
+      releaseFolderList?.();
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+    } finally {
+      releaseFolderList?.();
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

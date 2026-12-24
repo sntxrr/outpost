@@ -525,7 +525,7 @@ export function EmailDrawerContent({
         },
         {
           id: 'delete',
-          label: 'Delete folder',
+          label: 'Delete permanently',
           icon: Trash2,
           tone: 'danger',
           destructive: true,
@@ -1103,7 +1103,7 @@ export function EmailDrawerContent({
         visible={confirmDialog !== null}
         title={
           confirmDialog?.kind === 'delete'
-            ? `Delete "${confirmDialog.folder.display_name}"?`
+            ? `Delete "${confirmDialog.folder.display_name}" permanently?`
             : confirmDialog?.folder.role === 'spam'
               ? 'Empty Spam?'
               : 'Empty Trash?'
@@ -1113,7 +1113,13 @@ export function EmailDrawerContent({
             ? 'This permanently removes the custom folder from the server.'
             : 'All messages in this folder will be permanently deleted. This cannot be undone.'
         }
-        confirmLabel={confirmDialog?.kind === 'delete' ? 'Delete' : 'Empty permanently'}
+        confirmLabel={
+          confirmDialog?.kind === 'delete'
+            ? 'Delete permanently'
+            : confirmDialog?.folder.role === 'spam'
+              ? 'Empty Spam'
+              : 'Empty Trash'
+        }
         destructive
         busy={busy}
         error={dialogError}

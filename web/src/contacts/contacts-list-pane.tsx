@@ -123,7 +123,7 @@ const contactContextActions = defineContextMenuActions<ContactContextTarget>([
   },
   {
     id: 'delete',
-    label: 'Delete',
+    label: 'Move to Trash',
     scope: 'batch',
     tone: 'danger',
     separatorBefore: true,
@@ -159,7 +159,7 @@ export interface ContactsListPaneProps {
   onSortChange: (sort: ContactSort) => void;
   onOpenLists: () => void;
   onImported: (bookID: string) => void;
-  onSelectSearchHit: (id: string, book: string, trashed?: boolean) => void;
+  onSelectSearchHit: (id: string, book: string, trashed?: boolean, addressBookTrashID?: string) => void;
   onExportSelected: (ids: string[]) => void;
   onOpenBulkDialog: (dialog: BulkDialogState) => void;
   onOpenMergeDialog: (contacts: SelectedContact[]) => void;
@@ -342,7 +342,7 @@ export function ContactsListPane({
                 if (noDestination) return;
                 onOpenBulkDialog({ action: 'move', contacts: selectedContacts });
               }} />}
-            {writableSource && <IconButton icon={Trash2} label="Delete" tone="danger" disabled={busy || !selectedContacts.length}
+            {writableSource && <IconButton icon={Trash2} label="Move to Trash" tone="danger" disabled={busy || !selectedContacts.length}
               onClick={() => onOpenBulkDialog({ action: 'delete', contacts: selectedContacts })} />}
             <Menu side="bottom" align="end" trigger={<MenuTrigger render={<IconButton ref={moreForSelectionRef} icon={Ellipsis}
               label="More for selected contacts" disabled={busy} />} />}>

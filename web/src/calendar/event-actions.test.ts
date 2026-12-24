@@ -220,7 +220,7 @@ describe('calendar event action rules', () => {
       'Add to Tasks: New task',
       'Add to a task…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
 
     const recurringEntries = resolveContextMenuEntries(calendarEventContextActions, {
@@ -235,7 +235,7 @@ describe('calendar event action rules', () => {
       'Add to Tasks: New task',
       'Add to a task…',
       '---',
-      'Delete',
+      'Move to Trash',
     ]);
 
     const readOnlyEntries = resolveContextMenuEntries(calendarEventContextActions, {

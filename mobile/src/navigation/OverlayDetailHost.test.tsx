@@ -2509,7 +2509,15 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     expect(layoutSource).toContain("import('../../src/screens/notes/NoteOverlayPane')");
     expect(layoutSource).toContain("import('../../src/screens/drive/DriveOverlayPreview')");
 
+    const repoRoot = path.resolve(mobileRoot, '..');
+    const pureNotesCoreSubpaths: Readonly<Record<string, string>> = {
+      '@outpost/notes-editor-core/tags': path.join(repoRoot, 'packages/notes-editor-core/src/tags.ts'),
+      '@outpost/notes-editor-core/session': path.join(repoRoot, 'packages/notes-editor-core/src/note-session.ts'),
+    };
     const resolveLocalModule = (fromFile: string, specifier: string): string | null => {
+      if (specifier in pureNotesCoreSubpaths) {
+        return pureNotesCoreSubpaths[specifier]!;
+      }
       let base: string;
       if (specifier.startsWith('@/')) {
         base = path.resolve(mobileRoot, 'src', specifier.slice(2));
@@ -2554,8 +2562,20 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const visited = new Set<string>();
     const queue: string[] = [layoutPath];
     const forbiddenHits: string[] = [];
+    // Pure-TS `@outpost/notes-editor-core/tags` and `/session` subpaths are walked
+    // above to prove they stay transitively free of CodeMirror / Lezer parsers;
+    // the root barrel and all other `notes-editor-core` subpaths remain forbidden.
     const forbiddenPattern =
-      /(?:markdown-editor|notes-editor-core|TaskDetailPane|CalendarEventDetailPane|NoteOverlayPane|NoteEditorPane|DriveOverlayPreview|DriveNativePreview|@codemirror\/|@lezer\/markdown)/;
+      /(?:markdown-editor|TaskDetailPane|CalendarEventDetailPane|NoteOverlayPane|NoteEditorPane|DriveOverlayPreview|DriveNativePreview|@codemirror\/|@lezer\/markdown)/;
+    const isForbiddenSpecifier = (spec: string): boolean => {
+      if (spec in pureNotesCoreSubpaths) {
+        return false;
+      }
+      if (spec.includes('notes-editor-core')) {
+        return true;
+      }
+      return forbiddenPattern.test(spec);
+    };
 
     while (queue.length > 0) {
       const current = queue.pop()!;
@@ -2565,14 +2585,15 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       visited.add(current);
       const code = await readFile(current, 'utf8');
       for (const spec of extractStaticSpecifiers(code)) {
-        if (forbiddenPattern.test(spec)) {
+        if (isForbiddenSpecifier(spec)) {
           forbiddenHits.push(`${path.relative(mobileRoot, current)} -> ${spec}`);
         }
         const resolved = resolveLocalModule(current, spec);
         if (resolved && !visited.has(resolved)) {
-          if (forbiddenPattern.test(path.relative(mobileRoot, resolved))) {
+          const relPath = path.relative(mobileRoot, resolved);
+          if (forbiddenPattern.test(relPath)) {
             forbiddenHits.push(
-              `${path.relative(mobileRoot, current)} -> ${path.relative(mobileRoot, resolved)}`,
+              `${path.relative(mobileRoot, current)} -> ${relPath}`,
             );
           }
           queue.push(resolved);

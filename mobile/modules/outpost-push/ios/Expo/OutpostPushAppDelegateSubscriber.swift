@@ -31,6 +31,11 @@ private final class FinishOnceFlag: @unchecked Sendable {
 /// - Registers for APNs device tokens and caches token + `aps-environment`.
 /// - Handles silent background pushes (`op: "challenge"` and `op: "sweep"`)
 ///   within a bounded 25-second cooperative cancellation budget.
+/// - Wakes Outpost's headless JS background mail sync runner on visible
+///   new-mail `op: "notify"` APNs payloads carrying `"content-available": 1`
+///   (distinct from `ADR-0026`'s 20-minute `sweep` cooldown, honoring the 3s
+///   auth-refresh lock in JS, and never opening SQLite in native code or the
+///   Notification Service Extension per `ADR-0036`).
 /// - Installs a `UNUserNotificationCenterDelegate` (preserving and chaining any
 ///   existing delegate such as `expo-notifications`) to suppress redundant OS
 ///   banners for remote Outpost pushes when JS is listening for
@@ -38,12 +43,31 @@ private final class FinishOnceFlag: @unchecked Sendable {
 ///   (`onNotificationTap`) without interfering with local reminders.
 public final class OutpostPushAppDelegateSubscriber: ExpoAppDelegateSubscriber, UNUserNotificationCenterDelegate {
   private static let silentPushBudgetSeconds: TimeInterval = 25
+  private static let backgroundTasksExpiredNotification = Notification.Name(
+    "com.tumbleweedlabs.outpost.backgroundrefresh.onTasksExpired"
+  )
 
   private let core = OutpostPushCore.shared
   private let silentQueue = DispatchQueue(
     label: "com.tumbleweedlabs.outpost.push.silent-handler",
     qos: .userInitiated,
     attributes: .concurrent
+  )
+  private lazy var newMailWakeQueue = PushNewMailWakeQueue(
+    queue: silentQueue,
+    execute: { request, done in
+      guard let taskService = OutpostPushTaskServiceHelper.sharedTaskService() else {
+        done(.noData)
+        return
+      }
+      taskService.runTasks(
+        with: EXTaskLaunchReasonBackgroundFetch,
+        userInfo: request.toTaskUserInfo(platform: "ios")
+      ) { fetchResult in
+        let mapped = PushNewMailWakeFetchResult(rawValue: Int(fetchResult.rawValue)) ?? .noData
+        done(mapped)
+      }
+    }
   )
   private weak var chainedNotificationDelegate: UNUserNotificationCenterDelegate?
 
@@ -74,12 +98,28 @@ public final class OutpostPushAppDelegateSubscriber: ExpoAppDelegateSubscriber, 
 
   public func application(
     _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    core.eventRouter.recordApnsRegistrationError(error)
+  }
+
+  public func application(
+    _ application: UIApplication,
     didReceiveRemoteNotification userInfo: [AnyHashable: Any],
     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
   ) {
-    guard PushEventRouter.silentOperation(from: userInfo) != nil else {
+    let route = core.routeRemoteNotification(userInfo: userInfo)
+    switch route {
+    case .ignored:
       completionHandler(.noData)
       return
+
+    case .newMailSyncWake(let wakeRequest):
+      handleNewMailSyncWake(wakeRequest, completionHandler: completionHandler)
+      return
+
+    case .silentChallenge, .silentSweep:
+      break
     }
 
     let cancelToken = RefreshCancelToken()
@@ -134,6 +174,32 @@ public final class OutpostPushAppDelegateSubscriber: ExpoAppDelegateSubscriber, 
       }
       finishOnce(fetchResult)
     }
+  }
+
+  private func handleNewMailSyncWake(
+    _ wakeRequest: PushNewMailWakeRequest,
+    completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    newMailWakeQueue.enqueue(
+      request: wakeRequest,
+      budgetSeconds: Self.silentPushBudgetSeconds,
+      onExpire: { expiredRequest in
+        NotificationCenter.default.post(
+          name: Self.backgroundTasksExpiredNotification,
+          object: nil,
+          userInfo: [
+            "trigger": PushNewMailWakeRequest.taskTrigger,
+            "reference": expiredRequest.reference,
+          ]
+        )
+      },
+      completion: { result in
+        let fetchResult = UIBackgroundFetchResult(rawValue: UInt(result.rawValue)) ?? .noData
+        DispatchQueue.main.async {
+          completionHandler(fetchResult)
+        }
+      }
+    )
   }
 
   // MARK: - UNUserNotificationCenterDelegate

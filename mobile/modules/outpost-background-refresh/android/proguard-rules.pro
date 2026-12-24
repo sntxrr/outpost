@@ -1,0 +1,2 @@
+-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshConsumer { *; }
+-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshWorker { *; }

@@ -98,7 +98,7 @@ func TestCalendarSearchFTSQueryPlans(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		query, args := buildCalendarSearchQuery(wsID, tc.match, tc.calendarID, tc.hasTerms, false, tc.window, tc.hasCursor, -1.5, cursorID, "", 20)
+		query, args := buildCalendarSearchQuery(wsID, tc.match, tc.calendarID, tc.hasTerms, false, "", tc.window, tc.hasCursor, -1.5, cursorID, "", 20)
 		assertCalendarFTSQueryPlan(t, store, tc.name, tc.calendarID != "", query, args...)
 	}
 }

@@ -30,7 +30,7 @@
     @apply items-center gap-3 py-3;
   }
 
-  .push-device-row[data-paused="true"] .push-device-info {
+  .push-device-row[data-paused="true"] :is(.push-device-icon, .push-device-title > strong, .push-device-meta) {
     opacity: 0.78;
   }
 
@@ -84,6 +84,26 @@
     color: var(--accent-text);
   }
 
+  .push-device-pill {
+    @apply inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium;
+    white-space: nowrap;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-muted);
+  }
+
+  .push-device-pill[data-tone="warn"] {
+    color: var(--status-warn);
+    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-subtle));
+    border-color: color-mix(in oklab, var(--status-warn) 44%, var(--border-hairline));
+  }
+
+  .push-device-pill[data-tone="err"] {
+    color: var(--status-err);
+    background: color-mix(in oklab, var(--status-err) 12%, var(--bg-subtle));
+    border-color: color-mix(in oklab, var(--status-err) 42%, var(--border-hairline));
+  }
+
   .push-device-meta {
     @apply m-0 text-xs;
   }
@@ -127,9 +147,19 @@
     background: var(--bg-elevated);
   }
 
-  :root[data-surface="hybrid"] .push-device-icon {
-    background: var(--bg-subtle);
+  :root[data-surface="inset"] .push-device-pill[data-tone="warn"] {
+    background: color-mix(in oklab, var(--status-warn) 14%, var(--bg-elevated));
   }
+
+  :root[data-surface="inset"] .push-device-pill[data-tone="err"] {
+    background: color-mix(in oklab, var(--status-err) 12%, var(--bg-elevated));
+  }
+
+  :root[data-surface="inset"] .push-device-pill[data-tone="muted"] {
+    background: var(--bg-elevated);
+  }
+
+  /* Hybrid inherits the base --bg-subtle surfaces above (distinct from Inset's --bg-elevated and Flat's --bg-canvas). */
 
   :root[data-surface="flat"] .push-device-icon {
     border-radius: 0.25rem;
@@ -137,12 +167,28 @@
   }
 
   :root[data-surface="flat"] .push-device-kind,
-  :root[data-surface="flat"] .push-device-current {
+  :root[data-surface="flat"] .push-device-current,
+  :root[data-surface="flat"] .push-device-pill {
     border-radius: 0.25rem;
   }
 
   :root[data-surface="flat"] .push-device-kind[data-kind="browser"] {
     background: var(--bg-canvas);
+  }
+
+  :root[data-surface="flat"] .push-device-pill[data-tone="warn"] {
+    background: color-mix(in oklab, var(--status-warn) 12%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-warn) 56%, var(--border-strong));
+  }
+
+  :root[data-surface="flat"] .push-device-pill[data-tone="err"] {
+    background: color-mix(in oklab, var(--status-err) 10%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-err) 54%, var(--border-strong));
+  }
+
+  :root[data-surface="flat"] .push-device-pill[data-tone="muted"] {
+    background: var(--bg-canvas);
+    border-color: var(--border-strong);
   }
 
   /* Single Phone look (<768px or touch <500px tall): edge-to-edge hairlines, 44px touch targets. */
@@ -185,7 +231,8 @@
   @media (forced-colors: active) {
     .push-device-icon,
     .push-device-kind,
-    .push-device-current {
+    .push-device-current,
+    .push-device-pill {
       border: 1px solid CanvasText;
     }
   }

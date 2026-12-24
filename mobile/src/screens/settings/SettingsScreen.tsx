@@ -271,6 +271,10 @@ export function SettingsScreen({
             syncEngine={mobileRuntime?.syncEngine ?? undefined}
             queueEngine={mobileRuntime?.queueEngine ?? undefined}
             queueRegistry={mobileRuntime?.queueRegistry ?? undefined}
+            startupStorageError={mobileRuntime?.startupStorageError ?? null}
+            startupStorageErrors={mobileRuntime?.startupStorageErrors}
+            retryingStartupStorage={mobileRuntime?.retryingStartupStorage}
+            onRetryStartupStorage={mobileRuntime?.retryStartupStorage}
           />
         );
       case 'appearance':

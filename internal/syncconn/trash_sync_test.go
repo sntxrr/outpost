@@ -274,6 +274,173 @@ func TestSyncedCalendarAndContactsTrashOutboxAndDisconnect(t *testing.T) {
 	}
 }
 
+func TestSyncedAddressBookDisconnectRemoveDataPurgesContactTrash(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+	ctx := t.Context()
+	wsID := env.workspaceID
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	bookID := id.MustNew(id.PrefixAddressBook)
+	bookCollID := id.MustNew(id.PrefixSyncCollection)
+
+	var liveCnt, trashedCnt sqlcgen.Contact
+	err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateAddressBook(ctx, sqlcgen.CreateAddressBookParams{
+			ID: bookID, WorkspaceID: wsID, Name: "Synced Account Book", Slug: "synced-account-book", Color: "#3b82f6",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE address_books SET sync_connection_id = ? WHERE id = ?`, connID, bookID); err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID: bookCollID, ConnectionID: connID, WorkspaceID: wsID, Pillar: "contacts",
+			Href: "/contacts/alice/remove/", RemoteName: "Synced Account Book", RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE dav_collections SET address_book_id = ? WHERE id = ?`, bookID, bookCollID); err != nil {
+			return err
+		}
+		liveName, trashedName := "LiveSynced", "TrashedSynced"
+		var cerr error
+		liveCnt, cerr = env.contacts.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, bookID, contacts.Edit{FirstName: &liveName})
+		if cerr != nil {
+			return cerr
+		}
+		trashedCnt, cerr = env.contacts.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, bookID, contacts.Edit{FirstName: &trashedName})
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("seed synced book: %v", err)
+	}
+
+	userOrigin := contacts.OriginUser(env.userID)
+	if err := env.contacts.DeleteContact(ctx, env.principal, userOrigin, trashedCnt.ID, contacts.ContactETag(trashedCnt.ID, trashedCnt.Version)); err != nil {
+		t.Fatalf("trash synced contact: %v", err)
+	}
+
+	preview, err := env.svc.PreviewDisconnect(ctx, wsID, connID)
+	if err != nil {
+		t.Fatalf("PreviewDisconnect: %v", err)
+	}
+	if err := env.svc.DisconnectConnection(ctx, env.principal, connID, preview.Events, preview.Contacts, false); err != nil {
+		t.Fatalf("DisconnectConnection(keepCopies=false): %v", err)
+	}
+
+	// Verify zero orphaned rows across live contacts, contact_trash, address_book_trash, and contact_trash_fts.
+	for _, check := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"live contacts", `SELECT COUNT(*) FROM contacts WHERE id IN (?, ?)`, []any{liveCnt.ID, trashedCnt.ID}},
+		{"contact_trash", `SELECT COUNT(*) FROM contact_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"address_book_trash", `SELECT COUNT(*) FROM address_book_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"contact_trash_fts", `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ?`, []any{trashedCnt.ID}},
+	} {
+		var count int
+		if err := env.store.Reader().QueryRowContext(ctx, check.query, check.args...).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", check.name, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count after disconnect(keepCopies=false) = %d, want 0", check.name, count)
+		}
+	}
+}
+
+func TestSyncedCalendarDisconnectRemoveDataPurgesCalendarEventTrash(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+	ctx := t.Context()
+	wsID := env.workspaceID
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	calID := id.MustNew(id.PrefixCalendar)
+	calCollID := id.MustNew(id.PrefixSyncCollection)
+
+	var liveEvt, trashedEvt sqlcgen.CalendarEvent
+	err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateCalendar(ctx, sqlcgen.CreateCalendarParams{
+			ID: calID, WorkspaceID: wsID, Slug: "synced-remove-cal", Name: "Synced Remove Cal", Color: "#2563eb",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE calendars SET sync_connection_id = ? WHERE id = ?`, connID, calID); err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID: calCollID, ConnectionID: connID, WorkspaceID: wsID, Pillar: "calendar",
+			Href: "/calendars/alice/remove/", RemoteName: "Synced Remove Cal", RemoteColor: "#2563eb", RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE dav_collections SET calendar_id = ? WHERE id = ?`, calID, calCollID); err != nil {
+			return err
+		}
+		liveSummary, trashedSummary := "LiveSyncedEvent", "TrashedSyncedEvent"
+		start1, end1 := "2027-03-16T09:00:00", "2027-03-16T10:00:00"
+		start2, end2 := "2027-03-17T09:00:00", "2027-03-17T10:00:00"
+		var cerr error
+		liveEvt, cerr = env.cal.CreateEventTx(ctx, q, calendar.OriginProviderMirror(), wsID, calID, "", calendar.Fields{
+			Summary: &liveSummary, Start: &start1, End: &end1,
+		})
+		if cerr != nil {
+			return cerr
+		}
+		trashedEvt, cerr = env.cal.CreateEventTx(ctx, q, calendar.OriginProviderMirror(), wsID, calID, "", calendar.Fields{
+			Summary: &trashedSummary, Start: &start2, End: &end2,
+		})
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("seed synced calendar: %v", err)
+	}
+
+	userOrigin := calendar.OriginUser(env.userID, calendar.InvitationOptions{})
+	if err := env.cal.DeleteEvent(ctx, env.principal, userOrigin, trashedEvt.ID, calendar.CollectionETag(trashedEvt.ID, trashedEvt.Version), calendar.EventScope{}); err != nil {
+		t.Fatalf("trash synced event: %v", err)
+	}
+
+	preview, err := env.svc.PreviewDisconnect(ctx, wsID, connID)
+	if err != nil {
+		t.Fatalf("PreviewDisconnect: %v", err)
+	}
+	if err := env.svc.DisconnectConnection(ctx, env.principal, connID, preview.Events, preview.Contacts, false); err != nil {
+		t.Fatalf("DisconnectConnection(keepCopies=false): %v", err)
+	}
+
+	for _, check := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"live events", `SELECT COUNT(*) FROM calendar_events WHERE id IN (?, ?)`, []any{liveEvt.ID, trashedEvt.ID}},
+		{"calendar_event_trash", `SELECT COUNT(*) FROM calendar_event_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"calendar_trash", `SELECT COUNT(*) FROM calendar_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"calendar_trash_fts", `SELECT COUNT(*) FROM calendar_trash_fts WHERE event_id = ?`, []any{trashedEvt.ID}},
+	} {
+		var count int
+		if err := env.store.Reader().QueryRowContext(ctx, check.query, check.args...).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", check.name, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count after disconnect(keepCopies=false) = %d, want 0", check.name, count)
+		}
+	}
+}
+
 func TestSyncedTrashRestorePendingDeleteUIDClashAllocatesFreshID(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t, nil)
@@ -430,5 +597,192 @@ func TestSyncedTrashRestorePendingDeleteUIDClashAllocatesFreshID(t *testing.T) {
 	})
 	if err != nil || newCntPush.Op != syncconn.PushPut || newCntPush.Href == oldCntPush.Href {
 		t.Fatalf("expected separate contact PushPut at new href, got %+v err=%v", newCntPush, err)
+	}
+}
+
+func TestSyncedCalDAVPartialTrashReattachAndPendingOutboxSafety(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+	ctx := t.Context()
+	wsID := env.workspaceID
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	calID := id.MustNew(id.PrefixCalendar)
+	calCollID := id.MustNew(id.PrefixSyncCollection)
+
+	err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateCalendar(ctx, sqlcgen.CreateCalendarParams{
+			ID: calID, WorkspaceID: wsID, Slug: "caldav-partial", Name: "CalDAV Work", Color: "#2563eb",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE calendars SET sync_connection_id = ? WHERE id = ?`, connID, calID); err != nil {
+			return err
+		}
+		if _, err := q.UpsertDAVCollection(ctx, sqlcgen.UpsertDAVCollectionParams{
+			ID: calCollID, ConnectionID: connID, WorkspaceID: wsID, Pillar: "calendar",
+			Href: "/calendars/alice/partial/", RemoteName: "CalDAV Work", RemoteColor: "#2563eb", RemoteWritable: true,
+		}); err != nil {
+			return err
+		}
+		_, err := q.DB().ExecContext(ctx, `UPDATE dav_collections SET calendar_id = ? WHERE id = ?`, calID, calCollID)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed caldav collection: %v", err)
+	}
+
+	summary := "CalDAV Daily"
+	start := "2027-06-01T09:00:00"
+	end := "2027-06-01T10:00:00"
+	tz := "UTC"
+	var series sqlcgen.CalendarEvent
+	err = env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		series, err = env.cal.CreateEventTx(ctx, q, calendar.OriginProviderMirror(), wsID, calID, "", calendar.Fields{
+			Summary:  &summary,
+			Start:    &start,
+			End:      &end,
+			Timezone: &tz,
+			Recurrence: &calendar.RecurrenceRule{
+				Frequency: "DAILY",
+				Count:     5,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		return q.UpsertDAVObject(ctx, sqlcgen.UpsertDAVObjectParams{
+			CollectionID: calCollID, Href: "/calendars/alice/partial/" + series.ID + ".ics",
+			Etag: `"dav-1"`, Kind: "event", EventID: sql.NullString{String: series.ID, Valid: true},
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed caldav series: %v", err)
+	}
+
+	userOrigin := calendar.OriginUser(env.userID, calendar.InvitationOptions{})
+
+	// 1. Delete "following" on CalDAV -> truncates series (queues PushPut) and creates Trash row.
+	delFollow, err := env.cal.DeleteEventWithResult(ctx, env.principal, userOrigin, series.ID, calendar.CollectionETag(series.ID, series.Version), calendar.EventScope{
+		Scope:        "following",
+		RecurrenceID: "2027-06-03T09:00:00Z",
+	}, calendar.EventFollowActionKeep)
+	if err != nil {
+		t.Fatalf("caldav following delete: %v", err)
+	}
+	push, err := env.store.Queries().GetCollectionPushForEvent(ctx, sqlcgen.GetCollectionPushForEventParams{
+		CollectionID: calCollID, EventID: series.ID,
+	})
+	if err != nil || push.Op != syncconn.PushPut {
+		t.Fatalf("expected PushPut after CalDAV following delete, got %+v err=%v", push, err)
+	}
+
+	// 2. Restore "following" on CalDAV -> re-attaches directly into intact parent series
+	//    restoring COUNT=5 and safely updating the pending PushPut in place!
+	restored, err := env.cal.RestoreTrashEvent(ctx, env.principal, delFollow.TrashID)
+	if err != nil {
+		t.Fatalf("caldav following restore: %v", err)
+	}
+	if restored.Row.ID != series.ID || restored.Row.Uid != series.Uid {
+		t.Fatalf("expected CalDAV following restore to re-attach into parent %s, got %+v", series.ID, restored.Row)
+	}
+	pushAfter, err := env.store.Queries().GetCollectionPushForEvent(ctx, sqlcgen.GetCollectionPushForEventParams{
+		CollectionID: calCollID, EventID: series.ID,
+	})
+	if err != nil || pushAfter.Op != syncconn.PushPut || pushAfter.Ical != restored.Row.Ical {
+		t.Fatalf("expected pending PushPut updated with restored iCal, got %+v err=%v", pushAfter, err)
+	}
+
+	// 3. Simulate completed CalDAV push (dav_pushes cleared, dav_objects ETag advanced),
+	//    then detach an override, delete that override occurrence, complete the push, and restore!
+	clearPushAndAdvanceETag := func(newETag string) {
+		t.Helper()
+		if err := env.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+			if err := q.DeleteDAVPush(ctx, sqlcgen.DeleteDAVPushParams{
+				CollectionID: calCollID,
+				Href:         "/calendars/alice/partial/" + series.ID + ".ics",
+			}); err != nil {
+				return err
+			}
+			return q.UpsertDAVObject(ctx, sqlcgen.UpsertDAVObjectParams{
+				CollectionID: calCollID,
+				Href:         "/calendars/alice/partial/" + series.ID + ".ics",
+				Etag:         newETag,
+				Kind:         "event",
+				EventID:      sql.NullString{String: series.ID, Valid: true},
+			})
+		}); err != nil {
+			t.Fatalf("advance caldav push %s: %v", newETag, err)
+		}
+	}
+	clearPushAndAdvanceETag(`"dav-2"`)
+
+	ovSummary := "CalDAV Special Override"
+	ovStart := "2027-06-02T14:00:00"
+	ovEnd := "2027-06-02T15:00:00"
+	edited, err := env.cal.EditEvent(ctx, env.principal, userOrigin, series.ID, calendar.CollectionETag(restored.Row.ID, restored.Row.Version), calendar.EventScope{
+		Scope:        "occurrence",
+		RecurrenceID: "2027-06-02T09:00:00Z",
+	}, calendar.Fields{
+		Summary: &ovSummary,
+		Start:   &ovStart,
+		End:     &ovEnd,
+	}, nil)
+	if err != nil {
+		t.Fatalf("edit caldav override: %v", err)
+	}
+	clearPushAndAdvanceETag(`"dav-3"`)
+
+	delOv, err := env.cal.DeleteEventWithResult(ctx, env.principal, userOrigin, series.ID, calendar.CollectionETag(edited.ID, edited.Version), calendar.EventScope{
+		Scope:        "occurrence",
+		RecurrenceID: "2027-06-02T09:00:00Z",
+	}, calendar.EventFollowActionKeep)
+	if err != nil {
+		t.Fatalf("delete caldav override occurrence: %v", err)
+	}
+	clearPushAndAdvanceETag(`"dav-4"`)
+
+	restoredOv, err := env.cal.RestoreTrashEvent(ctx, env.principal, delOv.TrashID)
+	if err != nil {
+		t.Fatalf("restore caldav override after completed push: %v", err)
+	}
+	if restoredOv.Row.ID != series.ID || restoredOv.Row.Uid != series.Uid {
+		t.Fatalf("expected CalDAV override restore to re-attach into %s, got %+v", series.ID, restoredOv.Row)
+	}
+	pushOv, err := env.store.Queries().GetCollectionPushForEvent(ctx, sqlcgen.GetCollectionPushForEventParams{
+		CollectionID: calCollID, EventID: series.ID,
+	})
+	if err != nil || pushOv.Op != syncconn.PushPut || pushOv.BaseEtag != `"dav-4"` {
+		t.Fatalf("expected fresh PushPut based on dav-4 after completed-push override restore, got %+v err=%v", pushOv, err)
+	}
+
+	// 4. Also verify completed-push following delete -> restore queues fresh PushPut on latest ETag.
+	clearPushAndAdvanceETag(`"dav-5"`)
+	delFollow2, err := env.cal.DeleteEventWithResult(ctx, env.principal, userOrigin, series.ID, calendar.CollectionETag(restoredOv.Row.ID, restoredOv.Row.Version), calendar.EventScope{
+		Scope:        "following",
+		RecurrenceID: "2027-06-04T09:00:00Z",
+	}, calendar.EventFollowActionKeep)
+	if err != nil {
+		t.Fatalf("caldav second following delete: %v", err)
+	}
+	clearPushAndAdvanceETag(`"dav-6"`)
+	restoredFollow2, err := env.cal.RestoreTrashEvent(ctx, env.principal, delFollow2.TrashID)
+	if err != nil {
+		t.Fatalf("caldav following restore after completed push: %v", err)
+	}
+	if restoredFollow2.Row.ID != series.ID {
+		t.Fatalf("expected CalDAV following restore after push to re-attach into %s, got %s", series.ID, restoredFollow2.Row.ID)
+	}
+	pushFollow2, err := env.store.Queries().GetCollectionPushForEvent(ctx, sqlcgen.GetCollectionPushForEventParams{
+		CollectionID: calCollID, EventID: series.ID,
+	})
+	if err != nil || pushFollow2.Op != syncconn.PushPut || pushFollow2.BaseEtag != `"dav-6"` {
+		t.Fatalf("expected fresh PushPut based on dav-6 after completed-push following restore, got %+v err=%v", pushFollow2, err)
 	}
 }

@@ -174,6 +174,52 @@ func (q *Queries) GetMailPOP3SeenByUIDL(ctx context.Context, arg GetMailPOP3Seen
 	return i, err
 }
 
+const getPOP3TrashSpamUsageForAccount = `-- name: GetPOP3TrashSpamUsageForAccount :one
+SELECT
+    a.id AS mail_account_id,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'trash' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS trash_bytes,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'spam' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS spam_bytes,
+    CAST(COALESCE(SUM(CASE WHEN m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS used_bytes
+FROM mail_accounts a
+LEFT JOIN mail_folders f
+  ON f.workspace_id = a.workspace_id
+ AND f.mail_account_id = a.id
+ AND f.role IN ('trash', 'spam')
+LEFT JOIN mail_messages m
+  ON m.workspace_id = f.workspace_id
+ AND m.folder_id = f.id
+WHERE a.workspace_id = ?1
+  AND a.id = ?2
+  AND a.protocol = 'pop3'
+GROUP BY a.id
+`
+
+type GetPOP3TrashSpamUsageForAccountParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	MailAccountID string `json:"mail_account_id"`
+}
+
+type GetPOP3TrashSpamUsageForAccountRow struct {
+	MailAccountID string `json:"mail_account_id"`
+	TrashBytes    int64  `json:"trash_bytes"`
+	SpamBytes     int64  `json:"spam_bytes"`
+	UsedBytes     int64  `json:"used_bytes"`
+}
+
+// Combined local Trash + Spam storage for one POP3 Mail Account in a Workspace.
+// Returns no rows when the account does not exist or is not a POP3 account.
+func (q *Queries) GetPOP3TrashSpamUsageForAccount(ctx context.Context, arg GetPOP3TrashSpamUsageForAccountParams) (GetPOP3TrashSpamUsageForAccountRow, error) {
+	row := q.db.QueryRowContext(ctx, getPOP3TrashSpamUsageForAccount, arg.WorkspaceID, arg.MailAccountID)
+	var i GetPOP3TrashSpamUsageForAccountRow
+	err := row.Scan(
+		&i.MailAccountID,
+		&i.TrashBytes,
+		&i.SpamBytes,
+		&i.UsedBytes,
+	)
+	return i, err
+}
+
 const insertMailPOP3Seen = `-- name: InsertMailPOP3Seen :one
 INSERT INTO mail_pop3_seen (
     workspace_id, mail_account_id, uidl, fingerprint, mail_message_id, downloaded_at, delete_requested
@@ -290,6 +336,63 @@ func (q *Queries) ListMailPOP3SeenByFingerprint(ctx context.Context, arg ListMai
 			&i.DownloadedAt,
 			&i.DeleteRequested,
 			&i.ServerDeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPOP3TrashSpamUsageForWorkspace = `-- name: ListPOP3TrashSpamUsageForWorkspace :many
+SELECT
+    a.id AS mail_account_id,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'trash' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS trash_bytes,
+    CAST(COALESCE(SUM(CASE WHEN f.role = 'spam' AND m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS spam_bytes,
+    CAST(COALESCE(SUM(CASE WHEN m.size_bytes > 0 THEN m.size_bytes ELSE 0 END), 0) AS INTEGER) AS used_bytes
+FROM mail_accounts a
+LEFT JOIN mail_folders f
+  ON f.workspace_id = a.workspace_id
+ AND f.mail_account_id = a.id
+ AND f.role IN ('trash', 'spam')
+LEFT JOIN mail_messages m
+  ON m.workspace_id = f.workspace_id
+ AND m.folder_id = f.id
+WHERE a.workspace_id = ?1
+  AND a.protocol = 'pop3'
+GROUP BY a.id
+`
+
+type ListPOP3TrashSpamUsageForWorkspaceRow struct {
+	MailAccountID string `json:"mail_account_id"`
+	TrashBytes    int64  `json:"trash_bytes"`
+	SpamBytes     int64  `json:"spam_bytes"`
+	UsedBytes     int64  `json:"used_bytes"`
+}
+
+// Combined local Trash + Spam storage (SUM(size_bytes) across RoleTrash and
+// RoleSpam) for every POP3 Mail Account in a Workspace. Accounts with no
+// messages in Trash or Spam still return a row with 0 bytes.
+func (q *Queries) ListPOP3TrashSpamUsageForWorkspace(ctx context.Context, workspaceID string) ([]ListPOP3TrashSpamUsageForWorkspaceRow, error) {
+	rows, err := q.db.QueryContext(ctx, listPOP3TrashSpamUsageForWorkspace, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPOP3TrashSpamUsageForWorkspaceRow{}
+	for rows.Next() {
+		var i ListPOP3TrashSpamUsageForWorkspaceRow
+		if err := rows.Scan(
+			&i.MailAccountID,
+			&i.TrashBytes,
+			&i.SpamBytes,
+			&i.UsedBytes,
 		); err != nil {
 			return nil, err
 		}

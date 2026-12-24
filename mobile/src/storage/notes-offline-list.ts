@@ -25,6 +25,7 @@ export interface NoteOfflineSummary {
   readonly contentBytes: number;
   readonly etag: string;
   readonly modifiedAt: string;
+  readonly lastOpenedMs: number;
 }
 
 type RawSummaryRow = {
@@ -41,6 +42,7 @@ type RawSummaryRow = {
   readonly content_bytes: number;
   readonly etag: string;
   readonly modified_at: string;
+  readonly last_opened_ms: number;
 };
 
 function parseTags(raw: string): string[] {
@@ -67,7 +69,7 @@ export async function listOfflineNoteSummaries(
     const rows = await db.getAll<RawSummaryRow>(
       `SELECT note_id, title, name, path, rel_path, parent_id, note_folder_id, pinned,
               tags_json, substr(content, 1, ?) AS content_prefix, content_bytes, etag,
-              modified_at
+              modified_at, last_opened_ms
        FROM notes_offline_text
        WHERE in_note_folder = 1
        ORDER BY pinned DESC, modified_ms DESC, note_id ASC`,
@@ -87,6 +89,7 @@ export async function listOfflineNoteSummaries(
       contentBytes: Number(row.content_bytes),
       etag: row.etag,
       modifiedAt: row.modified_at,
+      lastOpenedMs: Number(row.last_opened_ms ?? 0),
     }));
   });
 }

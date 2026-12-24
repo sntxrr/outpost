@@ -10,26 +10,104 @@ import { TASK_PENDING_ACTIONS } from './tasks-replay-rules';
 import type { BackgroundAuthSession } from './background-mail-send';
 
 /**
- * Unified periodic background refresh (Spec #1132, #1158).
+ * Unified periodic background refresh (Spec #1132, #1158, #1276, #1318).
+ *
+ * Driven by Outpost's native iOS (`BGAppRefreshTask` daytime + `BGProcessingTask`
+ * overnight/charging) and Android (`PeriodicWorkRequest`) schedulers, routing all
+ * SQLite writes through the single headless JS runtime (`ADR-0036`).
  *
  * One OS background wakeup runs, in order:
  * 1. `delta_catch_up`: `GET /api/v1/sync/changes` from the saved cursor.
- * 2. `read_prefetch`: text-only reads (Inbox first page, Calendar today ±7 days,
- *    open Tasks, the Scratchpad, changed Note text within the 500 MiB budget).
- * 3. `pending_flush`: safe, non-sending Pending Changes (Notes, Scratchpad, Tasks,
+ * 2. `pending_flush`: safe, non-sending Pending Changes (Notes, Scratchpad, Tasks,
  *    Mail triage, personal single Calendar events).
- * 4. `mail_send`: the existing 24-hour queued-mail send pass.
+ * 3. `mail_send`: the existing 24-hour queued-mail send pass. Running writes before
+ *    `read_prefetch` guarantees a long 1-year Mail backfill can never starve queued
+ *    email or offline edits when the OS ends the background wakeup (`ADR-0036`).
+ * 4. `read_prefetch`: passes `trigger` and `budget` (`short` for daytime ~30s
+ *    `BGAppRefreshTask` bursts vs `full` for overnight `BGProcessingTask` /
+ *    Android `PeriodicWorkRequest` backfill) to the configured prefetch handler
+ *    so prefetch implementations (e.g. #1322) can scope reads to the budget.
  *
- * Guards: nothing runs while the device is offline. On low battery (under 20%,
- * not charging) or in Low Power Mode, the reads (1, 2) wait for the next foreground
- * open, while the User's own writes (3, 4) still go out. The sign-in refresh waits
- * at most 3 seconds for the shared App Group lock; if the foreground app is
- * refreshing, this wakeup skips cleanly instead of queueing behind it.
+ * Guards: when the app is already open in the foreground (or becomes active
+ * between steps), defers immediately to the active foreground sync engine
+ * (`foreground_active`). Nothing runs while offline. On low battery (under 20%, not charging) or in Low Power Mode, reads (1, 2) wait
+ * for the next foreground open while the User's own writes (3, 4) still go out.
+ * The sign-in refresh waits at most 3 seconds for the shared App Group lock; if
+ * the foreground app is refreshing, this wakeup skips cleanly.
  */
 
 export const BACKGROUND_REFRESH_LOCK_TIMEOUT_MS = 3_000;
 /** Below this battery level (when not charging) background reads wait for the foreground. */
 export const BACKGROUND_REFRESH_LOW_BATTERY_LEVEL = 0.2;
+
+export type BackgroundRefreshTrigger =
+  | 'app_refresh'
+  | 'processing'
+  | 'periodic'
+  | 'push_new_mail'
+  | 'unknown';
+export type BackgroundRefreshBudget = 'short' | 'full';
+
+export interface PushNewMailWakePayload {
+  readonly reference: string;
+  readonly collapseId: string | null;
+  readonly eventType: 'mail';
+}
+
+export function parseBackgroundRefreshTrigger(data: unknown): BackgroundRefreshTrigger {
+  if (data !== null && typeof data === 'object' && 'trigger' in data) {
+    const raw = (data as { readonly trigger?: unknown }).trigger;
+    if (
+      raw === 'app_refresh' ||
+      raw === 'processing' ||
+      raw === 'periodic' ||
+      raw === 'push_new_mail'
+    ) {
+      return raw;
+    }
+  }
+  return 'unknown';
+}
+
+export function parsePushNewMailWakePayload(data: unknown): PushNewMailWakePayload | null {
+  if (data === null || typeof data !== 'object') {
+    return null;
+  }
+  const record = data as Record<string, unknown>;
+  if (record.trigger !== 'push_new_mail') {
+    return null;
+  }
+  const rawReference = typeof record.reference === 'string' ? record.reference.trim() : '';
+  if (!rawReference || /[\s\r\n#?/]/.test(rawReference)) {
+    return null;
+  }
+  const rawEventType =
+    typeof record.eventType === 'string'
+      ? record.eventType.trim().toLowerCase()
+      : typeof record.event_type === 'string'
+        ? record.event_type.trim().toLowerCase()
+        : 'mail';
+  if (rawEventType && rawEventType !== 'mail') {
+    return null;
+  }
+  const rawCollapseId =
+    typeof record.collapseId === 'string'
+      ? record.collapseId.trim()
+      : typeof record.collapse_id === 'string'
+        ? record.collapse_id.trim()
+        : '';
+  return {
+    reference: rawReference,
+    collapseId: rawCollapseId || null,
+    eventType: 'mail',
+  };
+}
+
+export function resolveBackgroundRefreshBudget(
+  trigger: BackgroundRefreshTrigger,
+): BackgroundRefreshBudget {
+  return trigger === 'app_refresh' || trigger === 'push_new_mail' ? 'short' : 'full';
+}
 
 export type BackgroundRefreshStepName =
   | 'delta_catch_up'
@@ -39,9 +117,9 @@ export type BackgroundRefreshStepName =
 
 export const BACKGROUND_REFRESH_STEP_ORDER: readonly BackgroundRefreshStepName[] = [
   'delta_catch_up',
-  'read_prefetch',
   'pending_flush',
   'mail_send',
+  'read_prefetch',
 ];
 
 export interface BackgroundRefreshConditions {
@@ -64,6 +142,8 @@ export interface BackgroundRefreshStepContext {
   readonly signal: AbortSignal;
   /** Same session, but every refresh waits at most `lockTimeoutMs` for the lock. */
   readonly authSession: BackgroundAuthSession;
+  readonly trigger: BackgroundRefreshTrigger;
+  readonly budget: BackgroundRefreshBudget;
 }
 
 export type BackgroundRefreshStepHandler = (
@@ -77,6 +157,9 @@ export type BackgroundRefreshStepHandlers = Partial<
 export interface RunBackgroundRefreshOptions {
   readonly authSession: BackgroundAuthSession;
   readonly steps: BackgroundRefreshStepHandlers;
+  readonly trigger?: BackgroundRefreshTrigger;
+  readonly isForeground?: () => boolean;
+  readonly onDeferToForeground?: () => void | Promise<void>;
   readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
   readonly signal?: AbortSignal;
   readonly lockTimeoutMs?: number;
@@ -85,6 +168,7 @@ export interface RunBackgroundRefreshOptions {
 }
 
 export type BackgroundRefreshSkipReason =
+  | 'foreground_active'
   | 'offline'
   | 'signed_out'
   | 'auth_lock_busy'
@@ -104,6 +188,8 @@ export interface BackgroundRefreshResult {
   readonly taskResult: 'success' | 'failed';
   readonly skippedReason: BackgroundRefreshSkipReason | null;
   readonly lowPower: boolean;
+  readonly trigger: BackgroundRefreshTrigger;
+  readonly budget: BackgroundRefreshBudget;
   readonly steps: readonly BackgroundRefreshStepOutcome[];
 }
 
@@ -137,6 +223,8 @@ export async function runBackgroundRefresh(
   options: RunBackgroundRefreshOptions,
 ): Promise<BackgroundRefreshResult> {
   const lockTimeoutMs = options.lockTimeoutMs ?? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS;
+  const trigger = options.trigger ?? 'unknown';
+  const budget = resolveBackgroundRefreshBudget(trigger);
   const controller = new AbortController();
   const outer = options.signal;
   const onOuterAbort = () => controller.abort();
@@ -154,12 +242,23 @@ export async function runBackgroundRefresh(
     taskResult,
     skippedReason: reason,
     lowPower,
+    trigger,
+    budget,
     steps: allSkipped(reason),
   });
 
   try {
     if (controller.signal.aborted) {
       return skip('aborted', 'failed');
+    }
+
+    if (options.isForeground?.()) {
+      try {
+        await options.onDeferToForeground?.();
+      } catch {
+        // Foreground sync deferral is best-effort and never fails the OS background schedule.
+      }
+      return skip('foreground_active', 'success', false);
     }
 
     let conditions = UNKNOWN_BACKGROUND_REFRESH_CONDITIONS;
@@ -207,9 +306,22 @@ export async function runBackgroundRefresh(
 
     const steps: BackgroundRefreshStepOutcome[] = [];
     let anyFailed = false;
+    let deferredForeground = false;
     for (const name of BACKGROUND_REFRESH_STEP_ORDER) {
       if (controller.signal.aborted) {
         steps.push({ name, status: 'skipped', reason: 'aborted' });
+        continue;
+      }
+      if (deferredForeground || options.isForeground?.()) {
+        if (!deferredForeground) {
+          deferredForeground = true;
+          try {
+            await options.onDeferToForeground?.();
+          } catch {
+            // Foreground sync deferral is best-effort and never fails the OS background schedule.
+          }
+        }
+        steps.push({ name, status: 'skipped', reason: 'foreground_active' });
         continue;
       }
       const handler = options.steps[name];
@@ -225,6 +337,8 @@ export async function runBackgroundRefresh(
         const outcome = await handler({
           signal: controller.signal,
           authSession: boundedAuthSession,
+          trigger,
+          budget,
         });
         if (outcome === 'failed') {
           anyFailed = true;
@@ -240,10 +354,17 @@ export async function runBackgroundRefresh(
     }
 
     const aborted = controller.signal.aborted;
+    const skippedReason: BackgroundRefreshSkipReason | null = aborted
+      ? 'aborted'
+      : deferredForeground
+        ? 'foreground_active'
+        : null;
     return {
       taskResult: anyFailed || aborted ? 'failed' : 'success',
-      skippedReason: aborted ? 'aborted' : null,
+      skippedReason,
       lowPower,
+      trigger,
+      budget,
       steps,
     };
   } finally {

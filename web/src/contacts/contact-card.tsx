@@ -240,7 +240,7 @@ export function ContactCard({ userID, card, readOnly, busy, trashed = false, bac
             {move && <MenuItem className="menu-item" disabled={busy} onClick={move}>Move to address book…</MenuItem>}
             {!readOnly && <>
               <MenuSeparator className="menu-separator" />
-              <MenuItem className="menu-item" data-tone="danger" disabled={busy} onClick={remove}>Delete</MenuItem>
+              <MenuItem className="menu-item" data-tone="danger" disabled={busy} onClick={remove}>Move to Trash</MenuItem>
             </>}
           </Menu>
         </div>

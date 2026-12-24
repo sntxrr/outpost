@@ -18,6 +18,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -205,7 +206,9 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	nowStr := db.FormatTime(s.clock.Now())
 	var revokedIDs, revokedMCPFamilies []string
 	var revokedFamilies []RevokedOAuthFamily
+	var pushChanges []wsync.Change
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if err := requireCurrentCredentials(ctx, q, in.UserID, uRow.AuthGeneration); err != nil {
 			return err
 		}
@@ -251,6 +254,8 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 				Reason:      OAuthTeardownReasonPasswordChanged,
 				ClientIP:    in.ClientIP,
 				NowStr:      nowStr,
+				Clock:       s.clock,
+				PushChanges: &pushChanges,
 				TxHook:      s.pushRelayTxHook(),
 			})
 			if lerr != nil {
@@ -263,7 +268,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			}); rerr != nil {
 				return rerr
 			}
-			if perr := deleteOtherPushSubscriptionsTx(ctx, q, in.UserID, in.SessionID); perr != nil {
+			if perr := deleteOtherPushSubscriptionsTx(ctx, q, s.clock, in.UserID, in.SessionID, &pushChanges); perr != nil {
 				return perr
 			}
 		}
@@ -308,5 +313,6 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	for _, family := range revokedMCPFamilies {
 		s.disconnectCredential(family, OAuthTeardownReasonPasswordChanged)
 	}
+	s.notifyWorkspaceChanges(pushChanges)
 	return nil
 }

@@ -3514,7 +3514,7 @@ export async function enqueueTaskDelete(
           localTaskId: postDiscardLink.localId,
           ...(postDiscardLink.serverId ? { serverTaskId: postDiscardLink.serverId } : {}),
         },
-        displayLabel: input.displayLabel ?? 'Delete task',
+        displayLabel: input.displayLabel ?? 'Move task to Trash',
         onAfterDurableCommit: input.onAfterDurableCommit,
       });
     }
@@ -3530,7 +3530,7 @@ export async function enqueueTaskDelete(
       ...(target.localTaskId ? { localTaskId: target.localTaskId } : {}),
       ...(target.serverTaskId ? { serverTaskId: target.serverTaskId } : {}),
     },
-    displayLabel: input.displayLabel ?? 'Delete task',
+    displayLabel: input.displayLabel ?? 'Move task to Trash',
     onAfterDurableCommit: input.onAfterDurableCommit,
   });
 }

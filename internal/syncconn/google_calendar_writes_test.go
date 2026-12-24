@@ -549,3 +549,108 @@ func TestGoogleCalendarSingleOccurrenceRSVPHTTP(t *testing.T) {
 		t.Fatalf("expected both Mar 22 and Mar 29 occurrences in page: seenMar22=%v seenMar29=%v", seenMar22, seenMar29)
 	}
 }
+
+// TestGoogleCalendarPartialTrashRestoreHTTP verifies both partial Trash restore
+// paths on a Google Calendar recurring series:
+//  1. Restoring a deleted single occurrence re-attaches cleanly by un-cancelling
+//     Google's cancelled instance without mutating master.recurrence (preserving
+//     sibling overrides).
+//  2. Restoring a deleted "this and following" tail ALWAYS falls back to an
+//     independent tail series with a fresh UID on Google Calendar so Outpost
+//     never mutates master.recurrence on the original series (which would risk
+//     dropping existing detached overrides on Google).
+func TestGoogleCalendarPartialTrashRestoreHTTP(t *testing.T) {
+	t.Parallel()
+	f := newGoogleWriteFixture(t)
+	w := f.twoWay
+	standup := subscriptionEvents(t, f.syncFixture)["Standup"]
+
+	// 1. Delete single occurrence Mar 29 -> cancels instance on Google and enters Calendar Trash.
+	delHeaders := apiclient.SameOriginHeaders(f.TI)
+	delHeaders["If-Match"] = standup.ETag
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodDelete,
+		scopedEventPath(standup.ID, "occurrence", "2027-03-29T13:00:00Z"), nil, f.AliceCookie, delHeaders)
+	apiclient.AssertStatus(t, resp, body, http.StatusNoContent, "")
+	occTrashID := resp.Header.Get("X-Outpost-Trash-Id")
+	if occTrashID == "" || occTrashID == standup.ID {
+		t.Fatalf("expected unique occurrence X-Outpost-Trash-Id, got %q", occTrashID)
+	}
+	w.awaitIdle(t)
+	if stored := f.google.get(googlePrimary, "standup_20270329T130000Z"); stored["status"] != "cancelled" {
+		t.Fatalf("Google did not cancel Mar 29 occurrence: %+v", stored)
+	}
+
+	// Restore Mar 29 occurrence -> re-attaches into parent and PATCHes Google instance back to confirmed
+	// WITHOUT touching master.recurrence (preserving the sibling moved override).
+	masterWritesBefore := 0
+	for _, req := range f.google.writes() {
+		if req.Path == googleEventPath(googlePrimary, "standup") {
+			masterWritesBefore++
+		}
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost,
+		"/api/v1/calendar/trash/"+occTrashID+"/restore", nil, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	restoredOcc := apiclient.Decode[httpapi.CalendarEventDocument](t, body)
+	if restoredOcc.ID != standup.ID {
+		t.Fatalf("expected Google single occurrence restore to re-attach into %s, got %s", standup.ID, restoredOcc.ID)
+	}
+	w.awaitIdle(t)
+	if stored := f.google.get(googlePrimary, "standup_20270329T130000Z"); stored["status"] != "confirmed" {
+		t.Fatalf("Google did not restore Mar 29 occurrence to confirmed: %+v", stored)
+	}
+	masterWritesAfter := 0
+	for _, req := range f.google.writes() {
+		if req.Path == googleEventPath(googlePrimary, "standup") {
+			masterWritesAfter++
+		}
+	}
+	if masterWritesAfter != masterWritesBefore {
+		t.Fatalf("restoring a Google single occurrence must not patch master.recurrence: master writes before=%d after=%d", masterWritesBefore, masterWritesAfter)
+	}
+
+	// 2. Delete "this and following" starting Mar 29 -> truncates series on Google and enters Trash.
+	current := f.event(t, standup.ID)
+	delHeaders["If-Match"] = current.ETag
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodDelete,
+		scopedEventPath(standup.ID, "following", "2027-03-29T13:00:00Z"), nil, f.AliceCookie, delHeaders)
+	apiclient.AssertStatus(t, resp, body, http.StatusNoContent, "")
+	followTrashID := resp.Header.Get("X-Outpost-Trash-Id")
+	if followTrashID == "" || followTrashID == standup.ID {
+		t.Fatalf("expected unique following X-Outpost-Trash-Id, got %q", followTrashID)
+	}
+	w.awaitIdle(t)
+
+	// Restore "following" on Google Calendar -> MUST fall back to an independent tail series with a fresh UID
+	// and insert it as a separate Google event without mutating master.recurrence on the original series!
+	masterWritesBeforeFollowRestore := 0
+	for _, req := range f.google.writes() {
+		if req.Path == googleEventPath(googlePrimary, "standup") {
+			masterWritesBeforeFollowRestore++
+		}
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost,
+		"/api/v1/calendar/trash/"+followTrashID+"/restore", nil, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	restoredTail := apiclient.Decode[httpapi.CalendarEventDocument](t, body)
+	if restoredTail.ID == standup.ID || strings.Contains(restoredTail.ICalendar, "UID:standup@google.com") || !restoredTail.Recurring {
+		t.Fatalf("expected Google following restore to fall back to independent recurring tail with fresh UID, got %+v", restoredTail)
+	}
+	w.awaitIdle(t)
+
+	masterWritesAfterFollowRestore := 0
+	for _, req := range f.google.writes() {
+		if req.Path == googleEventPath(googlePrimary, "standup") {
+			masterWritesAfterFollowRestore++
+		}
+	}
+	if masterWritesAfterFollowRestore != masterWritesBeforeFollowRestore {
+		t.Fatalf("restoring Google following tail must not mutate original master.recurrence: before=%d after=%d", masterWritesBeforeFollowRestore, masterWritesAfterFollowRestore)
+	}
+	if inserted := f.lastWriteTo(t, googleEventPath(googlePrimary, "")); inserted.Method != http.MethodPost {
+		t.Fatalf("expected independent Google POST insert for fallback tail series, got %+v", inserted)
+	}
+	if conn := f.connection(t); conn.PendingChanges != 0 || conn.FailedChanges != 0 || conn.Conflicts != 0 {
+		t.Fatalf("unexpected sync connection state after Google partial trash restores: %+v", conn)
+	}
+}

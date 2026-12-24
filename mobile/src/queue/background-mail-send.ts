@@ -4,6 +4,7 @@ import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-sto
 import {
   mergeCapabilities,
   normalizeCapabilities,
+  supportsUnifiedContacts,
   type CapabilitySource,
 } from '../auth/capabilities';
 import {
@@ -30,6 +31,7 @@ import {
 } from '../core/http';
 import {
   buildStorageLayout,
+  createDiskFullGuard,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
   createDurableWave2StagingStore,
@@ -58,11 +60,16 @@ import {
 import {
   BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
   isSafeBackgroundReplay,
+  parseBackgroundRefreshTrigger,
+  parsePushNewMailWakePayload,
   readDeviceBackgroundConditions,
   runBackgroundRefresh,
+  type BackgroundRefreshBudget,
   type BackgroundRefreshConditions,
   type BackgroundRefreshResult,
   type BackgroundRefreshStepHandlers,
+  type BackgroundRefreshTrigger,
+  type PushNewMailWakePayload,
 } from './background-refresh';
 import { registerCalendarReplayRules } from './calendar-replay-rules';
 import { registerContactsReplayRules } from './contacts-replay-rules';
@@ -82,14 +89,15 @@ import {
 
 export const BACKGROUND_MAIL_SEND_TASK_NAME = 'outpost-background-mail-send';
 export const DEFAULT_BACKGROUND_MAIL_SEND_MINIMUM_INTERVAL_MINUTES = 15;
+export const DEFAULT_BACKGROUND_PROCESSING_INTERVAL_MINUTES = 60;
 
-/** Mirrors `expo-background-task`'s `BackgroundTaskStatus` enum without eager native imports. */
+/** Mirrors `outpost-background-refresh`'s status enum without eager native imports. */
 export const BACKGROUND_TASK_STATUS = {
   Restricted: 1,
   Available: 2,
 } as const;
 
-/** Mirrors `expo-background-task`'s `BackgroundTaskResult` enum without eager native imports. */
+/** Result codes returned from JS task execution back to `expo-task-manager` / native schedulers. */
 export const BACKGROUND_TASK_RESULT = {
   Success: 1,
   Failed: 2,
@@ -98,17 +106,44 @@ export const BACKGROUND_TASK_RESULT = {
 export type BackgroundTaskResultCode =
   (typeof BACKGROUND_TASK_RESULT)[keyof typeof BACKGROUND_TASK_RESULT];
 
+export interface BackgroundTaskExecutionBody {
+  readonly data?: unknown;
+  readonly error?: unknown;
+  readonly executionInfo?: {
+    readonly eventId?: string;
+    readonly taskName?: string;
+    readonly appState?: string;
+  };
+}
+
+export interface BackgroundTaskRegisterOptions {
+  readonly minimumInterval?: number;
+  readonly processingInterval?: number;
+  readonly processingRequiresExternalPower?: boolean;
+}
+
+export interface BackgroundTaskExpirationEvent {
+  readonly trigger?: string;
+  readonly reference?: string;
+}
+
 export interface BackgroundMailSendTaskAdapter {
-  defineTask(taskName: string, executor: () => Promise<number>): void;
+  defineTask(
+    taskName: string,
+    executor: (body?: BackgroundTaskExecutionBody) => Promise<number>,
+  ): void;
   isTaskDefined(taskName: string): boolean;
   getStatusAsync(): Promise<number>;
   isTaskRegisteredAsync(taskName: string): Promise<boolean>;
+  getTaskOptionsAsync?(taskName: string): Promise<BackgroundTaskRegisterOptions | null>;
   registerTaskAsync(
     taskName: string,
-    options?: { readonly minimumInterval?: number },
+    options?: BackgroundTaskRegisterOptions,
   ): Promise<void>;
   unregisterTaskAsync(taskName: string): Promise<void>;
-  addExpirationListener?(listener: () => void): { remove(): void };
+  addExpirationListener?(
+    listener: (event?: BackgroundTaskExpirationEvent) => void,
+  ): { remove(): void };
 }
 
 export interface BackgroundAuthSession {
@@ -169,29 +204,52 @@ export type ActiveBackgroundMailSendProvider = () =>
   | Promise<RunBackgroundMailSendPassOptions | null>;
 
 interface ExpoTaskManagerLike {
-  defineTask(taskName: string, executor: () => Promise<unknown>): void;
+  defineTask(
+    taskName: string,
+    executor: (body?: BackgroundTaskExecutionBody) => Promise<unknown>,
+  ): void;
   isTaskDefined(taskName: string): boolean;
   isTaskRegisteredAsync(taskName: string): Promise<boolean>;
+  getTaskOptionsAsync?(taskName: string): Promise<BackgroundTaskRegisterOptions | null>;
 }
 
-interface ExpoBackgroundTaskLike {
+interface OutpostBackgroundRefreshLike {
   getStatusAsync(): Promise<number>;
   registerTaskAsync(
     taskName: string,
-    options?: { readonly minimumInterval?: number },
+    options?: BackgroundTaskRegisterOptions,
   ): Promise<void>;
   unregisterTaskAsync(taskName: string): Promise<void>;
-  addExpirationListener?(listener: () => void): { remove(): void };
+  addExpirationListener?(
+    listener: (event?: BackgroundTaskExpirationEvent) => void,
+  ): { remove(): void };
+}
+
+export interface PushNewMailWakeStepContext {
+  readonly signal: AbortSignal;
+  /** Same session, with every refresh bounded by the 3-second lock timeout. */
+  readonly authSession: BackgroundAuthSession;
+  readonly wake: PushNewMailWakePayload;
+  readonly isForeground: () => boolean;
 }
 
 /**
  * Extra steps the mounted live runtime adds to each background wakeup: delta
- * catch-up, text-only read prefetch and the safe Pending Changes flush. The
+ * catch-up, read prefetch, safe Pending Changes flush, new-mail push wake
+ * prefetch, and foreground deferral (`ADR-0036` single SQLite writer). The
  * 24-hour mail send pass is always added by the task itself.
  */
 export interface ActiveBackgroundRefreshSteps {
   readonly steps: Omit<BackgroundRefreshStepHandlers, 'mail_send'>;
+  /** Lightweight new-mail push wake handler reusing the live runtime's open `cache.db` + `QueryClient`. */
+  readonly runPushNewMailWake?: (
+    context: PushNewMailWakeStepContext,
+  ) => Promise<void | 'success' | 'failed'>;
   readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+  /** When `true`, the app is open in the foreground and this wakeup defers to the active foreground sync engine. */
+  readonly isForeground?: () => boolean;
+  /** Optional nudge invoked when deferring to the active foreground sync engine. */
+  readonly onDeferToForeground?: () => void | Promise<void>;
   /**
    * Called before the first step and after the last, around the whole wakeup, so
    * the live runtime can hold back anything unsafe (sends, invitations, guest
@@ -206,6 +264,40 @@ export type ActiveBackgroundRefreshProvider = () => ActiveBackgroundRefreshSteps
 
 let activeRuntimeProvider: ActiveBackgroundMailSendProvider | null = null;
 let activeRefreshProvider: ActiveBackgroundRefreshProvider | null = null;
+let backgroundForegroundStateReader: (() => boolean) | null = null;
+
+function readDefaultAppStateIsForeground(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require('react-native') as {
+      readonly AppState?: { readonly currentState?: string };
+    };
+    return rn?.AppState?.currentState === 'active';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Overrides the foreground-state check used by background task wakeups
+ * (primarily for deterministic unit tests). When `null`, falls back to the
+ * active refresh provider's `isForeground()` or React Native `AppState.currentState === 'active'`.
+ */
+export function setBackgroundForegroundStateReader(
+  reader: (() => boolean) | null,
+): void {
+  backgroundForegroundStateReader = reader;
+}
+
+function isBackgroundWakeForeground(extra: ActiveBackgroundRefreshSteps | null): boolean {
+  if (backgroundForegroundStateReader) {
+    return backgroundForegroundStateReader();
+  }
+  if (extra?.isForeground) {
+    return extra.isForeground();
+  }
+  return readDefaultAppStateIsForeground();
+}
 
 export function setActiveBackgroundRefreshProvider(
   provider: ActiveBackgroundRefreshProvider | null,
@@ -213,6 +305,58 @@ export function setActiveBackgroundRefreshProvider(
   activeRefreshProvider = provider;
 }
 let inFlightBackgroundPass: Promise<BackgroundTaskResultCode> | null = null;
+let inFlightBackgroundPassKind: 'periodic' | 'push_new_mail' | null = null;
+let liveStorageOpeningCount = 0;
+let activeHeadlessStorageWork: Promise<void> | null = null;
+
+/**
+ * Signals that the mounted live runtime is opening `durable.db` / `cache.db`.
+ * While active, headless background wakeups defer cleanly instead of opening a
+ * second SQLite connection (`ADR-0036` single SQLite writer). Returns an
+ * idempotent release callback.
+ */
+export function markLiveStorageOpening(): () => void {
+  liveStorageOpeningCount += 1;
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    liveStorageOpeningCount = Math.max(0, liveStorageOpeningCount - 1);
+  };
+}
+
+export function isLiveStorageOpening(): boolean {
+  return liveStorageOpeningCount > 0;
+}
+
+/**
+ * Waits for any in-flight headless background SQLite connection to close before
+ * the live runtime opens `durable.db` / `cache.db` (`ADR-0036`).
+ */
+export async function waitForHeadlessStorageIdle(): Promise<void> {
+  while (activeHeadlessStorageWork) {
+    await activeHeadlessStorageWork.catch(() => undefined);
+  }
+}
+
+async function trackHeadlessStorageWork<T>(work: () => Promise<T>): Promise<T> {
+  let resolveTracked!: () => void;
+  const tracked = new Promise<void>((resolve) => {
+    resolveTracked = resolve;
+  });
+  const previous = activeHeadlessStorageWork;
+  activeHeadlessStorageWork = previous ? previous.then(() => tracked) : tracked;
+  try {
+    return await work();
+  } finally {
+    resolveTracked();
+    if (activeHeadlessStorageWork === tracked) {
+      activeHeadlessStorageWork = null;
+    }
+  }
+}
 
 /**
  * Registers the currently mounted live runtime's `durable.db` + `OutpostAuthStore`
@@ -1044,18 +1188,21 @@ export async function runBackgroundMailSendPass(
 }
 
 /**
- * Creates a lazy adapter over `expo-task-manager` and `expo-background-task`.
- * Keeps module imports dynamic by default so Node integration tests stay native-free;
- * accepts optional pre-loaded native modules for synchronous bundle-startup `defineTask`.
+ * Creates a lazy adapter over `expo-task-manager` and Outpost's native
+ * `outpost-background-refresh` scheduler (iOS `BGAppRefreshTask` +
+ * `BGProcessingTask`; Android `PeriodicWorkRequest`).
+ * Keeps module imports dynamic by default so Node integration tests stay
+ * native-free; accepts optional pre-loaded native modules for synchronous
+ * bundle-startup `defineTask`.
  */
 export function createExpoBackgroundMailTaskAdapter(options?: {
   readonly taskManager?: ExpoTaskManagerLike | null;
-  readonly backgroundTask?: ExpoBackgroundTaskLike | null;
+  readonly backgroundTask?: OutpostBackgroundRefreshLike | null;
 }): BackgroundMailSendTaskAdapter {
   let taskManagerPromise: Promise<ExpoTaskManagerLike | null> | null = options?.taskManager
     ? Promise.resolve(options.taskManager)
     : null;
-  let backgroundTaskPromise: Promise<ExpoBackgroundTaskLike | null> | null =
+  let backgroundTaskPromise: Promise<OutpostBackgroundRefreshLike | null> | null =
     options?.backgroundTask ? Promise.resolve(options.backgroundTask) : null;
   let syncDefined = false;
 
@@ -1070,15 +1217,18 @@ export function createExpoBackgroundMailTaskAdapter(options?: {
 
   const loadBackgroundTask = () => {
     if (!backgroundTaskPromise) {
-      backgroundTaskPromise = import('expo-background-task')
-        .then((mod) => mod as unknown as ExpoBackgroundTaskLike)
+      backgroundTaskPromise = import('../../modules/outpost-background-refresh/src')
+        .then((mod) => mod as unknown as OutpostBackgroundRefreshLike)
         .catch(() => null);
     }
     return backgroundTaskPromise;
   };
 
   return {
-    defineTask(taskName: string, executor: () => Promise<number>): void {
+    defineTask(
+      taskName: string,
+      executor: (body?: BackgroundTaskExecutionBody) => Promise<number>,
+    ): void {
       if (options?.taskManager) {
         if (!options.taskManager.isTaskDefined(taskName)) {
           options.taskManager.defineTask(taskName, executor);
@@ -1125,9 +1275,21 @@ export function createExpoBackgroundMailTaskAdapter(options?: {
       }
     },
 
+    async getTaskOptionsAsync(taskName: string): Promise<BackgroundTaskRegisterOptions | null> {
+      const tm = await loadTaskManager();
+      if (!tm || typeof tm.getTaskOptionsAsync !== 'function') {
+        return null;
+      }
+      try {
+        return (await tm.getTaskOptionsAsync(taskName)) ?? null;
+      } catch {
+        return null;
+      }
+    },
+
     async registerTaskAsync(
       taskName: string,
-      taskOptions?: { readonly minimumInterval?: number },
+      taskOptions?: BackgroundTaskRegisterOptions,
     ): Promise<void> {
       const bg = await loadBackgroundTask();
       if (!bg || typeof bg.registerTaskAsync !== 'function') {
@@ -1144,7 +1306,9 @@ export function createExpoBackgroundMailTaskAdapter(options?: {
       await bg.unregisterTaskAsync(taskName);
     },
 
-    addExpirationListener(listener: () => void): { remove(): void } {
+    addExpirationListener(
+      listener: (event?: BackgroundTaskExpirationEvent) => void,
+    ): { remove(): void } {
       if (options?.backgroundTask?.addExpirationListener) {
         try {
           return options.backgroundTask.addExpirationListener(listener);
@@ -1152,24 +1316,50 @@ export function createExpoBackgroundMailTaskAdapter(options?: {
           return { remove: () => undefined };
         }
       }
-      return { remove: () => undefined };
+      let removed = false;
+      let inner: { remove(): void } | null = null;
+      void loadBackgroundTask().then((bg) => {
+        if (removed || !bg?.addExpirationListener) {
+          return;
+        }
+        try {
+          inner = bg.addExpirationListener(listener);
+        } catch {
+          inner = null;
+        }
+      });
+      return {
+        remove: () => {
+          removed = true;
+          inner?.remove();
+          inner = null;
+        },
+      };
     },
   };
 }
+
+export const createOutpostBackgroundRefreshTaskAdapter = createExpoBackgroundMailTaskAdapter;
 
 async function runHeadlessBackgroundMailSend(
   signal: AbortSignal,
   notificationsAdapter: WaitingReminderNotificationsAdapter,
   taskAdapter: BackgroundMailSendTaskAdapter,
+  trigger: BackgroundRefreshTrigger,
+  isForeground: () => boolean,
 ): Promise<BackgroundTaskResultCode> {
   try {
+    if (isForeground()) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
     const [{ default: Constants }, { createNativeAuthStoreBridge, isNativeOutpostAuthStoreAvailable }] =
       await Promise.all([
         import('expo-constants'),
         import('../../modules/outpost-auth-store/src'),
       ]);
 
-    if (!isNativeOutpostAuthStoreAvailable()) {
+    if (isForeground() || !isNativeOutpostAuthStoreAvailable()) {
       return BACKGROUND_TASK_RESULT.Success;
     }
 
@@ -1211,119 +1401,128 @@ async function runHeadlessBackgroundMailSend(
       userId: sessionMeta.userId,
     });
     const durableExists = await filesystem.exists(layout.durableDbPath);
-    if (!durableExists) {
+    if (!durableExists || isForeground() || isLiveStorageOpening()) {
       return BACKGROUND_TASK_RESULT.Success;
     }
 
     const driver = createExpoSqliteDriver({ filesystem });
-    const durableStore = await openDurableDatabase({
-      dbPath: layout.durableDbPath,
-      driver,
-    });
-
-    try {
-      const stagingStore = createDurableMailStagingStore({
-        durableStore,
-        binaryFiles: createExpoBinaryFileStore(),
-        pendingUploadsDir: layout.pendingUploadsDir,
-        durableFilesDir: layout.durableFilesDir,
-        automaticCacheDir: layout.automaticCacheDir,
-      });
-
-      let fetchImpl: typeof fetch = globalThis.fetch;
-      try {
-        const expoFetchMod = (await import('expo/fetch')) as { fetch?: typeof fetch };
-        if (typeof expoFetchMod.fetch === 'function') {
-          fetchImpl = expoFetchMod.fetch;
-        }
-      } catch {
-        // Fall back to globalThis.fetch.
+    return await trackHeadlessStorageWork(async () => {
+      if (isForeground() || isLiveStorageOpening()) {
+        return BACKGROUND_TASK_RESULT.Success;
       }
-
-      const authStore = createAuthStore({
-        bridge,
-        fetchImpl,
-        enableFreshInstallCheck: false,
-        onBeforeClearCredentials: async (event) => {
-          await markerStore.write(event);
-        },
-        onTerminalWipe: async (event) => {
-          await markerStore.write(event);
-          await cancelAllWaitingMailReminders(notificationsAdapter);
-          await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
-        },
+      const durableStore = await openDurableDatabase({
+        dbPath: layout.durableDbPath,
+        driver,
       });
-      await authStore.initialize();
-      // Every refresh in this wakeup, including token reads and retries, gives up
-      // after 3 seconds if another process holds the sign-in lock.
-      authStore.setDefaultLockTimeout?.(() => BACKGROUND_REFRESH_LOCK_TIMEOUT_MS);
 
-      // Headless wakeups refresh saved text and run the User's own writes. They
-      // skip the delta catch-up: changed Note text, offline files and search
-      // indexes all follow from it through the live runtime's handlers, so a
-      // headless catch-up would move the saved sync position past changes those
-      // handlers never saw. The prefetch below reads without moving it.
-      const pass = await runUnifiedBackgroundRefresh({
-        mailSendOptions: {
-          instanceUrl: creds.record.instanceUrl,
+      try {
+        const stagingStore = createDurableMailStagingStore({
           durableStore,
-          stagingStore,
-          authSession: authStore,
+          binaryFiles: createExpoBinaryFileStore(),
+          pendingUploadsDir: layout.pendingUploadsDir,
+          durableFilesDir: layout.durableFilesDir,
+          automaticCacheDir: layout.automaticCacheDir,
+        });
+
+        let fetchImpl: typeof fetch = globalThis.fetch;
+        try {
+          const expoFetchMod = (await import('expo/fetch')) as { fetch?: typeof fetch };
+          if (typeof expoFetchMod.fetch === 'function') {
+            fetchImpl = expoFetchMod.fetch;
+          }
+        } catch {
+          // Fall back to globalThis.fetch.
+        }
+
+        const authStore = createAuthStore({
+          bridge,
           fetchImpl,
-          notificationsAdapter,
-          onTerminalAuthRejection: async (event) => {
+          enableFreshInstallCheck: false,
+          onBeforeClearCredentials: async (event) => {
+            await markerStore.write(event);
+          },
+          onTerminalWipe: async (event) => {
             await markerStore.write(event);
             await cancelAllWaitingMailReminders(notificationsAdapter);
             await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
           },
-        },
-        extraSteps: {
-          read_prefetch: async (ctx) => {
-            const cacheDbPath = layout.cacheDbPath;
-            if (!(await filesystem.exists(cacheDbPath))) {
-              return;
-            }
-            await prefetchSavedTextHeadless({
-              instanceUrl: creds.record.instanceUrl,
-              openCache: async () =>
-                (
-                  await openCacheDatabase({
-                    dbPath: cacheDbPath,
-                    driver,
-                    onBeforeRebuildReopen: () => filesystem.clearDirContents(layout.automaticCacheDir),
-                  })
-                ).store,
-              authSession: ctx.authSession,
-              fetchImpl,
-              signal: ctx.signal,
-            });
-          },
-          pending_flush: async (ctx) => {
-            await flushSafePendingChangesHeadless({
-              instanceUrl: creds.record.instanceUrl,
-              durableStore,
-              mailStagingStore: stagingStore,
-              authSession: ctx.authSession,
-              fetchImpl,
-              signal: ctx.signal,
-              onTerminalAuthRejection: async (event) => {
-                await markerStore.write(event);
-                await cancelAllWaitingMailReminders(notificationsAdapter);
-                await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
-              },
-            });
-          },
-        },
-        readConditions: readDeviceBackgroundConditions,
-        signal,
-      });
+        });
+        await authStore.initialize();
+        // Every refresh in this wakeup, including token reads and retries, gives up
+        // after 3 seconds if another process holds the sign-in lock.
+        authStore.setDefaultLockTimeout?.(() => BACKGROUND_REFRESH_LOCK_TIMEOUT_MS);
 
-      return pass.taskResult === 'success'
-        ? BACKGROUND_TASK_RESULT.Success
-        : BACKGROUND_TASK_RESULT.Failed;
-    } finally {
-      await durableStore.close().catch(() => undefined);
-    }
+        // Headless wakeups refresh saved text and run the User's own writes. They
+        // skip the delta catch-up: changed Note text, offline files and search
+        // indexes all follow from it through the live runtime's handlers, so a
+        // headless catch-up would move the saved sync position past changes those
+        // handlers never saw. The prefetch below reads without moving it.
+        const pass = await runUnifiedBackgroundRefresh({
+          trigger,
+          isForeground: () => isForeground() || isLiveStorageOpening(),
+          onDeferToForeground: () => activeRefreshProvider?.()?.onDeferToForeground?.(),
+          mailSendOptions: {
+            instanceUrl: creds.record.instanceUrl,
+            durableStore,
+            stagingStore,
+            authSession: authStore,
+            fetchImpl,
+            notificationsAdapter,
+            onTerminalAuthRejection: async (event) => {
+              await markerStore.write(event);
+              await cancelAllWaitingMailReminders(notificationsAdapter);
+              await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+            },
+          },
+          extraSteps: {
+            read_prefetch: async (ctx) => {
+              const cacheDbPath = layout.cacheDbPath;
+              if (isForeground() || isLiveStorageOpening() || !(await filesystem.exists(cacheDbPath))) {
+                return;
+              }
+              await prefetchSavedTextHeadless({
+                instanceUrl: creds.record.instanceUrl,
+                openCache: async () =>
+                  (
+                    await openCacheDatabase({
+                      dbPath: cacheDbPath,
+                      driver,
+                      onBeforeRebuildReopen: () => filesystem.clearDirContents(layout.automaticCacheDir),
+                    })
+                  ).store,
+                authSession: ctx.authSession,
+                fetchImpl,
+                budget: ctx.budget,
+                signal: ctx.signal,
+              });
+            },
+            pending_flush: async (ctx) => {
+              await flushSafePendingChangesHeadless({
+                instanceUrl: creds.record.instanceUrl,
+                durableStore,
+                mailStagingStore: stagingStore,
+                authSession: ctx.authSession,
+                fetchImpl,
+                signal: ctx.signal,
+                onTerminalAuthRejection: async (event) => {
+                  await markerStore.write(event);
+                  await cancelAllWaitingMailReminders(notificationsAdapter);
+                  await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+                },
+              });
+            },
+          },
+          readConditions: readDeviceBackgroundConditions,
+          signal,
+        });
+
+        return pass.taskResult === 'success'
+          ? BACKGROUND_TASK_RESULT.Success
+          : BACKGROUND_TASK_RESULT.Failed;
+      } finally {
+        await durableStore.close().catch(() => undefined);
+      }
+    });
   } catch {
     return BACKGROUND_TASK_RESULT.Failed;
   }
@@ -1332,14 +1531,17 @@ async function runHeadlessBackgroundMailSend(
 export interface RunUnifiedBackgroundRefreshOptions {
   readonly mailSendOptions: RunBackgroundMailSendPassOptions;
   readonly extraSteps?: Omit<BackgroundRefreshStepHandlers, 'mail_send'>;
+  readonly trigger?: BackgroundRefreshTrigger;
+  readonly isForeground?: () => boolean;
+  readonly onDeferToForeground?: () => void | Promise<void>;
   readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
   readonly signal?: AbortSignal;
 }
 
 /**
- * One background wakeup: battery/network guards and the 3-second sign-in lock,
- * then catch-up, prefetch and the safe flush (when provided), then the existing
- * 24-hour queued-mail send pass.
+ * One background wakeup: foreground deferral, battery/network guards and the
+ * 3-second sign-in lock, then catch-up, prefetch and the safe flush (when
+ * provided), then the existing 24-hour queued-mail send pass.
  */
 export async function runUnifiedBackgroundRefresh(
   options: RunUnifiedBackgroundRefreshOptions,
@@ -1348,6 +1550,9 @@ export async function runUnifiedBackgroundRefresh(
   const baseUrl = normalizeInstanceUrl(mail.instanceUrl);
   return runBackgroundRefresh({
     authSession: mail.authSession,
+    trigger: options.trigger,
+    isForeground: options.isForeground,
+    onDeferToForeground: options.onDeferToForeground,
     readConditions: options.readConditions,
     signal: options.signal,
     onAppTooOld: mail.onAppTooOld,
@@ -1474,6 +1679,7 @@ async function prefetchSavedTextHeadless(options: {
   readonly openCache: () => Promise<CacheStore>;
   readonly authSession: BackgroundAuthSession;
   readonly fetchImpl: typeof fetch;
+  readonly budget: BackgroundRefreshBudget;
   readonly signal: AbortSignal;
 }): Promise<void> {
   const baseUrl = normalizeInstanceUrl(options.instanceUrl);
@@ -1497,9 +1703,16 @@ async function prefetchSavedTextHeadless(options: {
     { createOutpostClient },
     { QueryClient },
     persistence,
-    { createBackgroundPrefetchFetchers },
+    {
+      createBackgroundPrefetchFetchers,
+      createCalendarBackgroundPrefetchRunner,
+      createContactsBackgroundPrefetchRunner,
+      createDriveBackgroundPrefetchRunner,
+      createMailBackgroundPrefetchRunner,
+      createNotesBackgroundPrefetchRunner,
+      createTasksBackgroundPrefetchRunner,
+    },
     { runBackgroundReadPrefetch },
-    { createCacheScratchpadOfflineCache },
     { createOfflineNotesHydrator },
   ] = await Promise.all([
     import('@outpost/api-client'),
@@ -1507,12 +1720,13 @@ async function prefetchSavedTextHeadless(options: {
     import('../storage/query-persistence'),
     import('../sync/background-prefetch-fetchers'),
     import('../sync/background-prefetch'),
-    import('../notes/scratchpad-session'),
     import('../storage/notes-offline-hydrator'),
   ]);
 
   const cacheStore = await options.openCache();
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const diskFullGuard = createDiskFullGuard();
+  const hasUnifiedContacts = supportsUnifiedContacts(capabilities);
   try {
     const apiClient = createOutpostClient({
       baseUrl,
@@ -1525,31 +1739,71 @@ async function prefetchSavedTextHeadless(options: {
       },
     });
     await persistence.hydrateQueryClientFromCache(queryClient, cacheStore);
-    const scratchpadCache = createCacheScratchpadOfflineCache(cacheStore);
     const hydrator = createOfflineNotesHydrator({
       cacheStore,
       apiClient,
       getCapabilities: () => capabilities,
     });
 
+    const persistKey = async (queryKey: readonly unknown[]) => {
+      await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
+    };
+
     const result = await runBackgroundReadPrefetch({
       queryClient,
       signal: options.signal,
+      budget: options.budget,
+      diskFullGuard,
+      prefetchCalendar: createCalendarBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchContacts: createContactsBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        hasUnifiedContacts,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchTasks: createTasksBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchDrive: createDriveBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        capabilities,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchNotes: createNotesBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        hydrator,
+        capabilities,
+        onPersistQueryKey: persistKey,
+      }),
+      prefetchMail: createMailBackgroundPrefetchRunner({
+        apiClient,
+        cacheStore,
+        queryClient,
+        instanceUrl: baseUrl,
+        getAccessToken: () => options.authSession.getAccessToken(),
+        fetchImpl: options.fetchImpl,
+        protocolRevision: DEFAULT_MOBILE_PROTOCOL_REVISION,
+        onPersistQueryKey: persistKey,
+      }),
       fetcherFor: createBackgroundPrefetchFetchers({ apiClient, cacheStore, queryClient }),
-      onRefreshed: async (queryKey) => {
-        await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
-      },
-      refreshScratchpad: async (signal) => {
-        const res = await apiClient.GET('/api/v1/notes/scratchpad', { signal });
-        if (!res.response.ok || !res.data) {
-          throw new Error(`Could not read the Scratchpad (${res.response.status}).`);
-        }
-        await scratchpadCache.write(res.data);
-      },
-      waitForNotesText: async () => {
-        await hydrator.hydrateAll({ signal: options.signal });
-      },
+      onRefreshed: persistKey,
     });
+    if (result.stoppedOnDiskFull) {
+      return;
+    }
     if (result.failedKeys.length > 0) {
       throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
     }
@@ -1559,56 +1813,559 @@ async function prefetchSavedTextHeadless(options: {
   }
 }
 
+export interface RunPushNewMailBackgroundWakeOptions {
+  readonly wake: PushNewMailWakePayload;
+  readonly authSession: BackgroundAuthSession;
+  readonly runWake: (
+    context: PushNewMailWakeStepContext,
+  ) => Promise<void | 'success' | 'failed'>;
+  readonly isForeground?: () => boolean;
+  readonly onDeferToForeground?: () => void | Promise<void>;
+  readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+  readonly signal?: AbortSignal;
+  readonly lockTimeoutMs?: number;
+  readonly onAppTooOld?: (details: AppTooOldDetails) => void;
+  readonly onTerminalAuthRejection?: (reason: TerminalWipeReason) => void | Promise<void>;
+}
+
+export type PushNewMailWakeSkipReason =
+  | 'foreground_active'
+  | 'offline'
+  | 'signed_out'
+  | 'auth_lock_busy'
+  | 'app_too_old'
+  | 'terminal_rejected'
+  | 'transient_auth_error'
+  | 'aborted';
+
+export interface RunPushNewMailBackgroundWakeResult {
+  readonly taskResult: 'success' | 'failed';
+  readonly skippedReason: PushNewMailWakeSkipReason | null;
+}
+
+/**
+ * Guards and executes one visible new-mail push background wake (`ADR-0026`, `ADR-0036`):
+ * - Defers immediately to foreground sync if the app is already open.
+ * - Skips cleanly when offline or signed out.
+ * - Honors the 3-second shared auth-refresh lock (`BACKGROUND_REFRESH_LOCK_TIMEOUT_MS`),
+ *   skipping cleanly (`auth_lock_busy`) if the NSE or foreground app holds the lock.
+ * - Runs the lightweight reference-resolution + Inbox/message prefetch without running
+ *   unrelated periodic backfill or 20-minute `sweep` cooldown logic.
+ */
+export async function runPushNewMailBackgroundWake(
+  options: RunPushNewMailBackgroundWakeOptions,
+): Promise<RunPushNewMailBackgroundWakeResult> {
+  const lockTimeoutMs = options.lockTimeoutMs ?? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS;
+  const controller = new AbortController();
+  const outer = options.signal;
+  const onOuterAbort = () => controller.abort();
+  if (outer?.aborted) {
+    controller.abort();
+  } else {
+    outer?.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  const isForeground = () => Boolean(options.isForeground?.());
+
+  try {
+    if (controller.signal.aborted) {
+      return { taskResult: 'failed', skippedReason: 'aborted' };
+    }
+    if (isForeground()) {
+      try {
+        await options.onDeferToForeground?.();
+      } catch {
+        // Best-effort foreground deferral never fails the background wake.
+      }
+      return { taskResult: 'success', skippedReason: 'foreground_active' };
+    }
+
+    if (options.readConditions) {
+      const conditions = await options.readConditions().catch(() => null);
+      if (conditions?.networkConnected === false) {
+        return { taskResult: 'success', skippedReason: 'offline' };
+      }
+    }
+
+    if (options.authSession.state.status !== 'signed_in') {
+      return { taskResult: 'success', skippedReason: 'signed_out' };
+    }
+
+    const refresh = await options.authSession.refreshSession({ force: false, lockTimeoutMs });
+    if (refresh.status === 'transient_error') {
+      if (refresh.errorCode === AUTH_LOCK_TIMEOUT_ERROR_CODE) {
+        return { taskResult: 'success', skippedReason: 'auth_lock_busy' };
+      }
+      return { taskResult: 'failed', skippedReason: 'transient_auth_error' };
+    }
+    if (refresh.status === 'app_too_old') {
+      options.onAppTooOld?.(refresh);
+      return { taskResult: 'success', skippedReason: 'app_too_old' };
+    }
+    if (refresh.status === 'terminal_rejected') {
+      await options.onTerminalAuthRejection?.(refresh.reason);
+      return { taskResult: 'success', skippedReason: 'terminal_rejected' };
+    }
+
+    if (controller.signal.aborted) {
+      return { taskResult: 'failed', skippedReason: 'aborted' };
+    }
+    if (isForeground()) {
+      try {
+        await options.onDeferToForeground?.();
+      } catch {
+        // Best-effort foreground deferral never fails the background wake.
+      }
+      return { taskResult: 'success', skippedReason: 'foreground_active' };
+    }
+
+    const boundedAuthSession: BackgroundAuthSession = {
+      get state() {
+        return options.authSession.state;
+      },
+      getAccessToken: () => options.authSession.getAccessToken(),
+      refreshSession: (refreshOptions?: RefreshSessionOptions) =>
+        options.authSession.refreshSession({ ...refreshOptions, lockTimeoutMs }),
+    };
+
+    const outcome = await options.runWake({
+      signal: controller.signal,
+      authSession: boundedAuthSession,
+      wake: options.wake,
+      isForeground,
+    });
+
+    if (controller.signal.aborted) {
+      return { taskResult: 'failed', skippedReason: 'aborted' };
+    }
+    if (isForeground()) {
+      return { taskResult: 'success', skippedReason: 'foreground_active' };
+    }
+    return {
+      taskResult: outcome === 'failed' ? 'failed' : 'success',
+      skippedReason: null,
+    };
+  } catch {
+    return {
+      taskResult: 'failed',
+      skippedReason: controller.signal.aborted ? 'aborted' : null,
+    };
+  } finally {
+    outer?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+async function runHeadlessPushNewMailWake(
+  wake: PushNewMailWakePayload,
+  signal: AbortSignal,
+  notificationsAdapter: WaitingReminderNotificationsAdapter,
+  taskAdapter: BackgroundMailSendTaskAdapter,
+  isForeground: () => boolean,
+): Promise<BackgroundTaskResultCode> {
+  try {
+    if (isForeground()) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const [{ default: Constants }, { createNativeAuthStoreBridge, isNativeOutpostAuthStoreAvailable }] =
+      await Promise.all([
+        import('expo-constants'),
+        import('../../modules/outpost-auth-store/src'),
+      ]);
+
+    if (isForeground() || !isNativeOutpostAuthStoreAvailable()) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const identity = Constants.expoConfig?.extra?.outpostIdentity as
+      | OutpostRuntimeIdentity
+      | undefined;
+    const roots = await getDefaultExpoStorageRoots({ appGroup: identity?.ios?.appGroup });
+    const filesystem = createExpoStorageFilesystem();
+    const textFiles = createExpoTextFileStore();
+
+    // Never open cache.db while a terminal device wipe is in progress.
+    const markerStore = createFileWipeInProgressMarkerStore(roots, textFiles);
+    if ((await markerStore.read()) !== null) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const bridge = createNativeAuthStoreBridge();
+    const signInMarker = await bridge.getSignInMarker();
+    if (!signInMarker.signedIn) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const creds = await bridge.readCredentials();
+    if (creds.status !== 'ok') {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const sessionMeta = await createSessionMetadataStore(roots, textFiles).read();
+    if (
+      !sessionMeta ||
+      sessionMeta.instanceUrl !== creds.record.instanceUrl ||
+      sessionMeta.familyId !== creds.record.familyId
+    ) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    const layout = buildStorageLayout(roots, {
+      instanceUrl: creds.record.instanceUrl,
+      userId: sessionMeta.userId,
+    });
+    if (isForeground() || isLiveStorageOpening() || !(await filesystem.exists(layout.cacheDbPath))) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    let fetchImpl: typeof fetch = globalThis.fetch;
+    try {
+      const expoFetchMod = (await import('expo/fetch')) as { fetch?: typeof fetch };
+      if (typeof expoFetchMod.fetch === 'function') {
+        fetchImpl = expoFetchMod.fetch;
+      }
+    } catch {
+      // Fall back to globalThis.fetch.
+    }
+
+    const handleTerminalWipe = async (event: TerminalWipeEvent) => {
+      await markerStore.write(event);
+      await cancelAllWaitingMailReminders(notificationsAdapter);
+      await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+    };
+
+    const authStore = createAuthStore({
+      bridge,
+      fetchImpl,
+      enableFreshInstallCheck: false,
+      onBeforeClearCredentials: async (event) => {
+        await markerStore.write(event);
+      },
+      onTerminalWipe: handleTerminalWipe,
+    });
+    await authStore.initialize();
+    authStore.setDefaultLockTimeout?.(() => BACKGROUND_REFRESH_LOCK_TIMEOUT_MS);
+
+    const baseUrl = normalizeInstanceUrl(creds.record.instanceUrl);
+    const driver = createExpoSqliteDriver({ filesystem });
+    const shouldDefer = () => isForeground() || isLiveStorageOpening();
+
+    const pass = await runPushNewMailBackgroundWake({
+      wake,
+      authSession: authStore,
+      isForeground: shouldDefer,
+      onDeferToForeground: () => activeRefreshProvider?.()?.onDeferToForeground?.(),
+      readConditions: readDeviceBackgroundConditions,
+      signal,
+      onTerminalAuthRejection: async (reason) => {
+        await handleTerminalWipe(buildWipeEvent(baseUrl, authStore, reason));
+      },
+      runWake: async (ctx) => {
+        if (ctx.isForeground() || ctx.signal.aborted) {
+          return 'success';
+        }
+        const [
+          { createOutpostClient },
+          { QueryClient },
+          persistence,
+          { runPushNewMailPrefetch },
+        ] = await Promise.all([
+          import('@outpost/api-client'),
+          import('@tanstack/react-query'),
+          import('../storage/query-persistence'),
+          import('../sync/mail-background-prefetch'),
+        ]);
+
+        if (ctx.isForeground() || ctx.signal.aborted) {
+          return 'success';
+        }
+
+        return await trackHeadlessStorageWork(async () => {
+          if (ctx.isForeground() || ctx.signal.aborted) {
+            return 'success';
+          }
+          const { store: cacheStore } = await openCacheDatabase({
+            dbPath: layout.cacheDbPath,
+            driver,
+            onBeforeRebuildReopen: () => filesystem.clearDirContents(layout.automaticCacheDir),
+          });
+          const queryClient = new QueryClient({
+            defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+          });
+
+          try {
+            const authAwareFetch = async (
+              input: RequestInfo | URL,
+              init?: RequestInit,
+            ): Promise<Response> => {
+              const sendWithToken = async (tokenOverride?: string): Promise<Response> => {
+                const request = new Request(input, init);
+                const headers = new Headers(request.headers);
+                headers.set(MOBILE_PROTOCOL_HEADER, String(DEFAULT_MOBILE_PROTOCOL_REVISION));
+                if (tokenOverride) {
+                  headers.set('Authorization', `Bearer ${tokenOverride}`);
+                }
+                return fetchImpl(new Request(request, { headers }));
+              };
+
+              const firstRes = await sendWithToken();
+              if (firstRes.status !== 401 || ctx.signal.aborted) {
+                return firstRes;
+              }
+              const staleAccessToken = (await ctx.authSession.getAccessToken()) ?? undefined;
+              const refreshed = await ctx.authSession.refreshSession({
+                force: true,
+                staleAccessToken,
+                lockTimeoutMs: BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+              });
+              if (refreshed.status === 'ok') {
+                return sendWithToken(refreshed.accessToken);
+              }
+              if (refreshed.status === 'terminal_rejected') {
+                await handleTerminalWipe(buildWipeEvent(baseUrl, authStore, refreshed.reason));
+              }
+              return firstRes;
+            };
+
+            const apiClient = createOutpostClient({
+              baseUrl,
+              auth: { mode: 'bearer', getAccessToken: () => ctx.authSession.getAccessToken() },
+              fetch: authAwareFetch,
+            });
+            await persistence.hydrateQueryClientFromCache(queryClient, cacheStore);
+
+            const persistKey = async (queryKey: readonly unknown[]) => {
+              await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
+            };
+
+            const outcome = await runPushNewMailPrefetch({
+              reference: ctx.wake.reference,
+              apiClient,
+              cacheStore,
+              queryClient,
+              instanceUrl: baseUrl,
+              getAccessToken: () => ctx.authSession.getAccessToken(),
+              fetchImpl: authAwareFetch,
+              protocolRevision: DEFAULT_MOBILE_PROTOCOL_REVISION,
+              signal: ctx.signal,
+              isForeground: ctx.isForeground,
+              onPersistQueryKey: persistKey,
+            });
+
+            if (
+              outcome.status === 'completed' ||
+              outcome.status === 'deferred_foreground' ||
+              outcome.status === 'not_found' ||
+              outcome.status === 'app_too_old' ||
+              outcome.status === 'disk_full'
+            ) {
+              return 'success';
+            }
+            return 'failed';
+          } finally {
+            queryClient.clear();
+            await cacheStore.close().catch(() => undefined);
+          }
+        });
+      },
+    });
+
+    return pass.taskResult === 'success'
+      ? BACKGROUND_TASK_RESULT.Success
+      : BACKGROUND_TASK_RESULT.Failed;
+  } catch {
+    return BACKGROUND_TASK_RESULT.Failed;
+  }
+}
+
+function matchesExpirationEvent(
+  event: BackgroundTaskExpirationEvent | undefined,
+  trigger: BackgroundRefreshTrigger,
+  pushWake: PushNewMailWakePayload | null,
+): boolean {
+  const expiredRef =
+    typeof event?.reference === 'string' && event.reference.trim().length > 0
+      ? event.reference.trim()
+      : null;
+  if (expiredRef) {
+    return Boolean(pushWake && pushWake.reference === expiredRef);
+  }
+  const expiredTrigger = parseBackgroundRefreshTrigger(event);
+  return expiredTrigger === 'unknown' || trigger === 'unknown' || expiredTrigger === trigger;
+}
+
 async function executeBackgroundMailSendTask(
   taskAdapter: BackgroundMailSendTaskAdapter,
   notificationsAdapter: WaitingReminderNotificationsAdapter,
+  taskBody?: BackgroundTaskExecutionBody,
 ): Promise<BackgroundTaskResultCode> {
-  if (inFlightBackgroundPass) {
+  const trigger = parseBackgroundRefreshTrigger(taskBody?.data);
+  const pushWake = parsePushNewMailWakePayload(taskBody?.data);
+  const passKind: 'periodic' | 'push_new_mail' = pushWake ? 'push_new_mail' : 'periodic';
+
+  // Only coalesce a periodic/app_refresh wake onto another already-running
+  // periodic pass. A periodic wake arriving during a push_new_mail pass MUST
+  // queue behind it so queued mail sends and pending changes are never skipped.
+  if (inFlightBackgroundPass && passKind === 'periodic' && inFlightBackgroundPassKind === 'periodic') {
     return inFlightBackgroundPass;
   }
 
-  const run = (async (): Promise<BackgroundTaskResultCode> => {
-    const controller = new AbortController();
-    const expirationSub = taskAdapter.addExpirationListener?.(() => {
+  // Attach the expiration abort listener immediately upon queuing so an OS
+  // expiry that fires while this wake waits in line is never lost, and scope
+  // push expirations by `reference` so one push never aborts another.
+  const controller = new AbortController();
+  const expirationSub = taskAdapter.addExpirationListener?.((event) => {
+    if (matchesExpirationEvent(event, trigger, pushWake)) {
       controller.abort();
-    });
+    }
+  });
 
+  const previousPass = inFlightBackgroundPass;
+  const run = (async (): Promise<BackgroundTaskResultCode> => {
     try {
-      const activeOptions = activeRuntimeProvider ? await activeRuntimeProvider() : null;
-      if (activeOptions) {
-        const extra = activeRefreshProvider ? activeRefreshProvider() : null;
-        extra?.begin?.();
-        try {
-          const refresh = await runUnifiedBackgroundRefresh({
-            mailSendOptions: activeOptions,
-            extraSteps: extra?.steps,
-            readConditions: extra?.readConditions ?? readDeviceBackgroundConditions,
-            signal: activeOptions.signal ?? controller.signal,
-          });
-          return refresh.taskResult === 'success'
-            ? BACKGROUND_TASK_RESULT.Success
-            : BACKGROUND_TASK_RESULT.Failed;
-        } finally {
-          extra?.end?.();
-        }
+      if (previousPass) {
+        await previousPass.catch(() => undefined);
       }
-
-      return await runHeadlessBackgroundMailSend(
-        controller.signal,
-        notificationsAdapter,
+      if (controller.signal.aborted) {
+        return BACKGROUND_TASK_RESULT.Failed;
+      }
+      return await runSingleBackgroundTaskPass(
         taskAdapter,
+        notificationsAdapter,
+        trigger,
+        pushWake,
+        controller.signal,
       );
-    } catch {
-      return BACKGROUND_TASK_RESULT.Failed;
     } finally {
       expirationSub?.remove();
     }
-  })().finally(() => {
-    inFlightBackgroundPass = null;
-  });
+  })();
 
   inFlightBackgroundPass = run;
-  return run;
+  inFlightBackgroundPassKind = passKind;
+  return run.finally(() => {
+    if (inFlightBackgroundPass === run) {
+      inFlightBackgroundPass = null;
+      inFlightBackgroundPassKind = null;
+    }
+  });
+}
+
+async function runSingleBackgroundTaskPass(
+  taskAdapter: BackgroundMailSendTaskAdapter,
+  notificationsAdapter: WaitingReminderNotificationsAdapter,
+  trigger: BackgroundRefreshTrigger,
+  pushWake: PushNewMailWakePayload | null,
+  signal: AbortSignal,
+): Promise<BackgroundTaskResultCode> {
+  // Enforce ADR-0036 single-SQLite-writer BEFORE inspecting runtime providers:
+  // if the app is already open in the foreground (including during cold boot,
+  // storage-open failure, or before activeRefreshProvider mounts), defer
+  // immediately and never open durable.db or cache.db headlessly.
+  const initialExtra = activeRefreshProvider ? activeRefreshProvider() : null;
+  if (isBackgroundWakeForeground(initialExtra)) {
+    try {
+      await initialExtra?.onDeferToForeground?.();
+    } catch {
+      // Best-effort foreground deferral never fails the OS background schedule.
+    }
+    return BACKGROUND_TASK_RESULT.Success;
+  }
+
+  const isForegroundNow = () =>
+    isBackgroundWakeForeground(activeRefreshProvider ? activeRefreshProvider() : null);
+
+  try {
+    const activeOptions = activeRuntimeProvider ? await activeRuntimeProvider() : null;
+    const extra = activeRefreshProvider ? activeRefreshProvider() : null;
+    if (isBackgroundWakeForeground(extra)) {
+      try {
+        await extra?.onDeferToForeground?.();
+      } catch {
+        // Best-effort foreground deferral never fails the OS background schedule.
+      }
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    if (pushWake) {
+      if (activeOptions && extra?.runPushNewMailWake) {
+        const baseUrl = normalizeInstanceUrl(activeOptions.instanceUrl);
+        extra.begin?.();
+        try {
+          const wakeOutcome = await runPushNewMailBackgroundWake({
+            wake: pushWake,
+            authSession: activeOptions.authSession,
+            runWake: extra.runPushNewMailWake,
+            isForeground: isForegroundNow,
+            onDeferToForeground: () =>
+              (activeRefreshProvider ? activeRefreshProvider() : extra)?.onDeferToForeground?.(),
+            readConditions: extra.readConditions ?? readDeviceBackgroundConditions,
+            signal: activeOptions.signal ?? signal,
+            onAppTooOld: activeOptions.onAppTooOld,
+            onTerminalAuthRejection: async (reason) => {
+              await activeOptions.onTerminalAuthRejection?.(
+                buildWipeEvent(baseUrl, activeOptions.authSession, reason),
+              );
+            },
+          });
+          return wakeOutcome.taskResult === 'success'
+            ? BACKGROUND_TASK_RESULT.Success
+            : BACKGROUND_TASK_RESULT.Failed;
+        } finally {
+          extra.end?.();
+        }
+      }
+
+      // If live runtime is mounted without a push-wake handler, or is actively
+      // opening storage, never open a second SQLite connection to cache.db (ADR-0036).
+      if (activeOptions || isLiveStorageOpening()) {
+        return BACKGROUND_TASK_RESULT.Success;
+      }
+
+      return await runHeadlessPushNewMailWake(
+        pushWake,
+        signal,
+        notificationsAdapter,
+        taskAdapter,
+        isForegroundNow,
+      );
+    }
+
+    if (activeOptions) {
+      extra?.begin?.();
+      try {
+        const refresh = await runUnifiedBackgroundRefresh({
+          mailSendOptions: activeOptions,
+          extraSteps: extra?.steps,
+          trigger,
+          isForeground: isForegroundNow,
+          onDeferToForeground: () =>
+            (activeRefreshProvider ? activeRefreshProvider() : extra)?.onDeferToForeground?.(),
+          readConditions: extra?.readConditions ?? readDeviceBackgroundConditions,
+          signal: activeOptions.signal ?? signal,
+        });
+        return refresh.taskResult === 'success'
+          ? BACKGROUND_TASK_RESULT.Success
+          : BACKGROUND_TASK_RESULT.Failed;
+      } finally {
+        extra?.end?.();
+      }
+    }
+
+    if (isLiveStorageOpening()) {
+      return BACKGROUND_TASK_RESULT.Success;
+    }
+
+    return await runHeadlessBackgroundMailSend(
+      signal,
+      notificationsAdapter,
+      taskAdapter,
+      trigger,
+      isForegroundNow,
+    );
+  } catch {
+    return BACKGROUND_TASK_RESULT.Failed;
+  }
 }
 
 export interface DefineBackgroundMailSendTaskOptions {
@@ -1618,7 +2375,7 @@ export interface DefineBackgroundMailSendTaskOptions {
 }
 
 /**
- * Defines the `expo-task-manager` background mail-send task executor.
+ * Defines the `expo-task-manager` background refresh & mail-send task executor.
  * Must be called synchronously in module global scope on iOS/Android startup so
  * headless background wakeups find the task already defined.
  */
@@ -1634,8 +2391,8 @@ export function defineBackgroundMailSendTask(
     return;
   }
 
-  adapter.defineTask(taskName, () =>
-    executeBackgroundMailSendTask(adapter, notificationsAdapter),
+  adapter.defineTask(taskName, (taskBody) =>
+    executeBackgroundMailSendTask(adapter, notificationsAdapter, taskBody),
   );
 }
 
@@ -1644,12 +2401,17 @@ export interface RegisterBackgroundMailSendTaskOptions {
   readonly notificationsAdapter?: WaitingReminderNotificationsAdapter;
   readonly taskName?: string;
   readonly minimumIntervalMinutes?: number;
+  readonly processingIntervalMinutes?: number;
+  readonly processingRequiresExternalPower?: boolean;
 }
 
 /**
- * Idempotently registers the `expo-background-task` worker (Android WorkManager
- * network-constrained job; iOS `BGProcessingTaskRequest`). Gracefully no-ops when
- * background tasks are unavailable or restricted (e.g. simulator / Expo Go / web).
+ * Idempotently registers Outpost's native background refresh scheduler:
+ * - iOS: daytime battery `BGAppRefreshTask` (`minimumInterval`) alongside
+ *   overnight/charging `BGProcessingTask` (`processingInterval`).
+ * - Android: resilient WorkManager `PeriodicWorkRequest` (`minimumInterval`).
+ * Gracefully no-ops when background tasks are unavailable or restricted
+ * (e.g. simulator / Expo Go / web).
  */
 export async function registerBackgroundMailSendTask(
   options: RegisterBackgroundMailSendTaskOptions = {},
@@ -1662,6 +2424,13 @@ export async function registerBackgroundMailSendTask(
       options.minimumIntervalMinutes ?? DEFAULT_BACKGROUND_MAIL_SEND_MINIMUM_INTERVAL_MINUTES,
     ),
   );
+  const processingInterval = Math.max(
+    DEFAULT_BACKGROUND_MAIL_SEND_MINIMUM_INTERVAL_MINUTES,
+    Math.floor(
+      options.processingIntervalMinutes ?? DEFAULT_BACKGROUND_PROCESSING_INTERVAL_MINUTES,
+    ),
+  );
+  const processingRequiresExternalPower = options.processingRequiresExternalPower ?? true;
 
   defineBackgroundMailSendTask({
     adapter,
@@ -1674,11 +2443,30 @@ export async function registerBackgroundMailSendTask(
     return false;
   }
 
+  const nextOptions: BackgroundTaskRegisterOptions = {
+    minimumInterval,
+    processingInterval,
+    processingRequiresExternalPower,
+  };
+
   if (await adapter.isTaskRegisteredAsync(taskName)) {
+    if (typeof adapter.getTaskOptionsAsync === 'function') {
+      const existing = await adapter.getTaskOptionsAsync(taskName).catch(() => null);
+      if (
+        existing &&
+        existing.minimumInterval === nextOptions.minimumInterval &&
+        existing.processingInterval === nextOptions.processingInterval &&
+        existing.processingRequiresExternalPower ===
+          nextOptions.processingRequiresExternalPower
+      ) {
+        return true;
+      }
+      await adapter.registerTaskAsync(taskName, nextOptions);
+    }
     return true;
   }
 
-  await adapter.registerTaskAsync(taskName, { minimumInterval });
+  await adapter.registerTaskAsync(taskName, nextOptions);
   return true;
 }
 

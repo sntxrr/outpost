@@ -136,17 +136,17 @@ test('triages with the keyboard, shared selection and the bulk bar', async ({ pa
     page.locator('[data-testid="toast"]:not([data-ending-style])').filter({ hasText: 'Moved 3 messages to Trash' }),
   ).toBeVisible();
 
-  // The trashed messages wait in Trash, where Delete forever is offered.
+  // The trashed messages wait in Trash, where Delete permanently is offered.
   const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });
   await accountNav.getByRole('button', { name: /^Trash\b/ }).click();
   await expect(rows).toHaveCount(4);
   await page.keyboard.press('ControlOrMeta+a');
   await expect(bulkBar).toContainText('4 selected');
-  await bulkBar.getByRole('button', { name: 'Delete forever', exact: true }).click();
+  await bulkBar.getByRole('button', { name: 'Delete permanently', exact: true }).click();
   // It can't be undone, so it asks first.
   const confirm = page.getByTestId('mail-delete-confirm');
   await expect(confirm).toContainText('These 4 messages are deleted for good');
-  await confirm.getByRole('button', { name: 'Delete forever' }).click();
+  await confirm.getByRole('button', { name: 'Delete permanently' }).click();
   await expect(rows).toHaveCount(0);
 
   // The archived message is in Archive, flagged and read.
@@ -199,7 +199,7 @@ test('marks spam and not spam from the reader, and offers Delete forever only in
   await expect(actions.getByRole('button', { name: 'Spam', exact: true })).toBeVisible();
   await expect(actions.getByRole('button', { name: 'Print', exact: true })).toBeVisible();
   await expect(actions.getByRole('button', { name: 'View source', exact: true })).toHaveCount(0);
-  await expect(actions.getByRole('button', { name: 'Delete forever' })).toHaveCount(0);
+  await expect(actions.getByRole('button', { name: 'Delete permanently' })).toHaveCount(0);
   await expect(actions.getByRole('button', { name: 'Not spam' })).toHaveCount(0);
   await expect(actions.getByRole('button', { name: 'Move to Inbox' })).toHaveCount(0);
   await expect(actions.getByRole('button', { name: 'More actions' })).toBeVisible();
@@ -212,9 +212,9 @@ test('marks spam and not spam from the reader, and offers Delete forever only in
   await accountNav.getByRole('button', { name: /^(Junk|Spam)\b/ }).click();
   await expect(rows).toHaveCount(1);
   await rows.first().click();
-  // In Spam, Not spam takes Archive's place and Delete forever is offered inline when wide.
+  // In Spam, Not spam takes Archive's place and Delete permanently is offered inline when wide.
   await expect(actions.getByRole('button', { name: 'Archive' })).toHaveCount(0);
-  await expect(actions.getByRole('button', { name: 'Delete forever', exact: true })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Delete permanently', exact: true })).toBeVisible();
 
   // Not spam puts it back in the Inbox.
   await actions.getByRole('button', { name: 'Not spam' }).click();
@@ -229,14 +229,14 @@ test('marks spam and not spam from the reader, and offers Delete forever only in
   await accountNav.getByRole('button', { name: /^Trash\b/ }).click();
   await expect(rows).toHaveCount(1);
   await rows.first().click();
-  await actions.getByRole('button', { name: 'Delete forever' }).click();
+  await actions.getByRole('button', { name: 'Delete permanently' }).click();
   // Cancel keeps it; confirming deletes it.
   const confirm = page.getByTestId('mail-delete-confirm');
   await confirm.getByRole('button', { name: 'Cancel' }).click();
   await expect(confirm).toHaveCount(0);
   await expect(rows).toHaveCount(1);
-  await actions.getByRole('button', { name: 'Delete forever' }).click();
-  await confirm.getByRole('button', { name: 'Delete forever' }).click();
+  await actions.getByRole('button', { name: 'Delete permanently' }).click();
+  await confirm.getByRole('button', { name: 'Delete permanently' }).click();
   await expect(rows).toHaveCount(0);
 });
 
@@ -523,7 +523,7 @@ test('right-click context menu handles single vs batch actions, folder guards, a
     'Add to calendar',
     'Print',
     'Spam',
-    'Trash',
+    'Move to Trash',
   ]) {
     await expect(menu().getByRole('menuitem', { name: label, exact: true })).toBeVisible();
   }
@@ -557,7 +557,7 @@ test('right-click context menu handles single vs batch actions, folder guards, a
     await expect(menu().getByRole('menuitem', { name: singleOnly, exact: true })).toHaveCount(0);
   }
   await expect(menu().getByRole('menuitem', { name: 'Archive', exact: true })).toBeVisible();
-  await expect(menu().getByRole('menuitem', { name: 'Trash', exact: true })).toBeVisible();
+  await expect(menu().getByRole('menuitem', { name: 'Move to Trash', exact: true })).toBeVisible();
   await menu().getByRole('menuitem', { name: 'Mark read', exact: true }).click();
   await expect(row('Alder report')).toHaveAttribute('data-unread', 'false');
   await expect(row('Beech notes')).toHaveAttribute('data-unread', 'false');
@@ -578,9 +578,9 @@ test('right-click context menu handles single vs batch actions, folder guards, a
   await movePicker.getByRole('option', { name: 'Projects' }).click();
   await expect(row('Dogwood estimate')).toHaveCount(0);
 
-  // Trash moves to Trash; in Trash, Delete forever replaces Trash and Snooze is hidden.
+  // Move to Trash moves to Trash; in Trash, Delete permanently replaces Move to Trash and Snooze is hidden.
   await row('Elm schedule').click({ button: 'right' });
-  await menu().getByRole('menuitem', { name: 'Trash', exact: true }).click();
+  await menu().getByRole('menuitem', { name: 'Move to Trash', exact: true }).click();
   await expect(row('Elm schedule')).toHaveCount(0);
 
   const accountNav = page.getByTestId('mail-sidebar').getByRole('navigation', { name: 'Mail Accounts' });
@@ -588,7 +588,7 @@ test('right-click context menu handles single vs batch actions, folder guards, a
   await expect(row('Elm schedule')).toBeVisible();
   await row('Elm schedule').click({ button: 'right' });
   await expect(menu().getByRole('menuitem', { name: 'Move to Inbox', exact: true })).toBeVisible();
-  await expect(menu().getByRole('menuitem', { name: 'Delete forever', exact: true })).toBeVisible();
+  await expect(menu().getByRole('menuitem', { name: 'Delete permanently', exact: true })).toBeVisible();
   await expect(menu().getByRole('menuitem', { name: 'Snooze', exact: true })).toHaveCount(0);
   await expect(menu().getByRole('menuitem', { name: 'View source', exact: true })).toHaveCount(0);
   await page.keyboard.press('Escape');

@@ -33,8 +33,9 @@ const (
 	// KindAutoArchiveTasks archives non-recurring tasks completed in Done longer
 	// than each User's tasks_auto_archive preference (1w, 2w default, 1m, never).
 	KindAutoArchiveTasks = "maintenance.auto_archive_tasks"
-	// KindPurgeTrashedTasks permanently deletes trashed tasks older than 30 days,
-	// cleaning tasks_fts via ON DELETE CASCADE triggers.
+	// KindPurgeTrashedTasks permanently deletes trashed tasks at or past the
+	// 30-day retention cutoff (deleted_at <= cutoff), cleaning tasks_fts via
+	// ON DELETE CASCADE triggers.
 	KindPurgeTrashedTasks = "maintenance.purge_trashed_tasks"
 	// KindPurgeTrashedCalendarEvents permanently deletes trashed Calendar events
 	// older than 30 days, cleaning calendar_trash_fts via AFTER DELETE triggers.
@@ -546,17 +547,26 @@ func runPurgeTrashedCalendarEvents(
 	cutoff := db.FormatTime(clk.Now().UTC().Add(-CalendarTrashRetentionWindow))
 	var purged int64
 	err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		expired, err := q.ListExpiredCalendarEventTrash(ctx, cutoff)
+		expiredEvents, err := q.ListExpiredCalendarEventTrash(ctx, cutoff)
 		if err != nil {
 			return err
 		}
-		if len(expired) == 0 {
+		expiredCalendars, err := q.ListExpiredCalendarTrash(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		if len(expiredEvents) == 0 && len(expiredCalendars) == 0 {
 			return nil
+		}
+		if len(expiredCalendars) > 0 {
+			if _, err := q.DeleteExpiredCalendarTrash(ctx, cutoff); err != nil {
+				return err
+			}
 		}
 		if _, err := q.DeleteExpiredCalendarEventTrash(ctx, cutoff); err != nil {
 			return err
 		}
-		for _, item := range expired {
+		for _, item := range expiredEvents {
 			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
 				WorkspaceID:  item.WorkspaceID,
 				Pillar:       "calendar",
@@ -571,7 +581,22 @@ func runPurgeTrashedCalendarEvents(
 				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
 			}
 		}
-		purged = int64(len(expired))
+		for _, item := range expiredCalendars {
+			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
+				WorkspaceID:  item.WorkspaceID,
+				Pillar:       "calendar",
+				ResourceType: "calendar_collection_trash",
+				ResourceID:   item.ID,
+				Op:           wsync.OpDelete,
+			})
+			if err != nil {
+				return err
+			}
+			if syncSvc != nil {
+				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
+			}
+		}
+		purged = int64(len(expiredEvents) + len(expiredCalendars))
 		return nil
 	})
 	return purged, err
@@ -586,17 +611,26 @@ func runPurgeTrashedContacts(
 	cutoff := db.FormatTime(clk.Now().UTC().Add(-ContactTrashRetentionWindow))
 	var purged int64
 	err := store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		expired, err := q.ListExpiredContactTrash(ctx, cutoff)
+		expiredContacts, err := q.ListExpiredContactTrash(ctx, cutoff)
 		if err != nil {
 			return err
 		}
-		if len(expired) == 0 {
+		expiredBooks, err := q.ListExpiredAddressBookTrash(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		if len(expiredContacts) == 0 && len(expiredBooks) == 0 {
 			return nil
+		}
+		if len(expiredBooks) > 0 {
+			if _, err := q.DeleteExpiredAddressBookTrash(ctx, cutoff); err != nil {
+				return err
+			}
 		}
 		if _, err := q.DeleteExpiredContactTrash(ctx, cutoff); err != nil {
 			return err
 		}
-		for _, item := range expired {
+		for _, item := range expiredContacts {
 			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
 				WorkspaceID:  item.WorkspaceID,
 				Pillar:       "contacts",
@@ -611,7 +645,22 @@ func runPurgeTrashedContacts(
 				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
 			}
 		}
-		purged = int64(len(expired))
+		for _, item := range expiredBooks {
+			ch, err := wsync.AppendChangeTx(ctx, q, clk, wsync.AppendInput{
+				WorkspaceID:  item.WorkspaceID,
+				Pillar:       "contacts",
+				ResourceType: "address_book_trash",
+				ResourceID:   item.ID,
+				Op:           wsync.OpDelete,
+			})
+			if err != nil {
+				return err
+			}
+			if syncSvc != nil {
+				db.AfterCommit(ctx, func() { syncSvc.NotifyChange(ch) })
+			}
+		}
+		purged = int64(len(expiredContacts) + len(expiredBooks))
 		return nil
 	})
 	return purged, err

@@ -1,5 +1,6 @@
 package com.tumbleweedlabs.outpost.authstore
 
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,13 +11,17 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.security.GeneralSecurityException
+import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -670,5 +675,510 @@ class OutpostAuthStoreCoreTest {
     captureFile.writeText("""{"schemaVersion":1,"captureId":"cap_android_2"}""")
     store.clearShareHandoff()
     assertFalse(handoffDir.exists())
+  }
+
+  @Test
+  fun noBackupFileStoreRoundTripsTextBinaryDirectoryAndFileOperations() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val store = NoBackupFileStore(noBackupDir)
+
+    val baseUri = store.getBaseDirUri()
+    assertTrue("Expected file:// URI, got $baseUri", baseUri.startsWith("file://"))
+    assertEquals(noBackupDir.canonicalFile.path, File(baseUri.removePrefix("file://")).canonicalFile.path)
+
+    // ensureDir + exists across raw path and file:// path
+    val intakeDir = File(noBackupDir, "outpost-intake")
+    val intakeDirUri = "file://${intakeDir.canonicalFile.path}"
+    assertFalse(store.exists(intakeDirUri))
+    assertTrue(store.ensureDir(intakeDirUri))
+    assertTrue(store.exists(intakeDirUri))
+    assertTrue(store.exists(intakeDir.absolutePath))
+
+    // Text write/read (UTF-8 + literal %20 filename + auto parent dir creation + overwrite + missing)
+    val metaPath = "${intakeDirUri}/nested/Report%20Q3.intake.json"
+    assertNull(store.readText(metaPath))
+    val payload1 = """{"id":"intake_1","title":"Café — 🗓️"}"""
+    store.writeText(metaPath, payload1)
+    assertTrue(store.exists(metaPath))
+    assertEquals(payload1, store.readText(metaPath))
+    assertTrue(
+      "Literal %20 filename must be preserved on disk",
+      File(intakeDir, "nested/Report%20Q3.intake.json").exists()
+    )
+    val payload2 = """{"id":"intake_1","title":"Updated"}"""
+    store.writeText(metaPath, payload2)
+    assertEquals(payload2, store.readText(metaPath))
+
+    // Binary write/read (raw + Base64 + empty + missing)
+    val binPath = "${intakeDirUri}/blobs/sample.bin"
+    assertNull(store.readBytes(binPath))
+    assertNull(store.readBytesBase64(binPath))
+    val rawBytes = byteArrayOf(0x00, 0x01, 0x7f, 0x80.toByte(), 0xff.toByte(), 0x42)
+    store.writeBytes(binPath, rawBytes)
+    assertTrue(rawBytes.contentEquals(store.readBytes(binPath)))
+    val b64 = store.readBytesBase64(binPath)
+    assertEquals(Base64Codec.encode(rawBytes), b64)
+
+    val emptyBinPath = "${intakeDirUri}/blobs/empty.bin"
+    store.writeBytesBase64(emptyBinPath, "")
+    assertTrue(store.exists(emptyBinPath))
+    assertTrue(ByteArray(0).contentEquals(store.readBytes(emptyBinPath)))
+    assertEquals("", store.readBytesBase64(emptyBinPath))
+
+    // listFiles returns sorted relative POSIX paths of regular files recursively
+    assertEquals(
+      listOf("blobs/empty.bin", "blobs/sample.bin", "nested/Report%20Q3.intake.json"),
+      store.listFiles(intakeDirUri)
+    )
+    assertEquals(emptyList<String>(), store.listFiles("${baseUri}/does-not-exist"))
+
+    // sizeBytes returns file size or recursive directory total (0 if missing)
+    assertEquals(rawBytes.size.toLong(), store.sizeBytes(binPath))
+    val expectedDirSize = payload2.toByteArray(Charsets.UTF_8).size.toLong() + rawBytes.size.toLong()
+    assertEquals(expectedDirSize, store.sizeBytes(intakeDirUri))
+    assertEquals(0L, store.sizeBytes("${baseUri}/missing-path"))
+
+    // copyFile creates parent dirs, overwrites destination, preserves source
+    val copyDest = "${baseUri}/outpost-handoff/files/cap_1/copied.bin"
+    store.copyFile(binPath, copyDest)
+    assertTrue(store.exists(binPath))
+    assertTrue(rawBytes.contentEquals(store.readBytes(copyDest)))
+    val replacementBytes = byteArrayOf(9, 8, 7)
+    store.writeBytes(binPath, replacementBytes)
+    store.copyFile(binPath, copyDest)
+    assertTrue(replacementBytes.contentEquals(store.readBytes(copyDest)))
+
+    // moveFile creates parent dirs, overwrites destination, removes source, and no-ops on same path
+    val moveDest = "${baseUri}/outpost-handoff/files/cap_2/moved.bin"
+    store.writeBytes(moveDest, byteArrayOf(1))
+    store.moveFile(copyDest, moveDest)
+    assertFalse(store.exists(copyDest))
+    assertTrue(replacementBytes.contentEquals(store.readBytes(moveDest)))
+    store.moveFile(moveDest, moveDest)
+    assertTrue(replacementBytes.contentEquals(store.readBytes(moveDest)))
+
+    // removeIfEmptyDir removes only empty directories
+    val emptyDir = "${baseUri}/outpost-handoff/files/cap_1"
+    assertTrue(store.exists(emptyDir))
+    store.removeIfEmptyDir(intakeDirUri) // non-empty -> kept
+    assertTrue(store.exists(intakeDirUri))
+    store.removeIfEmptyDir(moveDest) // regular file -> kept
+    assertTrue(store.exists(moveDest))
+    store.removeIfEmptyDir(emptyDir) // empty -> removed
+    assertFalse(store.exists(emptyDir))
+    store.removeIfEmptyDir("${baseUri}/never-existed") // missing -> no-op
+
+    // clearDirContents empties directory while keeping the directory itself (and creates if missing)
+    store.clearDirContents(intakeDirUri)
+    assertTrue(store.exists(intakeDirUri))
+    assertEquals(emptyList<String>(), store.listFiles(intakeDirUri))
+    assertEquals(0L, store.sizeBytes(intakeDirUri))
+    val freshClearedDir = "${baseUri}/outpost-transfers/fresh"
+    store.clearDirContents(freshClearedDir)
+    assertTrue(store.exists(freshClearedDir))
+
+    // remove deletes files and directories recursively and no-ops on missing paths
+    store.remove("${baseUri}/outpost-handoff")
+    assertFalse(store.exists("${baseUri}/outpost-handoff"))
+    store.remove("${baseUri}/outpost-handoff") // idempotent no-op
+  }
+
+  @Test
+  fun noBackupFileStoreEnforcesStrictPathConfinementAndRejectsSymlinkEscapes() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val siblingFilesDir = File(tempDir, "files").apply { mkdirs() }
+    val externalSecret = File(siblingFilesDir, "secret.txt").apply { writeText("keep-me") }
+    val store = NoBackupFileStore(noBackupDir)
+    val baseUri = store.getBaseDirUri()
+
+    fun assertRejected(label: String, block: () -> Unit) {
+      var threw = false
+      try {
+        block()
+      } catch (_: NoBackupPathException) {
+        threw = true
+      }
+      assertTrue("Expected NoBackupPathException for $label", threw)
+    }
+
+    val escapedSibling = "file://${externalSecret.canonicalFile.path}"
+    val escapedTraversal = "${baseUri}/../files/secret.txt"
+    val escapedPrefixCollision = File(tempDir, "no_backup_other/evil.txt").absolutePath
+
+    assertRejected("ensureDir outside") { store.ensureDir(siblingFilesDir.absolutePath) }
+    assertRejected("exists outside") { store.exists(escapedSibling) }
+    assertRejected("exists traversal") { store.exists(escapedTraversal) }
+    assertRejected("exists prefix collision") { store.exists(escapedPrefixCollision) }
+    assertRejected("readText outside") { store.readText(escapedSibling) }
+    assertRejected("writeText traversal") { store.writeText(escapedTraversal, "pwn") }
+    assertRejected("readBytes outside") { store.readBytes(escapedSibling) }
+    assertRejected("writeBytes outside") { store.writeBytes(escapedSibling, byteArrayOf(1)) }
+    assertRejected("remove outside") { store.remove(escapedSibling) }
+    assertRejected("removeIfEmptyDir outside") { store.removeIfEmptyDir(siblingFilesDir.absolutePath) }
+    assertRejected("clearDirContents outside") { store.clearDirContents(siblingFilesDir.absolutePath) }
+    assertRejected("sizeBytes outside") { store.sizeBytes(escapedSibling) }
+    assertRejected("listFiles outside") { store.listFiles(siblingFilesDir.absolutePath) }
+    assertRejected("content:// URI") { store.readText("content://example/item") }
+    assertRejected("empty path") { store.exists("   ") }
+
+    val insideFile = "${baseUri}/outpost-intake/a.txt"
+    store.writeText(insideFile, "ok")
+    assertRejected("copyFile src outside") { store.copyFile(escapedSibling, "${baseUri}/outpost-intake/b.txt") }
+    assertRejected("copyFile dest outside") { store.copyFile(insideFile, escapedSibling) }
+    assertRejected("moveFile src outside") { store.moveFile(escapedSibling, "${baseUri}/outpost-intake/b.txt") }
+    assertRejected("moveFile dest outside") { store.moveFile(insideFile, escapedSibling) }
+
+    // Destructive and file-targeted operations MUST NOT target the noBackupFilesDir root itself.
+    assertRejected("remove root") { store.remove(baseUri) }
+    assertRejected("removeIfEmptyDir root") { store.removeIfEmptyDir(baseUri) }
+    assertRejected("clearDirContents root") { store.clearDirContents(baseUri) }
+    assertRejected("writeText root") { store.writeText(baseUri, "nope") }
+    assertRejected("readText root") { store.readText(baseUri) }
+
+    // Symlink pointing outside noBackupFilesDir must never expose or delete the external target.
+    val linkParent = File(noBackupDir, "outpost-intake/sub").apply { mkdirs() }
+    val symlink = File(linkParent, "escape-link")
+    java.nio.file.Files.createSymbolicLink(symlink.toPath(), siblingFilesDir.toPath())
+    assertRejected("readText via symlink escape") {
+      store.readText("${baseUri}/outpost-intake/sub/escape-link/secret.txt")
+    }
+    assertRejected("remove symlink target outside") {
+      store.remove("${baseUri}/outpost-intake/sub/escape-link")
+    }
+
+    // Removing the parent directory inside no_backup unlinks the symlink without touching externalSecret.
+    store.remove("${baseUri}/outpost-intake/sub")
+    assertFalse(symlink.exists())
+    assertTrue("External target must remain untouched", externalSecret.exists())
+    assertEquals("keep-me", externalSecret.readText())
+
+    // Removing an inbound symlink inside no_backup deletes only the symlink, preserving its target.
+    val realTarget = File(noBackupDir, "outpost-intake/real.txt").apply {
+      parentFile?.mkdirs()
+      writeText("preserve-target")
+    }
+    val inboundLink = File(noBackupDir, "outpost-intake/inbound-link.txt")
+    java.nio.file.Files.createSymbolicLink(inboundLink.toPath(), realTarget.toPath())
+    store.remove("${baseUri}/outpost-intake/inbound-link.txt")
+    assertFalse(inboundLink.exists())
+    assertTrue(realTarget.exists())
+    assertEquals("preserve-target", realTarget.readText())
+  }
+
+  @Test
+  fun noBackupFileStoreStreamsCrossBoundaryCopiesAndMovesOnlyBetweenNoBackupAndAllowedPeers() {
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val filesDir = File(tempDir, "files").apply { mkdirs() }
+    val cacheDir = File(tempDir, "cache").apply { mkdirs() }
+    val outsideDir = File(tempDir, "outside").apply { mkdirs() }
+
+    val store = NoBackupFileStore(
+      baseDir = noBackupDir,
+      allowedTransferPeerDirs = listOf(filesDir, cacheDir)
+    )
+    val nbBase = store.getBaseDirUri()
+    val filesBase = "file://${filesDir.canonicalFile.path}"
+    val cacheBase = "file://${cacheDir.canonicalFile.path}"
+    val outsideBase = "file://${outsideDir.canonicalFile.path}"
+
+    // no_backup -> filesDir copy (e.g. Mail share attachment staging)
+    val handoffSrc = "${nbBase}/outpost-handoff/files/cap_1/Report%20Q3.pdf"
+    val pendingDest = "${filesBase}/outpost-storage/pending-uploads/Report%20Q3.pdf"
+    store.writeBytes(handoffSrc, byteArrayOf(10, 20, 30, 40))
+    store.copyFile(handoffSrc, pendingDest)
+    assertTrue(store.exists(handoffSrc))
+    assertTrue(
+      byteArrayOf(10, 20, 30, 40).contentEquals(
+        File(filesDir, "outpost-storage/pending-uploads/Report%20Q3.pdf").readBytes()
+      )
+    )
+
+    // no_backup -> filesDir move (e.g. Available Offline relocation)
+    val offlineSrc = "${nbBase}/outpost-offline/video.mp4"
+    val availableDest = "${filesBase}/outpost-storage/available-offline/video.mp4"
+    store.writeBytes(offlineSrc, byteArrayOf(1, 2, 3, 4, 5))
+    store.moveFile(offlineSrc, availableDest)
+    assertFalse(store.exists(offlineSrc))
+    assertTrue(
+      byteArrayOf(1, 2, 3, 4, 5).contentEquals(
+        File(filesDir, "outpost-storage/available-offline/video.mp4").readBytes()
+      )
+    )
+
+    // cacheDir -> no_backup copy
+    val cacheFile = File(cacheDir, "tmp.bin").apply { writeBytes(byteArrayOf(7, 7)) }
+    val nbDest = "${nbBase}/outpost-transfers/staged.bin"
+    store.copyFile("${cacheBase}/tmp.bin", nbDest)
+    assertTrue(cacheFile.exists())
+    assertTrue(byteArrayOf(7, 7).contentEquals(store.readBytes(nbDest)))
+
+    // Reject peer-to-peer transfers where neither end is in no_backup, and reject outside paths.
+    fun assertRejected(label: String, block: () -> Unit) {
+      var threw = false
+      try {
+        block()
+      } catch (_: NoBackupPathException) {
+        threw = true
+      }
+      assertTrue("Expected NoBackupPathException for $label", threw)
+    }
+
+    assertRejected("filesDir -> filesDir copy") {
+      store.copyFile(pendingDest, "${filesBase}/outpost-storage/dup.pdf")
+    }
+    assertRejected("filesDir -> cacheDir move") {
+      store.moveFile(pendingDest, "${cacheBase}/moved.pdf")
+    }
+    assertRejected("no_backup -> outside copy") {
+      store.copyFile(handoffSrc, "${outsideBase}/leak.pdf")
+    }
+    assertRejected("outside -> no_backup copy") {
+      File(outsideDir, "ext.bin").writeBytes(byteArrayOf(9))
+      store.copyFile("${outsideBase}/ext.bin", "${nbBase}/outpost-transfers/ext.bin")
+    }
+  }
+
+  @Test
+  fun encryptedCredentialStorageClassifiesTransientKeyStoreErrorsAsTemporarilyUnavailableAndPermanentErrorsAsUnreadable() {
+    val realCipher = JvmAesGcmAuthCipher()
+    var nextDecryptFailure: Throwable? = null
+    val faultCipher = object : AuthCipher {
+      override fun encrypt(plaintext: ByteArray): EncryptedEnvelope = realCipher.encrypt(plaintext)
+      override fun decrypt(envelope: EncryptedEnvelope): ByteArray {
+        nextDecryptFailure?.let { throw it }
+        return realCipher.decrypt(envelope)
+      }
+    }
+
+    val storage = EncryptedCredentialStorage(tempDir, faultCipher)
+    val record = makeRecord()
+    storage.save(record)
+
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = StubAuthHttpClient { error("unexpected network call") },
+      clock = { baseTimeMs }
+    )
+
+    // 1. Transient KeyStore/Keymaster errors -> TemporarilyUnavailable (never terminal wipe).
+    for (transientError in listOf(
+      KeyStoreException("AndroidKeyStore HAL temporarily busy"),
+      UnrecoverableKeyException("Failed to obtain information about key"),
+      ProviderException("Keystore operation failed", RuntimeException("Keymaster error -1000")),
+      GeneralSecurityException("Transient Keymaster IPC failure")
+    )) {
+      nextDecryptFailure = transientError
+      val read = storage.read()
+      assertTrue(
+        "Expected TemporarilyUnavailable for ${transientError.javaClass.simpleName}, got $read",
+        read is CredentialReadResult.TemporarilyUnavailable
+      )
+      val refresh = store.refresh()
+      assertTrue(
+        "Expected TransientError from refresh for ${transientError.javaClass.simpleName}, got $refresh",
+        refresh is RefreshResult.TransientError
+      )
+    }
+
+    // Credentials remain intact on disk and decrypt cleanly once the transient error clears.
+    nextDecryptFailure = null
+    assertEquals(CredentialReadResult.Ok(record), storage.read())
+
+    // 2. Permanent key invalidation or AEAD tag failures (direct or wrapped) -> Unreadable.
+    for (permanentError in listOf(
+      KeyPermanentlyInvalidatedException("Key invalidated"),
+      ProviderException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated")),
+      GeneralSecurityException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated")),
+      AEADBadTagException("GCM tag mismatch"),
+      ProviderException("Keystore decrypt failed", AEADBadTagException("GCM tag mismatch")),
+      GeneralSecurityException("Decrypt failed", AEADBadTagException("GCM tag mismatch"))
+    )) {
+      nextDecryptFailure = permanentError
+      val read = storage.read()
+      assertTrue(
+        "Expected Unreadable for ${permanentError.javaClass.simpleName}, got $read",
+        read is CredentialReadResult.Unreadable
+      )
+      val refresh = store.refresh()
+      assertTrue(
+        "Expected TerminalRejected from refresh for ${permanentError.javaClass.simpleName}, got $refresh",
+        refresh is RefreshResult.TerminalRejected &&
+          refresh.reason == TerminalRejectionReason.UNREADABLE_CREDENTIALS
+      )
+    }
+  }
+
+  @Test
+  fun androidKeyStoreAuthCipherCachesSecretKeyHandleAndRecoversFromTransientKeyStoreErrors() {
+    val random = SecureRandom()
+    var backingKey: SecretKey? = JvmAesGcmAuthCipher.generateKey()
+    val keyLoadCalls = AtomicInteger(0)
+    val keyGenCalls = AtomicInteger(0)
+    var nextLoadFailure: Throwable? = null
+    var nextDecryptFailure: Throwable? = null
+
+    fun createCipher(): AndroidKeyStoreAuthCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = {
+        keyLoadCalls.incrementAndGet()
+        nextLoadFailure?.let { throw it }
+        backingKey
+      },
+      keyGenerator = {
+        keyGenCalls.incrementAndGet()
+        JvmAesGcmAuthCipher.generateKey().also { backingKey = it }
+      },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        nextDecryptFailure?.let { throw it }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+
+    val cipher = createCipher()
+    val storage = EncryptedCredentialStorage(tempDir, cipher)
+    val record = makeRecord()
+    storage.save(record)
+    assertEquals(1, keyLoadCalls.get())
+    assertEquals(0, keyGenCalls.get())
+
+    // Sequential reads reuse the cached SecretKey handle without redundant KeyStore HAL loads.
+    repeat(5) {
+      assertEquals(CredentialReadResult.Ok(record), storage.read())
+    }
+    assertEquals(1, keyLoadCalls.get())
+
+    // Fresh cipher instance reading an existing encrypted file loads the key once and caches it.
+    keyLoadCalls.set(0)
+    val coldCipher = createCipher()
+    val coldStorage = EncryptedCredentialStorage(tempDir, coldCipher)
+    repeat(5) {
+      assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    }
+    assertEquals(1, keyLoadCalls.get())
+
+    // Transient ProviderException during decrypt returns TemporarilyUnavailable and clears
+    // the cached SecretKey handle so the next read reloads cleanly and succeeds.
+    nextDecryptFailure = ProviderException("Keymaster HAL binder died")
+    val transientRead = coldStorage.read()
+    assertTrue("Expected TemporarilyUnavailable, got $transientRead", transientRead is CredentialReadResult.TemporarilyUnavailable)
+    assertEquals("keystore_provider_unavailable", (transientRead as CredentialReadResult.TemporarilyUnavailable).code)
+
+    nextDecryptFailure = null
+    assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    assertEquals(2, keyLoadCalls.get())
+
+    // Subsequent reads reuse the reloaded cached handle again.
+    assertEquals(CredentialReadResult.Ok(record), coldStorage.read())
+    assertEquals(2, keyLoadCalls.get())
+
+    // Transient GeneralSecurityException during key load returns TemporarilyUnavailable.
+    val failingLoadCipher = createCipher()
+    val failingLoadStorage = EncryptedCredentialStorage(tempDir, failingLoadCipher)
+    nextLoadFailure = KeyStoreException("Keystore service temporarily unavailable")
+    val loadErr = failingLoadStorage.read()
+    assertTrue("Expected TemporarilyUnavailable on key load failure, got $loadErr", loadErr is CredentialReadResult.TemporarilyUnavailable)
+    nextLoadFailure = null
+    assertEquals(CredentialReadResult.Ok(record), failingLoadStorage.read())
+
+    // Permanent KeyPermanentlyInvalidatedException during decrypt clears cached handle and returns Unreadable.
+    nextDecryptFailure = KeyPermanentlyInvalidatedException("Key invalidated")
+    val invalidatedRead = coldStorage.read()
+    assertTrue("Expected Unreadable on KeyPermanentlyInvalidatedException, got $invalidatedRead", invalidatedRead is CredentialReadResult.Unreadable)
+    assertEquals("key_permanently_invalidated", (invalidatedRead as CredentialReadResult.Unreadable).code)
+    nextDecryptFailure = null
+
+    // Real AES-GCM ciphertext tampering triggers AEADBadTagException -> Unreadable.
+    val credFile = File(tempDir, EncryptedCredentialStorage.DEFAULT_FILENAME)
+    val tampered = credFile.readText().replace("\"ct\":\"", "\"ct\":\"AAAA")
+    credFile.writeText(tampered)
+    val tamperedRead = coldStorage.read()
+    assertTrue("Expected Unreadable on AEAD tag failure, got $tamperedRead", tamperedRead is CredentialReadResult.Unreadable)
+    assertEquals("aead_auth_failed", (tamperedRead as CredentialReadResult.Unreadable).code)
+
+    // Android 11 transient null from KeyStore.getKey(): retrying once on a fresh KeyStore
+    // recovers cleanly without wiping, while a genuinely missing key still reports Unreadable.
+    storage.save(record)
+    var returnNullOnce = true
+    val retryLoadCalls = AtomicInteger(0)
+    val flakyNullCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = {
+        retryLoadCalls.incrementAndGet()
+        if (returnNullOnce) {
+          returnNullOnce = false
+          null
+        } else {
+          backingKey
+        }
+      },
+      keyGenerator = { JvmAesGcmAuthCipher.generateKey().also { backingKey = it } },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+    val flakyNullStorage = EncryptedCredentialStorage(tempDir, flakyNullCipher)
+    assertEquals(CredentialReadResult.Ok(record), flakyNullStorage.read())
+    assertEquals(2, retryLoadCalls.get())
+    // Reloaded key is cached for subsequent reads.
+    assertEquals(CredentialReadResult.Ok(record), flakyNullStorage.read())
+    assertEquals(2, retryLoadCalls.get())
+
+    // Wrapped KeyPermanentlyInvalidatedException during encrypt regenerates key and succeeds.
+    var throwWrappedInvalidatedOnce = true
+    val regenCalls = AtomicInteger(0)
+    val wrappedEncryptCipher = AndroidKeyStoreAuthCipher(
+      keyAlias = "test_alias",
+      keyLoader = { backingKey },
+      keyGenerator = {
+        regenCalls.incrementAndGet()
+        JvmAesGcmAuthCipher.generateKey().also { backingKey = it }
+      },
+      keyDeleter = { backingKey = null },
+      cipherEncrypt = { key, plaintext ->
+        if (throwWrappedInvalidatedOnce) {
+          throwWrappedInvalidatedOnce = false
+          throw ProviderException("Keystore op failed", KeyPermanentlyInvalidatedException("Key invalidated"))
+        }
+        val iv = ByteArray(12).also { random.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        iv to c.doFinal(plaintext)
+      },
+      cipherDecrypt = { key, iv, ciphertext ->
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(EncryptedEnvelope.GCM_TAG_BITS, iv))
+        c.updateAAD(EncryptedEnvelope.ASSOCIATED_DATA)
+        c.doFinal(ciphertext)
+      }
+    )
+    val wrappedEncryptStorage = EncryptedCredentialStorage(tempDir, wrappedEncryptCipher)
+    wrappedEncryptStorage.save(record)
+    assertEquals(1, regenCalls.get())
+    assertEquals(CredentialReadResult.Ok(record), wrappedEncryptStorage.read())
   }
 }

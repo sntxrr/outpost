@@ -52,6 +52,7 @@ public final class PushChallengeHandler: @unchecked Sendable {
   public let keyStore: PushDeviceKeyStore
   public let pendingStore: PushPendingChallengeStore
   public let httpClient: PushHttpClient
+  private let onChallengeVerified: (@Sendable (_ deviceId: String) -> Void)?
   private let clock: @Sendable () -> Date
   private let bufferLock = NSLock()
   private var bufferedChallenge: BufferedChallenge?
@@ -63,12 +64,14 @@ public final class PushChallengeHandler: @unchecked Sendable {
     httpClient: PushHttpClient = URLSessionPushHttpClient(
       timeoutSeconds: PushNotificationHydrator.hydrationTimeoutSeconds
     ),
+    onChallengeVerified: (@Sendable (_ deviceId: String) -> Void)? = nil,
     clock: @escaping @Sendable () -> Date = { Date() }
   ) {
     self.authStore = authStore
     self.keyStore = keyStore
     self.pendingStore = pendingStore
     self.httpClient = httpClient
+    self.onChallengeVerified = onChallengeVerified
     self.clock = clock
   }
 
@@ -101,6 +104,14 @@ public final class PushChallengeHandler: @unchecked Sendable {
         receivedAt: clock()
       )
       bufferLock.unlock()
+
+      // Re-check after buffering to close the narrow window where JS persisted
+      // `PendingChallengeContext` and ran replay between `pendingStore.load()`
+      // and storing the buffered challenge.
+      if pendingStore.load() != nil,
+         let replayed = replayBufferedChallengeIfMatched(cancelToken: cancelToken) {
+        return replayed
+      }
       return .bufferedAwaitingPendingContext
     }
 
@@ -132,6 +143,8 @@ public final class PushChallengeHandler: @unchecked Sendable {
         bufferedChallenge = nil
         candidate = nil
       } else {
+        // Atomically claim the buffered challenge so concurrent replays cannot double-verify.
+        bufferedChallenge = nil
         candidate = existing
       }
     } else {
@@ -144,6 +157,12 @@ public final class PushChallengeHandler: @unchecked Sendable {
     }
 
     guard constantTimeEquals(pending.instanceIdHash, candidate.instanceIdHash) else {
+      // Restore mismatched challenge if no newer challenge replaced it.
+      bufferLock.lock()
+      if bufferedChallenge == nil {
+        bufferedChallenge = candidate
+      }
+      bufferLock.unlock()
       return .rejectedInstanceMismatch
     }
 
@@ -153,8 +172,12 @@ public final class PushChallengeHandler: @unchecked Sendable {
       pending: pending,
       cancelToken: cancelToken
     )
-    if outcome == .verified {
-      clearBufferedChallenge()
+    if outcome != .verified {
+      bufferLock.lock()
+      if bufferedChallenge == nil {
+        bufferedChallenge = candidate
+      }
+      bufferLock.unlock()
     }
     return outcome
   }
@@ -268,6 +291,7 @@ public final class PushChallengeHandler: @unchecked Sendable {
 
     try? pendingStore.clear()
     clearBufferedChallenge()
+    onChallengeVerified?(pending.deviceId)
     return .verified
   }
 

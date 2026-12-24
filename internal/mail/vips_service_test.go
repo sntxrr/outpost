@@ -693,3 +693,134 @@ func TestMailVIPsSurviveContactMerge(t *testing.T) {
 		t.Fatalf("expected third merged email in ResolvedEmails, got %v", list2.ResolvedEmails)
 	}
 }
+
+func TestMailVIPsPreservedAcrossAddressBookBundleTrashRestoreAndCleanedOnPurge(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	h := newViewsTestHarness(t, now, nil)
+	ctx := t.Context()
+
+	contactsSvc, err := contacts.NewService(contacts.Options{
+		Store:             h.store,
+		Jobs:              nopContactsJobQueue{},
+		Clock:             h.clk,
+		AuthorizeMutation: func(context.Context, *sqlcgen.Queries, *authctx.Principal, bool, bool) error { return nil },
+		ProviderOutbox:    contacts.NopProviderOutbox{},
+		OnWorkspaceChange: h.svc.syncSvc.NotifyChange,
+	})
+	if err != nil {
+		t.Fatalf("contacts.NewService: %v", err)
+	}
+	principal := &authctx.Principal{UserID: h.userID, WorkspaceID: h.wsID}
+	origin := contacts.OriginUser(h.userID)
+
+	acct, err := h.svc.CreateAccount(ctx, h.wsID, h.userID, CreateAccountParams{
+		Provider:     ProviderPOP3,
+		Name:         "VIP Book Account",
+		Email:        "vipbook@example.test",
+		IMAPHost:     "pop.example.test",
+		IMAPPort:     995,
+		IMAPSecurity: SecurityTLS,
+		IMAPUsername: "vipbook@example.test",
+		IMAPPassword: "secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	nowStr := db.FormatTime(now)
+	var inboxID string
+	if err := h.store.Reader().QueryRowContext(ctx,
+		`SELECT id FROM mail_folders WHERE workspace_id = ? AND mail_account_id = ? AND role = ? LIMIT 1`,
+		h.wsID, acct.ID, RoleInbox,
+	).Scan(&inboxID); errors.Is(err, sql.ErrNoRows) {
+		inboxID = id.MustNew(id.PrefixMailFolder)
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`INSERT INTO mail_folders (id, workspace_id, mail_account_id, imap_name, display_name, delimiter, role, selectable, created_at, updated_at)
+			 VALUES (?, ?, ?, 'INBOX', 'Inbox', '/', ?, 1, ?, ?)`,
+			inboxID, h.wsID, acct.ID, RoleInbox, nowStr, nowStr,
+		); err != nil {
+			t.Fatalf("seed inbox folder: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("query inbox folder: %v", err)
+	}
+	msgTS := db.FormatTime(now.Add(-time.Hour))
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`INSERT INTO mail_messages (
+			id, workspace_id, mail_account_id, folder_id, uidvalidity, uid, thread_id,
+			message_id_header, subject, from_name, from_address, from_json,
+			to_json, cc_json, bcc_json, reply_to_json, references_json,
+			sent_at, received_at, sort_at, size_bytes, flags_json,
+			is_read, is_flagged, is_answered, is_draft, has_attachments,
+			snippet, text_body, has_html, body_fetched, created_at, updated_at
+		) VALUES (
+			?, ?, ?, ?, 1, 1, ?,
+			'<vipbook-1@example.test>', 'From Ada in Book', 'Ada', 'vip.ada@book.test', '[]',
+			'[]', '[]', '[]', '[]', '[]',
+			?, ?, ?, 128, '[]',
+			0, 0, 0, 0, 0,
+			'hello', 'hello', 0, 1, ?, ?
+		)`,
+		id.MustNew(id.PrefixMessage), h.wsID, acct.ID, inboxID, id.MustNew(id.PrefixThread),
+		msgTS, msgTS, msgTS, nowStr, nowStr,
+	); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+
+	var localBook sqlcgen.AddressBook
+	var ada sqlcgen.Contact
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var cerr error
+		localBook, cerr = contactsSvc.CreateAddressBookTx(ctx, q, origin, h.wsID, "", "VIP Book")
+		if cerr != nil {
+			return cerr
+		}
+		ada, cerr = contactsSvc.CreateContactTx(ctx, q, origin, h.wsID, localBook.ID, contacts.Edit{
+			FirstName: ptrString("Ada"),
+			LastName:  ptrString("Lovelace"),
+			Details:   []contacts.Detail{{Kind: "EMAIL", Line: -1, Value: "vip.ada@book.test"}},
+		})
+		return cerr
+	}); err != nil {
+		t.Fatalf("seed local book/contact: %v", err)
+	}
+
+	vip, err := h.svc.CreateVIP(ctx, h.wsID, h.userID, CreateMailVIPParams{ContactID: ada.ID})
+	if err != nil {
+		t.Fatalf("CreateVIP(ada): %v", err)
+	}
+
+	// 1. Moving local Address Book to Trash pauses live VIP matching while preserving the mail_vips row.
+	if err := contactsSvc.DeleteAddressBook(ctx, principal, origin, localBook.ID); err != nil {
+		t.Fatalf("DeleteAddressBook(local): %v", err)
+	}
+	var vipRows int
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, vip.ID).Scan(&vipRows); err != nil || vipRows != 1 {
+		t.Fatalf("expected mail_vips row preserved while book is in Trash, got count=%d err=%v", vipRows, err)
+	}
+	pausedMsgs, err := h.svc.ListViewMessages(ctx, h.wsID, ListViewMessagesParams{ViewID: MailViewVIP})
+	if err != nil || len(pausedMsgs.Items) != 0 {
+		t.Fatalf("expected VIP view paused while book is in Trash, got %d err=%v", len(pausedMsgs.Items), err)
+	}
+
+	// 2. Restoring the Address Book bundle resumes VIP matching immediately.
+	restored, err := contactsSvc.RestoreTrashAddressBook(ctx, principal, origin, localBook.ID)
+	if err != nil {
+		t.Fatalf("RestoreTrashAddressBook: %v", err)
+	}
+	resumedMsgs, err := h.svc.ListViewMessages(ctx, h.wsID, ListViewMessagesParams{ViewID: MailViewVIP})
+	if err != nil || len(resumedMsgs.Items) != 1 {
+		t.Fatalf("expected VIP view resumed after Address Book restore, got %d err=%v", len(resumedMsgs.Items), err)
+	}
+
+	// 3. Re-trash and permanently delete the Address Book bundle -> cascades contact_trash delete -> removes mail_vips row.
+	if err := contactsSvc.DeleteAddressBook(ctx, principal, origin, restored.AddressBook.ID); err != nil {
+		t.Fatalf("re-trash local book: %v", err)
+	}
+	if err := contactsSvc.PermanentDeleteTrashAddressBook(ctx, principal, restored.AddressBook.ID); err != nil {
+		t.Fatalf("PermanentDeleteTrashAddressBook: %v", err)
+	}
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, vip.ID).Scan(&vipRows); err != nil || vipRows != 0 {
+		t.Fatalf("expected mail_vips row deleted after permanent Address Book bundle purge, got count=%d err=%v", vipRows, err)
+	}
+}

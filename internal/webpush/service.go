@@ -26,6 +26,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -58,13 +59,14 @@ var (
 
 // Options configures a Web Push Service.
 type Options struct {
-	Store           *db.Store
-	Crypto          *crypto.Service
-	Jobs            *jobs.Manager
-	Config          func() *config.Config
-	Clock           clock.Clock
-	Logger          *slog.Logger
-	ProviderNetwork outbound.Network
+	Store             *db.Store
+	Crypto            *crypto.Service
+	Jobs              *jobs.Manager
+	Config            func() *config.Config
+	Clock             clock.Clock
+	Logger            *slog.Logger
+	ProviderNetwork   outbound.Network
+	OnWorkspaceChange func(wsync.Change)
 }
 
 // Payload is the strictly zero-content JSON message sent through the browser
@@ -136,13 +138,14 @@ type deliverJobPayload struct {
 // Service manages the Instance VAPID key, browser push subscriptions, and
 // zero-content push delivery via durable background jobs.
 type Service struct {
-	store           *db.Store
-	crypto          *crypto.Service
-	jobs            *jobs.Manager
-	cfgFn           func() *config.Config
-	clock           clock.Clock
-	logger          *slog.Logger
-	providerNetwork outbound.Network
+	store             *db.Store
+	crypto            *crypto.Service
+	jobs              *jobs.Manager
+	cfgFn             func() *config.Config
+	clock             clock.Clock
+	logger            *slog.Logger
+	providerNetwork   outbound.Network
+	onWorkspaceChange func(wsync.Change)
 
 	vapidMu sync.Mutex
 	vapid   *VAPIDKeyPair
@@ -165,13 +168,14 @@ func NewService(opts Options) (*Service, error) {
 		logger = slog.Default()
 	}
 	return &Service{
-		store:           opts.Store,
-		crypto:          opts.Crypto,
-		jobs:            opts.Jobs,
-		cfgFn:           opts.Config,
-		clock:           clk,
-		logger:          logger,
-		providerNetwork: opts.ProviderNetwork,
+		store:             opts.Store,
+		crypto:            opts.Crypto,
+		jobs:              opts.Jobs,
+		cfgFn:             opts.Config,
+		clock:             clk,
+		logger:            logger,
+		providerNetwork:   opts.ProviderNetwork,
+		onWorkspaceChange: opts.OnWorkspaceChange,
 	}, nil
 }
 
@@ -467,7 +471,10 @@ func (s *Service) Subscribe(ctx context.Context, in SubscribeInput) (Subscriptio
 		return Subscription{}, fmt.Errorf("webpush: encrypt subscription keys: %w", cerr)
 	}
 
-	var saved sqlcgen.PushSubscription
+	var (
+		saved  sqlcgen.PushSubscription
+		change wsync.Change
+	)
 	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		existing, gerr := q.GetPushSubscriptionByEndpoint(ctx, sqlcgen.GetPushSubscriptionByEndpointParams{
 			WorkspaceID: in.WorkspaceID,
@@ -493,7 +500,12 @@ func (s *Service) Subscribe(ctx context.Context, in SubscribeInput) (Subscriptio
 				WorkspaceID: in.WorkspaceID,
 				ID:          existing.ID,
 			})
-			return uerr
+			if uerr != nil {
+				return uerr
+			}
+			var cerr error
+			change, cerr = s.appendPushDeviceChangeTx(ctx, q, saved.WorkspaceID, saved.ID, wsync.OpUpsert)
+			return cerr
 		}
 		if !errors.Is(gerr, sql.ErrNoRows) {
 			return gerr
@@ -511,11 +523,17 @@ func (s *Service) Subscribe(ctx context.Context, in SubscribeInput) (Subscriptio
 			Timezone:    timezone,
 			CreatedAt:   nowStr,
 		})
-		return ierr
+		if ierr != nil {
+			return ierr
+		}
+		var cerr error
+		change, cerr = s.appendPushDeviceChangeTx(ctx, q, saved.WorkspaceID, saved.ID, wsync.OpUpsert)
+		return cerr
 	})
 	if err != nil {
 		return Subscription{}, err
 	}
+	s.notifyWorkspaceChange(change)
 	return subscriptionFromRow(saved, in.SessionID), nil
 }
 
@@ -537,15 +555,24 @@ func (s *Service) DeleteSubscription(ctx context.Context, workspaceID, userID, s
 	if !id.IsValid(id.PrefixPushSub, subID) {
 		return ErrNotFound
 	}
-	var deleted int64
+	var (
+		deleted int64
+		change  wsync.Change
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		deleted = 0
 		var derr error
 		deleted, derr = q.DeletePushSubscription(ctx, sqlcgen.DeletePushSubscriptionParams{
 			WorkspaceID: workspaceID,
 			UserID:      userID,
 			ID:          subID,
 		})
-		return derr
+		if derr != nil || deleted == 0 {
+			return derr
+		}
+		var cerr error
+		change, cerr = s.appendPushDeviceChangeTx(ctx, q, workspaceID, subID, wsync.OpDelete)
+		return cerr
 	})
 	if err != nil {
 		return fmt.Errorf("webpush: delete subscription: %w", err)
@@ -553,6 +580,7 @@ func (s *Service) DeleteSubscription(ctx context.Context, workspaceID, userID, s
 	if deleted == 0 {
 		return ErrNotFound
 	}
+	s.notifyWorkspaceChange(change)
 	return nil
 }
 
@@ -878,13 +906,50 @@ func (s *Service) deliverToSubscription(ctx context.Context, sub sqlcgen.PushSub
 }
 
 func (s *Service) deleteSubscriptionByID(ctx context.Context, workspaceID, subID string) error {
-	return s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		_, err := q.DeletePushSubscriptionByID(ctx, sqlcgen.DeletePushSubscriptionByIDParams{
+	var (
+		changed bool
+		change  wsync.Change
+	)
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		changed = false
+		deleted, err := q.DeletePushSubscriptionByID(ctx, sqlcgen.DeletePushSubscriptionByIDParams{
 			WorkspaceID: workspaceID,
 			ID:          subID,
 		})
-		return err
+		if err != nil || deleted == 0 {
+			return err
+		}
+		change, err = s.appendPushDeviceChangeTx(ctx, q, workspaceID, subID, wsync.OpDelete)
+		if err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.notifyWorkspaceChange(change)
+	}
+	return nil
+}
+
+func (s *Service) appendPushDeviceChangeTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, resourceID string, op wsync.Op) (wsync.Change, error) {
+	return wsync.AppendChangeTx(ctx, q, s.clock, wsync.AppendInput{
+		WorkspaceID:  workspaceID,
+		Pillar:       wsync.PillarSettings,
+		ResourceType: wsync.ResourcePushDevice,
+		ResourceID:   resourceID,
+		Op:           op,
+	})
+}
+
+func (s *Service) notifyWorkspaceChange(ch wsync.Change) {
+	if s == nil || s.onWorkspaceChange == nil {
+		return
+	}
+	s.onWorkspaceChange(ch)
 }
 
 func (s *Service) httpClient() *http.Client {

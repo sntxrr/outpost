@@ -10,6 +10,7 @@ import {
   hasAnyCapability,
   hasCapability,
   mergeCapabilities,
+  supportsUnifiedContacts,
 } from './capabilities';
 import {
   DEFAULT_APP_PROTOCOL_POLICY,
@@ -410,6 +411,10 @@ describe('named capability gating (ADR-0037)', () => {
     expect(gate.has(MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES)).toBe(false);
     expect(gate.has(MOBILE_CAPABILITIES.UNIFIED_CONTACTS)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS)).toBe(false);
+
+    expect(supportsUnifiedContacts([])).toBe(true);
+    expect(supportsUnifiedContacts([MOBILE_CAPABILITIES.UNIFIED_CONTACTS])).toBe(true);
+    expect(supportsUnifiedContacts([MOBILE_CAPABILITIES.MOBILE_OAUTH])).toBe(false);
   });
 
   it('registers Wave 2 calendar_response_idempotency mapped to Outpost 1.0.4', () => {
@@ -497,6 +502,9 @@ describe('named capability gating (ADR-0037)', () => {
     const postWave4Capabilities = new Set<string>([
       MOBILE_CAPABILITIES.DRIVE_WRITE_ETAG,
       MOBILE_CAPABILITIES.SCRATCHPAD_APPEND,
+      MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
+      MOBILE_CAPABILITIES.CALENDAR_TRASH,
+      MOBILE_CAPABILITIES.POP3_TRASH_USAGE,
       MOBILE_CAPABILITIES.DRIVE_OAUTH,
       MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST,
       MOBILE_CAPABILITIES.DRIVE_MUTATION_PRECONDITIONS,
@@ -542,6 +550,60 @@ describe('named capability gating (ADR-0037)', () => {
     expect(onFloorServer.has(MOBILE_CAPABILITIES.SCRATCHPAD_APPEND)).toBe(false);
   });
 
+  it('registers Spec #1276 address_book_trash mapped to Outpost 1.0.5', () => {
+    expect(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH).toBe('address_book_trash');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]).toBe('1.0.5');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe('1.0.5');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(
+      'Needs Outpost server 1.0.5 or later',
+    );
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH]);
+    expect(withCap.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(true);
+
+    const withoutCap = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+    ]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH)).toBe(false);
+  });
+
+  it('registers Spec #1276 calendar_trash mapped to Outpost 1.0.5', () => {
+    expect(MOBILE_CAPABILITIES.CALENDAR_TRASH).toBe('calendar_trash');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.CALENDAR_TRASH]).toBe('1.0.5');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.CALENDAR_TRASH)).toBe('1.0.5');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.CALENDAR_TRASH)).toBe(
+      'Needs Outpost server 1.0.5 or later',
+    );
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.CALENDAR_TRASH]);
+    expect(withCap.has(MOBILE_CAPABILITIES.CALENDAR_TRASH)).toBe(true);
+
+    const withoutCap = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS,
+    ]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_TRASH)).toBe(false);
+  });
+
+  it('registers Spec #1276 pop3_trash_usage mapped to Outpost 1.0.5', () => {
+    expect(MOBILE_CAPABILITIES.POP3_TRASH_USAGE).toBe('pop3_trash_usage');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.POP3_TRASH_USAGE]).toBe('1.0.5');
+    expect(getCapabilityMinServerVersion(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe('1.0.5');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(
+      'Needs Outpost server 1.0.5 or later',
+    );
+
+    const withCap = createCapabilityGate([MOBILE_CAPABILITIES.POP3_TRASH_USAGE]);
+    expect(withCap.has(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(true);
+
+    const withoutCap = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES,
+    ]);
+    expect(withoutCap.has(MOBILE_CAPABILITIES.POP3_TRASH_USAGE)).toBe(false);
+  });
+
   it('registers Outpost Drive Wave 1 capabilities mapped to Outpost 1.1.0', () => {
     const driveWave1Capabilities = [
       MOBILE_CAPABILITIES.DRIVE_OAUTH,
@@ -562,5 +624,14 @@ describe('named capability gating (ADR-0037)', () => {
       expect(getCapabilityMinServerVersion(cap)).toBe('1.1.0');
       expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.1.0 or later');
     }
+
+    const withRecursive = createCapabilityGate([MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST]);
+    expect(withRecursive.has(MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST)).toBe(true);
+
+    const withoutRecursive = createCapabilityGate([
+      MOBILE_CAPABILITIES.MOBILE_OAUTH,
+      MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY,
+    ]);
+    expect(withoutRecursive.has(MOBILE_CAPABILITIES.DRIVE_RECURSIVE_LIST)).toBe(false);
   });
 });

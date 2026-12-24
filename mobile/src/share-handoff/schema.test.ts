@@ -13,6 +13,7 @@ import {
   SHARE_HANDOFF_SCHEMA_VERSION,
   parseShareHandoffCapture,
   resolveShareHandoffRootDir,
+  resolveStagedFileEntryPath,
   resolveStagedHandoffFilePath,
   serializeShareHandoffCapture,
   type ShareHandoffCapture,
@@ -295,5 +296,23 @@ describe('Share hand-off schema & durable store (#1241)', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('resolves Android no_backup hand-off paths consistently across /data/user/0 and /data/data aliases while blocking escapes', () => {
+    const androidRoot = 'file:///data/user/0/com.tumbleweedlabs.outpost/no_backup/outpost-handoff';
+    expect(
+      resolveStagedFileEntryPath(androidRoot, {
+        filePath:
+          '/data/data/com.tumbleweedlabs.outpost/no_backup/outpost-handoff/files/cap_9/invite.ics',
+        fileName: 'invite.ics',
+      }),
+    ).toBe(`${androidRoot}/files/cap_9/invite.ics`);
+
+    expect(
+      resolveStagedFileEntryPath(androidRoot, {
+        filePath: '/data/data/com.tumbleweedlabs.outpost/files/cache.db',
+        fileName: 'cache.db',
+      }),
+    ).toBeNull();
   });
 });

@@ -7,7 +7,7 @@ import { clearAllSessionDismissals, clearSessionDismissals } from './send-check-
 export type ComposeView = 'docked' | 'minimized' | 'expanded';
 
 // Where the open message shows: the docked sheet in the corner, or inline
-// below the message it answers.
+// above the message it answers.
 export type ComposePlacement = 'docked' | 'inline';
 
 export type ReplyKind = 'reply' | 'reply_all' | 'forward';
@@ -56,6 +56,9 @@ export interface ComposeSeed {
   // When true (e.g. external mailto: hand-off), closing without further typing
   // still saves the prefilled draft rather than dropping it as untouched.
   persistOnClose?: boolean;
+  // Transient editor selection carried across inline <-> docked remounts so
+  // Expand / Shrink / Restore never jump the cursor back to the start.
+  editorSelection?: { from: number; to: number };
 }
 
 // Where a reply was sent from, so Undo or reopening a failed send puts it
@@ -141,6 +144,8 @@ export interface DiscardedDraftTargets {
 interface ComposeState {
   session: ComposeSession | null;
   view: ComposeView;
+  /** Custom vertical height (px) for expanded mode within the active session, or null for default. */
+  expandedHeight: number | null;
   /** The server draft ID (drf_...) currently backed by the open session, if stored. */
   activeDraftID: string | null;
   /** True while the open compose/reply session holds non-blank draft content. */
@@ -176,6 +181,7 @@ interface ComposeState {
   /** Clears in-memory composer state on sign-out or user switch. */
   reset: () => void;
   setView: (view: ComposeView) => void;
+  setExpandedHeight: (height: number | null) => void;
   setFlush: (flush: (() => Promise<void>) | null) => void;
   setSending: (notice: SendNotice | null) => void;
 }
@@ -185,6 +191,7 @@ let nextKey = 0;
 export const useCompose = create<ComposeState>((set, get) => ({
   session: null,
   view: 'docked',
+  expandedHeight: null,
   activeDraftID: null,
   hasDraft: false,
   hasUnsavedChanges: false,
@@ -220,6 +227,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
     set({
       session: { key: ++nextKey, seed: resolvedSeed, placement: resolvedPlacement },
       view: 'docked',
+      expandedHeight: null,
       activeDraftID: resolvedSeed.draft?.id ?? null,
       hasDraft: false,
       hasUnsavedChanges: false,
@@ -234,7 +242,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
   },
   undock: (threadID) => {
     const { session, capture, view } = get();
-    if (!session || session.placement !== 'docked' || view === 'minimized' || !threadID || session.seed.reply?.threadID !== threadID) return;
+    if (!session || session.placement !== 'docked' || view !== 'docked' || !threadID || session.seed.reply?.threadID !== threadID) return;
     if (!hasInlineHost(threadID)) return;
     set({ session: { key: session.key, seed: capture?.() ?? session.seed, placement: 'inline', movedFromInline: false }, capture: null });
   },
@@ -263,6 +271,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
     set({
       session: null,
       view: 'docked',
+      expandedHeight: null,
       activeDraftID: null,
       hasDraft: false,
       hasUnsavedChanges: false,
@@ -273,7 +282,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
   close: (key) => {
     if (get().session?.key === key) {
       clearSessionDismissals(key);
-      set({ session: null, view: 'docked', activeDraftID: null, hasDraft: false, hasUnsavedChanges: false, flush: null });
+      set({ session: null, view: 'docked', expandedHeight: null, activeDraftID: null, hasDraft: false, hasUnsavedChanges: false, flush: null });
     }
   },
   reset: () => {
@@ -281,6 +290,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
     set({
       session: null,
       view: 'docked',
+      expandedHeight: null,
       activeDraftID: null,
       hasDraft: false,
       hasUnsavedChanges: false,
@@ -290,6 +300,7 @@ export const useCompose = create<ComposeState>((set, get) => ({
     });
   },
   setView: (view) => set({ view }),
+  setExpandedHeight: (expandedHeight) => set({ expandedHeight }),
   setFlush: (flush) => set({ flush }),
   setCapture: (capture) => set({ capture }),
   setSending: (sending) => set({ sending }),

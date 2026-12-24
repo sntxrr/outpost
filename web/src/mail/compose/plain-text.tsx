@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -171,9 +172,10 @@ export interface PlainTextBodyHandle {
 }
 
 // The body in plain-text mode: a plain text box, sent as text/plain only.
-export function PlainTextBody({ ref, value, onChange, onSubmit, labelledBy, autoFocus }: {
+export function PlainTextBody({ ref, value, initialSelection, onChange, onSubmit, labelledBy, autoFocus }: {
   ref?: Ref<PlainTextBodyHandle>;
   value: string;
+  initialSelection?: { from: number; to: number } | null;
   onChange: (text: string) => void;
   onSubmit: () => void;
   labelledBy: string;
@@ -184,11 +186,32 @@ export function PlainTextBody({ ref, value, onChange, onSubmit, labelledBy, auto
   latestValueRef.current = value;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const initialSelectionRef = useRef(initialSelection ?? null);
+  const autoFocusRef = useRef(Boolean(autoFocus));
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const pendingCaretRef = useRef<number | null>(null);
   const skipNextChangeRef = useRef(false);
   const [caretTick, setCaretTick] = useState(0);
   const [anchorRect, setAnchorRect] = useState<AnchorRect | null>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const saved = initialSelectionRef.current;
+    if (saved) {
+      const from = Math.max(0, Math.min(saved.from, el.value.length));
+      const to = Math.max(from, Math.min(saved.to, el.value.length));
+      selectionRef.current = { start: from, end: to };
+      if (autoFocusRef.current) {
+        el.focus();
+        el.setSelectionRange(from, to);
+      }
+      return;
+    }
+    if (autoFocusRef.current && document.activeElement !== el) {
+      el.focus();
+    }
+  }, []);
 
   const shortcode = useEmojiShortcodeMenu({
     onInsert: (emoji, trigger) => {

@@ -58,9 +58,15 @@ Multi-select action trays across **Notes**, **Mail**, **Tasks**, **Drive**, and 
   - **5 seconds (`5000ms`)** for informational notices.
   - **8 seconds (`8000ms`)** whenever an inline action (`Undo`, `Open`) is present.
   - **Persistent (`0`)** only for explicit ongoing or error states that require direct dismissal or replacement.
-- **Unified Trash/Undo copy across all six Apps on both web and mobile:**
+- **Canonical Trash & Permanent Delete action-verb copy across all six Apps (Web & Mobile):**
+  - **Trash view name:** **`Trash`** everywhere across Web and Mobile (never `"Recently deleted"`, including Notes).
+  - **Recoverable delete actions:** **`Move to Trash`** (shortened to **`Trash`** only in compact swipe or toolbar slots) across all six Apps — including local `Address Book`s, local `Calendar`s, and partial recurring `Event` (`occurrence` / `following`) deletes (capability-gated on Mobile per [ADR-0037](0037-mobile-app-and-server-compatibility.md)). Use trash icons only where that menu or list already uses icons (never add icons to icon-less web context/`⋯` menus).
+  - **Irreversible delete actions:** **`Delete permanently`** (or **`Delete <item> permanently`** in confirmation dialogs and `ConfirmSheet`), used inside Trash/Spam and for structural items that do not pass through Trash (custom Mail folders, `Contact Group`s, Task `Stage`s, Mail `Signature`s, `Mail Rule`s, Admin Delete User) — replacing every `"Delete forever"` and ambiguous `"Delete"`. Permanent deletes always confirm through the shared confirmation primitive (`ConfirmSheet` on Mobile, including Mobile Email and Mobile Calendar Trash).
+  - **Preserved domain-specific verbs:** Keep **`Discard`** (drafts, including unowned remote draft swipes), **`Empty Trash`** / **`Empty Spam`** (never `"Empty permanently"`), **`Remove`** (unlinking items or disconnecting synced accounts), **`Revoke`** (`Share Link`s, tokens, sessions), and **`Sign out`** where they fit.
+- **Unified Trash/Undo toast copy across all six Apps on both web and mobile:**
   - Single item moved to Trash: `Moved "<title>" to Trash` + inline `Undo`.
   - Multiple items moved to Trash: `Moved X <items> to Trash` + inline `Undo`.
+  - Queued async Trash operations (e.g., S3 Drive/Notes `202 Accepted` jobs where inline `Undo` is not yet available): `Moving "<title>" to Trash…` or `Moving to Trash…`.
   - Offline mobile deletes: `Moved "<title>" to Trash · Offline` (or `Moved X <items> to Trash · Offline`) with a working inline `Undo` that cancels the queued offline delete mutation by ID in the local queue.
   - Deleting an open item from a detail sheet or overlay closes that detail surface immediately so the Trash/Undo toast is clearly visible and no stale `404` flashes behind it.
 
@@ -73,7 +79,7 @@ Multi-select action trays across **Notes**, **Mail**, **Tasks**, **Drive**, and 
 
 ## Tried and dropped
 
-- **Per-screen mobile toast banners and inconsistent delete copy (`"Delete queued"`, `"Recently deleted"`):** Local banners stacked over bottom tab bars, leaked into overlays (including notification-tap toasts), sometimes never auto-dismissed, and hid `Undo` behind offline jargon. Replaced by root `ToastHost` / `showToast()` with web-matched 5s/8s timing and unified `Moved "<title>" to Trash` / `· Offline` copy.
+- **Per-screen mobile toast banners and inconsistent delete copy (`"Delete queued"`, `"Delete queued in Activity & Uploads."`, `"Recently deleted"`, `"Delete forever"`, `"Empty permanently"`, ambiguous `"Delete"`):** Local banners stacked over bottom tab bars, leaked into overlays (including notification-tap toasts), sometimes never auto-dismissed, hid `Undo` behind offline jargon, and mixed recoverable vs. irreversible wording across Apps. Replaced by root `ToastHost` / `showToast()` with web-matched 5s/8s timing, canonical `Trash` / `Move to Trash` / `Delete permanently` action-verb copy, and unified `Moved "<title>" to Trash` / `· Offline` toast copy.
 - **Five bespoke mobile bulk bars (including a top-docked Mail bulk bar):** Divergent docking and ad-hoc `insets.bottom` math caused double-padded bottom bars on phones and inconsistent controls across Apps. Replaced by one bottom-docked `BulkActionBar` reading `BottomChromeInsetProvider`.
 - **Single-select trays exposing only bulk-subset actions:** Long-pressing one item in Notes, Mail, Tasks, Drive, or Contacts hid everyday actions (`Reply`, `Tag…`, `Duplicate`, `Rename`, `Share file…`, `Export .vcf`) that existed in the item's `⋯` menu. Replaced by the declarative `scope: 'single' | 'batch'` parity rule.
 - **Wrapping mobile Task descriptions in a raw `<Modal>` without keyboard tracking:** Bypassing the shared editor host hid the formatting bar behind the software keyboard and required two taps to focus. Replaced by the shared `MarkdownEditorSheet` + `createMobileMarkdownEditorHost` path under the Two-Editor Rule.

@@ -38,6 +38,7 @@ export type _NoteSessionSchemaParity = readonly [
 
 export {
   createNoteSession,
+  threeWayMergeLines,
   type CreateNoteParams,
   type NoteDocument,
   type NoteDraft,
@@ -59,4 +60,7 @@ export {
   type NoteSessionTransport,
   type RecoveryAction,
   type RecoveryAttempt,
+  type ThreeWayMergeConflict,
+  type ThreeWayMergeResult,
+  type ThreeWayMergeSuccess,
 } from '@outpost/notes-editor-core/session';

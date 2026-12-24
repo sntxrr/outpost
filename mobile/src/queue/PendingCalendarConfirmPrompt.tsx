@@ -177,7 +177,7 @@ export interface PendingCalendarConfirmPromptProps {
   readonly onSavedWithoutEmail?: (record: PendingChangeRecord) => void;
   /** Optional callback fired after **Discard** / **Keep note** cancels the queued change. */
   readonly onDiscarded?: (record: PendingChangeRecord) => void;
-  /** Optional callback fired after **Delete anyway** releases a held Note delete. */
+  /** Optional callback fired after **Move to Trash anyway** releases a held Note delete. */
   readonly onDeleteConfirmed?: (record: PendingChangeRecord) => void;
   readonly testID?: string;
 }
@@ -192,8 +192,8 @@ export interface PendingCalendarConfirmPromptProps {
  * **Discard** (cancelling cleanly without emailing), and — strictly for local
  * non-synced calendars — **Save without emailing**.
  *
- * The same prompt asks **"Delete shared note?"** for an offline Note delete that
- * reconnect found would break an active Share Link: **Delete anyway**, **Keep note**
+ * The same prompt asks **"Move shared note to Trash?"** for an offline Note delete that
+ * reconnect found would break an active Share Link: **Move to Trash anyway**, **Keep note**
  * (cancels the delete), or **Review**. Presented on the shared `SwipeDismissSheet`.
  */
 export function PendingCalendarConfirmPrompt({
@@ -414,7 +414,7 @@ export function PendingCalendarConfirmPrompt({
         >
           <View style={styles.headerCopy}>
             <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
-              {isDriveTrash ? 'Move shared item to Trash?' : 'Delete shared note?'}
+              {isDriveTrash ? 'Move shared item to Trash?' : 'Move shared note to Trash?'}
             </Text>
             <Text style={[typography.secondary, { color: colors.textSecondary }]}>
               {`You deleted this ${isDriveTrash ? 'item' : 'note'} while offline. It has ${
@@ -479,7 +479,7 @@ export function PendingCalendarConfirmPrompt({
               }}
               disabled={isBusy(busyAction) || !engine}
               accessibilityRole="button"
-              accessibilityLabel="Delete anyway"
+              accessibilityLabel="Move to Trash anyway"
               accessibilityState={{ disabled: isBusy(busyAction) || !engine, busy: busyAction === 'delete_anyway' }}
               style={({ pressed }) => [
                 styles.actionButton,
@@ -496,7 +496,7 @@ export function PendingCalendarConfirmPrompt({
                 <Trash2 size={16} color={colors.accentFg} strokeWidth={2} />
               )}
               <Text style={[typography.bodyMedium, styles.primaryButtonText, { color: colors.accentFg }]}>
-                Delete anyway
+                Move to Trash anyway
               </Text>
             </Pressable>
             <View style={[styles.secondaryRow, { gap: spacing.sm }]}>

@@ -534,6 +534,8 @@ function DriveFolderPickerBody({
     apiClient,
     parentId: current?.id ?? null,
     showHidden,
+    cacheStore,
+    isOffline,
     enabled: !isOffline,
   });
   const [cachedOfflineFolders, setCachedOfflineFolders] = useState<readonly DriveItem[]>([]);

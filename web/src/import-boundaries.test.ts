@@ -271,15 +271,49 @@ describe('static runtime import boundaries', () => {
       expect(external.filter((pkg) => pkg.startsWith('@atlaskit/pragmatic-drag-and-drop'))).toEqual([]);
     }
 
-    const forbiddenDrive = new Set(['drive/folder-picker.tsx', 'drive/lightbox.tsx', 'drive/item-picker.tsx', 'drive/drive.css']);
+    const forbiddenDrive = new Set([
+      'drive/folder-picker.tsx',
+      'drive/drive-previewer.tsx',
+      'drive/item-picker.tsx',
+      'drive/drive.css',
+      'preview/file-previewer.tsx',
+    ]);
     for (const entry of ['mail/attachments.tsx', 'mail/compose/drive-attach.tsx', 'tasks/link-picker.tsx']) {
-      expect(collectGraph(entry).local.filter((f) => forbiddenDrive.has(f)), `${entry} imports Drive picker/lightbox`).toEqual([]);
+      expect(collectGraph(entry).local.filter((f) => forbiddenDrive.has(f)), `${entry} imports Drive picker or previewer`).toEqual([]);
     }
 
     const mail = collectGraph('mail/mail-page.tsx');
     const forbiddenMail = new Set(['tasks/card.tsx', 'tasks/tasks.css', ...forbiddenDrive]);
     expect(mail.local.filter((f) => forbiddenMail.has(f))).toEqual([]);
     expect(mail.external.filter((pkg) => pkg.startsWith('@atlaskit/pragmatic-drag-and-drop'))).toEqual([]);
+  });
+
+  it('keeps web/src/preview/** free of static pdfjs-dist imports and Workspace/App/Pillar modules', () => {
+    const previewGraph = collectGraph('preview/file-previewer.tsx');
+    expect(
+      previewGraph.external.filter((pkg) => pkg === 'pdfjs-dist' || pkg.startsWith('pdfjs-dist/')),
+      'preview/file-previewer.tsx must keep pdfjs-dist strictly lazy-loaded on PDF open',
+    ).toEqual([]);
+    const forbiddenPreview = /^(?:admin|calendar|contacts|drive|mail|notes|settings|shares|shell|tasks|workbench)\//;
+    expect(
+      previewGraph.local.filter((f) => forbiddenPreview.test(f)),
+      'preview/file-previewer.tsx must stay isolated from Workspace, Drive, Mail, Tasks, and other App modules so Public Share Links can reuse it cleanly',
+    ).toEqual([]);
+  });
+
+  it('keeps Public Share Links isolated from Workspace, Drive, Tasks, App modules, and eager previewer/PDF chunks', () => {
+    const forbiddenShareDeps = /^(?:admin|calendar|contacts|drive|mail|notes|settings|tasks|workbench)\//;
+    for (const entry of ['shares/public.tsx', 'shares/folder.tsx']) {
+      const { local, external } = collectGraph(entry);
+      expect(
+        local.filter((f) => forbiddenShareDeps.test(f) || f === 'shell/workspace.tsx' || f === 'preview/file-previewer.tsx'),
+        `${entry} must stay free of Workspace, Drive, Tasks, App modules, and eager FilePreviewer imports`,
+      ).toEqual([]);
+      expect(
+        external.filter((pkg) => pkg === 'pdfjs-dist' || pkg.startsWith('pdfjs-dist/') || pkg === 'react-markdown'),
+        `${entry} must keep pdfjs-dist and react-markdown strictly lazy-loaded`,
+      ).toEqual([]);
+    }
   });
 
   it('keeps the five Pillar search adapters free of Pillar search UI, schedule, tasks, and Pillar CSS imports', () => {
@@ -625,7 +659,7 @@ describe('static runtime import boundaries', () => {
 
     // Separate CodeMirror-free entry points: emoji-data.ts, note-session.ts,
     // and text.ts (plus its leaf modules) must never import @codemirror/*.
-    for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts']) {
+    for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts', 'three-way-merge.ts']) {
       const cmFreeSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, cmFreeRel));
       expect(
         cmFreeSpecs.filter((spec) => spec.startsWith('@codemirror/') || spec.startsWith('@lezer/')),

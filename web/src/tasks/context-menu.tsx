@@ -558,7 +558,7 @@ export function TaskActionMenuContent({
             }
           }}
         >
-          Delete
+          Move to Trash
         </MenuItem>
       )}
     </>

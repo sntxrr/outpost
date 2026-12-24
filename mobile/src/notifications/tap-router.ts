@@ -1,4 +1,11 @@
-import { isAPIError, requireData, type components, type OutpostApiClient } from '@outpost/api-client';
+import {
+  isAPIError,
+  recordQuerySeq,
+  requireData,
+  type components,
+  type OutpostApiClient,
+} from '@outpost/api-client';
+import type { QueryClient } from '@tanstack/react-query';
 
 import type {
   OutpostPushBridge,
@@ -23,6 +30,13 @@ import {
   type PushTargetKindInput,
   type WorkspaceLinkTarget,
 } from '../navigation/link-router';
+import { MAIL_QUERY_KEYS } from '../screens/email/mail-queries';
+import {
+  runWithDiskFullGuard,
+  upsertCachedMailConversations,
+  upsertCachedMailMessages,
+  type CacheStore,
+} from '../storage';
 
 export type NotificationTapSource = 'remote_push' | 'local_reminder' | 'foreground_banner';
 
@@ -205,6 +219,11 @@ export interface CreateNotificationTapRouterOptions {
   > | null;
   readonly localTapSource?: LocalNotificationTapSource | null;
   readonly getApiClient: () => OutpostApiClient | null | undefined;
+  /** Optional TanStack `QueryClient` seeded directly with conversation/message payloads fetched on tap. */
+  readonly queryClient?: QueryClient | null;
+  /** Optional `cache.db` store (or getter) persisted in the background alongside QueryClient seeding so tapped items remain readable offline. */
+  readonly cacheStore?: CacheStore | null;
+  readonly getCacheStore?: () => CacheStore | null | undefined;
   readonly isOffline?: () => boolean;
   readonly isReady?: () => boolean;
   /** Lock-deferral predicate for App Lock (#1239). Defaults to unlocked (`false`). */
@@ -248,6 +267,8 @@ export interface NotificationTapRouter {
 }
 
 type PushNotificationDetail = components['schemas']['PushNotificationDetail'];
+type MailConversationResource = components['schemas']['MailConversation'];
+type MailMessageDetailResource = components['schemas']['MailMessageDetail'];
 
 function extractHttpStatus(error: unknown): number | null {
   if (isAPIError(error)) {
@@ -451,7 +472,18 @@ function buildColdLaunchDedupeMatcher(event: NotificationTapEvent): ColdLaunchDe
 }
 
 type VerificationOutcome =
-  | { readonly kind: 'live'; readonly target: WorkspaceLinkTarget }
+  | {
+      readonly kind: 'live';
+      readonly target: WorkspaceLinkTarget;
+      readonly seededConversation?: {
+        readonly data: MailConversationResource;
+        readonly response?: Response;
+      };
+      readonly seededMessage?: {
+        readonly data: MailMessageDetailResource;
+        readonly response?: Response;
+      };
+    }
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'unauthorized'; readonly errorCode?: string }
   | { readonly kind: 'app_too_old' }
@@ -469,16 +501,24 @@ async function verifyTargetAvailability(
           signal,
           params: { path: { id: target.id } },
         });
-        requireData(res);
-        return { kind: 'live', target };
+        const conversation = requireData(res);
+        return {
+          kind: 'live',
+          target,
+          seededConversation: { data: conversation, response: res.response },
+        };
       }
       case 'email-message': {
         const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
           signal,
           params: { path: { id: target.id } },
         });
-        requireData(res);
-        return { kind: 'live', target };
+        const message = requireData(res);
+        return {
+          kind: 'live',
+          target,
+          seededMessage: { data: message, response: res.response },
+        };
       }
       case 'calendar-event': {
         const res = await apiClient.GET('/api/v1/calendar/events/{id}', {
@@ -603,6 +643,9 @@ export function createNotificationTapRouter(
     pushBridge = null,
     localTapSource = null,
     getApiClient,
+    queryClient = null,
+    cacheStore = null,
+    getCacheStore,
     isOffline = () => false,
     isReady = () => true,
     isLocked: initialIsLocked = () => false,
@@ -1157,6 +1200,100 @@ export function createNotificationTapRouter(
       }
 
       const resolvedTarget = verified.kind === 'live' ? verified.target : directTarget;
+      const activeCacheStore = getCacheStore?.() ?? cacheStore;
+      const canWriteBulkCache = Boolean(
+        activeCacheStore &&
+          typeof activeCacheStore.withDatabase === 'function' &&
+          typeof activeCacheStore.withTransaction === 'function',
+      );
+
+      if (verified.kind === 'live') {
+        if (verified.seededConversation) {
+          const conv = verified.seededConversation.data;
+          if (queryClient) {
+            const keys = [MAIL_QUERY_KEYS.conversation(resolvedTarget.id)];
+            if (conv.id && conv.id !== resolvedTarget.id) {
+              keys.push(MAIL_QUERY_KEYS.conversation(conv.id));
+            }
+            for (const queryKey of keys) {
+              queryClient.setQueryData(queryKey, conv);
+              if (
+                verified.seededConversation.response &&
+                typeof verified.seededConversation.response.headers?.get === 'function'
+              ) {
+                recordQuerySeq(verified.seededConversation.response, {
+                  client: queryClient,
+                  queryKey,
+                });
+              }
+            }
+          }
+          if (canWriteBulkCache && activeCacheStore) {
+            const convMsgs = conv.messages ?? [];
+            const folderIds = Array.from(
+              new Set(
+                convMsgs
+                  .map((m) => m.folder_id)
+                  .filter((fid): fid is string => Boolean(fid && fid.trim())),
+              ),
+            );
+            const newestMsg = convMsgs[0];
+            void runWithDiskFullGuard(() =>
+              upsertCachedMailConversations(activeCacheStore, [
+                {
+                  threadId: conv.id || resolvedTarget.id,
+                  accountId: conv.account_id ?? '',
+                  primaryFolderId: folderIds[0] ?? '',
+                  folderIds,
+                  mergeFolderIds: false,
+                  subject: conv.subject ?? '',
+                  latestAt: newestMsg?.received_at,
+                  isRead: convMsgs.length > 0 ? convMsgs.every((m) => m.is_read) : undefined,
+                  isFlagged: convMsgs.length > 0 ? convMsgs.some((m) => m.is_flagged) : undefined,
+                  detail: conv,
+                },
+              ]),
+            ).catch(() => undefined);
+          }
+        }
+        if (verified.seededMessage) {
+          const msg = verified.seededMessage.data;
+          if (queryClient) {
+            const keys = [MAIL_QUERY_KEYS.message(resolvedTarget.id)];
+            if (msg.id && msg.id !== resolvedTarget.id) {
+              keys.push(MAIL_QUERY_KEYS.message(msg.id));
+            }
+            for (const queryKey of keys) {
+              queryClient.setQueryData(queryKey, msg);
+              if (
+                verified.seededMessage.response &&
+                typeof verified.seededMessage.response.headers?.get === 'function'
+              ) {
+                recordQuerySeq(verified.seededMessage.response, {
+                  client: queryClient,
+                  queryKey,
+                });
+              }
+            }
+          }
+          if (canWriteBulkCache && activeCacheStore) {
+            void runWithDiskFullGuard(() =>
+              upsertCachedMailMessages(activeCacheStore, [
+                {
+                  messageId: msg.id || resolvedTarget.id,
+                  threadId: msg.thread_id ?? '',
+                  accountId: msg.account_id ?? '',
+                  folderId: msg.folder_id ?? '',
+                  dateIso: msg.received_at ?? '',
+                  isRead: msg.is_read,
+                  isFlagged: msg.is_flagged,
+                  detail: msg,
+                },
+              ]),
+            ).catch(() => undefined);
+          }
+        }
+      }
       await openResolvedTarget(resolvedTarget);
       return reportResult(
         {

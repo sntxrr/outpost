@@ -1,5 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { hashKey, useQueryClient } from '@tanstack/react-query';
+import { hashKey, QueryObserver, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
 import {
@@ -51,11 +51,17 @@ import {
   usePullToRefresh,
   type AuthSessionProvider,
 } from '@/core';
-import type {
-  LocalRemindersControllerHandle,
-  PushManager,
-  PushPermissionsAdapter,
+import {
+  PENDING_TROUBLESHOOTING_HINT_DELAY_MS,
+  type LocalRemindersControllerHandle,
+  type PushManager,
+  type PushPermissionsAdapter,
 } from '@/notifications';
+import {
+  createNativeOutpostPushBridge,
+  type OutpostPushBridge,
+  type PushTokenError,
+} from '../../../modules/outpost-push/src';
 import type { MeCapabilities } from '@/settings/me-capabilities';
 import {
   shadowTokenToStyle,
@@ -83,6 +89,7 @@ import {
   normalizeServerNotificationPreferences,
   openOsNotificationSettings,
   patchNotificationPreferences,
+  PUSH_DEVICES_QUERY_KEY,
   removePushDevice,
   updateMobilePushDeviceEnabled,
   type InstanceMobilePushStatus,
@@ -155,6 +162,12 @@ export interface NotificationsSettingsState {
   readonly lastPushArrivedAt: string | null;
   /** Whether local reminder alerts are active when remote mobile push is unavailable. */
   readonly localRemindersActive?: boolean;
+  /** Structured native push token unavailability reason (permanent vs. transient). */
+  readonly tokenError?: PushTokenError | null;
+  /** Epoch ms when `registrationState` entered `'pending'` (used for the >20s hint). */
+  readonly pendingSinceMs?: number | null;
+  /** True once a manual `Retry check-in` completed while still `'pending'`. */
+  readonly pendingManualRetry?: boolean;
   readonly devices: readonly NotificationDeviceItem[];
   readonly isAdmin?: boolean;
   readonly adminMobilePushUrl?: string | null;
@@ -175,6 +188,11 @@ export interface NotificationsSettingsScreenProps {
   readonly authSession?: AuthSessionProvider;
   /** Explicit push manager override (defaults to `mobileRuntime.pushManager`). */
   readonly pushManager?: PushManager | null;
+  /** Optional native push bridge override for live event subscriptions (`onChallengeVerified`, `onPushToken`). */
+  readonly pushBridge?: Pick<
+    OutpostPushBridge,
+    'addChallengeVerifiedListener' | 'addPushTokenListener'
+  > | null;
   /** Explicit local reminders controller override (defaults to `mobileRuntime.localReminders`). */
   readonly localReminders?: LocalRemindersControllerHandle | null;
   /** Injectable OS notification permission adapter (defaults to lazy `expo-notifications`). */
@@ -214,6 +232,86 @@ const DEFAULT_MOBILE_PUSH_MIN_SERVER_VERSION =
   getCapabilityMinServerVersion(MOBILE_CAPABILITIES.MOBILE_PUSH) ?? '1.0.4';
 
 const APPEARANCE_PREFERENCES_QUERY_HASH = hashKey(APPEARANCE_PREFERENCES_QUERY_KEY);
+
+export function isPendingCheckInStalled(
+  state: Pick<
+    NotificationsSettingsState,
+    'registrationState' | 'pendingSinceMs' | 'pendingManualRetry'
+  >,
+  nowMs: number,
+): boolean {
+  if (state.registrationState !== 'pending') {
+    return false;
+  }
+  if (state.pendingManualRetry) {
+    return true;
+  }
+  if (
+    typeof state.pendingSinceMs === 'number' &&
+    Number.isFinite(state.pendingSinceMs) &&
+    nowMs - state.pendingSinceMs >= PENDING_TROUBLESHOOTING_HINT_DELAY_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isApnsTokenPendingStalled(
+  state: Pick<
+    NotificationsSettingsState,
+    'tokenError' | 'pendingSinceMs' | 'pendingManualRetry'
+  >,
+  nowMs: number,
+): boolean {
+  if (state.tokenError?.reason !== 'apns_token_pending') {
+    return false;
+  }
+  if (state.pendingManualRetry) {
+    return true;
+  }
+  if (
+    typeof state.pendingSinceMs === 'number' &&
+    Number.isFinite(state.pendingSinceMs) &&
+    nowMs - state.pendingSinceMs >= PENDING_TROUBLESHOOTING_HINT_DELAY_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatPermanentTokenLimitDetail(tokenError: PushTokenError): string {
+  switch (tokenError.reason) {
+    case 'firebase_not_configured':
+      return "Remote push isn't configured in this Android build (Firebase is not set up). Local alerts still work for Calendar, Task, and Follow-up reminders.";
+    case 'apns_environment_unsupported':
+      return "Apple Push Notification service isn't available in this environment (such as iOS Simulator or a build without push entitlements). Local alerts still work for Calendar, Task, and Follow-up reminders.";
+    case 'native_module_unavailable':
+    default:
+      return "Remote push isn't available in this build. Local alerts still work for Calendar, Task, and Follow-up reminders.";
+  }
+}
+
+function formatTransientTokenErrorDetail(tokenError: PushTokenError): string {
+  const detail = tokenError.message?.trim();
+  if (tokenError.reason === 'token_fetch_failed') {
+    return detail
+      ? `Couldn't get a push token from Google Play Services (${detail}). Check your connection and try again.`
+      : "Couldn't get a push token from Google Play Services. Check your connection and try again.";
+  }
+  return detail
+    ? `Couldn't register with Apple Push Notification service (${detail}). Check your connection and try again.`
+    : "Couldn't register with Apple Push Notification service. Check your connection and try again.";
+}
+
+function formatPendingTroubleshootingHint(platform?: 'ios' | 'android'): string {
+  if (platform === 'android') {
+    return "Device check-in is still pending. Check that your VPN or Tailscale connection can reach your Instance, Google Play Services is online, and battery restrictions aren't blocking Outpost.";
+  }
+  if (platform === 'ios') {
+    return "Device check-in is still pending. Check that your VPN or Tailscale connection can reach your Instance, Apple Push Notification service (APNs) is reachable, and battery or Low Power Mode restrictions aren't blocking delivery.";
+  }
+  return "Device check-in is still pending. Check that your VPN or Tailscale connection can reach your Instance, Play Services / APNs connectivity is working, and battery restrictions aren't blocking Outpost.";
+}
 
 function syncedNotificationPreferencesEqual(
   a: SyncedNotificationPreferences,
@@ -401,6 +499,49 @@ export function formatNotificationRelativeTime(
   return new Date(ts).toLocaleDateString();
 }
 
+export type NotificationDeviceAttentionPillKind =
+  | 'pending'
+  | 'needs_reregister'
+  | 'system_alerts_off'
+  | 'paused';
+
+export type NotificationDeviceAttentionPillTone = 'warn' | 'err' | 'muted';
+
+export interface NotificationDeviceAttentionPill {
+  readonly kind: NotificationDeviceAttentionPillKind;
+  readonly label: string;
+  readonly tone: NotificationDeviceAttentionPillTone;
+}
+
+/**
+ * Returns every independent attention pill for a mobile device (1:1 parity with Web)
+ * so `Paused` never masks `Pending`, `Needs re-register`, or `System alerts off`.
+ */
+export function getNotificationDeviceAttentionPills(
+  device: Pick<
+    NotificationDeviceItem,
+    'kind' | 'enabled' | 'registrationState' | 'osNotificationsEnabled'
+  >,
+): readonly NotificationDeviceAttentionPill[] {
+  if (device.kind === 'browser') {
+    return [];
+  }
+  const pills: NotificationDeviceAttentionPill[] = [];
+  if (device.registrationState === 'pending') {
+    pills.push({ kind: 'pending', label: 'Pending', tone: 'warn' });
+  }
+  if (device.registrationState === 'needs_reregister') {
+    pills.push({ kind: 'needs_reregister', label: 'Needs re-register', tone: 'err' });
+  }
+  if (device.osNotificationsEnabled === false) {
+    pills.push({ kind: 'system_alerts_off', label: 'System alerts off', tone: 'warn' });
+  }
+  if (!device.enabled) {
+    pills.push({ kind: 'paused', label: 'Paused', tone: 'muted' });
+  }
+  return pills;
+}
+
 export function formatNotificationDeviceKind(kind: NotificationDeviceKind): string {
   switch (kind) {
     case 'ios':
@@ -491,7 +632,7 @@ export function areAllCategoriesOff(categories: NotificationCategoryPreferences)
  */
 export function buildNotificationDiagnosticRows(
   state: NotificationsSettingsState,
-  options?: { readonly nowMs?: number },
+  options?: { readonly nowMs?: number; readonly platform?: 'ios' | 'android' },
 ): readonly NotificationDiagnosticRow[] {
   const nowMs = options?.nowMs ?? Date.now();
   const rows: NotificationDiagnosticRow[] = [];
@@ -654,17 +795,68 @@ export function buildNotificationDiagnosticRows(
       severity: 'ok',
       blocking: false,
     });
-  } else if (state.registrationState === 'pending') {
+  } else if (state.tokenError?.permanent) {
     rows.push({
       id: 'this-device',
       title: 'This device',
-      detail: 'Finishing secure device check-in with your Instance.',
-      severity: 'warn',
-      blocking: true,
-      actionLabel: 'Retry check-in',
-      actionKind: 'retry-registration',
-      actionAccessibilityLabel: 'Retry device push check-in',
+      detail: formatPermanentTokenLimitDetail(state.tokenError),
+      severity: 'neutral',
+      blocking: false,
     });
+  } else if (state.tokenError?.reason === 'apns_token_pending') {
+    if (isApnsTokenPendingStalled(state, nowMs)) {
+      rows.push({
+        id: 'this-device',
+        title: 'This device',
+        detail:
+          'Still waiting for Apple Push Notification service token. Check your network connection and try again.',
+        severity: 'warn',
+        blocking: true,
+        actionLabel: 'Retry',
+        actionKind: 'retry-registration',
+        actionAccessibilityLabel: 'Retry Apple Push Notification service registration',
+      });
+    } else {
+      rows.push({
+        id: 'this-device',
+        title: 'This device',
+        detail: 'Waiting for Apple Push Notification service token…',
+        severity: 'neutral',
+        blocking: false,
+      });
+    }
+  } else if (state.tokenError) {
+    rows.push({
+      id: 'this-device',
+      title: 'This device',
+      detail: formatTransientTokenErrorDetail(state.tokenError),
+      severity: 'err',
+      blocking: true,
+      actionLabel: 'Retry',
+      actionKind: 'retry-registration',
+      actionAccessibilityLabel: 'Retry push token registration',
+    });
+  } else if (state.registrationState === 'pending') {
+    if (isPendingCheckInStalled(state, nowMs)) {
+      rows.push({
+        id: 'this-device',
+        title: 'This device',
+        detail: formatPendingTroubleshootingHint(options?.platform),
+        severity: 'warn',
+        blocking: true,
+        actionLabel: 'Retry check-in',
+        actionKind: 'retry-registration',
+        actionAccessibilityLabel: 'Retry device push check-in',
+      });
+    } else {
+      rows.push({
+        id: 'this-device',
+        title: 'This device',
+        detail: 'Finishing secure device check-in with your Instance…',
+        severity: 'neutral',
+        blocking: false,
+      });
+    }
   } else if (state.registrationState === 'needs_reregister') {
     rows.push({
       id: 'this-device',
@@ -948,6 +1140,7 @@ export function NotificationsSettingsScreen({
   apiClient: explicitApiClient,
   authSession: explicitAuthSession,
   pushManager: explicitPushManager,
+  pushBridge: explicitPushBridge,
   localReminders: explicitLocalReminders,
   permissionsAdapter: explicitPermissionsAdapter,
   meCapabilities: explicitMeCapabilities,
@@ -1092,6 +1285,8 @@ export function NotificationsSettingsScreen({
   const [liveActionBusy, setLiveActionBusy] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveReloadToken, setLiveReloadToken] = useState(0);
+  const [fallbackPendingSinceMs, setFallbackPendingSinceMs] = useState<number | null>(null);
+  const [fallbackPendingManualRetry, setFallbackPendingManualRetry] = useState(false);
 
   const prefsLoadState: 'idle' | 'loading' | 'ready' | 'error' =
     !isLiveMode || !resolvedApiClient
@@ -1132,6 +1327,8 @@ export function NotificationsSettingsScreen({
     initialCachedPrefs ?? DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
   );
   const mutationSeqRef = useRef(0);
+  const devicesLoadSeqRef = useRef(0);
+  const liveDevicesRef = useRef<readonly NotificationDeviceItem[]>(liveDevices);
   const pendingMutationCountRef = useRef(0);
   const conflictEpochRef = useRef(0);
   const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -1188,6 +1385,7 @@ export function NotificationsSettingsScreen({
     explicitMeCapabilitiesRef.current = explicitMeCapabilities;
     liveReloadTokenRef.current = liveReloadToken;
     resolvedPermissionsAdapterRef.current = resolvedPermissionsAdapter;
+    liveDevicesRef.current = liveDevices;
   });
 
   const loadLiveDevices = useCallback(
@@ -1200,6 +1398,7 @@ export function NotificationsSettingsScreen({
       if (!resolvedApiClient) {
         return;
       }
+      const seq = ++devicesLoadSeqRef.current;
       const token = options?.token ?? liveReloadTokenRef.current;
       const capsToCheck = options?.capabilities ?? effectiveCapabilitiesRef.current;
       const meCapsToCheck =
@@ -1212,7 +1411,11 @@ export function NotificationsSettingsScreen({
         const fallback = await fetchBrowserPushSubscriptionsFallbackWithStatus(resolvedApiClient, {
           signal: options?.signal,
         });
-        if (mountedRef.current && !options?.signal?.aborted) {
+        if (
+          mountedRef.current &&
+          !options?.signal?.aborted &&
+          seq === devicesLoadSeqRef.current
+        ) {
           setHasConfirmedDevicesForClient(resolvedApiClient);
           setDevicesFetchState({
             status: 'unsupported',
@@ -1226,12 +1429,22 @@ export function NotificationsSettingsScreen({
       }
 
       const res = await fetchPushDevices(resolvedApiClient, { signal: options?.signal });
-      if (!mountedRef.current || options?.signal?.aborted) {
+      if (!mountedRef.current || options?.signal?.aborted || seq !== devicesLoadSeqRef.current) {
         return;
       }
       if (res.status === 'ok') {
         setHasConfirmedDevicesForClient(resolvedApiClient);
         setLiveDevices(res.devices);
+        const currentDevice = res.devices.find(
+          (device) => device.current && device.kind !== 'browser',
+        );
+        if (currentDevice?.registrationState === 'pending') {
+          setFallbackPendingSinceMs((prev) => prev ?? Date.now());
+        } else {
+          setFallbackPendingSinceMs(null);
+          setFallbackPendingManualRetry(false);
+        }
+        queryClient?.setQueryData(PUSH_DEVICES_QUERY_KEY, res.devices);
         setDevicesMeta({
           mobilePushEnabled: res.mobilePushEnabled,
           mobilePushRevoked: res.mobilePushRevoked,
@@ -1249,7 +1462,11 @@ export function NotificationsSettingsScreen({
         const fallback = await fetchBrowserPushSubscriptionsFallbackWithStatus(resolvedApiClient, {
           signal: options?.signal,
         });
-        if (mountedRef.current && !options?.signal?.aborted) {
+        if (
+          mountedRef.current &&
+          !options?.signal?.aborted &&
+          seq === devicesLoadSeqRef.current
+        ) {
           if (fallback.ok) {
             setHasConfirmedDevicesForClient(resolvedApiClient);
             setDevicesFetchState({
@@ -1279,7 +1496,7 @@ export function NotificationsSettingsScreen({
         forToken: token,
       });
     },
-    [resolvedApiClient],
+    [queryClient, resolvedApiClient],
   );
 
   // Initial & reloaded live fetch (NEVER prompts for OS permission).
@@ -1457,6 +1674,94 @@ export function NotificationsSettingsScreen({
     });
   }, [isLiveMode, queryClient, resolvedApiClient]);
 
+  // Active TanStack Query observer for `['push', 'devices']` so every SSE `push_device`
+  // invalidation reliably refetches the unified device list — including back-to-back
+  // invalidations during an in-flight reload or after a failed reload (#1328).
+  useEffect(() => {
+    if (!isLiveMode || !queryClient || !resolvedApiClient) {
+      return;
+    }
+    const observer = new QueryObserver<readonly NotificationDeviceItem[]>(queryClient, {
+      queryKey: PUSH_DEVICES_QUERY_KEY,
+      queryFn: async ({ signal }) => {
+        await loadLiveDevices({ signal });
+        return liveDevicesRef.current;
+      },
+      staleTime: Infinity,
+      refetchOnMount: false,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      retry: false,
+      initialData: () => liveDevicesRef.current,
+      initialDataUpdatedAt: () => Date.now(),
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    return () => {
+      unsubscribe();
+      observer.destroy();
+    };
+  }, [isLiveMode, loadLiveDevices, queryClient, resolvedApiClient]);
+
+  // Reload unified push devices live when native challenge verification or token arrival
+  // fires (using explicit bridge when supplied, or native bridge fallback when mounted
+  // without a live PushManager; when PushManager is present it already owns the native
+  // listeners and drives `prevPushSnapshotStateRef` below).
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const bridge =
+      explicitPushBridge !== undefined
+        ? explicitPushBridge
+        : !resolvedPushManager
+          ? createNativeOutpostPushBridge()
+          : null;
+    if (!bridge) {
+      return;
+    }
+    const handleNativePushUpdate = () => {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (resolvedPushManager) {
+        void resolvedPushManager.refreshStatus().catch(() => undefined);
+      }
+      if (resolvedApiClient) {
+        void loadLiveDevices();
+      }
+    };
+    const unsubVerified = bridge.addChallengeVerifiedListener(handleNativePushUpdate);
+    const unsubToken = bridge.addPushTokenListener(handleNativePushUpdate);
+    return () => {
+      unsubVerified.remove();
+      unsubToken.remove();
+    };
+  }, [explicitPushBridge, isLiveMode, loadLiveDevices, resolvedApiClient, resolvedPushManager]);
+
+  const prevPushSnapshotStateRef = useRef<{
+    readonly registrationState: MobilePushRegistrationState;
+    readonly deviceId: string | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!isLiveMode || !pushSnapshot) {
+      prevPushSnapshotStateRef.current = null;
+      return;
+    }
+    const prev = prevPushSnapshotStateRef.current;
+    prevPushSnapshotStateRef.current = {
+      registrationState: pushSnapshot.registrationState,
+      deviceId: pushSnapshot.deviceId,
+    };
+    if (
+      prev !== null &&
+      resolvedApiClient &&
+      (prev.registrationState !== pushSnapshot.registrationState ||
+        prev.deviceId !== pushSnapshot.deviceId)
+    ) {
+      void loadLiveDevices();
+    }
+  }, [isLiveMode, loadLiveDevices, pushSnapshot, resolvedApiClient]);
+
   // Refresh OS permission, preferences & devices when returning from system Settings
   // or background (contextual-only: never prompts).
   useEffect(() => {
@@ -1577,6 +1882,11 @@ export function NotificationsSettingsScreen({
       false &&
     !(effectiveMeCapabilities && typeof effectiveMeCapabilities.features?.mobile_push === 'boolean');
 
+  const liveRegistrationStateForTimer: MobilePushRegistrationState =
+    pushSnapshot !== null
+      ? pushSnapshot.registrationState
+      : currentMobileDevice?.registrationState ?? 'unregistered';
+
   const liveState = useMemo<NotificationsSettingsState>(() => {
     const resolvedOsPermission: OsNotificationPermission =
       liveOsPermission ??
@@ -1593,10 +1903,7 @@ export function NotificationsSettingsScreen({
             ? currentMobileDevice.enabled
             : true;
 
-    const resolvedRegistrationState: MobilePushRegistrationState =
-      pushSnapshot !== null
-        ? pushSnapshot.registrationState
-        : currentMobileDevice?.registrationState ?? 'unregistered';
+    const resolvedRegistrationState: MobilePushRegistrationState = liveRegistrationStateForTimer;
 
     const resolvedLastPush = pickNewestIsoTimestamp(
       pushSnapshot?.lastPushAt,
@@ -1635,6 +1942,16 @@ export function NotificationsSettingsScreen({
           ? 'unavailable'
           : 'loading';
 
+    const isWaitingForPendingOrApnsToken =
+      resolvedRegistrationState === 'pending' ||
+      pushSnapshot?.tokenError?.reason === 'apns_token_pending';
+    const resolvedPendingSinceMs = isWaitingForPendingOrApnsToken
+      ? (pushSnapshot?.pendingSinceMs ?? fallbackPendingSinceMs)
+      : null;
+    const resolvedPendingManualRetry = isWaitingForPendingOrApnsToken
+      ? Boolean(pushSnapshot?.pendingManualRetry || fallbackPendingManualRetry)
+      : false;
+
     return {
       osPermission: resolvedOsPermission,
       categories: syncedPrefs.categories,
@@ -1648,6 +1965,9 @@ export function NotificationsSettingsScreen({
       requiredServerVersion: null,
       lastPushArrivedAt: resolvedLastPush,
       localRemindersActive: resolvedLocalRemindersActive,
+      tokenError: pushSnapshot?.tokenError ?? null,
+      pendingSinceMs: resolvedPendingSinceMs,
+      pendingManualRetry: resolvedPendingManualRetry,
       devices: syncedDevices,
       isAdmin: derivedIsAdmin,
       adminMobilePushUrl: derivedAdminUrl,
@@ -1657,12 +1977,15 @@ export function NotificationsSettingsScreen({
     derivedAdminUrl,
     derivedIsAdmin,
     devicesFetchStatus,
+    fallbackPendingManualRetry,
+    fallbackPendingSinceMs,
     hasConfirmedDevices,
     hasConfirmedPrefs,
     liveDevices,
     liveInstancePushLoading,
     liveInstancePushStatus,
     liveOsPermission,
+    liveRegistrationStateForTimer,
     localRemindersRevision,
     localThisDeviceEnabledOverride,
     prefsLoadState,
@@ -1674,6 +1997,43 @@ export function NotificationsSettingsScreen({
   ]);
 
   const activeState = controlledState ?? (isLiveMode ? liveState : internalState);
+
+  // Automatically reveal the >20s Pending / APNs-token-pending troubleshooting hint
+  // if the user stays on this screen while check-in stalls (skipped when `nowMs` is pinned by a test).
+  useEffect(() => {
+    if (nowMs !== undefined) {
+      return;
+    }
+    const waitingOnPending =
+      activeState.registrationState === 'pending' &&
+      !isPendingCheckInStalled(activeState, referenceNowMs);
+    const waitingOnApnsToken =
+      activeState.tokenError?.reason === 'apns_token_pending' &&
+      !isApnsTokenPendingStalled(activeState, referenceNowMs);
+    if (
+      activeState.instancePushStatus !== 'enabled' ||
+      (!waitingOnPending && !waitingOnApnsToken)
+    ) {
+      return;
+    }
+    const since = activeState.pendingSinceMs;
+    if (typeof since !== 'number' || !Number.isFinite(since)) {
+      return;
+    }
+    const remainingMs = Math.max(0, since + PENDING_TROUBLESHOOTING_HINT_DELAY_MS - Date.now());
+    const timer = setTimeout(() => {
+      if (mountedRef.current) {
+        setMountNowMs(Date.now());
+      }
+    }, remainingMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    activeState,
+    nowMs,
+    referenceNowMs,
+  ]);
 
   const [showAllDevices, setShowAllDevices] = useState(false);
   const [showAdminGuidance, setShowAdminGuidance] = useState(false);
@@ -1771,8 +2131,8 @@ export function NotificationsSettingsScreen({
   );
 
   const diagnosticRows = useMemo(
-    () => buildNotificationDiagnosticRows(activeState, { nowMs: referenceNowMs }),
-    [activeState, referenceNowMs],
+    () => buildNotificationDiagnosticRows(activeState, { nowMs: referenceNowMs, platform }),
+    [activeState, platform, referenceNowMs],
   );
 
   const blockingCount = useMemo(
@@ -2217,6 +2577,7 @@ export function NotificationsSettingsScreen({
         }
 
         if (resolvedPushManager) {
+          const wasAlreadyPending = activeState.registrationState === 'pending';
           const updated = await resolvedPushManager.registerOrRetry();
           if (!mountedRef.current) {
             return;
@@ -2226,7 +2587,10 @@ export function NotificationsSettingsScreen({
           } else if (updated.registrationState === 'active') {
             setStatusFeedback('This device is registered for mobile push.');
           } else if (updated.registrationState === 'pending') {
-            setStatusFeedback('Device check-in is finishing in the background.');
+            if (wasAlreadyPending) {
+              setFallbackPendingManualRetry(true);
+            }
+            setStatusFeedback(null);
           }
         }
         if (resolvedApiClient) {
@@ -2263,6 +2627,7 @@ export function NotificationsSettingsScreen({
   }, [
     activeState.instancePushStatus,
     activeState.osPermission,
+    activeState.registrationState,
     isControlled,
     isLiveMode,
     loadLiveDevices,
@@ -2612,11 +2977,17 @@ export function NotificationsSettingsScreen({
               : 'No local reminder categories are turned on.'
         : activeState.registrationState === 'pending'
           ? 'Waiting for secure device check-in to complete.'
-          : activeState.registrationState === 'needs_reregister'
-            ? 'Re-register this device above to resume push alerts.'
-            : activeState.registrationState === 'unregistered'
-              ? 'Register this device above to receive push alerts.'
-              : 'Receiving instant zero-content push alerts on this device.';
+          : activeState.tokenError?.permanent
+            ? "Remote push isn't available in this build. Local alerts still work for Calendar, Task, and Follow-up reminders."
+            : activeState.tokenError?.reason === 'apns_token_pending'
+              ? 'Waiting for Apple Push Notification service token.'
+              : activeState.tokenError
+                ? "Couldn't obtain a push token yet. Retry above once connected."
+                : activeState.registrationState === 'needs_reregister'
+                  ? 'Re-register this device above to resume push alerts.'
+                  : activeState.registrationState === 'unregistered'
+                    ? 'Register this device above to receive push alerts.'
+                    : 'Receiving instant zero-content push alerts on this device.';
 
   // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
   const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
@@ -3084,6 +3455,7 @@ export function NotificationsSettingsScreen({
                     ? `Last push ${formatNotificationRelativeTime(device.lastPushAt, referenceNowMs)}`
                     : null,
                 ].filter(Boolean);
+                const attentionPills = getNotificationDeviceAttentionPills(device);
 
                 return (
                   <SurfaceCard
@@ -3125,59 +3497,39 @@ export function NotificationsSettingsScreen({
                                 </Text>
                               </View>
                             ) : null}
-                            {device.kind !== 'browser' && !device.enabled ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.borderHairline,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.textMuted }]}>
-                                  Paused
-                                </Text>
-                              </View>
-                            ) : null}
-                            {device.kind !== 'browser' &&
-                            device.registrationState === 'needs_reregister' ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.statusErr,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.statusErr }]}>
-                                  Needs re-register
-                                </Text>
-                              </View>
-                            ) : null}
-                            {device.kind !== 'browser' &&
-                            device.registrationState === 'pending' ? (
-                              <View
-                                style={[
-                                  styles.badge,
-                                  {
-                                    borderRadius: radii.xs,
-                                    backgroundColor: colors.bgSubtle,
-                                    borderWidth: 1,
-                                    borderColor: colors.statusWarn,
-                                  },
-                                ]}
-                              >
-                                <Text style={[typography.micro, { color: colors.statusWarn }]}>
-                                  Pending
-                                </Text>
-                              </View>
-                            ) : null}
+                            {attentionPills.map((pill) => {
+                              const pillBorderColor =
+                                pill.tone === 'err'
+                                  ? colors.statusErr
+                                  : pill.tone === 'warn'
+                                    ? colors.statusWarn
+                                    : colors.borderHairline;
+                              const pillTextColor =
+                                pill.tone === 'err'
+                                  ? colors.statusErr
+                                  : pill.tone === 'warn'
+                                    ? colors.statusWarn
+                                    : colors.textMuted;
+                              return (
+                                <View
+                                  key={pill.kind}
+                                  testID={`notifications-device-pill-${pill.kind}-${device.id}`}
+                                  style={[
+                                    styles.badge,
+                                    {
+                                      borderRadius: radii.xs,
+                                      backgroundColor: colors.bgSubtle,
+                                      borderWidth: 1,
+                                      borderColor: pillBorderColor,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={[typography.micro, { color: pillTextColor }]}>
+                                    {pill.label}
+                                  </Text>
+                                </View>
+                              );
+                            })}
                           </View>
 
                           <Text style={[typography.caption, { color: colors.textSecondary }]}>

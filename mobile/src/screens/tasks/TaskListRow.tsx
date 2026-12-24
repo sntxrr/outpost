@@ -334,14 +334,14 @@ export const TaskListRow = memo(function TaskListRow({
     if (onDelete) {
       actions.push({
         key: 'delete',
-        label: 'Delete',
-        shortLabel: 'Delete',
+        label: 'Move to Trash',
+        shortLabel: 'Trash',
         tone: 'danger',
         kind: deleteRemovesRow ? 'removing' : 'in-place',
         disabled,
         testID: `task-swipe-delete-${task.id}`,
         commitTestID: `task-swipe-delete-commit-${task.id}`,
-        accessibilityLabel: `Delete ${task.title}`,
+        accessibilityLabel: `Move ${task.title} to Trash`,
         icon: (fg) => <Trash2 size={18} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(task),
       });

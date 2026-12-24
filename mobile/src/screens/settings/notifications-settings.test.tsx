@@ -25,6 +25,7 @@ import type {
 import type { MeCapabilities } from '@/settings/me-capabilities';
 import { ThemeProvider, type ModePreference, type PaletteId } from '@/theme';
 
+import { createMemoryOutpostPushBridge } from '../../../modules/outpost-push/src';
 import {
   APPEARANCE_PREFERENCES_QUERY_KEY,
 } from './appearance-sync';
@@ -37,6 +38,7 @@ import {
   normalizeServerNotificationPreferences,
   openOsNotificationSettings,
   patchNotificationPreferences,
+  PUSH_DEVICES_QUERY_KEY,
   removePushDevice,
   updateMobilePushDeviceEnabled,
 } from './notifications-settings-service';
@@ -665,6 +667,9 @@ function createFakePushManager(
     lastCheckInAt: '2026-12-20T21:59:00Z',
     lastSweepAt: null,
     lastError: null,
+    tokenError: null,
+    pendingSinceMs: null,
+    pendingManualRetry: false,
     ...initial,
   };
 
@@ -739,6 +744,7 @@ function createFakePushManager(
     onReconnect: jest.fn(async () => snapshot),
     registerOrRetry,
     refreshStatus,
+    onPushDeviceSyncChange: jest.fn(async () => snapshot),
     requestOsPermission,
     setDeviceEnabled,
     sweepDelivered: jest.fn(async () => ({
@@ -1984,6 +1990,7 @@ describe('Settings -> NotificationsSettingsScreen (live wiring #1184)', () => {
       remotePushCoverage: 'unknown',
       remotePushActive: false,
       lastPushAt: null,
+      pendingSinceMs: FIXED_NOW_MS - 25_000,
     });
     const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
     const { Wrapper } = createRuntimeWrappers({
@@ -2719,5 +2726,751 @@ describe('Settings -> NotificationsSettingsScreen (live wiring #1184)', () => {
       openFallbackSettings: fallback,
     });
     expect(fallback).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps Row 3 calm during normal <20s pending check-ins and reveals troubleshooting hint + Retry check-in after >20s or after a manual retry stays pending (#1328)', async () => {
+    const base = createPlaceholderNotificationsState({ nowMs: FIXED_NOW_MS });
+
+    // 1. Normal ~2s check-in: calm neutral row, NOT blocking, no Retry check-in button yet.
+    const freshPendingRows = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'pending',
+        pendingSinceMs: FIXED_NOW_MS - 2_000,
+        pendingManualRetry: false,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'android' },
+    );
+    const freshRow3 = freshPendingRows.find((r) => r.id === 'this-device');
+    expect(freshRow3).toMatchObject({
+      severity: 'neutral',
+      blocking: false,
+    });
+    expect(freshRow3?.actionLabel).toBeUndefined();
+    expect(freshRow3?.detail).toMatch(/Finishing secure device check-in/);
+
+    // 2. Past 20 seconds: escalates with VPN/Tailscale, Play Services, battery hint + Retry check-in.
+    const stalledAndroidRows = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'pending',
+        pendingSinceMs: FIXED_NOW_MS - 21_000,
+        pendingManualRetry: false,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'android' },
+    );
+    const stalledAndroidRow3 = stalledAndroidRows.find((r) => r.id === 'this-device');
+    expect(stalledAndroidRow3).toMatchObject({
+      severity: 'warn',
+      blocking: true,
+      actionLabel: 'Retry check-in',
+      actionKind: 'retry-registration',
+    });
+    expect(stalledAndroidRow3?.detail).toMatch(/VPN or Tailscale/i);
+    expect(stalledAndroidRow3?.detail).toMatch(/Google Play Services/i);
+    expect(stalledAndroidRow3?.detail).toMatch(/battery/i);
+
+    // 3. Immediately after manual retry stays pending (even at 1s elapsed) -> shows iOS APNs hint + Retry check-in.
+    const manualRetryIosRows = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'pending',
+        pendingSinceMs: FIXED_NOW_MS - 1_000,
+        pendingManualRetry: true,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'ios' },
+    );
+    const manualRetryIosRow3 = manualRetryIosRows.find((r) => r.id === 'this-device');
+    expect(manualRetryIosRow3).toMatchObject({
+      severity: 'warn',
+      blocking: true,
+      actionLabel: 'Retry check-in',
+      actionKind: 'retry-registration',
+    });
+    expect(manualRetryIosRow3?.detail).toMatch(/VPN or Tailscale/i);
+    expect(manualRetryIosRow3?.detail).toMatch(/APNs/i);
+    expect(manualRetryIosRow3?.detail).toMatch(/battery/i);
+
+    // 4. Live automatic timer reveal on screen once 20s elapses while sitting in Pending.
+    jest.useFakeTimers({ now: FIXED_NOW_MS });
+    try {
+      const mock = createLiveMockApiClient({
+        devices: [
+          {
+            id: 'mpd_current',
+            kind: 'android',
+            device_label: 'Pixel 9',
+            current: true,
+            enabled: true,
+            registration_state: 'pending',
+            os_notifications_enabled: true,
+            created_at: '2026-12-20T21:59:58Z',
+          },
+        ],
+      });
+      const push = createFakePushManager({
+        registrationState: 'pending',
+        remotePushCoverage: 'unknown',
+        remotePushActive: false,
+        pendingSinceMs: FIXED_NOW_MS,
+        pendingManualRetry: false,
+      });
+      const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+      const { Wrapper } = createRuntimeWrappers({
+        apiClient: mock.apiClient,
+        pushManager: push.manager,
+      });
+
+      const view = await render(
+        <Wrapper>
+          <NotificationsSettingsScreen
+            platform="android"
+            permissionsAdapter={perms.adapter}
+          />
+        </Wrapper>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+          /Finishing secure device check-in/,
+        );
+      });
+      expect(screen.queryByTestId('notifications-fix-this-device')).toBeNull();
+
+      await act(async () => {
+        jest.advanceTimersByTime(20_500);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+          /VPN or Tailscale/i,
+        );
+        expect(screen.getByTestId('notifications-fix-this-device')).toHaveTextContent(
+          'Retry check-in',
+        );
+      });
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('explains permanent token environment limits plainly without a dead Register device button and shows real transient errors with a working Retry action (#1328)', async () => {
+    const base = createPlaceholderNotificationsState({ nowMs: FIXED_NOW_MS });
+
+    // 1. Android firebase_not_configured -> plain explanation, confirms local reminders work, NO Register button.
+    const firebaseView = await renderNotifications({
+      props: {
+        platform: 'android',
+        state: {
+          ...base,
+          registrationState: 'unregistered',
+          tokenError: {
+            reason: 'firebase_not_configured',
+            permanent: true,
+            message: 'Firebase Cloud Messaging is not configured in this build.',
+          },
+        },
+      },
+    });
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /Firebase is not set up/i,
+    );
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /Local alerts still work/i,
+    );
+    expect(screen.queryByTestId('notifications-fix-this-device')).toBeNull();
+    await firebaseView.unmount();
+
+    // 2. iOS Simulator / missing entitlement -> plain explanation, confirms local reminders work, NO Register button.
+    const iosSimView = await renderNotifications({
+      props: {
+        platform: 'ios',
+        state: {
+          ...base,
+          registrationState: 'unregistered',
+          tokenError: {
+            reason: 'apns_environment_unsupported',
+            permanent: true,
+            message: 'remote notifications are not supported in the simulator',
+          },
+        },
+      },
+    });
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /iOS Simulator|push entitlements/i,
+    );
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /Local alerts still work/i,
+    );
+    expect(screen.queryByTestId('notifications-fix-this-device')).toBeNull();
+    await iosSimView.unmount();
+
+    // 3. Transient APNs error -> displays real error message with a working Retry button that recovers.
+    const mock = createLiveMockApiClient({
+      devices: [],
+    });
+    const push = createFakePushManager(
+      {
+        registrationState: 'unregistered',
+        remotePushCoverage: 'inactive',
+        remotePushActive: false,
+        deviceId: null,
+        tokenError: {
+          reason: 'apns_registration_failed',
+          permanent: false,
+          message: 'The Internet connection appears to be offline.',
+        },
+      },
+      {
+        registerOrRetry: async () => {
+          mock.setDevices([
+            {
+              id: 'mpd_retried_1',
+              kind: 'ios',
+              device_label: 'Maya iPhone',
+              current: true,
+              enabled: true,
+              registration_state: 'active',
+              os_notifications_enabled: true,
+              created_at: '2026-12-20T22:00:00Z',
+            },
+          ]);
+          return push.emit({
+            registrationState: 'active',
+            remotePushCoverage: 'active',
+            remotePushActive: true,
+            deviceId: 'mpd_retried_1',
+            tokenError: null,
+          });
+        },
+      },
+    );
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+    });
+
+    const transientView = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          platform="ios"
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+        /The Internet connection appears to be offline\./,
+      );
+      expect(screen.getByTestId('notifications-fix-this-device')).toHaveTextContent('Retry');
+    });
+
+    await fireEvent.press(screen.getByTestId('notifications-fix-this-device'));
+    await waitFor(() => {
+      expect(push.registerOrRetry).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+        /On and registered for instant zero-content push/,
+      );
+      expect(screen.queryByTestId('notifications-fix-this-device')).toBeNull();
+    });
+    await transientView.unmount();
+  });
+
+  it('updates live on SSE push_device invalidation and native onChallengeVerified / onPushToken events (#1328)', async () => {
+    const pushBridge = createMemoryOutpostPushBridge();
+    const mock = createLiveMockApiClient({
+      devices: [
+        {
+          id: 'mpd_current',
+          kind: 'ios',
+          device_label: 'Maya iPhone',
+          current: true,
+          enabled: true,
+          registration_state: 'pending',
+          os_notifications_enabled: true,
+          created_at: '2026-12-20T21:59:58Z',
+        },
+      ],
+    });
+    const push = createFakePushManager(
+      {
+        registrationState: 'pending',
+        remotePushCoverage: 'unknown',
+        remotePushActive: false,
+        pendingSinceMs: FIXED_NOW_MS - 1_000,
+      },
+      {
+        refreshStatus: async () =>
+          push.emit({
+            registrationState: 'active',
+            remotePushCoverage: 'active',
+            remotePushActive: true,
+            pendingSinceMs: null,
+          }),
+      },
+    );
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper, queryClient } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+    });
+
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          platform="ios"
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+          pushBridge={pushBridge}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-device-mpd_current')).toHaveTextContent(/Pending/);
+    });
+
+    // 1. SSE push_device invalidation reloads the unified device list live.
+    mock.setDevices([
+      {
+        id: 'mpd_current',
+        kind: 'ios',
+        device_label: 'Maya iPhone',
+        current: true,
+        enabled: true,
+        registration_state: 'pending',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T21:59:58Z',
+      },
+      {
+        id: 'mpd_other_tablet',
+        kind: 'android',
+        device_label: 'Galaxy Tab S9',
+        current: false,
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T21:59:59Z',
+      },
+    ]);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-device-mpd_other_tablet')).toHaveTextContent(
+        /Galaxy Tab S9/,
+      );
+    });
+
+    // 2. Native onChallengeVerified flips Pending -> Active live.
+    mock.setDevices([
+      {
+        id: 'mpd_current',
+        kind: 'ios',
+        device_label: 'Maya iPhone',
+        current: true,
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T21:59:58Z',
+      },
+      {
+        id: 'mpd_other_tablet',
+        kind: 'android',
+        device_label: 'Galaxy Tab S9',
+        current: false,
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T21:59:59Z',
+      },
+    ]);
+    await act(async () => {
+      pushBridge.emitChallengeVerified({
+        deviceId: 'mpd_current',
+        verifiedAt: '2026-12-20T22:00:01Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(push.refreshStatus).toHaveBeenCalled();
+      expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+        /On and registered for instant zero-content push/,
+      );
+      expect(screen.getByTestId('notifications-device-mpd_current')).not.toHaveTextContent(
+        /Pending/,
+      );
+    });
+
+    await view.unmount();
+  });
+
+  it('escalates apns_token_pending after 20s with Retry, prioritizes token errors over pending, keeps first Register tap calm, and handles repeated SSE invalidations (#1328 critic fixes)', async () => {
+    const base = createPlaceholderNotificationsState({ nowMs: FIXED_NOW_MS });
+
+    // 1. apns_token_pending is calm <20s and shows Retry after >=20s.
+    const calmApnsRow = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'unregistered',
+        tokenError: {
+          reason: 'apns_token_pending',
+          permanent: false,
+          message: 'Waiting for Apple Push Notification service token.',
+        },
+        pendingSinceMs: FIXED_NOW_MS - 3_000,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'ios' },
+    ).find((r) => r.id === 'this-device');
+    expect(calmApnsRow).toMatchObject({ severity: 'neutral', blocking: false });
+    expect(calmApnsRow?.actionLabel).toBeUndefined();
+
+    const stalledApnsRow = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'unregistered',
+        tokenError: {
+          reason: 'apns_token_pending',
+          permanent: false,
+          message: 'Waiting for Apple Push Notification service token.',
+        },
+        pendingSinceMs: FIXED_NOW_MS - 21_000,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'ios' },
+    ).find((r) => r.id === 'this-device');
+    expect(stalledApnsRow).toMatchObject({
+      severity: 'warn',
+      blocking: true,
+      actionLabel: 'Retry',
+      actionKind: 'retry-registration',
+    });
+
+    // 2. Token error takes precedence over pending state so a failed retry surfaces the real error.
+    const tokenErrorWhilePendingRow = buildNotificationDiagnosticRows(
+      {
+        ...base,
+        registrationState: 'pending',
+        tokenError: {
+          reason: 'token_fetch_failed',
+          permanent: false,
+          message: 'SERVICE_NOT_AVAILABLE',
+        },
+        pendingSinceMs: FIXED_NOW_MS - 25_000,
+      },
+      { nowMs: FIXED_NOW_MS, platform: 'android' },
+    ).find((r) => r.id === 'this-device');
+    expect(tokenErrorWhilePendingRow).toMatchObject({
+      severity: 'err',
+      blocking: true,
+      actionLabel: 'Retry',
+    });
+    expect(tokenErrorWhilePendingRow?.detail).toContain('SERVICE_NOT_AVAILABLE');
+
+    // 3. First "Register device" tap transitioning unregistered -> pending keeps Row 3 calm (not immediately showing >20s hint).
+    const firstRegMock = createLiveMockApiClient({ devices: [] });
+    const firstRegPush = createFakePushManager(
+      {
+        registrationState: 'unregistered',
+        remotePushCoverage: 'unknown',
+        remotePushActive: false,
+        deviceId: null,
+        pendingSinceMs: null,
+        pendingManualRetry: false,
+      },
+      {
+        registerOrRetry: async () => {
+          firstRegMock.setDevices([
+            {
+              id: 'mpd_first_1',
+              kind: 'android',
+              device_label: 'Pixel 9',
+              current: true,
+              enabled: true,
+              registration_state: 'pending',
+              os_notifications_enabled: true,
+              created_at: '2026-12-20T22:00:00Z',
+            },
+          ]);
+          return firstRegPush.emit({
+            registrationState: 'pending',
+            deviceId: 'mpd_first_1',
+            pendingSinceMs: FIXED_NOW_MS,
+            pendingManualRetry: false,
+          });
+        },
+      },
+    );
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper, queryClient } = createRuntimeWrappers({
+      apiClient: firstRegMock.apiClient,
+      pushManager: firstRegPush.manager,
+    });
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          platform="android"
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-fix-this-device')).toHaveTextContent(
+        'Register device',
+      );
+    });
+    await fireEvent.press(screen.getByTestId('notifications-fix-this-device'));
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+        /Finishing secure device check-in/,
+      );
+    });
+    expect(screen.queryByTestId('notifications-fix-this-device')).toBeNull();
+
+    // 4. Repeated SSE push_device invalidations via QueryObserver work reliably even back-to-back.
+    firstRegMock.setDevices([
+      {
+        id: 'mpd_first_1',
+        kind: 'android',
+        device_label: 'Pixel 9',
+        current: true,
+        enabled: true,
+        registration_state: 'pending',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T22:00:00Z',
+      },
+      {
+        id: 'mpd_second_1',
+        kind: 'ios',
+        device_label: 'iPad Pro',
+        current: false,
+        enabled: true,
+        registration_state: 'active',
+        os_notifications_enabled: true,
+        created_at: '2026-12-20T22:00:01Z',
+      },
+    ]);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
+      await queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-device-mpd_second_1')).toHaveTextContent(/iPad Pro/);
+    });
+
+    await view.unmount();
+  });
+
+  it('renders independent bordered attention pills (Pending, Needs re-register, System alerts off, Paused) on Mobile without Paused masking warnings', async () => {
+    const devices: NotificationDeviceItem[] = [
+      {
+        id: 'dev_browser',
+        kind: 'browser',
+        label: 'Chrome on macOS',
+        current: false,
+        enabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:59:00Z',
+      },
+      {
+        id: 'dev_healthy',
+        kind: 'ios',
+        label: 'Healthy iPhone',
+        current: true,
+        enabled: true,
+        registrationState: 'active',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:58:00Z',
+      },
+      {
+        id: 'dev_pending',
+        kind: 'android',
+        label: 'Pending Pixel',
+        current: false,
+        enabled: true,
+        registrationState: 'pending',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:57:00Z',
+      },
+      {
+        id: 'dev_reregister',
+        kind: 'ios',
+        label: 'Stale iPad',
+        current: false,
+        enabled: true,
+        registrationState: 'needs_reregister',
+        osNotificationsEnabled: true,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:56:00Z',
+      },
+      {
+        id: 'dev_os_off',
+        kind: 'android',
+        label: 'Muted Galaxy',
+        current: false,
+        enabled: true,
+        registrationState: 'active',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:55:00Z',
+      },
+      {
+        id: 'dev_paused_pending_os_off',
+        kind: 'android',
+        label: 'Paused Pending Galaxy',
+        current: false,
+        enabled: false,
+        registrationState: 'pending',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:54:00Z',
+      },
+      {
+        id: 'dev_paused_reregister_os_off',
+        kind: 'ios',
+        label: 'Paused Stale iPad',
+        current: false,
+        enabled: false,
+        registrationState: 'needs_reregister',
+        osNotificationsEnabled: false,
+        createdAt: '2026-12-01T10:00:00Z',
+        lastPushAt: '2026-12-20T21:53:00Z',
+      },
+    ];
+
+    await renderNotifications({
+      props: {
+        initialState: { devices },
+      },
+    });
+
+    // Expand Show all so all 7 devices are visible.
+    await fireEvent.press(screen.getByTestId('notifications-devices-show-all'));
+
+    // Browser and healthy mobile devices render zero attention pills.
+    expect(screen.queryByTestId('notifications-device-pill-paused-dev_browser')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-pending-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-needs_reregister-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-system_alerts_off-dev_healthy')).toBeNull();
+    expect(screen.queryByTestId('notifications-device-pill-paused-dev_healthy')).toBeNull();
+
+    // Pending pill -> yellow warning border & text.
+    const pendingPill = screen.getByTestId('notifications-device-pill-pending-dev_pending');
+    expect(pendingPill).toHaveTextContent('Pending');
+    expect(StyleSheet.flatten(pendingPill.props.style)?.borderWidth).toBe(1);
+
+    // Needs re-register pill -> red error border & text.
+    const reregisterPill = screen.getByTestId(
+      'notifications-device-pill-needs_reregister-dev_reregister',
+    );
+    expect(reregisterPill).toHaveTextContent('Needs re-register');
+    expect(StyleSheet.flatten(reregisterPill.props.style)?.borderWidth).toBe(1);
+
+    // System alerts off pill -> yellow warning border & text (matching Pending border color, distinct from error).
+    const osOffPill = screen.getByTestId('notifications-device-pill-system_alerts_off-dev_os_off');
+    expect(osOffPill).toHaveTextContent('System alerts off');
+    const pendingBorder = StyleSheet.flatten(pendingPill.props.style)?.borderColor;
+    const reregisterBorder = StyleSheet.flatten(reregisterPill.props.style)?.borderColor;
+    const osOffBorder = StyleSheet.flatten(osOffPill.props.style)?.borderColor;
+    expect(StyleSheet.flatten(osOffPill.props.style)?.borderWidth).toBe(1);
+    expect(osOffBorder).toBe(pendingBorder);
+    expect(reregisterBorder).not.toBe(pendingBorder);
+
+    // Combined states: Paused never masks Pending, Needs re-register, or System alerts off.
+    expect(
+      screen.getByTestId('notifications-device-pill-pending-dev_paused_pending_os_off'),
+    ).toHaveTextContent('Pending');
+    expect(
+      screen.getByTestId('notifications-device-pill-system_alerts_off-dev_paused_pending_os_off'),
+    ).toHaveTextContent('System alerts off');
+    const pausedPill = screen.getByTestId(
+      'notifications-device-pill-paused-dev_paused_pending_os_off',
+    );
+    expect(pausedPill).toHaveTextContent('Paused');
+    const pausedBorder = StyleSheet.flatten(pausedPill.props.style)?.borderColor;
+    expect(pausedBorder).not.toBe(pendingBorder);
+    expect(pausedBorder).not.toBe(reregisterBorder);
+
+    expect(
+      screen.getByTestId('notifications-device-pill-needs_reregister-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('Needs re-register');
+    expect(
+      screen.getByTestId('notifications-device-pill-system_alerts_off-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('System alerts off');
+    expect(
+      screen.getByTestId('notifications-device-pill-paused-dev_paused_reregister_os_off'),
+    ).toHaveTextContent('Paused');
+  });
+
+  it('surfaces System alerts off alongside Paused from live GET /api/v1/push/devices for other devices', async () => {
+    const mock = createLiveMockApiClient({
+      devices: [
+        {
+          id: 'mpd_current',
+          kind: 'ios',
+          device_label: 'Current iPhone',
+          current: true,
+          enabled: true,
+          registration_state: 'active',
+          os_notifications_enabled: true,
+          created_at: '2026-12-01T10:00:00Z',
+          last_push_at: '2026-12-20T21:55:00Z',
+        },
+        {
+          id: 'mpd_other_muted',
+          kind: 'android',
+          device_label: 'Other Galaxy',
+          current: false,
+          enabled: false,
+          registration_state: 'needs_reregister',
+          os_notifications_enabled: false,
+          created_at: '2026-12-01T10:00:00Z',
+          last_push_at: '2026-12-20T21:50:00Z',
+        },
+      ],
+    });
+    const push = createFakePushManager({
+      osPermission: 'granted',
+      osNotificationsEnabled: true,
+      registrationState: 'active',
+      deviceId: 'mpd_current',
+      deviceEnabled: true,
+    });
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+    });
+
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          platform="ios"
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('notifications-device-pill-system_alerts_off-mpd_other_muted'),
+      ).toHaveTextContent('System alerts off');
+    });
+    expect(
+      screen.getByTestId('notifications-device-pill-needs_reregister-mpd_other_muted'),
+    ).toHaveTextContent('Needs re-register');
+    expect(
+      screen.getByTestId('notifications-device-pill-paused-mpd_other_muted'),
+    ).toHaveTextContent('Paused');
+
+    await view.unmount();
   });
 });

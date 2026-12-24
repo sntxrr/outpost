@@ -38,11 +38,17 @@ object OutpostPushExtras {
   const val HYDRATION_HTTP_TIMEOUT_MS = 8_000
   const val STATUS_BATCH_LIMIT = 200
   const val MOBILE_PROTOCOL_REVISION = 1
+  const val BUFFERED_CHALLENGE_TTL_MS = 300_000L
+
+  const val REASON_FIREBASE_NOT_CONFIGURED = "firebase_not_configured"
+  const val REASON_TOKEN_FETCH_FAILED = "token_fetch_failed"
 
   const val OP_NOTIFY = "notify"
   const val OP_DISMISS = "dismiss"
   const val OP_SWEEP = "sweep"
   const val OP_CHALLENGE = "challenge"
+
+  const val TRIGGER_PUSH_NEW_MAIL = "push_new_mail"
 
   const val EVENT_MAIL = "mail"
   const val EVENT_MAIL_FOLLOWUP = "mail_followup"
@@ -111,6 +117,15 @@ object OutpostPushExtras {
     val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
     fmt.timeZone = TimeZone.getTimeZone("UTC")
     return fmt.format(Date(epochMs))
+  }
+
+  fun isValidSha256Hex(raw: String): Boolean {
+    if (raw.length != 64) return false
+    for (ch in raw) {
+      val ok = (ch in '0'..'9') || (ch in 'a'..'f')
+      if (!ok) return false
+    }
+    return true
   }
 }
 
@@ -408,5 +423,53 @@ data class ForegroundPushAlertEvent(
 ) {
   fun toMap(): Map<String, Any?> = payload.toJsEventMap().apply {
     put("receivedAt", receivedAt)
+  }
+}
+
+data class ChallengeVerifiedEvent(
+  val deviceId: String,
+  val verifiedAt: String
+) {
+  fun toMap(): Map<String, Any?> = mapOf(
+    "deviceId" to deviceId,
+    "verifiedAt" to verifiedAt
+  )
+}
+
+data class PushTokenEvent(
+  val platform: String = "android",
+  val token: String,
+  val apnsEnvironment: String? = null
+) {
+  fun toMap(): Map<String, Any?> = mapOf(
+    "platform" to platform,
+    "token" to token,
+    "apnsEnvironment" to apnsEnvironment
+  )
+}
+
+sealed class PushTokenFetchResult {
+  data class Ok(val token: String) : PushTokenFetchResult()
+  data class Unavailable(
+    val reason: String,
+    val permanent: Boolean,
+    val message: String? = null
+  ) : PushTokenFetchResult()
+
+  fun toMap(): Map<String, Any?> = when (this) {
+    is Ok -> mapOf(
+      "status" to "ok",
+      "platform" to "android",
+      "token" to token,
+      "apnsEnvironment" to null
+    )
+    is Unavailable -> buildMap {
+      put("status", "unavailable")
+      put("reason", reason)
+      put("permanent", permanent)
+      if (!message.isNullOrBlank()) {
+        put("message", message)
+      }
+    }
   }
 }

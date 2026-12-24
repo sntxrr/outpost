@@ -345,7 +345,7 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 		}
 
 		wsToken := fts.WorkspaceToken(workspaceID)
-		built := buildTaskSearchSQL(workspaceID, colID, parsed, ref, after, limit)
+		built := buildTaskSearchSQL(workspaceID, colID, parsed, ref, s.trashCutoff(), after, limit)
 		if err := tx.QueryRowContext(ctx, built.countSQL, built.countArgs...).Scan(&result.TotalCount); err != nil {
 			return fmt.Errorf("tasks: count search: %w", err)
 		}
@@ -468,9 +468,9 @@ type taskSearchSQL struct {
 	pageArgs  []any
 }
 
-func buildTaskSearchSQL(workspaceID, colID string, parsed taskSearchQuery, ref time.Time, after *taskSearchCursor, limit int) taskSearchSQL {
+func buildTaskSearchSQL(workspaceID, colID string, parsed taskSearchQuery, ref time.Time, trashCutoff string, after *taskSearchCursor, limit int) taskSearchSQL {
 	wsToken := fts.WorkspaceToken(workspaceID)
-	conds := parsed.conditions(wsToken)
+	conds := parsed.conditions(wsToken, trashCutoff)
 	if colID != "" {
 		conds = append(conds, taskSearchPredicate{
 			sql:  "(t.column_id = ?)",

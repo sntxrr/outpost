@@ -55,20 +55,24 @@ WHERE workspace_id = ? AND user_id = ? AND id = ?;
 DELETE FROM push_subscriptions
 WHERE workspace_id = ? AND id = ?;
 
--- name: DeletePushSubscriptionsBySession :execrows
+-- name: DeletePushSubscriptionsBySession :many
 DELETE FROM push_subscriptions
-WHERE user_id = ? AND session_id = ?;
+WHERE user_id = ? AND session_id = ?
+RETURNING id, workspace_id;
 
--- name: DeleteOtherPushSubscriptionsForUser :execrows
+-- name: DeleteOtherPushSubscriptionsForUser :many
 DELETE FROM push_subscriptions
-WHERE user_id = ? AND session_id <> '' AND session_id <> ?;
+WHERE user_id = ? AND session_id <> '' AND session_id <> ?
+RETURNING id, workspace_id;
 
--- name: DeletePushSubscriptionsForUser :execrows
+-- name: DeletePushSubscriptionsForUser :many
 DELETE FROM push_subscriptions
-WHERE user_id = ?;
+WHERE user_id = ?
+RETURNING id, workspace_id;
 
--- name: DeleteAllPushSubscriptions :execrows
-DELETE FROM push_subscriptions;
+-- name: DeleteAllPushSubscriptions :many
+DELETE FROM push_subscriptions
+RETURNING id, workspace_id;
 
 -- name: ListWorkspacesWithActivePushSubscriptions :many
 SELECT DISTINCT ps.workspace_id
@@ -104,6 +108,7 @@ SELECT EXISTS (
 DELETE FROM calendar_reminder_pushes
 WHERE due_at < ?;
 
--- name: PruneInactivePushSubscriptions :execrows
+-- name: PruneInactivePushSubscriptions :many
 DELETE FROM push_subscriptions
-WHERE COALESCE(last_used_at, created_at) < sqlc.arg(inactive_before);
+WHERE COALESCE(last_used_at, created_at) < sqlc.arg(inactive_before)
+RETURNING id, workspace_id;

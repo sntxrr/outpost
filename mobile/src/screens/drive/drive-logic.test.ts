@@ -130,6 +130,8 @@ describe('S3 job helpers', () => {
     const running = { operation: 'trash', status: 'running', name: 'Photos', progress: { completed: 3, total: 10 } } as const;
     expect(describeDriveJob(running)).toBe('Moving to Trash “Photos”… · 3 of 10');
     expect(driveJobFraction(running)).toBeCloseTo(0.3);
+    expect(describeDriveJob({ operation: 'purge', status: 'running', name: 'Old.pdf' })).toBe('Deleting permanently “Old.pdf”…');
+    expect(describeDriveJob({ operation: 'purge', status: 'succeeded', name: 'Old.pdf' })).toBe('Deleted permanently “Old.pdf”');
     expect(describeDriveJob({ operation: 'empty', status: 'failed' })).toBe('Couldn’t finish: emptying trash');
     expect(driveJobFraction({ status: 'queued' })).toBeNull();
     expect(driveJobFraction({ status: 'succeeded' })).toBe(1);

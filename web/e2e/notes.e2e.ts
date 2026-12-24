@@ -203,7 +203,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await bravoMenu.focus();
     await page.keyboard.press('Enter');
     const menu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(menu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     // The menu names its note, and the note's row stays marked while it is open.
     await expect(menu.locator('.notes-menu-heading')).toHaveText('Bravo');
     // CSS locators: an open menu hides the rest of the page from role queries.
@@ -230,7 +230,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(page.getByTestId('note-path')).toHaveText('Notes/Trashy/Bravo.md');
     const order = await titles();
     const afterBravo = order[order.indexOf('Bravo') + 1];
-    await pane.getByRole('button', { name: 'Delete note' }).click();
+    await pane.getByRole('button', { name: 'Move to Trash' }).click();
     const toast = page.getByTestId('toast').filter({ hasText: 'Moved "Bravo" to Trash' });
     await expect(toast).toBeVisible();
     await expect(list.getByRole('link', { name: /^Bravo/ })).toHaveCount(0);
@@ -268,7 +268,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const menuRows = await titles();
     const menuVictim = menuRows[menuRows.length - 2];
     await list.getByRole('button', { name: `Actions for ${menuVictim}`, exact: true }).click();
-    await page.getByRole('menu', { name: `Actions for ${menuVictim}` }).getByRole('menuitem', { name: 'Delete' }).click();
+    await page.getByRole('menu', { name: `Actions for ${menuVictim}` }).getByRole('menuitem', { name: 'Move to Trash' }).click();
     await expect(list.getByRole('link', { name: new RegExp(`^${menuRows.at(-1)}`) })).toBeFocused();
     await page.keyboard.press('ControlOrMeta+z');
     await expect(list.getByRole('link', { name: new RegExp(`^${menuVictim}`) })).toBeFocused();
@@ -288,7 +288,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
 
     // Right-click on a row offers the same actions; Duplicate opens the copy.
     await charlieLink.click({ button: 'right' });
-    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(contextMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     await expect(contextMenu.locator('.notes-menu-heading')).toHaveText('Charlie');
     await expect.poll(() => outline('Charlie')).toBe('solid');
     await contextMenu.getByRole('menuitem', { name: 'Duplicate' }).click();
@@ -355,7 +355,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.getByRole('navigation', { name: 'Notes list' }).getByRole('link', { name: /^Keep/ }).click();
     await expect(page.getByTestId('note-path')).toHaveText('Notes/Keep.md');
     const keepPath = new URL(page.url()).pathname;
-    const opener = page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' });
+    const opener = page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true });
     await opener.click();
     await expect(page).toHaveURL(/\/notes\?in=deleted$/);
     // The open note closes, so nothing live sits beside the deleted notes.
@@ -388,7 +388,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.keyboard.press('Delete');
     await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Keep" to Trash' })).toBeVisible();
     await page.getByRole('button', { name: 'Folders', exact: true }).click();
-    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
+    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true }).click();
     await expect(deleted.locator('.notes-list-title')).toHaveCount(3);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     // On coarse touch pointers, Restore and Delete permanently are full-size 44px targets apart from each other.
@@ -433,7 +433,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const dialog = page.getByRole('alertdialog');
     await expect(dialog).toContainText('Delete “Old” permanently?');
     await dialog.getByRole('button', { name: 'Delete permanently' }).click();
-    await expect(page.getByText('No recently deleted notes')).toBeVisible();
+    await expect(page.getByText('Trash is empty.')).toBeVisible();
     const trash = await context.request.get(`${origin}/api/v1/drive/trash`);
     const left = (await trash.json() as components['schemas']['TrashListing']).items ?? [];
     expect(left.map((item) => item.original_path)).toEqual(['Outside.md']);
@@ -549,7 +549,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.getByTestId('notes-folders-pane').getByRole('button', { name: /^All notes/ }).click();
     await expect(page.getByTestId('note-path')).toHaveText('Notes/New name/Inside.md');
     await folders.getByRole('button', { name: 'Actions for folder New name' }).click();
-    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    await page.getByRole('menuitem', { name: 'Move to Trash' }).click();
     const toast = page.getByTestId('toast').filter({ hasText: 'Moved "New name" to Trash' });
     await expect(toast).toBeVisible();
     await expect(folders.getByRole('button', { name: 'New name', exact: true })).toHaveCount(0);
@@ -1432,6 +1432,193 @@ test.describe('Notes and standalone Drive Markdown', () => {
     expect(await readFile(disk, 'utf8')).toBe('initial\nunsaved draft after deletion');
   });
 
+  test('silently auto-merges non-overlapping concurrent edits and surfaces conflict banner on overlapping edits in Notes and Scratchpad', async ({ page, context, origin, dataDir }) => {
+    const root = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+
+    const baseNote = 'Top section\n\nMiddle anchor\n\nBottom section\n';
+    const note = await post<components['schemas']['NoteDocument']>(context, origin, '/notes', {
+      name: 'ThreeWayMerge.md',
+      content: baseNote,
+    });
+    const disk = join(root, 'ThreeWayMerge.md');
+    const noteEndpoint = '**/api/v1/notes/' + note.id;
+
+    await page.goto('/notes/' + note.id);
+    const editor = page.getByRole('textbox', { name: 'Note editor' });
+    await expect(editor).toContainText('Top section');
+    await expect(editor).toContainText('Bottom section');
+    await page.getByRole('button', { name: 'Raw', exact: true }).click();
+
+    // 1. Non-overlapping concurrent edit on Note -> silent 3-way auto-merge with zero conflict banner.
+    // Remote edits a line ABOVE the user's cursor (line 1) while the user edits line 5;
+    // verify cursor stays anchored on line 5 for continued typing and undo history survives.
+    let injectedNoteClean = false;
+    const noteCleanRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedNoteClean && route.request().method() === 'PUT') {
+        injectedNoteClean = true;
+        await writeFile(disk, 'Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section\n');
+      }
+      await route.continue();
+    };
+    await page.route(noteEndpoint, noteCleanRoute);
+    const noteStalePut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 412,
+    );
+    const noteMergedPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+
+    await editor.locator('.cm-line').nth(4).click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' (browser)');
+
+    await noteStalePut;
+    await noteMergedPut;
+    await page.unroute(noteEndpoint, noteCleanRoute);
+
+    const noteConflictBanner = page.getByTestId('note-conflict-banner');
+    await expect(noteConflictBanner).toHaveCount(0);
+    await expect(page.getByTestId('note-save-status')).toHaveText('Saved');
+    await expect(editor).toContainText('Top section (long external prefix edit)');
+    await expect(editor).toContainText('Bottom section (browser)');
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // Continued typing without re-clicking must land at the end of line 5 (not shifted by the edit above),
+    // and Undo must still revert only the local typing without wiping the merged remote line.
+    const followUpPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+    await page.keyboard.insertText(' continued');
+    await followUpPut;
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser) continued\n');
+
+    const undoPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 200,
+    );
+    await page.keyboard.press('ControlOrMeta+z');
+    await undoPut;
+    expect(await readFile(disk, 'utf8')).toBe('Top section (long external prefix edit)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // 2. Overlapping same-line concurrent edit on Note -> surfaces conflict banner with diff compare.
+    let injectedNoteOverlap = false;
+    const noteOverlapRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedNoteOverlap && route.request().method() === 'PUT') {
+        injectedNoteOverlap = true;
+        await writeFile(disk, 'Top section (disk conflict)\n\nMiddle anchor\n\nBottom section (browser)\n');
+      }
+      await route.continue();
+    };
+    await page.route(noteEndpoint, noteOverlapRoute);
+    const noteConflictPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/' + note.id) && res.request().method() === 'PUT' && res.status() === 412,
+    );
+
+    await editor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' conflict');
+
+    await noteConflictPut;
+    await page.unroute(noteEndpoint, noteOverlapRoute);
+
+    await expect(noteConflictBanner).toBeVisible();
+    await expect(page.getByTestId('note-save-status')).toHaveText('Autosave paused');
+    await noteConflictBanner.getByText('Compare changes', { exact: true }).click();
+    await expect(noteConflictBanner.getByText(/Top section \(disk conflict\)/)).toBeVisible();
+    await expect(noteConflictBanner.getByText(/Top section \(long external prefix edit\) conflict/)).toBeVisible();
+    expect(await readFile(disk, 'utf8')).toBe('Top section (disk conflict)\n\nMiddle anchor\n\nBottom section (browser)\n');
+
+    // Clear dirty state before navigating to Scratchpad.
+    await noteConflictBanner.getByRole('button', { name: 'Reload latest' }).click();
+    await page.getByTestId('reload-latest-dialog').getByRole('button', { name: 'Discard and reload' }).click();
+    await expect(noteConflictBanner).toHaveCount(0);
+
+    // 3. Seed Scratchpad via API, then verify non-overlapping auto-merge and same-line conflict.
+    const scratchpadURL = origin + '/api/v1/notes/scratchpad';
+    const initialSpRes = await context.request.get(scratchpadURL);
+    await expect(initialSpRes).toBeOK();
+    const initialSp = (await initialSpRes.json()) as components['schemas']['ScratchpadDocument'];
+    const seedSpRes = await context.request.put(scratchpadURL, {
+      data: { content: 'First item\n\nKeep line\n\nSecond item\n' },
+      headers: { Origin: origin, 'If-Match': initialSp.etag },
+    });
+    await expect(seedSpRes).toBeOK();
+    const seededSp = (await seedSpRes.json()) as components['schemas']['ScratchpadDocument'];
+
+    await page.goto('/notes?view=scratchpad');
+    const scratchEditor = page.getByTestId('notes-scratchpad-editor').locator('.cm-content');
+    await expect(scratchEditor).toContainText('First item');
+    await expect(scratchEditor).toContainText('Second item');
+
+    let injectedSpClean = false;
+    const spCleanRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedSpClean && route.request().method() === 'PUT') {
+        injectedSpClean = true;
+        const remoteRes = await context.request.put(scratchpadURL, {
+          data: { content: 'First item\n\nKeep line\n\nSecond item (other device)\n' },
+          headers: { Origin: origin, 'If-Match': seededSp.etag },
+        });
+        await expect(remoteRes).toBeOK();
+      }
+      await route.continue();
+    };
+    const spEndpoint = '**/api/v1/notes/scratchpad';
+    await page.route(spEndpoint, spCleanRoute);
+    const spStalePut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 412,
+    );
+    const spMergedPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 200,
+    );
+
+    await scratchEditor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' (browser)');
+
+    await spStalePut;
+    const mergedSpResponse = await spMergedPut;
+    await page.unroute(spEndpoint, spCleanRoute);
+    const mergedSp = (await mergedSpResponse.json()) as components['schemas']['ScratchpadDocument'];
+
+    const spConflictBanner = page.getByTestId('notes-scratchpad-conflict-banner');
+    await expect(spConflictBanner).toHaveCount(0);
+    await expect(page.getByTestId('notes-scratchpad-status')).toHaveText('Saved');
+    await expect(scratchEditor).toContainText('First item (browser)');
+    await expect(scratchEditor).toContainText('Second item (other device)');
+    expect(mergedSp.content).toBe('First item (browser)\n\nKeep line\n\nSecond item (other device)\n');
+
+    // 4. Overlapping same-line edit on Scratchpad -> surfaces conflict banner.
+    let injectedSpOverlap = false;
+    const spOverlapRoute = async (route: import('@playwright/test').Route) => {
+      if (!injectedSpOverlap && route.request().method() === 'PUT') {
+        injectedSpOverlap = true;
+        const remoteRes = await context.request.put(scratchpadURL, {
+          data: { content: 'First item (other device conflict)\n\nKeep line\n\nSecond item (other device)\n' },
+          headers: { Origin: origin, 'If-Match': mergedSp.etag },
+        });
+        await expect(remoteRes).toBeOK();
+      }
+      await route.continue();
+    };
+    await page.route(spEndpoint, spOverlapRoute);
+    const spConflictPut = page.waitForResponse((res) =>
+      res.url().endsWith('/notes/scratchpad') && res.request().method() === 'PUT' && res.status() === 412,
+    );
+
+    await scratchEditor.locator('.cm-line').first().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText(' conflict');
+
+    await spConflictPut;
+    await page.unroute(spEndpoint, spOverlapRoute);
+
+    await expect(spConflictBanner).toBeVisible();
+    await expect(page.getByTestId('notes-scratchpad-status')).toHaveText('Autosave paused');
+    await spConflictBanner.getByText('Compare changes', { exact: true }).click();
+    await expect(spConflictBanner.getByText(/First item \(other device conflict\)/)).toBeVisible();
+    await expect(spConflictBanner.getByText(/First item \(browser\) conflict/)).toBeVisible();
+  });
+
   test('keeps recovery drafts independent when a tab is copied and clears them on sign-out', async ({ page, context, origin }) => {
     await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
     const note = await post<components['schemas']['NoteDocument']>(context, origin, '/notes', {
@@ -1623,14 +1810,14 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const batchMenu = page.getByRole('menu', { name: 'Actions for 2 notes' });
     await expect(batchMenu).toBeVisible();
     await expect(batchMenu.locator('.notes-menu-heading')).toHaveText('2 notes');
-    await expect(batchMenu.getByRole('menuitem')).toHaveText(['Pin', 'Move…', 'Delete']);
+    await expect(batchMenu.getByRole('menuitem')).toHaveText(['Pin', 'Move…', 'Move to Trash']);
     await batchMenu.getByRole('menuitem', { name: 'Pin' }).click();
     await expect(list.getByRole('region', { name: 'Pinned' }).getByRole('link')).toHaveCount(2);
 
     // Right-clicking an unselected row selects only that row and offers single-note actions.
     await linkOf('Bravo').click({ button: 'right' });
     const bravoMenu = page.getByRole('menu', { name: 'Actions for Bravo' });
-    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Delete']);
+    await expect(bravoMenu.getByRole('menuitem')).toHaveText(['Pin', 'Rename', 'Duplicate', 'Move…', 'Share', 'Show in Drive', 'Add to Tasks: New task', 'Add to a task…', 'Move to Trash']);
     await page.keyboard.press('Escape');
     await expect(bravoMenu).toBeHidden();
     await expect(rowOf('Bravo')).toHaveAttribute('data-selected', 'true');
@@ -1690,7 +1877,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await linkOf('Alpha').click();
     await linkOf('Bravo').click({ modifiers: ['ControlOrMeta'] });
     await expect(bulkBar.getByRole('status')).toHaveText('2 selected');
-    await bulkBar.getByRole('button', { name: 'Delete', exact: true }).click();
+    await bulkBar.getByRole('button', { name: 'Move to Trash', exact: true }).click();
     const deleteToast = page.getByTestId('toast').filter({ hasText: 'Moved 2 notes to Trash' });
     await expect(deleteToast).toBeVisible();
     await expect(list.getByRole('link')).toHaveCount(2);
@@ -1856,7 +2043,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Right-click on a subfolder offers full folder actions; Rename works inline and Delete removes the folder & parent's chevron.
     await firstSubBtn.click({ button: 'right' });
     const subMenu = page.getByRole('menu', { name: 'Actions for folder FirstSub' });
-    await expect(subMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Delete']);
+    await expect(subMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Move to Trash']);
     await subMenu.getByRole('menuitem', { name: 'Rename' }).click();
     const renameInput = tree.getByRole('textbox', { name: 'Rename folder FirstSub' });
     await expect(renameInput).toBeFocused();
@@ -1867,7 +2054,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
 
     await renamedBtn.click({ button: 'right' });
     const renamedMenu = page.getByRole('menu', { name: 'Actions for folder RenamedSub' });
-    await renamedMenu.getByRole('menuitem', { name: 'Delete' }).click();
+    await renamedMenu.getByRole('menuitem', { name: 'Move to Trash' }).click();
     await expect(page.getByTestId('toast').filter({ hasText: 'Moved "RenamedSub" to Trash' })).toBeVisible();
     await expect(renamedBtn).toHaveCount(0);
     await expect(tree.getByRole('button', { name: /^(Expand|Collapse) Leaf$/ })).toHaveCount(0);
@@ -2177,8 +2364,8 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Right-clicking a subfolder offers all 6 actions with Delete marked danger.
     await workBtn.click({ button: 'right' });
     const workMenu = page.getByRole('menu', { name: 'Actions for folder Work' });
-    await expect(workMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Delete']);
-    await expect(workMenu.getByRole('menuitem', { name: 'Delete' })).toHaveAttribute('data-tone', 'danger');
+    await expect(workMenu.getByRole('menuitem')).toHaveText(['New note', 'New subfolder', 'Rename', 'Move…', 'Show in Drive', 'Move to Trash']);
+    await expect(workMenu.getByRole('menuitem', { name: 'Move to Trash' })).toHaveAttribute('data-tone', 'danger');
 
     // Subfolder Move… opens NoteMoveDialog, disables current parent, self, and descendants, and moves with Undo.
     await workMenu.getByRole('menuitem', { name: 'Move…' }).click();
@@ -2520,7 +2707,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     trashRequests.length = 0;
 
     // Recently deleted view treats Delete, Backspace, and Meta+Backspace on a focused deleted row as no-ops.
-    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
+    await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Trash', exact: true }).click();
     const deletedList = page.getByTestId('notes-deleted-list');
     const restoreAlpha = deletedList.getByRole('button', { name: 'Restore Alpha', exact: true });
     await expect(restoreAlpha).toBeVisible();

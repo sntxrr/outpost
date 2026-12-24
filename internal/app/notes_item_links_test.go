@@ -318,6 +318,98 @@ func TestNotesResolveItemLinkAllKinds(t *testing.T) {
 	}
 }
 
+func TestNotesResolveItemLinkCalendarTrash(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	f := newSingleUserFixture(t, testutil.WithStartTime(start))
+
+	cal := createCalendarHTTP(t, f)
+	soloEvt := createCalendarEventHTTP(t, f, map[string]string{
+		"calendar_id": cal.ID,
+		"icalendar":   scopedCalendarFixture("UID:solo-trashed@example.test", "DTSTART;VALUE=DATE:20261215", "SUMMARY:Solo Trashed Event"),
+	}, "")
+	bundleEvt := createCalendarEventHTTP(t, f, map[string]string{
+		"calendar_id": cal.ID,
+		"icalendar":   scopedCalendarFixture("UID:bundle-trashed@example.test", "DTSTART;VALUE=DATE:20261216", "SUMMARY:Bundle Trashed Event"),
+	}, "")
+
+	// Individually trash soloEvt -> resolve-item-link reports status=trashed.
+	delEvtHeaders := sameOriginHeaders(f.ti)
+	delEvtHeaders["If-Match"] = soloEvt.ETag
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, calendarEventsPath+"/"+soloEvt.ID, nil, f.aliceCookie, delEvtHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	gotSolo := resolveItemLinkHTTP(t, f, f.aliceCookie, map[string]string{
+		"kind":      "event",
+		"target_id": soloEvt.ID,
+	})
+	if gotSolo.Status != tasks.ItemLinkStatusTrashed || gotSolo.TargetID != soloEvt.ID || gotSolo.Title != "Solo Trashed Event" {
+		t.Fatalf("standalone trashed event = %+v, want status=trashed", gotSolo)
+	}
+
+	// Move the local Calendar to Trash -> bundled event also resolves as status=trashed (by ID and by UID).
+	resp, body = doJSONReq(t, f.ti, http.MethodDelete, calendarsPath+"/"+cal.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	gotBundleByID := resolveItemLinkHTTP(t, f, f.aliceCookie, map[string]string{
+		"kind":      "event",
+		"target_id": bundleEvt.ID,
+	})
+	if gotBundleByID.Status != tasks.ItemLinkStatusTrashed || gotBundleByID.TargetID != bundleEvt.ID || gotBundleByID.Title != "Bundle Trashed Event" {
+		t.Fatalf("bundled trashed event by ID = %+v, want status=trashed", gotBundleByID)
+	}
+	gotBundleByUID := resolveItemLinkHTTP(t, f, f.aliceCookie, map[string]string{
+		"kind":         "event",
+		"target_id":    "evt_old_stale_id",
+		"fallback_key": "bundle-trashed@example.test",
+	})
+	if gotBundleByUID.Status != tasks.ItemLinkStatusTrashed || gotBundleByUID.TargetID != bundleEvt.ID || gotBundleByUID.Title != "Bundle Trashed Event" {
+		t.Fatalf("bundled trashed event by UID = %+v, want status=trashed", gotBundleByUID)
+	}
+
+	// Past the 30-day retention window -> expired trashed events resolve as status=deleted immediately.
+	f.ti.Clock.Advance(31 * 24 * time.Hour)
+	freshCookie, _ := f.loginAlice(t)
+	gotExpired := resolveItemLinkHTTP(t, f, freshCookie, map[string]string{
+		"kind":      "event",
+		"target_id": bundleEvt.ID,
+	})
+	if gotExpired.Status != tasks.ItemLinkStatusDeleted || gotExpired.Title != "" {
+		t.Fatalf("expired bundled trashed event = %+v, want status=deleted", gotExpired)
+	}
+}
+
+func TestNotesResolveItemLinkExpiredTaskTrash(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	task := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "Expiring linked task"})
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, tasksAPIPath+"/"+task.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	// Freshly trashed task resolves as status=trashed.
+	gotFresh := resolveItemLinkHTTP(t, f, f.aliceCookie, map[string]string{
+		"kind":      "task",
+		"target_id": task.ID,
+	})
+	if gotFresh.Status != tasks.ItemLinkStatusTrashed || gotFresh.Ref != task.Ref {
+		t.Fatalf("fresh trashed task = %+v, want status=trashed", gotFresh)
+	}
+
+	// At exact 30-day retention boundary (<= cutoff) -> resolves as status=deleted immediately.
+	f.ti.Clock.Advance(tasks.TrashRetentionWindow)
+	freshCookie, _ := f.loginAlice(t)
+	for _, target := range []string{task.ID, task.Ref} {
+		gotExpired := resolveItemLinkHTTP(t, f, freshCookie, map[string]string{
+			"kind":      "task",
+			"target_id": target,
+		})
+		if gotExpired.Status != tasks.ItemLinkStatusDeleted || gotExpired.Title != "" {
+			t.Fatalf("expired trashed task (%s) = %+v, want status=deleted", target, gotExpired)
+		}
+	}
+}
+
 func TestNotesResolveItemLinkDisabledPillar(t *testing.T) {
 	t.Parallel()
 	f := newSingleUserFixture(t)

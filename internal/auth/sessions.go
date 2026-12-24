@@ -14,6 +14,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -211,8 +212,12 @@ func (s *Service) AuthenticateSession(ctx context.Context, r *http.Request) (*au
 // intact), and writes an audit_logs entry.
 func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, clientIP string) error {
 	nowStr := db.FormatTime(s.clock.Now())
-	var families []RevokedOAuthFamily
+	var (
+		families    []RevokedOAuthFamily
+		pushChanges []wsync.Change
+	)
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if _, rerr := q.RevokeSessionByIDForUser(ctx, sqlcgen.RevokeSessionByIDForUserParams{
 			RevokedAt: sql.NullString{String: nowStr, Valid: true},
 			ID:        sessionID,
@@ -228,6 +233,8 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 			Reason:      OAuthTeardownReasonSessionRevoked,
 			ClientIP:    clientIP,
 			NowStr:      nowStr,
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		if err != nil {
@@ -239,7 +246,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 		if err := q.DeleteSessionMobilePairingCodes(ctx, sessionID); err != nil {
 			return err
 		}
-		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
+		if err := deletePushSubscriptionsForSessionTx(ctx, q, s.clock, userID, sessionID, &pushChanges); err != nil {
 			return err
 		}
 		return insertAuditLog(ctx, q, nowStr, auditEntry{
@@ -257,6 +264,7 @@ func (s *Service) Logout(ctx context.Context, userID, workspaceID, sessionID, cl
 	}
 	s.disconnectCredential(sessionID, OAuthTeardownReasonLogout)
 	s.finishOAuthFamilyTeardown(families)
+	s.notifyWorkspaceChanges(pushChanges)
 	return nil
 }
 
@@ -321,8 +329,12 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 		return ErrNotFound
 	}
 	nowStr := db.FormatTime(s.clock.Now())
-	var families []RevokedOAuthFamily
+	var (
+		families    []RevokedOAuthFamily
+		pushChanges []wsync.Change
+	)
 	err := s.store.WriteTxSQL(ctx, func(ctx context.Context, tx *sql.Tx, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if p != nil {
 			if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 				return err
@@ -347,6 +359,8 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 			Reason:      OAuthTeardownReasonSessionRevoked,
 			ClientIP:    clientIP,
 			NowStr:      nowStr,
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		if err != nil {
@@ -358,7 +372,7 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 		if err := q.DeleteSessionMobilePairingCodes(ctx, sessionID); err != nil {
 			return err
 		}
-		if err := deletePushSubscriptionsForSessionTx(ctx, q, userID, sessionID); err != nil {
+		if err := deletePushSubscriptionsForSessionTx(ctx, q, s.clock, userID, sessionID, &pushChanges); err != nil {
 			return err
 		}
 		return insertAuditLog(ctx, q, nowStr, auditEntry{
@@ -376,6 +390,7 @@ func (s *Service) revokeSession(ctx context.Context, p *authctx.Principal, userI
 	}
 	s.disconnectCredential(sessionID, OAuthTeardownReasonSessionRevoked)
 	s.finishOAuthFamilyTeardown(families)
+	s.notifyWorkspaceChanges(pushChanges)
 	return nil
 }
 

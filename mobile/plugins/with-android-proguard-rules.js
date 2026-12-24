@@ -7,12 +7,16 @@ const ANDROID_PROGUARD_RULES_RELATIVE_PATH = 'app/proguard-rules.pro';
 const ANDROID_PROGUARD_RULES_MARKER = '# Outpost Android R8 keep rules';
 
 /**
- * Keeps no-arg constructors for RoomDatabase subclasses under R8 full mode.
+ * Keeps no-arg constructors for RoomDatabase subclasses and reflection-instantiated
+ * Outpost background refresh classes under R8 full mode.
  *
- * `androidx.room:room-runtime:2.6.1` (pulled in by WorkManager via
- * `expo-background-task`) ships `-keep class * extends androidx.room.RoomDatabase`
+ * `androidx.room:room-runtime` (pulled in by WorkManager via
+ * `outpost-background-refresh`, `outpost-push`, `outpost-tus`, and
+ * `outpost-documents-provider`) ships `-keep class * extends androidx.room.RoomDatabase`
  * without a member block, so R8 full mode strips `WorkDatabase_Impl.<init>()`
  * and crashes Release builds on cold launch inside `WorkManagerInitializer`.
+ * `expo-task-manager` also restores `OutpostBackgroundRefreshConsumer` by class
+ * name via reflection on cold background wakes.
  */
 function renderOutpostAndroidProguardBlock() {
   return [
@@ -20,6 +24,8 @@ function renderOutpostAndroidProguardBlock() {
     '-keep class * extends androidx.room.RoomDatabase {',
     '    <init>();',
     '}',
+    '-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshConsumer { *; }',
+    '-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshWorker { *; }',
   ].join('\n');
 }
 

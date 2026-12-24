@@ -75,6 +75,7 @@ func recoverAdminOffline(ctx context.Context, store *db.Store, clk clock.Clock, 
 			ActorID:     "cli",
 			Reason:      reason,
 			NowStr:      now,
+			Clock:       clk,
 		}); err != nil {
 			return err
 		}

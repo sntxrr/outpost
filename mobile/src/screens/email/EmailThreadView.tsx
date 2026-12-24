@@ -55,6 +55,7 @@ import {
 import type { CacheStore } from '@/storage';
 import {
   ActionSheet,
+  ConfirmSheet,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
   showOfflineDeleteToast,
@@ -74,6 +75,8 @@ import {
   buildSnoozePresets,
   canOverrideMailView,
   executeMailTriageAction,
+  fetchMailConversation,
+  fetchMailMessageDetail,
   folderDisplayLabel,
   formatMailActionToastLabel,
   invalidateMailSenderPhotos,
@@ -154,6 +157,7 @@ export interface EmailThreadViewProps {
   readonly messageId?: string;
   readonly item?: EmailListItem;
   readonly senderPhotos?: SenderPhotoRecord;
+  readonly folderId?: string;
   readonly folderRole?: string;
   readonly accounts?: readonly MailAccountResource[];
   readonly folders?: readonly MailFolderResource[];
@@ -213,6 +217,7 @@ export function EmailThreadView({
   messageId,
   item,
   senderPhotos: providedSenderPhotos,
+  folderId: explicitFolderId,
   folderRole,
   accounts = [],
   folders = [],
@@ -299,49 +304,74 @@ export function EmailThreadView({
   const targetMessageId = messageId ?? item?.latestMessageId ?? (mode === 'flat' ? (item?.id ?? '') : '');
   const selectionScopeKey = `${mode}:${targetThreadId || targetMessageId}`;
 
-  // Fetch conversation in grouped mode
+  // Fetch conversation in grouped mode (reads indexed cache.db offline so unvisited threads open instantaneously)
   const conversationQuery = useQuery<MailConversation | null>({
     queryKey: MAIL_QUERY_KEYS.conversation(targetThreadId),
-    enabled: mode === 'grouped' && Boolean(targetThreadId) && Boolean(apiClient),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled:
+      mode === 'grouped' &&
+      Boolean(targetThreadId) &&
+      (Boolean(apiClient) || Boolean(cacheStore)),
     staleTime: 20_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient || !targetThreadId) {
+      if (!targetThreadId) {
         return null;
       }
-      const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
+      const result = await fetchMailConversation(apiClient, {
+        threadId: targetThreadId,
         signal,
-        params: { path: { id: targetThreadId } },
+        cacheStore,
+        isOffline,
+        includeTrash: folderRole === 'trash' || folderRole === 'spam',
+        onNotFound: () => {
+          onOverlayStatus?.({
+            status: 'deleted',
+            message: 'This conversation is no longer available.',
+          });
+        },
       });
-      if (!res.response.ok) {
-        if (res.response.status === 404) {
-          onOverlayStatus?.({ status: 'deleted', message: 'This conversation is no longer available.' });
-        }
-        return null;
+      if (!result && isOffline) {
+        return queryClient.getQueryData<MailConversation | null>(
+          MAIL_QUERY_KEYS.conversation(targetThreadId),
+        ) ?? null;
       }
-      return res.data ?? null;
+      return result;
     },
   });
 
-  // Fetch single message in flat mode
+  // Fetch single message in flat mode (reads indexed cache.db offline)
   const flatMessageQuery = useQuery<MailMessageDetail | null>({
     queryKey: MAIL_QUERY_KEYS.message(targetMessageId),
-    enabled: mode === 'flat' && Boolean(targetMessageId) && Boolean(apiClient),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled:
+      mode === 'flat' &&
+      Boolean(targetMessageId) &&
+      (Boolean(apiClient) || Boolean(cacheStore)),
     staleTime: 20_000,
     queryFn: async ({ signal }) => {
-      if (!apiClient || !targetMessageId) {
+      if (!targetMessageId) {
         return null;
       }
-      const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
+      const result = await fetchMailMessageDetail(apiClient, {
+        messageId: targetMessageId,
         signal,
-        params: { path: { id: targetMessageId } },
+        cacheStore,
+        isOffline,
+        onNotFound: () => {
+          onOverlayStatus?.({
+            status: 'deleted',
+            message: 'This message is no longer available.',
+          });
+        },
       });
-      if (!res.response.ok) {
-        if (res.response.status === 404) {
-          onOverlayStatus?.({ status: 'deleted', message: 'This message is no longer available.' });
-        }
-        return null;
+      if (!result && isOffline) {
+        return queryClient.getQueryData<MailMessageDetail | null>(
+          MAIL_QUERY_KEYS.message(targetMessageId),
+        ) ?? null;
       }
-      return res.data ?? null;
+      return result;
     },
   });
 
@@ -497,13 +527,42 @@ export function EmailThreadView({
     item?.accountId ??
     '';
   const activeFolderId =
-    newestMessage?.folder_id ?? flatMessageQuery.data?.folder_id ?? item?.folderId ?? '';
+    explicitFolderId ??
+    newestMessage?.folder_id ??
+    flatMessageQuery.data?.folder_id ??
+    item?.folderId ??
+    '';
   const resolvedFolderRole = useMemo(() => {
     if (folderRole) {
       return folderRole;
     }
     return folders.find((f) => f.id === activeFolderId)?.role || undefined;
   }, [activeFolderId, folderRole, folders]);
+  const deleteScopeFolderId = useMemo(() => {
+    if (explicitFolderId) {
+      return explicitFolderId;
+    }
+    if (resolvedFolderRole === 'trash' || resolvedFolderRole === 'spam') {
+      const matchedFolder = folders.find(
+        (f) =>
+          f.role === resolvedFolderRole &&
+          (!activeAccountId || f.account_id === activeAccountId),
+      );
+      if (matchedFolder) {
+        return matchedFolder.id;
+      }
+      const hiddenRoleFolderIds = new Set(
+        folders.filter((f) => f.role === 'trash' || f.role === 'spam').map((f) => f.id),
+      );
+      const hiddenMsgFolder = threadMessages.find(
+        (m) => m.folder_id && hiddenRoleFolderIds.has(m.folder_id),
+      )?.folder_id;
+      if (hiddenMsgFolder) {
+        return hiddenMsgFolder;
+      }
+    }
+    return activeFolderId || undefined;
+  }, [activeAccountId, activeFolderId, explicitFolderId, folders, resolvedFolderRole, threadMessages]);
 
   const accountLabel = useMemo(() => {
     const acc = accounts.find((a) => a.id === activeAccountId);
@@ -695,7 +754,17 @@ export function EmailThreadView({
     },
   });
 
-  // Triage execution helper (delegates to parent `onTriageAction` if provided, else executes directly)
+  const [permanentDeletePrompt, setPermanentDeletePrompt] = useState<{
+    readonly messageIds: readonly string[];
+    readonly conversationIds: readonly string[];
+    readonly folderId?: string;
+    readonly extra?: {
+      readonly destinationFolderId?: string;
+      readonly wakeAt?: string;
+      readonly suppressToast?: boolean;
+    };
+  } | null>(null);
+  const [permanentDeleteBusy, setPermanentDeleteBusy] = useState(false);
   const manualUnreadScopeRef = useRef<string | null>(null);
   const autoMarkedScopeRef = useRef<string | null>(null);
   const liveConnectionRef = useRef<{
@@ -707,6 +776,7 @@ export function EmailThreadView({
   }, [apiClient, isOffline]);
   const getLiveConnection = useCallback(() => liveConnectionRef.current, []);
 
+  // Triage execution helper (delegates to parent `onTriageAction` if provided, else executes directly)
   const runTriage = useCallback(
     async (
       actionKind: MailTriageActionKind,
@@ -714,6 +784,10 @@ export function EmailThreadView({
         readonly destinationFolderId?: string;
         readonly wakeAt?: string;
         readonly suppressToast?: boolean;
+        readonly skipDeleteConfirm?: boolean;
+        readonly snapshotMessageIds?: readonly string[];
+        readonly snapshotConversationIds?: readonly string[];
+        readonly snapshotFolderId?: string;
       },
     ) => {
       if (actionKind === 'mark_unread') {
@@ -726,10 +800,37 @@ export function EmailThreadView({
         });
         return;
       }
-      const messageIdsSnapshot = [...activeMessageIds];
+      if (
+        actionKind === 'delete' &&
+        !extra?.skipDeleteConfirm &&
+        !isOffline &&
+        apiClient
+      ) {
+        const useConversationDelete =
+          mode === 'grouped' && Boolean(targetThreadId) && Boolean(deleteScopeFolderId);
+        setPermanentDeletePrompt({
+          messageIds: useConversationDelete ? [] : [...activeMessageIds],
+          conversationIds: useConversationDelete ? [targetThreadId] : [],
+          folderId: useConversationDelete ? deleteScopeFolderId : undefined,
+          extra,
+        });
+        return;
+      }
+      const messageIdsSnapshot = extra?.snapshotMessageIds
+        ? [...extra.snapshotMessageIds]
+        : [...activeMessageIds];
+      const conversationIdsSnapshot = extra?.snapshotConversationIds
+        ? [...extra.snapshotConversationIds]
+        : [];
       const res = await executeMailTriageAction({
         actionKind,
         messageIds: messageIdsSnapshot,
+        ...(conversationIdsSnapshot.length > 0
+          ? {
+              conversationIds: conversationIdsSnapshot,
+              folderId: extra?.snapshotFolderId,
+            }
+          : {}),
         destinationFolderId: extra?.destinationFolderId,
         wakeAt: extra?.wakeAt,
         displayLabel: subject,
@@ -871,6 +972,7 @@ export function EmailThreadView({
     [
       activeMessageIds,
       apiClient,
+      deleteScopeFolderId,
       getLiveConnection,
       isOffline,
       mode,
@@ -880,6 +982,7 @@ export function EmailThreadView({
       queueEngine,
       selectionScopeKey,
       subject,
+      targetThreadId,
     ],
   );
 
@@ -1059,7 +1162,7 @@ export function EmailThreadView({
     readonly onlineOnly: boolean;
   } =
     resolvedFolderRole === 'trash' || resolvedFolderRole === 'spam'
-      ? { kind: 'delete', label: 'Delete forever', onlineOnly: true }
+      ? { kind: 'delete', label: 'Delete permanently', onlineOnly: true }
       : { kind: 'trash', label: 'Trash', onlineOnly: false };
 
   const snoozePresets = useMemo(() => buildSnoozePresets(now), [now]);
@@ -1138,7 +1241,7 @@ export function EmailThreadView({
           >
             <Trash2 size={19} color={colors.textSecondary} strokeWidth={1.8} />
             <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-              {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
+              {primaryTrashAction.kind === 'delete' ? 'Delete permanently' : 'Trash'}
             </Text>
           </Pressable>
 
@@ -1949,6 +2052,62 @@ export function EmailThreadView({
           />
         </Suspense>
       ) : null}
+
+      <ConfirmSheet
+        visible={permanentDeletePrompt !== null}
+        destructive
+        title={
+          mode === 'grouped'
+            ? 'Delete conversation permanently?'
+            : 'Delete message permanently?'
+        }
+        message={
+          mode === 'grouped'
+            ? 'This conversation will be permanently deleted. This cannot be undone.'
+            : 'This message will be permanently deleted. This cannot be undone.'
+        }
+        confirmLabel="Delete permanently"
+        cancelLabel="Cancel"
+        busy={permanentDeleteBusy}
+        confirmDisabled={isOffline}
+        onConfirm={async () => {
+          if (!permanentDeletePrompt) {
+            return;
+          }
+          const prompt = permanentDeletePrompt;
+          setPermanentDeleteBusy(true);
+          try {
+            await runTriage('delete', {
+              ...prompt.extra,
+              skipDeleteConfirm: true,
+              snapshotMessageIds: prompt.messageIds,
+              snapshotConversationIds: prompt.conversationIds,
+              snapshotFolderId: prompt.folderId,
+            });
+          } catch (err) {
+            showToast({
+              message:
+                err instanceof Error && err.message.trim()
+                  ? err.message.trim()
+                  : 'Could not delete permanently.',
+              tone: 'error',
+            });
+          } finally {
+            setPermanentDeleteBusy(false);
+            setPermanentDeletePrompt(null);
+          }
+        }}
+        onDismiss={() => {
+          if (permanentDeleteBusy) {
+            return;
+          }
+          setPermanentDeletePrompt(null);
+        }}
+        testID="email-reader-permanent-delete-confirm"
+        sheetTestID="email-reader-permanent-delete-confirm-dialog"
+        backdropAccessibilityLabel="Close permanent delete confirmation"
+        tabletMaxWidth={380}
+      />
     </View>
   );
 }

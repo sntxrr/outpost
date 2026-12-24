@@ -25,6 +25,7 @@ type calendarSearchHit struct {
 	ID               string               `json:"id"`
 	CalendarID       string               `json:"calendar_id"`
 	Calendar         string               `json:"calendar"`
+	CalendarTrashID  string               `json:"calendar_trash_id,omitempty" doc:"Trashed local Calendar bundle ID when this match belongs to a trashed Calendar."`
 	Start            string               `json:"start" doc:"Start of the matched occurrence or series."`
 	RecurrenceID     string               `json:"recurrence_id,omitempty" doc:"Original instance start, even when an exception moved to a different date."`
 	SummaryHighlight fts.HighlightedText  `json:"summary_highlight"`
@@ -70,6 +71,7 @@ func calendarSearchResultsFromDomain(res calendar.SearchResults) calendarSearchR
 			ID:               hit.ID,
 			CalendarID:       hit.CalendarID,
 			Calendar:         hit.Calendar,
+			CalendarTrashID:  hit.CalendarTrashID,
 			Start:            hit.Start,
 			RecurrenceID:     hit.RecurrenceID,
 			SummaryHighlight: hit.SummaryHighlight,

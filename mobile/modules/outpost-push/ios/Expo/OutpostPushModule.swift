@@ -9,6 +9,9 @@ import OutpostPushCore
 public final class OutpostPushModule: Module {
   private static let foregroundPushAlertEvent = "onForegroundPushAlert"
   private static let notificationTapEvent = "onNotificationTap"
+  private static let challengeVerifiedEvent = "onChallengeVerified"
+  private static let pushTokenEvent = "onPushToken"
+  private static let pushTokenErrorEvent = "onPushTokenError"
 
   private let core = OutpostPushCore.shared
   private let workerQueue = DispatchQueue(
@@ -19,30 +22,69 @@ public final class OutpostPushModule: Module {
   private let observerLock = NSLock()
   private var observingForegroundAlerts = false
   private var observingNotificationTaps = false
+  private var observingChallengeVerified = false
+  private var observingPushToken = false
+  private var observingPushTokenError = false
 
   public func definition() -> ModuleDefinition {
     Name("OutpostPush")
 
-    Events(Self.foregroundPushAlertEvent, Self.notificationTapEvent)
+    Events(
+      Self.foregroundPushAlertEvent,
+      Self.notificationTapEvent,
+      Self.challengeVerifiedEvent,
+      Self.pushTokenEvent,
+      Self.pushTokenErrorEvent
+    )
 
     OnStartObserving(Self.foregroundPushAlertEvent) { [weak self] in
-      self?.updateEventSinks(foreground: true, taps: nil)
+      self?.updateEventSinks(foreground: true)
     }
 
     OnStopObserving(Self.foregroundPushAlertEvent) { [weak self] in
-      self?.updateEventSinks(foreground: false, taps: nil)
+      self?.updateEventSinks(foreground: false)
     }
 
     OnStartObserving(Self.notificationTapEvent) { [weak self] in
-      self?.updateEventSinks(foreground: nil, taps: true)
+      self?.updateEventSinks(taps: true)
     }
 
     OnStopObserving(Self.notificationTapEvent) { [weak self] in
-      self?.updateEventSinks(foreground: nil, taps: false)
+      self?.updateEventSinks(taps: false)
+    }
+
+    OnStartObserving(Self.challengeVerifiedEvent) { [weak self] in
+      self?.updateEventSinks(challengeVerified: true)
+    }
+
+    OnStopObserving(Self.challengeVerifiedEvent) { [weak self] in
+      self?.updateEventSinks(challengeVerified: false)
+    }
+
+    OnStartObserving(Self.pushTokenEvent) { [weak self] in
+      self?.updateEventSinks(pushToken: true)
+    }
+
+    OnStopObserving(Self.pushTokenEvent) { [weak self] in
+      self?.updateEventSinks(pushToken: false)
+    }
+
+    OnStartObserving(Self.pushTokenErrorEvent) { [weak self] in
+      self?.updateEventSinks(pushTokenError: true)
+    }
+
+    OnStopObserving(Self.pushTokenErrorEvent) { [weak self] in
+      self?.updateEventSinks(pushTokenError: false)
     }
 
     OnDestroy { [weak self] in
-      self?.updateEventSinks(foreground: false, taps: false)
+      self?.updateEventSinks(
+        foreground: false,
+        taps: false,
+        challengeVerified: false,
+        pushToken: false,
+        pushTokenError: false
+      )
     }
 
     AsyncFunction("signRegistration") { (input: [String: Any], promise: Promise) in
@@ -131,6 +173,25 @@ public final class OutpostPushModule: Module {
       }
     }
 
+    AsyncFunction("getPushTokenStatus") { (forceRefresh: Bool?, promise: Promise) in
+      self.workerQueue.async {
+        if forceRefresh == true {
+          self.core.requestPushTokenRegistration(
+            triggerRegistration: {
+              DispatchQueue.main.async {
+                UIApplication.shared.registerForRemoteNotifications()
+              }
+            },
+            completion: { status in
+              promise.resolve(status.toDictionary())
+            }
+          )
+        } else {
+          promise.resolve(self.core.getPushTokenStatus().toDictionary())
+        }
+      }
+    }
+
     AsyncFunction("getApnsEnvironment") { (promise: Promise) in
       self.workerQueue.async {
         promise.resolve(self.core.getApnsEnvironment().rawValue)
@@ -191,38 +252,62 @@ public final class OutpostPushModule: Module {
     }
   }
 
-  private func updateEventSinks(foreground: Bool?, taps: Bool?) {
+  private func updateEventSinks(
+    foreground: Bool? = nil,
+    taps: Bool? = nil,
+    challengeVerified: Bool? = nil,
+    pushToken: Bool? = nil,
+    pushTokenError: Bool? = nil
+  ) {
     observerLock.lock()
+    defer { observerLock.unlock() }
     if let foreground {
       observingForegroundAlerts = foreground
     }
     if let taps {
       observingNotificationTaps = taps
     }
-    let fgEnabled = observingForegroundAlerts
-    let tapEnabled = observingNotificationTaps
-    observerLock.unlock()
-
-    let fgSink: PushEventRouter.EventSink?
-    if fgEnabled {
-      fgSink = { [weak self] payload in
-        let body: [String: Any?] = payload
-        self?.sendEvent(Self.foregroundPushAlertEvent, body)
-      }
-    } else {
-      fgSink = nil
+    if let challengeVerified {
+      observingChallengeVerified = challengeVerified
+    }
+    if let pushToken {
+      observingPushToken = pushToken
+    }
+    if let pushTokenError {
+      observingPushTokenError = pushTokenError
     }
 
-    let tapSink: PushEventRouter.EventSink?
-    if tapEnabled {
-      tapSink = { [weak self] payload in
-        let body: [String: Any?] = payload
-        self?.sendEvent(Self.notificationTapEvent, body)
-      }
-    } else {
-      tapSink = nil
-    }
+    let fgSink: PushEventRouter.EventSink? = observingForegroundAlerts ? { [weak self] payload in
+      let body: [String: Any?] = payload
+      self?.sendEvent(Self.foregroundPushAlertEvent, body)
+    } : nil
 
-    core.eventRouter.setEventSink(onForegroundAlert: fgSink, onNotificationTap: tapSink)
+    let tapSink: PushEventRouter.EventSink? = observingNotificationTaps ? { [weak self] payload in
+      let body: [String: Any?] = payload
+      self?.sendEvent(Self.notificationTapEvent, body)
+    } : nil
+
+    let challengeSink: PushEventRouter.EventSink? = observingChallengeVerified ? { [weak self] payload in
+      let body: [String: Any?] = payload
+      self?.sendEvent(Self.challengeVerifiedEvent, body)
+    } : nil
+
+    let tokenSink: PushEventRouter.EventSink? = observingPushToken ? { [weak self] payload in
+      let body: [String: Any?] = payload
+      self?.sendEvent(Self.pushTokenEvent, body)
+    } : nil
+
+    let tokenErrorSink: PushEventRouter.EventSink? = observingPushTokenError ? { [weak self] payload in
+      let body: [String: Any?] = payload
+      self?.sendEvent(Self.pushTokenErrorEvent, body)
+    } : nil
+
+    core.eventRouter.setEventSink(
+      onForegroundAlert: fgSink,
+      onNotificationTap: tapSink,
+      onChallengeVerified: challengeSink,
+      onPushToken: tokenSink,
+      onPushTokenError: tokenErrorSink
+    )
   }
 }

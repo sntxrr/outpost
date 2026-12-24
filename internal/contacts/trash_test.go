@@ -2,11 +2,15 @@ package contacts_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
+	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
+	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
@@ -223,13 +227,22 @@ func TestContactsTrashLifecycleGroupsSearchAndCascade(t *testing.T) {
 		t.Fatalf("expected Ada in Trash after bulk delete, got %+v err=%v", trashAfterBulk.Items, err)
 	}
 
-	// Deleting parent Address Book purges its trashed contacts via ON DELETE CASCADE.
+	// Deleting the local parent Address Book moves the book (with live Grace
+	// and Family group) into address_book_trash as one bundle while leaving
+	// previously individually-trashed Ada unlinked and independent in Trash.
 	if err := h.svc.DeleteAddressBook(ctx, h.principal, userOrigin, book.ID); err != nil {
 		t.Fatalf("DeleteAddressBook: %v", err)
 	}
 	trashAfterBookDelete, err := h.svc.ListTrash(ctx, wsID, "", 50)
-	if err != nil || len(trashAfterBookDelete.Items) != 0 {
-		t.Fatalf("expected trashed contacts purged when parent Address Book deleted, got %+v err=%v", trashAfterBookDelete.Items, err)
+	if err != nil || len(trashAfterBookDelete.Items) != 1 || trashAfterBookDelete.Items[0].ID != freshAda.ID {
+		t.Fatalf("expected previously trashed Ada to stay independent in Trash, got %+v err=%v", trashAfterBookDelete.Items, err)
+	}
+	if trashAfterBookDelete.Items[0].AddressBookID != "" || trashAfterBookDelete.Items[0].AddressBookName != "Personal" {
+		t.Fatalf("expected Ada to retain snapshotted AddressBookName with empty AddressBookID, got %+v", trashAfterBookDelete.Items[0])
+	}
+	bookTrashAfterDelete, err := h.svc.ListTrashAddressBooks(ctx, wsID, "", 50)
+	if err != nil || len(bookTrashAfterDelete.Items) != 1 || bookTrashAfterDelete.Items[0].ID != book.ID || bookTrashAfterDelete.Items[0].ContactCount != 1 || bookTrashAfterDelete.Items[0].GroupCount != 2 {
+		t.Fatalf("expected trashed Address Book bundle in address_book_trash, got %+v err=%v", bookTrashAfterDelete.Items, err)
 	}
 }
 
@@ -372,5 +385,487 @@ func TestContactsTrashRestoreBareUIDAndRawGroupMemberUID(t *testing.T) {
 	}
 	if !strings.Contains(restoredBob.Card, "\r\nUID:"+restoredBob.Uid+"\r\n") || strings.Contains(restoredBob.Card, "UID:urn:uuid:") {
 		t.Fatalf("trash restore fresh UID should be bare UID:%s without urn:uuid:, got:\n%s", restoredBob.Uid, restoredBob.Card)
+	}
+}
+
+func TestContactTrashSearchAndVIPCleanup(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ctx := t.Context()
+	wsID := h.principal.WorkspaceID
+	userOrigin := contacts.OriginUser(h.principal.UserID)
+
+	var book sqlcgen.AddressBook
+	var freshContact sqlcgen.Contact
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		book, err = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Legacy Book")
+		if err != nil {
+			return err
+		}
+		freshContact, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, book.ID, contacts.Edit{
+			FirstName: strPtr("Triggered"),
+			LastName:  strPtr("Searchable"),
+			Details:   []contacts.Detail{{Line: -1, Kind: "EMAIL", Value: "trig@example.test"}},
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed contact: %v", err)
+	}
+
+	freshVIPID := id.MustNew(id.PrefixMailVIP)
+	if _, err := h.store.Writer().ExecContext(ctx, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`,
+		freshVIPID, wsID, freshContact.ID, db.FormatTime(h.clk.Now())); err != nil {
+		t.Fatalf("seed fresh VIP: %v", err)
+	}
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, freshContact.ID, contacts.ContactETag(freshContact.ID, freshContact.Version)); err != nil {
+		t.Fatalf("DeleteContact: %v", err)
+	}
+
+	hits, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
+	if err != nil || len(hits.Items) != 1 || hits.Items[0].ID != freshContact.ID || hits.Items[0].AddressBook != "Legacy Book" {
+		t.Fatalf("in:trash search after trigger insert = %+v err=%v", hits.Items, err)
+	}
+
+	if err := h.svc.PermanentDeleteTrashContact(ctx, h.principal, freshContact.ID); err != nil {
+		t.Fatalf("PermanentDeleteTrashContact: %v", err)
+	}
+	hitsAfterPurge, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Triggered", Limit: 20})
+	if err != nil || len(hitsAfterPurge.Items) != 0 {
+		t.Fatalf("expected unindex_contact_trash to clear FTS on purge, got %+v err=%v", hitsAfterPurge.Items, err)
+	}
+	var freshVIPCount int
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, freshVIPID).Scan(&freshVIPCount); err != nil || freshVIPCount != 0 {
+		t.Fatalf("expected cleanup_mail_vips_on_contact_trash_delete to remove VIP, got count=%d err=%v", freshVIPCount, err)
+	}
+}
+
+func TestLocalAddressBookBundleTrashRestoreSlugCollisionAndIndependentContacts(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ctx := t.Context()
+	wsID := h.principal.WorkspaceID
+	userOrigin := contacts.OriginUser(h.principal.UserID)
+
+	var defaultBook, friendsBook sqlcgen.AddressBook
+	var ada, grace, loneTrashed sqlcgen.Contact
+	var pioneers, engineers sqlcgen.ContactGroup
+	err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		defaultBook, err = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Contacts")
+		if err != nil {
+			return err
+		}
+		friendsBook, err = h.svc.CreateAddressBookWithColorTx(ctx, q, userOrigin, wsID, "", "Friends", "#10b981")
+		if err != nil {
+			return err
+		}
+		if _, err := h.svc.SetAddressBookDAVExposedTx(ctx, q, userOrigin, wsID, friendsBook.ID, false); err != nil {
+			return err
+		}
+		ada, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, friendsBook.ID, contacts.Edit{
+			FirstName: strPtr("Ada"),
+			LastName:  strPtr("Lovelace"),
+			Details:   []contacts.Detail{{Line: -1, Kind: "EMAIL", Value: "ada@bundle.test"}},
+		})
+		if err != nil {
+			return err
+		}
+		grace, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, friendsBook.ID, contacts.Edit{
+			FirstName: strPtr("Grace"),
+			LastName:  strPtr("Hopper"),
+		})
+		if err != nil {
+			return err
+		}
+		loneTrashed, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, friendsBook.ID, contacts.Edit{
+			FirstName: strPtr("Alan"),
+			LastName:  strPtr("Turing"),
+		})
+		if err != nil {
+			return err
+		}
+		pioneers, err = h.svc.CreateContactGroupTx(ctx, q, userOrigin, wsID, friendsBook.ID, contacts.GroupCreate{Name: "Pioneers"})
+		if err != nil {
+			return err
+		}
+		engineers, err = h.svc.CreateContactGroupTx(ctx, q, userOrigin, wsID, friendsBook.ID, contacts.GroupCreate{Name: "Engineers"})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, err := h.svc.EditContactGroup(ctx, h.principal, userOrigin, pioneers.ID, contacts.GroupETag(pioneers.ID, pioneers.Version), contacts.GroupEdit{
+		AddContactIDs: []string{ada.ID, grace.ID},
+	}); err != nil {
+		t.Fatalf("add to Pioneers: %v", err)
+	}
+	if _, err := h.svc.EditContactGroup(ctx, h.principal, userOrigin, engineers.ID, contacts.GroupETag(engineers.ID, engineers.Version), contacts.GroupEdit{
+		AddContactIDs: []string{ada.ID},
+	}); err != nil {
+		t.Fatalf("add to Engineers: %v", err)
+	}
+
+	// Individually trash Alan BEFORE deleting the Friends Address Book.
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, loneTrashed.ID, contacts.ContactETag(loneTrashed.ID, loneTrashed.Version)); err != nil {
+		t.Fatalf("DeleteContact(Alan): %v", err)
+	}
+
+	// Rename Friends -> Close Friends before deleting it so we verify
+	// pre-trashed Alan's snapshotted address_book_name stays fresh.
+	if _, err := h.svc.RenameAddressBook(ctx, h.principal, userOrigin, friendsBook.ID, "Close Friends"); err != nil {
+		t.Fatalf("RenameAddressBook: %v", err)
+	}
+
+	// Delete local Address Book -> moves bundle to address_book_trash + linked contacts to contact_trash.
+	if err := h.svc.DeleteAddressBook(ctx, h.principal, userOrigin, friendsBook.ID); err != nil {
+		t.Fatalf("DeleteAddressBook: %v", err)
+	}
+
+	// 1. Live contacts, groups, and live search are clean.
+	liveSearch, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "Ada", Limit: 20})
+	if err != nil || len(liveSearch.Items) != 0 {
+		t.Fatalf("expected Ada excluded from live search, got %+v err=%v", liveSearch.Items, err)
+	}
+
+	// 2. ListTrash contains ONLY independent Alan (not duplicated bundle contacts), with snapshotted book name.
+	indTrash, err := h.svc.ListTrash(ctx, wsID, "", 50)
+	if err != nil || len(indTrash.Items) != 1 || indTrash.Items[0].ID != loneTrashed.ID {
+		t.Fatalf("independent trash = %+v err=%v, want [Alan]", indTrash.Items, err)
+	}
+	if indTrash.Items[0].AddressBookID != "" || indTrash.Items[0].AddressBookName != "Close Friends" || indTrash.Items[0].AddressBookTrashID != "" {
+		t.Fatalf("unexpected Alan trash metadata: %+v", indTrash.Items[0])
+	}
+
+	// 3. ListTrashAddressBooks + GetTrashAddressBook show the bundle with 2 contacts and 2 groups.
+	bookTrash, err := h.svc.ListTrashAddressBooks(ctx, wsID, "", 50)
+	if err != nil || len(bookTrash.Items) != 1 {
+		t.Fatalf("bookTrash = %+v err=%v", bookTrash.Items, err)
+	}
+	bSummary := bookTrash.Items[0]
+	if bSummary.ID != friendsBook.ID || bSummary.Name != "Close Friends" || bSummary.Color != "#10b981" || bSummary.DAVExposed != false || bSummary.ContactCount != 2 || bSummary.GroupCount != 2 {
+		t.Fatalf("unexpected trashed book summary: %+v", bSummary)
+	}
+	bDetail, err := h.svc.GetTrashAddressBook(ctx, wsID, friendsBook.ID)
+	if err != nil || len(bDetail.Contacts) != 2 || len(bDetail.Groups) != 2 {
+		t.Fatalf("GetTrashAddressBook = %+v err=%v", bDetail, err)
+	}
+
+	// 4. in:trash search finds BOTH bundled Ada (with AddressBookTrashID) and independent Alan via LEFT JOIN + snapshotted name.
+	adaTrashHits, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Ada", Limit: 20})
+	if err != nil || len(adaTrashHits.Items) != 1 || adaTrashHits.Items[0].ID != ada.ID || adaTrashHits.Items[0].AddressBook != "Close Friends" || adaTrashHits.Items[0].AddressBookTrashID != friendsBook.ID {
+		t.Fatalf("in:trash search for bundled Ada = %+v err=%v", adaTrashHits.Items, err)
+	}
+	alanTrashHits, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Alan", Limit: 20})
+	if err != nil || len(alanTrashHits.Items) != 1 || alanTrashHits.Items[0].ID != loneTrashed.ID || alanTrashHits.Items[0].AddressBook != "Close Friends" || alanTrashHits.Items[0].AddressBookTrashID != "" {
+		t.Fatalf("in:trash search for independent Alan = %+v err=%v", alanTrashHits.Items, err)
+	}
+
+	// 5. Slug uniqueness is freed while Friends is in Trash: create a colliding book taking slug "friends".
+	var collidingBook sqlcgen.AddressBook
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var cerr error
+		collidingBook, cerr = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Friends")
+		return cerr
+	}); err != nil {
+		t.Fatalf("create colliding book: %v", err)
+	}
+	if collidingBook.Slug != friendsBook.Slug {
+		t.Fatalf("expected colliding book to take slug %q, got %q", friendsBook.Slug, collidingBook.Slug)
+	}
+
+	// 6. Atomically restore the trashed Address Book bundle -> allocates a fresh book ID (invalidating pre-delete CardDAV sync tokens),
+	// resolves slug collision ("friends-2"), restores groups, memberships, and grouped contacts, and reconnects independent trashed Alan to the restored book.
+	restoredBundle, err := h.svc.RestoreTrashAddressBook(ctx, h.principal, userOrigin, friendsBook.ID)
+	if err != nil {
+		t.Fatalf("RestoreTrashAddressBook: %v", err)
+	}
+	if restoredBundle.AddressBook.ID == friendsBook.ID {
+		t.Fatalf("expected restored book to receive a fresh ID, got reused %q", restoredBundle.AddressBook.ID)
+	}
+	if restoredBundle.AddressBook.Slug != friendsBook.Slug+"-2" || restoredBundle.AddressBook.Name != "Close Friends" || restoredBundle.AddressBook.Color != "#10b981" || restoredBundle.AddressBook.DAVExposed != false {
+		t.Fatalf("unexpected restored book view: %+v", restoredBundle.AddressBook)
+	}
+	if restoredBundle.RestoredContacts != 2 || restoredBundle.RestoredGroups != 2 {
+		t.Fatalf("unexpected restored counts: %+v", restoredBundle)
+	}
+
+	// Verify live search finds Ada again (including by group name "Pioneers"), and in:trash no longer finds Ada.
+	liveAda, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "Pioneers", Limit: 20})
+	if err != nil || len(liveAda.Items) != 2 {
+		t.Fatalf("expected both Pioneers members searchable live after bundle restore, got %+v err=%v", liveAda.Items, err)
+	}
+	adaMemberships, err := h.svc.ListContactMemberships(ctx, wsID, ada.ID, "", 20)
+	if err != nil || len(adaMemberships.Page.Items) != 2 {
+		t.Fatalf("expected Ada restored into 2 groups, got %+v err=%v", adaMemberships.Page.Items, err)
+	}
+	adaTrashAfterRestore, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Ada", Limit: 20})
+	if err != nil || len(adaTrashAfterRestore.Items) != 0 {
+		t.Fatalf("expected Ada removed from contact_trash_fts after bundle restore, got %+v err=%v", adaTrashAfterRestore.Items, err)
+	}
+
+	// Alan is STILL independent in Trash AND reconnected to the restored book!
+	indTrashAfterBookRestore, err := h.svc.ListTrash(ctx, wsID, "", 50)
+	if err != nil || len(indTrashAfterBookRestore.Items) != 1 || indTrashAfterBookRestore.Items[0].ID != loneTrashed.ID {
+		t.Fatalf("expected Alan to remain independent after bundle restore, got %+v err=%v", indTrashAfterBookRestore.Items, err)
+	}
+	if indTrashAfterBookRestore.Items[0].AddressBookID != restoredBundle.AddressBook.ID {
+		t.Fatalf("expected Alan reconnected to restored book %s, got %+v", restoredBundle.AddressBook.ID, indTrashAfterBookRestore.Items[0])
+	}
+	restoredAlan, err := h.svc.RestoreTrashContact(ctx, h.principal, userOrigin, loneTrashed.ID)
+	if err != nil {
+		t.Fatalf("RestoreTrashContact(Alan reconnected): %v", err)
+	}
+	if restoredAlan.AddressBookID != restoredBundle.AddressBook.ID {
+		t.Fatalf("expected Alan restored back into restored book %s, got %s", restoredBundle.AddressBook.ID, restoredAlan.AddressBookID)
+	}
+
+	// 6b. Restoring an independent trashed contact WHILE its original book is still in Trash uses the fallback local book.
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, restoredAlan.ID, contacts.ContactETag(restoredAlan.ID, restoredAlan.Version)); err != nil {
+		t.Fatalf("re-trash Alan before second book delete: %v", err)
+	}
+	if err := h.svc.DeleteAddressBook(ctx, h.principal, userOrigin, restoredBundle.AddressBook.ID); err != nil {
+		t.Fatalf("DeleteAddressBook(restoredBundle): %v", err)
+	}
+	restoredAlanFallback, err := h.svc.RestoreTrashContact(ctx, h.principal, userOrigin, restoredAlan.ID)
+	if err != nil {
+		t.Fatalf("RestoreTrashContact(Alan fallback while book trashed): %v", err)
+	}
+	if restoredAlanFallback.AddressBookID != defaultBook.ID {
+		t.Fatalf("expected Alan restored into fallback default local book %s, got %s", defaultBook.ID, restoredAlanFallback.AddressBookID)
+	}
+
+	// 7. Edge case: restore an individually-trashed contact when ONLY a synced writable book exists (no local books) -> must create a fresh local book instead of pushing to the synced provider.
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, restoredAlanFallback.ID, contacts.ContactETag(restoredAlanFallback.ID, restoredAlanFallback.Version)); err != nil {
+		t.Fatalf("re-trash Alan: %v", err)
+	}
+	for _, bID := range []string{defaultBook.ID, collidingBook.ID} {
+		if err := h.svc.DeleteAddressBook(ctx, h.principal, userOrigin, bID); err != nil {
+			t.Fatalf("DeleteAddressBook(%s): %v", bID, err)
+		}
+	}
+	syncedConnID := id.MustNew(id.PrefixSyncConnection)
+	syncedOnlyBookID := id.MustNew(id.PrefixAddressBook)
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: syncedConnID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateAddressBook(ctx, sqlcgen.CreateAddressBookParams{
+			ID: syncedOnlyBookID, WorkspaceID: wsID, Name: "Synced Only", Slug: "synced-only", Color: "#3b82f6",
+		}); err != nil {
+			return err
+		}
+		_, err := q.DB().ExecContext(ctx, `UPDATE address_books SET sync_connection_id = ? WHERE id = ?`, syncedConnID, syncedOnlyBookID)
+		return err
+	}); err != nil {
+		t.Fatalf("seed synced-only book: %v", err)
+	}
+	restoredAlanSolo, err := h.svc.RestoreTrashContact(ctx, h.principal, userOrigin, restoredAlanFallback.ID)
+	if err != nil {
+		t.Fatalf("RestoreTrashContact when only synced book exists: %v", err)
+	}
+	if restoredAlanSolo.AddressBookID == "" || restoredAlanSolo.AddressBookID == syncedOnlyBookID {
+		t.Fatalf("expected freshly created local book instead of synced book %s, got %q", syncedOnlyBookID, restoredAlanSolo.AddressBookID)
+	}
+
+	// 7b. Corrupt groups_json on a trashed Address Book fails restore and rolls back without deleting the Trash bundle.
+	if _, err := h.store.Writer().ExecContext(ctx, `UPDATE address_book_trash SET groups_json = '{corrupt' WHERE id = ?`, collidingBook.ID); err != nil {
+		t.Fatalf("corrupt groups_json: %v", err)
+	}
+	if _, err := h.svc.RestoreTrashAddressBook(ctx, h.principal, userOrigin, collidingBook.ID); err == nil {
+		t.Fatal("RestoreTrashAddressBook with corrupt groups_json succeeded, want error")
+	}
+	if _, err := h.svc.GetTrashAddressBook(ctx, wsID, collidingBook.ID); err != nil {
+		t.Fatalf("trashed book was lost after failed corrupt-JSON restore: %v", err)
+	}
+
+	// 8. PermanentDeleteTrashAddressBook removes one bundle + its contacts without touching other bundles, and EmptyTrash clears everything.
+	if err := h.svc.PermanentDeleteTrashAddressBook(ctx, h.principal, restoredBundle.AddressBook.ID); err != nil {
+		t.Fatalf("PermanentDeleteTrashAddressBook: %v", err)
+	}
+	remainingBooks, err := h.svc.ListTrashAddressBooks(ctx, wsID, "", 50)
+	if err != nil || len(remainingBooks.Items) != 2 {
+		t.Fatalf("expected 2 remaining trashed books, got %+v err=%v", remainingBooks.Items, err)
+	}
+	emptied, err := h.svc.EmptyTrash(ctx, h.principal)
+	if err != nil || emptied != 2 {
+		t.Fatalf("EmptyTrash = (%d, %v), want (2, nil)", emptied, err)
+	}
+	remainingBooks, err = h.svc.ListTrashAddressBooks(ctx, wsID, "", 50)
+	if err != nil || len(remainingBooks.Items) != 0 {
+		t.Fatalf("expected 0 trashed books after EmptyTrash, got %+v err=%v", remainingBooks.Items, err)
+	}
+}
+
+func TestContactsTrashImmediateExpiredRowFiltering(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ctx := t.Context()
+	wsID := h.principal.WorkspaceID
+	userOrigin := contacts.OriginUser(h.principal.UserID)
+
+	var keepBook, trashBook sqlcgen.AddressBook
+	var indContact, bookContact sqlcgen.Contact
+	err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		keepBook, err = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Keep")
+		if err != nil {
+			return err
+		}
+		trashBook, err = h.svc.CreateAddressBookTx(ctx, q, userOrigin, wsID, "", "Retire")
+		if err != nil {
+			return err
+		}
+		indContact, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, keepBook.ID, contacts.Edit{FirstName: strPtr("ExpiringSolo")})
+		if err != nil {
+			return err
+		}
+		bookContact, err = h.svc.CreateContactTx(ctx, q, userOrigin, wsID, trashBook.ID, contacts.Edit{FirstName: strPtr("ExpiringBundled")})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, indContact.ID, contacts.ContactETag(indContact.ID, indContact.Version)); err != nil {
+		t.Fatalf("DeleteContact: %v", err)
+	}
+	if err := h.svc.DeleteAddressBook(ctx, h.principal, userOrigin, trashBook.ID); err != nil {
+		t.Fatalf("DeleteAddressBook: %v", err)
+	}
+
+	// Just before 30 days: both visible and searchable.
+	h.clk.Advance(contacts.TrashRetentionWindow - time.Minute)
+	if list, err := h.svc.ListTrash(ctx, wsID, "", 50); err != nil || len(list.Items) != 1 {
+		t.Fatalf("before expiry ListTrash = %+v err=%v", list.Items, err)
+	}
+	if books, err := h.svc.ListTrashAddressBooks(ctx, wsID, "", 50); err != nil || len(books.Items) != 1 {
+		t.Fatalf("before expiry ListTrashAddressBooks = %+v err=%v", books.Items, err)
+	}
+	if search, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Expiring", Limit: 20}); err != nil || search.TotalCount != 2 || len(search.Items) != 2 {
+		t.Fatalf("before expiry in:trash search = %+v err=%v", search, err)
+	}
+
+	// Advance to exact 30d boundary (deleted_at == cutoff) WITHOUT running maintenance purge:
+	// all list/get/restore/search calls must immediately hide expired rows.
+	h.clk.Advance(time.Minute)
+	assertNotFound := func(name string, err error) {
+		t.Helper()
+		var prob *httpx.Problem
+		if !errors.As(err, &prob) || prob.Status != 404 {
+			t.Fatalf("%s err = %v, want 404 not_found", name, err)
+		}
+	}
+
+	if list, err := h.svc.ListTrash(ctx, wsID, "", 50); err != nil || len(list.Items) != 0 {
+		t.Fatalf("expired ListTrash = %+v err=%v, want empty", list.Items, err)
+	}
+	if _, err := h.svc.GetTrashContact(ctx, wsID, indContact.ID); err == nil {
+		t.Fatal("expired GetTrashContact(solo) succeeded, want 404")
+	} else {
+		assertNotFound("GetTrashContact(solo)", err)
+	}
+	if _, err := h.svc.GetTrashContact(ctx, wsID, bookContact.ID); err == nil {
+		t.Fatal("expired GetTrashContact(bundled) succeeded, want 404")
+	} else {
+		assertNotFound("GetTrashContact(bundled)", err)
+	}
+	if _, err := h.svc.RestoreTrashContact(ctx, h.principal, userOrigin, indContact.ID); err == nil {
+		t.Fatal("expired RestoreTrashContact succeeded, want 404")
+	} else {
+		assertNotFound("RestoreTrashContact", err)
+	}
+	if books, err := h.svc.ListTrashAddressBooks(ctx, wsID, "", 50); err != nil || len(books.Items) != 0 {
+		t.Fatalf("expired ListTrashAddressBooks = %+v err=%v, want empty", books.Items, err)
+	}
+	if _, err := h.svc.GetTrashAddressBook(ctx, wsID, trashBook.ID); err == nil {
+		t.Fatal("expired GetTrashAddressBook succeeded, want 404")
+	} else {
+		assertNotFound("GetTrashAddressBook", err)
+	}
+	if _, err := h.svc.RestoreTrashAddressBook(ctx, h.principal, userOrigin, trashBook.ID); err == nil {
+		t.Fatal("expired RestoreTrashAddressBook succeeded, want 404")
+	} else {
+		assertNotFound("RestoreTrashAddressBook", err)
+	}
+	if search, err := h.svc.Search(ctx, wsID, contacts.SearchParams{Query: "in:trash Expiring", Limit: 20}); err != nil || search.TotalCount != 0 || len(search.Items) != 0 {
+		t.Fatalf("expired in:trash search = %+v err=%v, want 0", search, err)
+	}
+}
+
+func TestSyncedAddressBookDisconnectPurgesContactTrash(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	ctx := t.Context()
+	wsID := h.principal.WorkspaceID
+	userOrigin := contacts.OriginUser(h.principal.UserID)
+
+	connID := id.MustNew(id.PrefixSyncConnection)
+	syncedBookID := id.MustNew(id.PrefixAddressBook)
+	var liveContact, trashedContact sqlcgen.Contact
+	err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if err := q.CreateSyncConnection(ctx, sqlcgen.CreateSyncConnectionParams{
+			ID: connID, WorkspaceID: wsID, Kind: "caldav",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.CreateAddressBook(ctx, sqlcgen.CreateAddressBookParams{
+			ID: syncedBookID, WorkspaceID: wsID, Name: "Provider Book", Slug: "provider-book", Color: "#3b82f6",
+		}); err != nil {
+			return err
+		}
+		if _, err := q.DB().ExecContext(ctx, `UPDATE address_books SET sync_connection_id = ? WHERE id = ?`, connID, syncedBookID); err != nil {
+			return err
+		}
+		var err error
+		liveContact, err = h.svc.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, syncedBookID, contacts.Edit{FirstName: strPtr("LiveSynced")})
+		if err != nil {
+			return err
+		}
+		trashedContact, err = h.svc.CreateContactTx(ctx, q, contacts.OriginProviderMirror(), wsID, syncedBookID, contacts.Edit{FirstName: strPtr("TrashedSynced")})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed synced book: %v", err)
+	}
+
+	// Trash one synced contact individually and link a mail_vips row to it.
+	if err := h.svc.DeleteContact(ctx, h.principal, userOrigin, trashedContact.ID, contacts.ContactETag(trashedContact.ID, trashedContact.Version)); err != nil {
+		t.Fatalf("DeleteContact(synced): %v", err)
+	}
+	vipID := id.MustNew(id.PrefixMailVIP)
+	if _, err := h.store.Writer().ExecContext(ctx, `INSERT INTO mail_vips (id, workspace_id, contact_id, created_at) VALUES (?, ?, ?, ?)`,
+		vipID, wsID, trashedContact.ID, db.FormatTime(h.clk.Now())); err != nil {
+		t.Fatalf("seed VIP: %v", err)
+	}
+
+	// Disconnect via OriginProviderMirror ("Remove synced data") -> zero orphaned data.
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		return h.svc.DeleteAddressBookTx(ctx, q, contacts.OriginProviderMirror(), wsID, syncedBookID)
+	}); err != nil {
+		t.Fatalf("DeleteAddressBookTx(OriginProviderMirror): %v", err)
+	}
+
+	for _, check := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"contacts", `SELECT COUNT(*) FROM contacts WHERE id IN (?, ?)`, []any{liveContact.ID, trashedContact.ID}},
+		{"contact_trash", `SELECT COUNT(*) FROM contact_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"address_book_trash", `SELECT COUNT(*) FROM address_book_trash WHERE workspace_id = ?`, []any{wsID}},
+		{"contact_trash_fts", `SELECT COUNT(*) FROM contact_trash_fts WHERE contact_id = ?`, []any{trashedContact.ID}},
+		{"mail_vips", `SELECT COUNT(*) FROM mail_vips WHERE id = ?`, []any{vipID}},
+	} {
+		var count int
+		if err := h.store.Reader().QueryRowContext(ctx, check.query, check.args...).Scan(&count); err != nil {
+			t.Fatalf("query %s: %v", check.name, err)
+		}
+		if count != 0 {
+			t.Fatalf("%s count after synced disconnect = %d, want 0", check.name, count)
+		}
 	}
 }

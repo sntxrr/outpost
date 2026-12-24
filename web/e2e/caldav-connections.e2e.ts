@@ -408,7 +408,7 @@ test('follows a provider Address Book as a read-only copy that Contacts can be c
   await page.getByRole('button', { name: 'Ada Lovelace' }).click({ button: 'right' });
   const readOnlyMenu = page.getByRole('menu');
   await expect(readOnlyMenu.getByRole('menuitem', { name: 'Move to address book…' })).toHaveCount(0);
-  await expect(readOnlyMenu.getByRole('menuitem', { name: 'Delete', exact: true })).toHaveCount(0);
+  await expect(readOnlyMenu.getByRole('menuitem', { name: 'Move to Trash', exact: true })).toHaveCount(0);
   await readOnlyMenu.getByRole('menuitem', { name: 'Copy to address book…' }).click();
   const copy = page.getByRole('dialog', { name: 'Copy 1 Contact' });
   await copy.getByLabel('Destination Address Book').selectOption({ label: 'Mine' });
@@ -455,8 +455,8 @@ test('warns before a change that also deletes or adds Contacts at the provider',
   await page.getByRole('button', { name: 'Phone', exact: true }).click();
   await page.getByRole('button', { name: 'Ada Lovelace' }).click();
   await page.getByRole('button', { name: 'Grace Hopper' }).click({ modifiers: ['Shift'] });
-  await page.getByRole('toolbar', { name: 'Selected contacts' }).getByRole('button', { name: 'Delete', exact: true }).click();
-  const remove = page.getByRole('dialog', { name: /^Delete 2 Contacts/ });
+  await page.getByRole('toolbar', { name: 'Selected contacts' }).getByRole('button', { name: 'Move to Trash', exact: true }).click();
+  const remove = page.getByRole('dialog', { name: /^Move 2 Contacts/ });
   await expect(remove).toContainText(warning);
   await remove.getByRole('button', { name: 'Cancel' }).click();
   await expect(remove).toHaveCount(0);
@@ -464,7 +464,7 @@ test('warns before a change that also deletes or adds Contacts at the provider',
   await page.getByRole('button', { name: 'Mine', exact: true }).click();
   await page.getByRole('button', { name: 'Local Person' }).click();
   await page.getByRole('button', { name: 'Second Person' }).click({ modifiers: ['Shift'] });
-  await page.getByRole('toolbar', { name: 'Selected contacts' }).getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('toolbar', { name: 'Selected contacts' }).getByRole('button', { name: 'Move to Trash', exact: true }).click();
   await expect(remove).toBeVisible();
   await expect(remove).not.toContainText('provider');
   await remove.getByRole('button', { name: 'Cancel' }).click();

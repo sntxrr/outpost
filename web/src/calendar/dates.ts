@@ -92,6 +92,55 @@ export function todayForView(today: string, view: CalendarView) {
   return weekDay === 0 || weekDay === 6 ? firstOfWorkWeek(today) : today;
 }
 
+/**
+ * Resolves the target date for a horizontal swipe on a phone-width Calendar:
+ * inside `.calendar-month-agenda` in Month view it steps one day at a time
+ * (crossing month boundaries so `<MonthGrid>` follows); everywhere else
+ * (including `<MonthGrid>` itself) it steps one period via `stepDate`.
+ */
+export function resolveNarrowSwipeDate({
+  date,
+  view,
+  dx,
+  dy,
+  inMonthAgenda,
+  minDistance = 60,
+}: {
+  date: string;
+  view: CalendarView;
+  dx: number;
+  dy: number;
+  inMonthAgenda: boolean;
+  minDistance?: number;
+}): string | null {
+  if (Math.abs(dx) < minDistance || Math.abs(dx) < Math.abs(dy) * 1.5) return null;
+  const direction: -1 | 1 = dx < 0 ? 1 : -1;
+  if (view === 'month' && inMonthAgenda) return addDays(date, direction);
+  return stepDate(date, view, direction);
+}
+
+/**
+ * Resolves the target date when clicking/selecting a Calendar view tab:
+ * re-selecting the currently active view snaps back to `todayForView(today, view)`,
+ * while switching to a different view (or exiting Trash) preserves `currentDate`.
+ */
+export function resolveCalendarViewTabDate({
+  nextView,
+  currentView,
+  inTrash,
+  currentDate,
+  today,
+}: {
+  nextView: CalendarView;
+  currentView: CalendarView;
+  inTrash: boolean;
+  currentDate: string;
+  today: string;
+}): string {
+  if (!inTrash && nextView === currentView) return todayForView(today, nextView);
+  return currentDate;
+}
+
 export function preferredCalendarClock(preferred: string | undefined, browserZone: string) {
   const zone = resolveTimeZone(preferred, browserZone);
   return { ...createCalendarClock(zone), zone };

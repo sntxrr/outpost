@@ -19,6 +19,7 @@ class OutpostFirebaseMessagingService : FirebaseMessagingService() {
     val httpClient = HttpUrlConnectionPushHttpClient()
     val presenter = AndroidPushNotificationPresenter(appContext)
     val scheduler = WorkManagerHydrationScheduler(appContext)
+    val mailSyncWakeScheduler = WorkManagerMailSyncWakeScheduler(appContext)
     val sweeper = OutpostPushSweeper(
       authBridge = authBridge,
       httpClient = httpClient,
@@ -35,7 +36,9 @@ class OutpostFirebaseMessagingService : FirebaseMessagingService() {
       crypto = crypto,
       stateStorage = stateStorage,
       foregroundState = OutpostPushEventBus.shared,
-      eventSink = OutpostPushEventBus.shared
+      eventSink = OutpostPushEventBus.shared,
+      challengeBuffer = OutpostPushProvider.challengeBuffer,
+      mailSyncWakeScheduler = mailSyncWakeScheduler
     )
     return Triple(processor, sweeper, stateStorage)
   }
@@ -67,5 +70,12 @@ class OutpostFirebaseMessagingService : FirebaseMessagingService() {
     runCatching {
       OutpostPushProvider.stateStorage(applicationContext).writeCachedFcmToken(trimmed)
     }
+    OutpostPushEventBus.shared.emitPushToken(
+      PushTokenEvent(
+        platform = "android",
+        token = trimmed,
+        apnsEnvironment = null
+      )
+    )
   }
 }

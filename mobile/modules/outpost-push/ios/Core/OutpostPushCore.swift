@@ -50,6 +50,9 @@ public final class OutpostPushCore: @unchecked Sendable {
       keyStore: keyStore,
       pendingStore: pendingChallengeStore,
       httpClient: httpClient,
+      onChallengeVerified: { deviceId in
+        eventRouter.handleChallengeVerified(deviceId: deviceId)
+      },
       clock: clock
     )
     self.deliveredSweeper = PushDeliveredSweeper(
@@ -123,6 +126,22 @@ public final class OutpostPushCore: @unchecked Sendable {
     eventRouter.getPushTokenInfo()
   }
 
+  public func getPushTokenStatus() -> PushTokenStatus {
+    eventRouter.getPushTokenStatus()
+  }
+
+  public func requestPushTokenRegistration(
+    timeoutSeconds: TimeInterval = 5,
+    triggerRegistration: @escaping @Sendable () -> Void,
+    completion: @escaping @Sendable (PushTokenStatus) -> Void
+  ) {
+    eventRouter.requestApnsTokenRegistration(
+      timeoutSeconds: timeoutSeconds,
+      triggerRegistration: triggerRegistration,
+      completion: completion
+    )
+  }
+
   public func getApnsEnvironment() -> ApnsEnvironment {
     eventRouter.getApnsEnvironment()
   }
@@ -165,6 +184,14 @@ public final class OutpostPushCore: @unchecked Sendable {
 
   public func consumeInitialNotificationTap() -> [String: Any]? {
     eventRouter.consumeInitialNotificationTap()
+  }
+
+  /// Routes incoming APNs background wakes (`challenge`, `sweep`, or visible
+  /// new-mail `notify` carrying `"content-available": 1`).
+  public func routeRemoteNotification(
+    userInfo: [AnyHashable: Any]
+  ) -> PushRemoteNotificationRoute {
+    PushEventRouter.routeRemoteNotification(from: userInfo)
   }
 
   /// Routes silent remote APNs payloads (`op: "challenge"` and `op: "sweep"`).

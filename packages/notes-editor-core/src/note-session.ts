@@ -1,6 +1,19 @@
 import { formatLinkUpdates, type LinkUpdateSummary } from './link-updates';
+import {
+  threeWayMergeLines,
+  type ThreeWayMergeConflict,
+  type ThreeWayMergeResult,
+  type ThreeWayMergeSuccess,
+} from './three-way-merge';
 
-export { formatLinkUpdates, type LinkUpdateSummary };
+export {
+  formatLinkUpdates,
+  threeWayMergeLines,
+  type LinkUpdateSummary,
+  type ThreeWayMergeConflict,
+  type ThreeWayMergeResult,
+  type ThreeWayMergeSuccess,
+};
 
 export type NoteRefreshSubscribe = (
   itemID: string,
@@ -74,6 +87,13 @@ export type NoteLoadingState = 'opening' | 'indexing' | 'ready' | 'error';
 export interface NoteSessionSnapshot {
   readonly doc: NoteDocument | null;
   readonly source: { readonly content: string; readonly revision: number };
+  /**
+   * Increments only on full document replacements (initial open, external
+   * replace while clean, reloadLatest, discard, recovery restore) — NOT on
+   * silent 3-way auto-merges, so editors can patch merged remote lines in place
+   * while preserving cursor position, undo history, and IME composition.
+   */
+  readonly resetRevision: number;
   readonly draftContent: string;
   readonly draftOrigin: string | null;
   readonly loading: NoteLoadingState;
@@ -130,6 +150,7 @@ export interface NoteSessionConnectivity {
 
 export interface NoteSessionOptions {
   itemID: string;
+  initialDoc?: NoteDocument | null;
   transport: NoteSessionTransport;
   recovery: NoteSessionRecoveryStorage;
   timers: NoteSessionTimers;
@@ -148,7 +169,7 @@ export interface NoteSession {
   draft: () => string;
   pending: () => boolean;
   setReadOnly: (readOnly: boolean) => void;
-  onChange: (content: string, origin?: string | null) => void;
+  onChange: (content: string, origin?: string | null, sourceRevision?: number) => void;
   flushSave: () => Promise<void>;
   rename: (name: string) => Promise<boolean | undefined>;
   reloadLatest: () => Promise<boolean | undefined>;
@@ -164,6 +185,7 @@ const recoveryDelay = 150;
 const refreshDefaultDelay = 50;
 const savedStatusDuration = 2000;
 const noticeDuration = 4000;
+const maxConflictMergeRetries = 3;
 
 function isMissing(error: unknown): boolean {
   return isHttpErrorLike(error) && (error.status === 404 || error.code === 'not_markdown');
@@ -222,30 +244,64 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     newIdempotencyKey,
   } = options;
   const now = timers.now ?? (() => new Date());
+  const seededDoc = options.initialDoc ?? null;
 
-  let snapshot: NoteSessionSnapshot = {
-    doc: null,
-    source: { content: '', revision: 0 },
-    draftContent: '',
-    draftOrigin: null,
-    loading: 'opening',
-    problem: null,
-    comparisonDraft: '',
-    offline: false,
-    local: 'pending',
-    status: 'idle',
-    isDirty: false,
-    notice: '',
-    error: '',
-    working: false,
-  };
+  let snapshot: NoteSessionSnapshot = seededDoc
+    ? {
+        doc: seededDoc,
+        source: { content: seededDoc.content, revision: 1 },
+        resetRevision: 1,
+        draftContent: seededDoc.content,
+        draftOrigin: null,
+        loading: 'ready',
+        problem: null,
+        comparisonDraft: '',
+        offline: false,
+        local: 'pending',
+        status: 'idle',
+        isDirty: false,
+        notice: '',
+        error: '',
+        working: false,
+      }
+    : {
+        doc: null,
+        source: { content: '', revision: 0 },
+        resetRevision: 0,
+        draftContent: '',
+        draftOrigin: null,
+        loading: 'opening',
+        problem: null,
+        comparisonDraft: '',
+        offline: false,
+        local: 'pending',
+        status: 'idle',
+        isDirty: false,
+        notice: '',
+        error: '',
+        working: false,
+      };
 
   const listeners = new Set<() => void>();
 
+  interface PendingMergeGuard {
+    readonly preMergeBase: NoteDocument;
+    readonly preMergeDraft: string;
+    readonly revision: number;
+  }
+
   let active = false;
   let epoch = 0;
-  let base: NoteDocument | null = null;
-  let draftContent = '';
+  let base: NoteDocument | null = seededDoc;
+  let draftContent = seededDoc ? seededDoc.content : '';
+  let hasHydratedFromServer = false;
+  let recoveryApplied = false;
+  let recoverySettled = false;
+  let preserveStoredDraft = false;
+  let userEdited = false;
+  let conflictPending = false;
+  let conflictRetries = 0;
+  let lastMerge: PendingMergeGuard | null = null;
   let problem: NoteProblem | null = null;
   let offline = false;
   let readOnly = false;
@@ -352,28 +408,38 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
 
   function persistDraft(): Promise<void> {
     clearRecoveryTimer();
+    if (preserveStoredDraft) return Promise.resolve();
     const revision = ++storageRevision;
     const runEpoch = epoch;
-    const entry: NoteDraft | undefined = base && dirty() ? {
-      base,
-      content: draftContent,
-      conflicted: problem?.kind === 'conflict',
-      attempt,
-      attemptedSave,
-    } : undefined;
-    if (entry) update({ local: 'pending' }, runEpoch);
+    const writeNow = (): Promise<void> => {
+      if (revision !== storageRevision || preserveStoredDraft) return Promise.resolve();
+      const entry: NoteDraft | undefined = base && dirty() ? {
+        base,
+        content: draftContent,
+        conflicted: problem?.kind === 'conflict',
+        attempt,
+        attemptedSave,
+      } : undefined;
+      if (entry) update({ local: 'pending' }, runEpoch);
 
-    let writePromise: Promise<void>;
-    try {
-      writePromise = recovery.writeDraft(entry);
-    } catch (error) {
-      writePromise = Promise.reject(error);
+      let writePromise: Promise<void>;
+      try {
+        writePromise = recovery.writeDraft(entry);
+      } catch (error) {
+        writePromise = Promise.reject(error);
+      }
+
+      return writePromise.then(
+        () => { if (revision === storageRevision) update({ local: 'stored' }, runEpoch); },
+        () => { if (revision === storageRevision) update({ local: 'failed' }, runEpoch); },
+      );
+    };
+
+    // Never overwrite an unread crash-recovery draft before recovery.readDraft() settles.
+    if (!recoverySettled && recoveryRead) {
+      return recoveryRead.then(() => writeNow());
     }
-
-    return writePromise.then(
-      () => { if (revision === storageRevision) update({ local: 'stored' }, runEpoch); },
-      () => { if (revision === storageRevision) update({ local: 'failed' }, runEpoch); },
-    );
+    return writeNow();
   }
 
   function announce(notice: string, runEpoch = epoch) {
@@ -398,6 +464,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       ...snapshot,
       loading: 'ready',
       doc: base,
+      resetRevision: snapshot.resetRevision + 1,
       source: { revision: snapshot.source.revision + 1, content: draftContent },
       draftContent,
       draftOrigin: null,
@@ -405,16 +472,130 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     });
   }
 
-  function adopt(loaded: NoteDocument, runEpoch = epoch) {
+  function applyMergedDraft(
+    previousBase: NoteDocument,
+    previousDraft: string,
+    latestDoc: NoteDocument,
+    mergedContent: string,
+    runEpoch = epoch,
+  ) {
     if (!isAlive(runEpoch)) return;
-    const resetEditor = !base || draftContent !== loaded.content;
+    const draftChanged = mergedContent !== previousDraft;
+    const nextRevision = draftChanged ? snapshot.source.revision + 1 : snapshot.source.revision;
+    base = latestDoc;
+    draftContent = mergedContent;
+    attempt = undefined;
+    saveFailed = false;
+    preserveStoredDraft = false;
+    problem = null;
+    if (draftChanged) {
+      lastMerge = {
+        preMergeBase: previousBase,
+        preMergeDraft: previousDraft,
+        revision: nextRevision,
+      };
+    }
+    update({
+      doc: base,
+      problem: null,
+      comparisonDraft: '',
+      error: '',
+      loading: 'ready',
+      draftOrigin: null,
+      ...(draftChanged ? { source: { revision: nextRevision, content: draftContent } } : {}),
+    }, runEpoch);
+  }
+
+  function reconcileEarlyRecovery(restored: NoteDraft, runEpoch: number) {
+    if (!isAlive(runEpoch) || recoveryApplied || hasHydratedFromServer) return;
+    recoveryApplied = true;
+    recoveryRead = null;
+    if (!userEdited) {
+      base = restored.base;
+      draftContent = restored.content;
+      attempt = restored.attempt;
+      attemptedSave = restored.attemptedSave;
+      if (restored.conflicted) {
+        problem = { kind: 'conflict' };
+        clearSaveTimer();
+      }
+      update({
+        local: 'stored',
+        loading: 'ready',
+        doc: base,
+        draftOrigin: null,
+        resetRevision: snapshot.resetRevision + 1,
+        source: { revision: snapshot.source.revision + 1, content: draftContent },
+        ...(restored.conflicted ? { problem, comparisonDraft: draftContent } : {}),
+      }, runEpoch);
+      return;
+    }
+
+    // User already typed onto initialDoc before recovery.readDraft() finished.
+    if (restored.content === draftContent) {
+      base = restored.base;
+      attempt = restored.attempt;
+      attemptedSave = restored.attemptedSave;
+      return;
+    }
+    if (base && restored.base.content === base.content) {
+      const merged = threeWayMergeLines(base.content, draftContent, restored.content);
+      if (merged.ok) {
+        const previousDraft = draftContent;
+        const draftChanged = merged.content !== previousDraft;
+        const nextRevision = draftChanged ? snapshot.source.revision + 1 : snapshot.source.revision;
+        base = restored.base;
+        draftContent = merged.content;
+        if (draftChanged) {
+          lastMerge = {
+            preMergeBase: restored.base,
+            preMergeDraft: previousDraft,
+            revision: nextRevision,
+          };
+        }
+        update({
+          doc: base,
+          draftOrigin: null,
+          ...(draftChanged ? { source: { revision: nextRevision, content: draftContent } } : {}),
+        }, runEpoch);
+        return;
+      }
+    }
+    // Early typing overlaps the unread crash-recovery draft: surface it in the
+    // conflict compare view and refuse to overwrite stored recovery until resolved.
+    preserveStoredDraft = true;
+    setProblem({ kind: 'conflict', latest: { ...restored.base, content: restored.content } }, runEpoch);
+  }
+
+  function adopt(loaded: NoteDocument, runEpoch = epoch, guardStalePreAdoptEdits = false) {
+    if (!isAlive(runEpoch)) return;
+    const previousBase = base;
+    const previousDraft = draftContent;
+    const resetEditor = !previousBase || previousDraft !== loaded.content;
     const clearStatus = resetEditor || dirty() || Boolean(problem);
+    const nextRevision = resetEditor ? snapshot.source.revision + 1 : snapshot.source.revision;
     clearSaveTimer();
     base = loaded;
     draftContent = loaded.content;
     attempt = undefined;
     attemptedSave = undefined;
     saveFailed = false;
+    conflictPending = false;
+    conflictRetries = 0;
+    // When adopting newer server content over an already-open document (for
+    // example, initial background reconciliation after opening from `initialDoc`),
+    // keep a merge guard so debounced or IME-deferred keystrokes still tagged
+    // with the pre-adopt `sourceRevision` 3-way merge instead of overwriting the
+    // remote lines under the fresh ETag.
+    lastMerge =
+      guardStalePreAdoptEdits && previousBase && resetEditor
+        ? {
+            preMergeBase: previousBase,
+            preMergeDraft: previousDraft,
+            revision: nextRevision,
+          }
+        : null;
+    preserveStoredDraft = false;
     problem = null;
     update({
       doc: loaded,
@@ -424,7 +605,12 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       loading: 'ready',
       draftOrigin: null,
       ...(clearStatus ? { status: 'idle' } : {}),
-      ...(resetEditor ? { source: { revision: snapshot.source.revision + 1, content: loaded.content } } : {}),
+      ...(resetEditor
+        ? {
+            resetRevision: snapshot.resetRevision + 1,
+            source: { revision: nextRevision, content: loaded.content },
+          }
+        : {}),
     }, runEpoch);
   }
 
@@ -475,7 +661,14 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
         ]);
         if (!isAlive(runEpoch) || readerController.signal.aborted) return;
 
-        if (restored && (!previous && (isMissing(latest) || isDisconnected(latest) || isNoteDocument(latest)))) {
+        if (
+          restored &&
+          !recoveryApplied &&
+          !userEdited &&
+          (isMissing(latest) || isDisconnected(latest) || isNoteDocument(latest))
+        ) {
+          recoveryApplied = true;
+          recoveryRead = null;
           base = restored.base;
           draftContent = restored.content;
           attempt = restored.attempt;
@@ -489,6 +682,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
             loading: 'ready',
             doc: base,
             draftOrigin: null,
+            resetRevision: snapshot.resetRevision + 1,
             source: { revision: snapshot.source.revision + 1, content: draftContent },
             ...(restored.conflicted ? { problem, comparisonDraft: draftContent } : {}),
           }, runEpoch);
@@ -496,6 +690,10 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
 
         if (isNoteDocument(latest)) {
           recoveryRead = null;
+          const wasHydrated = hasHydratedFromServer;
+          hasHydratedFromServer = true;
+          const wasConflictPending = conflictPending;
+          conflictPending = false;
           offline = false;
           update({ offline: false }, runEpoch);
           // Storage can commit a write even when the response never reaches
@@ -506,17 +704,25 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
           if (acknowledged) {
             base = latest;
             saveFailed = false;
+            conflictRetries = 0;
             setProblem(null, runEpoch);
           }
           const currentBase = base;
-          const moved = Boolean(previous && previous.path !== latest.path);
-          const changed = Boolean(previous && previous.content !== latest.content);
+          const moved = Boolean(wasHydrated && previous && previous.path !== latest.path);
+          const changed = Boolean(wasHydrated && previous && previous.content !== latest.content);
           const currentProblem = problem;
-          if (
-            (currentProblem?.kind === 'conflict' && draftContent !== latest.content) ||
-            (dirty() && currentBase?.content !== latest.content && draftContent !== latest.content &&
-              (mustValidate || restored || saveFailed || currentProblem?.kind === 'missing'))
-          ) {
+          const mustResolveConflict =
+            mustValidate ||
+            Boolean(restored) ||
+            saveFailed ||
+            wasConflictPending ||
+            currentProblem?.kind === 'missing' ||
+            currentProblem?.kind === 'conflict';
+
+          if (currentProblem?.kind === 'conflict' && currentProblem.latest !== undefined && draftContent !== latest.content) {
+            // Preserve an early crash-recovery conflict compare view when local
+            // edits collided with an unread recovery draft rather than server.
+            if (preserveStoredDraft) return;
             problem = { kind: 'conflict', latest };
             clearSaveTimer();
             // Follow the item's live location while keeping the base bytes and
@@ -526,28 +732,71 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
             if (dirty()) void persistDraft();
           } else if (!dirty() || draftContent === latest.content) {
             const wasDirty = dirty();
-            adopt(latest, runEpoch);
+            adopt(latest, runEpoch, !wasDirty);
             if (restored || wasDirty || previousAttemptedSave !== undefined) void persistDraft();
             if (moved) announce(`Moved to ${latest.path}`, runEpoch);
             else if (changed && !acknowledged) announce('Updated from storage', runEpoch);
+          } else if (currentBase && currentBase.content !== latest.content) {
+            const staleServerEtag = wasConflictPending && latest.etag === currentBase.etag;
+            const exhaustedRetries = wasConflictPending && conflictRetries > maxConflictMergeRetries;
+            const merged = staleServerEtag || exhaustedRetries
+              ? { ok: false as const }
+              : threeWayMergeLines(currentBase.content, draftContent, latest.content);
+
+            if (merged.ok) {
+              if (merged.content === latest.content) {
+                adopt(latest, runEpoch);
+                void persistDraft();
+                if (moved) announce(`Moved to ${latest.path}`, runEpoch);
+              } else {
+                applyMergedDraft(currentBase, draftContent, latest, merged.content, runEpoch);
+                void persistDraft();
+                if (moved) announce(`Moved to ${latest.path}`, runEpoch);
+                resumeSave = true;
+              }
+            } else if (mustResolveConflict) {
+              problem = { kind: 'conflict', latest };
+              clearSaveTimer();
+              // Follow the item's live location while keeping the base bytes and
+              // ETag against which local changes were made.
+              base = { ...latest, content: currentBase.content, etag: currentBase.etag };
+              update({ problem, comparisonDraft: draftContent, doc: base, error: '' }, runEpoch);
+              if (dirty()) void persistDraft();
+            } else {
+              // Non-validated SSE update with overlapping edits while actively
+              // typing: keep base bytes/ETag so the next save validates via 412.
+              base = { ...latest, content: currentBase.content, etag: currentBase.etag };
+              problem = null;
+              update({ doc: base, problem: null, comparisonDraft: '' }, runEpoch);
+              if (moved) announce(`Moved to ${latest.path}`, runEpoch);
+              if (previousAttemptedSave !== undefined) void persistDraft();
+            }
           } else if (currentBase) {
             // A move or metadata-only edit can change the ETag. With the same
             // bytes it is safe to keep writing against the new location.
-            const sameBytes = latest.content === currentBase.content;
-            base = sameBytes ? latest : { ...latest, content: currentBase.content, etag: currentBase.etag };
-            problem = null;
-            update({ doc: base, problem: null, comparisonDraft: '' }, runEpoch);
-            if (moved) announce(`Moved to ${latest.path}`, runEpoch);
-            if (previousAttemptedSave !== undefined || (sameBytes && (latest.etag !== currentBase.etag || moved))) {
-              void persistDraft();
+            if (wasConflictPending && (latest.etag === currentBase.etag || conflictRetries > maxConflictMergeRetries)) {
+              problem = { kind: 'conflict', latest };
+              clearSaveTimer();
+              base = { ...latest, content: currentBase.content, etag: currentBase.etag };
+              update({ problem, comparisonDraft: draftContent, doc: base, error: '' }, runEpoch);
+              if (dirty()) void persistDraft();
+            } else {
+              base = latest;
+              problem = null;
+              update({ doc: base, problem: null, comparisonDraft: '' }, runEpoch);
+              if (moved) announce(`Moved to ${latest.path}`, runEpoch);
+              if (previousAttemptedSave !== undefined || latest.etag !== currentBase.etag || moved) {
+                void persistDraft();
+              }
+              resumeSave = true;
             }
-            resumeSave = sameBytes || mustValidate || Boolean(restored) || currentProblem?.kind === 'missing';
           }
           return;
         }
 
         if (isMissing(latest)) {
           recoveryRead = null;
+          conflictPending = false;
           offline = false;
           problem = { kind: 'missing' };
           clearSaveTimer();
@@ -569,11 +818,26 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
           disconnected(runEpoch);
         } else {
           offline = false;
-          update({
-            loading: base ? 'ready' : 'error',
-            offline: false,
-            error: errorMessage(latest, 'Could not open this Markdown file.'),
-          }, runEpoch);
+          if (conflictPending) {
+            conflictPending = false;
+            problem = { kind: 'conflict' };
+            clearSaveTimer();
+            update({
+              problem,
+              comparisonDraft: draftContent,
+              loading: base ? 'ready' : 'error',
+              offline: false,
+              error: errorMessage(latest, 'Could not open this Markdown file.'),
+            }, runEpoch);
+            if (dirty()) void persistDraft();
+            requestRefresh(true, retryDelay);
+          } else {
+            update({
+              loading: base ? 'ready' : 'error',
+              offline: false,
+              error: errorMessage(latest, 'Could not open this Markdown file.'),
+            }, runEpoch);
+          }
         }
       } finally {
         if (reader === readerController) {
@@ -634,7 +898,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
 
   function scheduleSave() {
     clearSaveTimer();
-    if (!active || readOnly || !dirty() || problem || offline || validate || validating) return;
+    if (!active || readOnly || !dirty() || problem || offline || validate || validating || conflictPending) return;
     const runEpoch = epoch;
     update({ status: 'dirty' }, runEpoch);
     saveTimer = timers.setTimeout(() => {
@@ -644,8 +908,56 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     }, autosaveDelay);
   }
 
-  function onChange(content: string, origin: string | null = null) {
+  function onChange(content: string, origin: string | null = null, sourceRevision?: number) {
     if (!active) return;
+    userEdited = true;
+
+    if (lastMerge !== null && sourceRevision !== undefined) {
+      if (sourceRevision >= lastMerge.revision) {
+        lastMerge = null;
+      } else {
+        // Stale pre-merge keystroke from a debounced or IME-deferred editor:
+        // re-merge against the pre-merge draft so remote merged lines are never
+        // silently overwritten with the newer ETag.
+        const remerged = threeWayMergeLines(lastMerge.preMergeDraft, content, draftContent);
+        if (remerged.ok) {
+          const nextRevision = snapshot.source.revision + 1;
+          lastMerge = { ...lastMerge, preMergeDraft: content, revision: nextRevision };
+          if (remerged.content !== draftContent) attempt = undefined;
+          draftContent = remerged.content;
+          ++storageRevision;
+          update({
+            draftOrigin: null,
+            source: { revision: nextRevision, content: draftContent },
+            ...(recoveryTimer === undefined ? { local: 'pending' as const } : {}),
+            ...(problem?.kind === 'conflict' ? { comparisonDraft: draftContent } : {}),
+          });
+          clearRecoveryTimer();
+          const runEpoch = epoch;
+          recoveryTimer = timers.setTimeout(() => {
+            recoveryTimer = undefined;
+            if (!isAlive(runEpoch)) return;
+            void persistDraft();
+          }, recoveryDelay);
+          if (!operation) scheduleSave();
+          return;
+        }
+        // Late pre-merge edit touched the same line as the remote merge: revert
+        // base to pre-merge ETag and open conflict compare view.
+        const remoteLatest = base ?? undefined;
+        base = lastMerge.preMergeBase;
+        lastMerge = null;
+        draftContent = content;
+        attempt = undefined;
+        ++storageRevision;
+        clearSaveTimer();
+        setProblem({ kind: 'conflict', latest: remoteLatest });
+        update({ doc: base });
+        void persistDraft();
+        return;
+      }
+    }
+
     if (content !== draftContent) attempt = undefined;
     draftContent = content;
     ++storageRevision;
@@ -667,9 +979,17 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
   function reportWriteFailure(error: unknown, fallback: string, runEpoch = epoch) {
     if (!isAlive(runEpoch)) return;
     if (isConflict(error)) {
-      setProblem({ kind: 'conflict' }, runEpoch);
-      if (dirty()) void persistDraft();
-      requestRefresh();
+      if (problem?.kind === 'conflict') {
+        setProblem({ kind: 'conflict' }, runEpoch);
+        if (dirty()) void persistDraft();
+        requestRefresh();
+      } else {
+        conflictPending = true;
+        conflictRetries += 1;
+        clearSaveTimer();
+        if (dirty()) void persistDraft();
+        requestRefresh(true);
+      }
     } else if (isMissing(error)) {
       // The item may be between paths while the scanner reconciles its ID.
       // Re-read it by ID, then show the deletion actions if it is still absent.
@@ -696,6 +1016,9 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
         const saved = await transport.saveNote(itemID, content, etag);
         if (!isAlive(runEpoch)) return;
         attemptedSave = undefined;
+        conflictPending = false;
+        conflictRetries = 0;
+        preserveStoredDraft = false;
         base = { ...saved, content };
         problem = null;
         update({ doc: base, problem: null, comparisonDraft: '', status: 'saved' }, runEpoch);
@@ -734,7 +1057,7 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
           await operation.catch(() => undefined);
           continue;
         }
-        if (validating && refreshPromise) {
+        if (refreshPromise && (validating || validate)) {
           await refreshPromise.catch(() => undefined);
           continue;
         }
@@ -769,27 +1092,97 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       if (!base || problem || offline) return false;
       if (name === base.name) return true;
       clearSaveTimer();
-      try {
-        const saved = await transport.renameNote(itemID, name, base.etag);
-        if (!isAlive(runEpoch)) return false;
+
+      const applyRenameResult = (saved: NoteRenameResult): boolean => {
+        if (!isAlive(runEpoch) || !base) return false;
         const currentBase = base;
+        const wasDirty = dirty();
         const { content, link_updates, ...metadata } = saved;
         if (content === undefined || content === currentBase.content) {
           base = { ...metadata, content: currentBase.content };
           update({ doc: base, error: '' }, runEpoch);
         } else if (dirty() && draftContent !== content) {
-          problem = { kind: 'conflict', latest: { ...metadata, content } };
-          clearSaveTimer();
-          base = { ...metadata, content: currentBase.content, etag: currentBase.etag };
-          update({ problem, comparisonDraft: draftContent, doc: base, error: '' }, runEpoch);
+          const latestDoc: NoteDocument = { ...metadata, content };
+          const merged = threeWayMergeLines(currentBase.content, draftContent, content);
+          if (merged.ok) {
+            if (merged.content === content) {
+              adopt(latestDoc, runEpoch);
+            } else {
+              applyMergedDraft(currentBase, draftContent, latestDoc, merged.content, runEpoch);
+            }
+          } else {
+            problem = { kind: 'conflict', latest: latestDoc };
+            clearSaveTimer();
+            base = { ...metadata, content: currentBase.content, etag: currentBase.etag };
+            update({ problem, comparisonDraft: draftContent, doc: base, error: '' }, runEpoch);
+          }
         } else {
           adopt({ ...metadata, content }, runEpoch);
         }
-        if (dirty()) void persistDraft();
+        if (wasDirty || dirty()) void persistDraft();
         const message = formatLinkUpdates(link_updates);
         if (message) announce(message, runEpoch);
         onListsChanged?.();
         return true;
+      };
+
+      try {
+        try {
+          const saved = await transport.renameNote(itemID, name, base.etag);
+          return applyRenameResult(saved);
+        } catch (error) {
+          if (!isAlive(runEpoch)) return false;
+          if (!isConflict(error) || !base) throw error;
+
+          // On 412 during rename, fetch latest and auto-merge non-overlapping
+          // body edits before retrying the rename once with the fresh ETag.
+          const latest = await transport.getNote(itemID);
+          if (!isAlive(runEpoch)) return false;
+          const currentBase = base;
+          if (!dirty() || draftContent === latest.content) {
+            const wasDirty = dirty();
+            adopt(latest, runEpoch);
+            if (wasDirty) void persistDraft();
+          } else if (latest.content === currentBase.content) {
+            base = latest;
+            update({ doc: base, error: '' }, runEpoch);
+            void persistDraft();
+          } else {
+            const merged = threeWayMergeLines(currentBase.content, draftContent, latest.content);
+            if (!merged.ok) {
+              problem = { kind: 'conflict', latest };
+              clearSaveTimer();
+              base = { ...latest, content: currentBase.content, etag: currentBase.etag };
+              update({ problem, comparisonDraft: draftContent, doc: base, error: '' }, runEpoch);
+              if (dirty()) void persistDraft();
+              return false;
+            }
+            if (merged.content === latest.content) {
+              adopt(latest, runEpoch);
+            } else {
+              applyMergedDraft(currentBase, draftContent, latest, merged.content, runEpoch);
+            }
+            void persistDraft();
+          }
+
+          if (name === latest.name) {
+            onListsChanged?.();
+            return true;
+          }
+          try {
+            const retried = await transport.renameNote(itemID, name, latest.etag);
+            return applyRenameResult(retried);
+          } catch (retryError) {
+            if (!isAlive(runEpoch)) return false;
+            if (isConflict(retryError)) {
+              setProblem({ kind: 'conflict' }, runEpoch);
+              if (dirty()) void persistDraft();
+              requestRefresh();
+              return false;
+            }
+            throw retryError;
+          }
+        }
       } catch (error) {
         if (!isAlive(runEpoch)) return false;
         if (!isDisconnected(error) && !isMissing(error) && !isConflict(error)) throw error;
@@ -878,12 +1271,22 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     draftContent = nextContent;
     attempt = undefined;
     attemptedSave = undefined;
+    conflictPending = false;
+    conflictRetries = 0;
+    lastMerge = null;
+    preserveStoredDraft = false;
     problem = null;
     update({
       problem: null,
       comparisonDraft: '',
       draftOrigin: null,
-      ...(changed ? { source: { revision: snapshot.source.revision + 1, content: draftContent }, status: 'idle' } : {}),
+      ...(changed
+        ? {
+            resetRevision: snapshot.resetRevision + 1,
+            source: { revision: snapshot.source.revision + 1, content: draftContent },
+            status: 'idle',
+          }
+        : {}),
     });
     return persistDraft();
   }
@@ -902,13 +1305,20 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       }, runEpoch);
     }
 
+    recoverySettled = false;
     let readPromise: Promise<NoteDraft | undefined>;
     try {
       readPromise = recovery.readDraft();
     } catch {
       readPromise = Promise.resolve(undefined);
     }
-    recoveryRead = readPromise.catch(() => undefined);
+    recoveryRead = readPromise.catch(() => undefined).then((restored) => {
+      recoverySettled = true;
+      if (isAlive(runEpoch) && seededDoc && restored && !recoveryApplied) {
+        reconcileEarlyRecovery(restored, runEpoch);
+      }
+      return restored;
+    });
 
     unsubscribeConnectivity = connectivity?.subscribe({
       onOnline() {
@@ -956,6 +1366,9 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
     validating = false;
     refreshQueued = false;
     validate = false;
+    conflictPending = false;
+    conflictRetries = 0;
+    lastMerge = null;
     operation = null;
     flushPromise = null;
     recoveryRead = null;

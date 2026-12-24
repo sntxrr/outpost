@@ -99,7 +99,7 @@ import {
 
 type EventDocument = components['schemas']['CalendarEventDocument'];
 const editorTitles = {
-  quick: 'New event', create: 'Event options', edit: 'Edit event', quickEdit: 'Edit event', duplicate: 'Duplicate event', delete: 'Delete event?',
+  quick: 'New event', create: 'Event options', edit: 'Edit event', quickEdit: 'Edit event', duplicate: 'Duplicate event', delete: 'Move event to Trash?',
 };
 type Mode = keyof typeof editorTitles | 'details' | 'editScope' | 'respondScope' | 'invite';
 
@@ -577,7 +577,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     : mode === 'editScope' ? 'Edit recurring event'
       : mode === 'respondScope' ? respondScopeTitle(pendingResponse)
         : mode === 'duplicate' ? duplicateActionLabel({ readOnly, recurring: !!snapshot?.recurring }, 'dialog')
-          : mode === 'delete' && scoped ? 'Delete recurring event?'
+          : mode === 'delete' && scoped ? 'Move recurring event to Trash?'
             : mode === 'edit' && wholeSeries ? 'Edit series' : editorTitles[mode];
 
   // Reading and quick edits sit in a popover beside the event on desktop, or
@@ -1374,7 +1374,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       )}
       {event && !readOnly && <IconButton icon={Pencil} label="Edit event" ref={editButton} disabled={!actionRules?.canEdit}
         onClick={() => openAction('edit')} />}
-      {event && !readOnly && <IconButton icon={Trash2} label="Delete event" tone="danger" ref={deleteButton} disabled={!actionRules?.canDelete}
+      {event && !readOnly && <IconButton icon={Trash2} label="Move to Trash" tone="danger" ref={deleteButton} disabled={!actionRules?.canDelete}
         onClick={() => openAction('delete')} />}
       {event && <Menu side="bottom" finalFocus={isPhone ? undefined : heading} trigger={<MenuTrigger render={<IconButton icon={Ellipsis} label="More event actions" disabled={pending} />} />}>
         {actionRules?.hasWritableCalendar && <MenuItem className="menu-item" onClick={() => openAction('duplicate')}>{duplicateLabel}</MenuItem>}
@@ -1767,7 +1767,15 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
               senderID={chosenSender} onSender={setSenderID} />
               : mode === 'duplicate' ? calendarField : mode === 'delete' ? <>
               <p>{shown?.summary || 'Untitled event'}</p>
-              {wholeSeries && <p>This deletes every occurrence in the series.</p>}
+              {scoped && (
+                <p data-testid="calendar-delete-trash-note">
+                  {wholeSeries
+                    ? 'This moves every occurrence in the series to Trash for 30 days.'
+                    : scope === 'following'
+                      ? 'This moves this and all following occurrences to Trash for 30 days.'
+                      : 'This moves this occurrence to Trash for 30 days.'}
+                </p>
+              )}
               {askFollowingTasks && (
                 <p data-testid="calendar-delete-following-note">
                   {followingTaskCount === 1
@@ -2017,7 +2025,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
                 disabled={readOnly}
                 onClick={() => triggerFollowingDelete('keep')}
               >
-                Delete event only
+                Move only the event to Trash
               </button>
               <button
                 className="primary-button"
@@ -2035,7 +2043,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
               {!isPhonePage && (
                 <button className="primary-button" type="submit" data-tone={mode === 'delete' ? 'danger' : undefined}
                   disabled={(readOnly && mode !== 'duplicate') || (!!timeChange && (!event || staleSelection || (seriesLocked && scope === 'series')))}>
-                  {timeChange ? 'Save changes' : mode === 'editScope' ? 'Continue' : mode === 'delete' ? wholeSeries ? 'Delete series' : 'Delete event'
+                  {timeChange ? 'Save changes' : mode === 'editScope' ? 'Continue' : mode === 'delete' ? 'Move to Trash'
                   : mode === 'duplicate' ? title : wholeSeries ? 'Save series' : 'Save event'}</button>
               )}
             </div>}

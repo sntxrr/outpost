@@ -201,10 +201,11 @@ WHERE workspace_id = sqlc.arg(workspace_id)
   AND token_hash = sqlc.arg(token_hash)
   AND registration_state <> 'needs_reregister';
 
--- name: MarkAllMobilePushDevicesNeedsReregister :execrows
+-- name: MarkAllMobilePushDevicesNeedsReregister :many
 UPDATE mobile_push_devices
 SET registration_state = 'needs_reregister'
-WHERE registration_state <> 'needs_reregister';
+WHERE registration_state <> 'needs_reregister'
+RETURNING id, workspace_id;
 
 -- name: DeleteMobilePushDevice :execrows
 DELETE FROM mobile_push_devices
@@ -214,13 +215,72 @@ WHERE workspace_id = ? AND id = ?;
 DELETE FROM mobile_push_devices
 WHERE workspace_id = ? AND id = ? AND token_hash = ?;
 
--- name: DeleteMobilePushDeviceByTokenHash :execrows
+-- name: DeleteMobilePushDeviceByTokenHash :many
 DELETE FROM mobile_push_devices
-WHERE token_hash = ?;
+WHERE token_hash = ?
+RETURNING id, workspace_id;
 
--- name: PruneInactiveMobilePushDevices :execrows
+-- name: DeleteMobilePushDevicesByOAuthFamily :many
 DELETE FROM mobile_push_devices
-WHERE COALESCE(last_seen_at, created_at) < sqlc.arg(inactive_before);
+WHERE oauth_family_id = ?
+RETURNING id, workspace_id;
+
+-- name: DeleteMobilePushDevicesByUserAPIOAuthFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.id = ? AND f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id;
+
+-- name: DeleteMobilePushDevicesByUserMobileOAuthFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.id = ? AND f.user_id = ? AND f.purpose = 'api' AND f.client_id = 'outpost-mobile'
+)
+RETURNING id, workspace_id;
+
+-- name: DeleteMobilePushDevicesBySessionOAuthFamilies :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.session_id = ? AND f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id;
+
+-- name: DeleteOtherMobilePushDevicesForUser :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = sqlc.arg(user_id)
+      AND f.purpose = 'api'
+      AND (f.session_id IS NULL OR f.session_id != CAST(sqlc.arg(session_id) AS TEXT))
+)
+RETURNING id, workspace_id;
+
+-- name: DeleteOtherMobilePushDevicesExceptFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = sqlc.arg(user_id)
+      AND f.purpose = 'api'
+      AND f.id != sqlc.arg(keep_family_id)
+)
+RETURNING id, workspace_id;
+
+-- name: DeleteAllAPIMobilePushDevicesForUser :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id;
+
+-- name: PruneInactiveMobilePushDevices :many
+DELETE FROM mobile_push_devices
+WHERE COALESCE(last_seen_at, created_at) < sqlc.arg(inactive_before)
+RETURNING id, workspace_id;
 
 -- name: HasMobilePushDeviceWithPlatformTokenHash :one
 SELECT EXISTS (

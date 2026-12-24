@@ -107,7 +107,7 @@ func TestTasksSearchFTSQueryPlans(t *testing.T) {
 		if !parsed.hasText() {
 			t.Fatalf("%s expected hasText() == true", tc.name)
 		}
-		built := buildTaskSearchSQL(wsID, tc.colID, parsed, ref, tc.after, 25)
+		built := buildTaskSearchSQL(wsID, tc.colID, parsed, ref, trashCutoffAt(ref), tc.after, 25)
 		pinned := parsed.pinnedNumber > 0
 		assertTasksFTSQueryPlan(t, store, tc.name+"_count", pinned, false, built.countSQL, built.countArgs...)
 		assertTasksFTSQueryPlan(t, store, tc.name+"_page", pinned, true, built.pageSQL, built.pageArgs...)

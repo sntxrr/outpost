@@ -4,14 +4,18 @@ import {
   OutpostPushNativeContractError,
   OutpostPushUnavailableError,
   OutpostPushValidationError,
+  addChallengeVerifiedListener,
   addForegroundPushAlertListener,
   addNotificationTapListener,
+  addPushTokenErrorListener,
+  addPushTokenListener,
   clearAllNotificationsAndBadge,
   createMemoryOutpostPushBridge,
   createNativeOutpostPushBridge,
   getApnsEnvironment,
   getInitialNotificationTap,
   getPushTokenInfo,
+  getPushTokenStatus,
   isOutpostPushAvailable,
   openNotificationSettings,
   setBadgeCount,
@@ -46,6 +50,12 @@ function fakeNative() {
     }),
     setPendingChallengeContext: jest.fn().mockResolvedValue(undefined),
     getPushTokenInfo: jest.fn().mockResolvedValue({
+      platform: 'ios',
+      token: 'deadbeef01020304',
+      apnsEnvironment: 'production',
+    }),
+    getPushTokenStatus: jest.fn().mockResolvedValue({
+      status: 'ok',
       platform: 'ios',
       token: 'deadbeef01020304',
       apnsEnvironment: 'production',
@@ -119,6 +129,12 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
     ).rejects.toBeInstanceOf(OutpostPushUnavailableError);
 
     await expect(getPushTokenInfo()).resolves.toBeNull();
+    await expect(getPushTokenStatus()).resolves.toEqual({
+      status: 'unavailable',
+      reason: 'native_module_unavailable',
+      permanent: true,
+      message: 'The outpost-push native module is not linked in this build.',
+    });
     await expect(getApnsEnvironment()).resolves.toBeNull();
     await expect(sweepDelivered()).resolves.toEqual({
       status: 'unavailable',
@@ -141,8 +157,14 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
 
     const fgSub = addForegroundPushAlertListener(() => undefined);
     const tapSub = addNotificationTapListener(() => undefined);
+    const challengeSub = addChallengeVerifiedListener(() => undefined);
+    const tokenSub = addPushTokenListener(() => undefined);
+    const tokenErrSub = addPushTokenErrorListener(() => undefined);
     expect(() => fgSub.remove()).not.toThrow();
     expect(() => tapSub.remove()).not.toThrow();
+    expect(() => challengeSub.remove()).not.toThrow();
+    expect(() => tokenSub.remove()).not.toThrow();
+    expect(() => tokenErrSub.remove()).not.toThrow();
   });
 
   it('validates inputs before crossing the native boundary', async () => {
@@ -262,6 +284,83 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
     });
     expect(tapEvents).toHaveLength(1);
     tapSub.remove();
+
+    // Structured token status (ok, permanent unavailable, transient error) + refresh flag.
+    await expect(bridge.getPushTokenStatus({ refresh: true })).resolves.toEqual({
+      status: 'ok',
+      info: {
+        platform: 'ios',
+        token: 'deadbeef01020304',
+        apnsEnvironment: 'production',
+      },
+    });
+    expect(native.getPushTokenStatus).toHaveBeenCalledWith(true);
+
+    native.getPushTokenStatus.mockResolvedValueOnce({
+      status: 'unavailable',
+      reason: 'firebase_not_configured',
+      permanent: true,
+      message: 'Firebase Cloud Messaging is not configured in this build.',
+    });
+    await expect(bridge.getPushTokenStatus()).resolves.toEqual({
+      status: 'unavailable',
+      reason: 'firebase_not_configured',
+      permanent: true,
+      message: 'Firebase Cloud Messaging is not configured in this build.',
+    });
+
+    native.getPushTokenStatus.mockResolvedValueOnce({
+      status: 'unavailable',
+      reason: 'apns_registration_failed',
+      permanent: false,
+      message: 'Offline',
+    });
+    await expect(bridge.getPushTokenStatus({ refresh: true })).resolves.toEqual({
+      status: 'unavailable',
+      reason: 'apns_registration_failed',
+      permanent: false,
+      message: 'Offline',
+    });
+
+    // Native-to-JS onChallengeVerified, onPushToken, and onPushTokenError events.
+    const verifiedEvents: unknown[] = [];
+    const verifiedSub = bridge.addChallengeVerifiedListener((event) => verifiedEvents.push(event));
+    native.emit('onChallengeVerified', {
+      deviceId: 'mpd_live_1',
+      verifiedAt: '2026-12-20T12:07:00.000Z',
+    });
+    expect(verifiedEvents).toEqual([
+      { deviceId: 'mpd_live_1', verifiedAt: '2026-12-20T12:07:00.000Z' },
+    ]);
+    verifiedSub.remove();
+
+    const tokenEvents: unknown[] = [];
+    const tokenSub = bridge.addPushTokenListener((event) => tokenEvents.push(event));
+    native.emit('onPushToken', {
+      platform: 'android',
+      token: 'fcm_live_99',
+      apnsEnvironment: null,
+    });
+    expect(tokenEvents).toEqual([
+      { platform: 'android', token: 'fcm_live_99', apnsEnvironment: null },
+    ]);
+    tokenSub.remove();
+
+    const tokenErrEvents: unknown[] = [];
+    const tokenErrSub = bridge.addPushTokenErrorListener((event) => tokenErrEvents.push(event));
+    native.emit('onPushTokenError', {
+      reason: 'apns_environment_unsupported',
+      permanent: true,
+      message: 'remote notifications are not supported in the simulator',
+    });
+    expect(tokenErrEvents).toEqual([
+      {
+        reason: 'apns_environment_unsupported',
+        permanent: true,
+        message: 'remote notifications are not supported in the simulator',
+      },
+    ]);
+    tokenErrSub.remove();
   });
 
   it('supports an in-memory bridge for deterministic JS notification tests', async () => {

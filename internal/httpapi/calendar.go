@@ -308,6 +308,19 @@ func registerCalendars(api huma.API, deps Dependencies) {
 		}
 		return calendarJSON(row), nil
 	})
+	remove := calendarOperation("deleteCalendar", http.MethodDelete, calendarsPath+"/{id}", "Move a local Calendar and its events to Trash")
+	remove.DefaultStatus = http.StatusNoContent
+	huma.Register(api, remove, func(ctx context.Context, in *CalendarConditional) (*struct{}, error) {
+		svc, p, err := calendarService(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		origin := agenda.OriginUser(p.UserID, agenda.InvitationOptions{})
+		if err := svc.DeleteCalendar(ctx, p, origin, in.ID, in.IfMatch); err != nil {
+			return nil, calendarError(ctx, deps, err)
+		}
+		return &struct{}{}, nil
+	})
 }
 
 // OptionalLinkedEmailID distinguishes an omitted linked_email_id field on PATCH
@@ -441,16 +454,23 @@ func registerCalendarEvents(api huma.API, deps Dependencies) {
 		CalendarEventConditional
 		CalendarInvitationQuery
 		FollowingTasksAction string `query:"following_tasks_action" required:"false" enum:"keep,delete" doc:"How to handle Tasks following this event when deleting the whole event or series: keep (default, detaches Tasks and keeps their last due date) or delete (moves following Tasks to Trash). Ignored for single-occurrence or following-occurrences deletes."`
-	}) (*struct{}, error) {
+	}) (*struct {
+		TrashID string `header:"X-Outpost-Trash-Id" doc:"Calendar Trash entry ID created by this delete, when the deleted event or partial recurrence moved to Calendar Trash."`
+	}, error) {
 		svc, p, err := calendarService(ctx, deps)
 		if err != nil {
 			return nil, err
 		}
 		origin := agenda.OriginUser(p.UserID, in.CalendarInvitationQuery.toOptions())
-		err = svc.DeleteEventWithAction(ctx, p, origin, in.ID, in.IfMatch, agenda.EventScope{
+		res, err := svc.DeleteEventWithResult(ctx, p, origin, in.ID, in.IfMatch, agenda.EventScope{
 			Scope:        in.Scope,
 			RecurrenceID: in.RecurrenceID,
 		}, agenda.EventFollowAction(in.FollowingTasksAction))
-		return nil, calendarError(ctx, deps, err)
+		if err != nil {
+			return nil, calendarError(ctx, deps, err)
+		}
+		return &struct {
+			TrashID string `header:"X-Outpost-Trash-Id" doc:"Calendar Trash entry ID created by this delete, when the deleted event or partial recurrence moved to Calendar Trash."`
+		}{TrashID: res.TrashID}, nil
 	})
 }

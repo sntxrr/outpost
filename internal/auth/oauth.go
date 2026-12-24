@@ -21,6 +21,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -568,7 +569,9 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 	codeHash := hashOpaqueToken("oauth.code", rawCode)
 	var replayed bool
 	var revoked []RevokedOAuthFamily
+	var pushChanges []wsync.Change
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		now := s.clock.Now().UTC()
 		nowStr := db.FormatTime(now)
 		code, err := q.GetOAuthCode(ctx, codeHash)
@@ -591,6 +594,8 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 				Reason:      OAuthTeardownReasonCodeReplayed,
 				ClientIP:    clientIP,
 				NowStr:      nowStr,
+				Clock:       s.clock,
+				PushChanges: &pushChanges,
 				TxHook:      s.pushRelayTxHook(),
 			})
 			return err
@@ -836,6 +841,7 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, clientID, redirect, raw
 	})
 	if err == nil && replayed {
 		s.finishOAuthFamilyTeardown(revoked)
+		s.notifyWorkspaceChanges(pushChanges)
 		err = ErrOAuthGrant
 	}
 	return tokens, err
@@ -900,7 +906,7 @@ func mintOAuthTokens(ctx context.Context, q *sqlcgen.Queries, now time.Time, fam
 	return out, err
 }
 
-func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, reusedHash, nowStr, clientIP string) ([]RevokedOAuthFamily, error) {
+func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Queries, row sqlcgen.GetOAuthCredentialRow, reusedHash, nowStr, clientIP string, pushChanges *[]wsync.Change) ([]RevokedOAuthFamily, error) {
 	return teardownOAuthFamilyByIDTx(ctx, q, row.FamilyID, oauthTeardownParams{
 		WorkspaceID:           row.WorkspaceID,
 		ActorType:             "user",
@@ -908,6 +914,8 @@ func (s *Service) revokeReusedRefreshFamilyTx(ctx context.Context, q *sqlcgen.Qu
 		Reason:                OAuthTeardownReasonRefreshReused,
 		ClientIP:              clientIP,
 		NowStr:                nowStr,
+		Clock:                 s.clock,
+		PushChanges:           pushChanges,
 		ExtraDriveRefreshHash: reusedHash,
 		TxHook:                s.pushRelayTxHook(),
 	})
@@ -1007,12 +1015,14 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 	var out OAuthTokens
 	var reusedDetected bool
 	var revoked []RevokedOAuthFamily
+	var pushChanges []wsync.Change
 	if !ValidOpaqueToken(raw) {
 		return out, ErrOAuthGrant
 	}
 	cleanMeta := sanitizeOAuthDeviceMetadata(meta)
 	hash := hashOpaqueToken("oauth.refresh", raw)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		now := s.clock.Now().UTC()
 		nowStr := db.FormatTime(now)
 		row, err := q.GetOAuthCredential(ctx, sqlcgen.GetOAuthCredentialParams{TokenHash: hash, Kind: "refresh"})
@@ -1062,7 +1072,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 			}
 			if reused {
 				reusedDetected = true
-				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP)
+				revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP, &pushChanges)
 				return err
 			}
 		}
@@ -1163,7 +1173,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 				}
 				if needsTeardown {
 					reusedDetected = true
-					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP)
+					revoked, err = s.revokeReusedRefreshFamilyTx(ctx, q, row, hash, nowStr, clientIP, &pushChanges)
 					return err
 				}
 				if err := q.TouchOAuthFamily(ctx, sqlcgen.TouchOAuthFamilyParams{
@@ -1317,6 +1327,7 @@ func (s *Service) RefreshOAuth(ctx context.Context, clientID, raw, requested, re
 	})
 	if err == nil && reusedDetected {
 		s.finishOAuthFamilyTeardown(revoked)
+		s.notifyWorkspaceChanges(pushChanges)
 		if clientID == ClientIDDrive {
 			err = &OAuthGrantRevokedError{Action: DriveRevocationActionLock}
 		} else {
@@ -1391,8 +1402,12 @@ func (s *Service) authenticateOAuth(ctx context.Context, raw string) (*authctx.P
 }
 
 func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, raw, clientIP string) error {
-	var revoked []RevokedOAuthFamily
+	var (
+		revoked     []RevokedOAuthFamily
+		pushChanges []wsync.Change
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		found, err := q.FindOAuthTokenFamily(ctx, sqlcgen.FindOAuthTokenFamilyParams{
 			ClientID: clientID, AccessHash: hashOpaqueToken("oauth.access", raw),
 			RefreshHash: hashOpaqueToken("oauth.refresh", raw),
@@ -1410,19 +1425,26 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, clientID, raw, clientIP 
 			Reason:      OAuthTeardownReasonRevoke,
 			ClientIP:    clientIP,
 			NowStr:      db.FormatTime(s.clock.Now()),
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		return err
 	})
 	if err == nil {
 		s.finishOAuthFamilyTeardown(revoked)
+		s.notifyWorkspaceChanges(pushChanges)
 	}
 	return err
 }
 
 func (s *Service) LogoutOAuth(ctx context.Context, p *authctx.Principal, clientIP string) error {
-	var revoked []RevokedOAuthFamily
+	var (
+		revoked     []RevokedOAuthFamily
+		pushChanges []wsync.Change
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		pushChanges = pushChanges[:0]
 		if err := s.AuthorizeMutation(ctx, q, p, false, false); err != nil {
 			return err
 		}
@@ -1434,12 +1456,15 @@ func (s *Service) LogoutOAuth(ctx context.Context, p *authctx.Principal, clientI
 			Reason:      OAuthTeardownReasonLogout,
 			ClientIP:    clientIP,
 			NowStr:      db.FormatTime(s.clock.Now()),
+			Clock:       s.clock,
+			PushChanges: &pushChanges,
 			TxHook:      s.pushRelayTxHook(),
 		})
 		return err
 	})
 	if err == nil {
 		s.finishOAuthFamilyTeardown(revoked)
+		s.notifyWorkspaceChanges(pushChanges)
 	}
 	return err
 }

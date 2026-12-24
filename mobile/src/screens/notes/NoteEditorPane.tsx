@@ -49,6 +49,7 @@ import { NoteInfoSheet, NoteInfoSidePanel } from './NoteInfoPanel';
 import { NoteTemplateSheet, type NoteTemplateSheetMode } from './NoteTemplateSheet';
 import {
   UNTITLED_NOTE_PLACEHOLDER,
+  createMobileNoteRefreshSubscribe,
   createNoteEditorController,
   findTemplateCommand,
   renderNoteTemplate,
@@ -272,6 +273,7 @@ export function NoteEditorPane({
       stagingStore,
       isOffline: latestRef.current.isOffline,
       autoUpdateLinks: preferences.autoUpdateLinks,
+      subscribeRefresh: createMobileNoteRefreshSubscribe(mobileRuntime?.syncEngine),
       onCreated: (id) => latestRef.current.onCreated?.(id),
       onListsChanged: () => latestRef.current.onListsChanged?.(),
     });
@@ -412,8 +414,14 @@ export function NoteEditorPane({
   const shareLinksAvailable = useShareLinksAvailable(snapshot.serverNoteId ? { inTrash: false } : null);
 
   const handleChangeMarkdown = useCallback(
-    (markdown: string) => {
-      controller?.setContent(markdown);
+    (markdown: string, sourceRevision?: number) => {
+      // `MarkdownEditorSheet` receives `revision={snapshot.source.revision + 1}` so
+      // blank notes (`revision: 0`) still pass a positive revision; subtract 1 here to
+      // match `snapshot.source.revision` in `note-editor-controller`.
+      controller?.setContent(
+        markdown,
+        sourceRevision !== undefined ? sourceRevision - 1 : undefined,
+      );
       const hasCommand = templatesEnabled && findTemplateCommand(markdown) !== null;
       if (hasCommand && !hadTemplateCommandRef.current) {
         templateFromCommandRef.current = true;
@@ -619,7 +627,7 @@ export function NoteEditorPane({
     {
       id: 'delete',
       testID: 'note-actions-sheet-delete',
-      label: 'Delete',
+      label: 'Move to Trash',
       icon: Trash2,
       tone: 'danger',
       onPress: () => {

@@ -21,7 +21,9 @@ import {
   ANDROID_REQUIRED_PERMISSIONS,
   ANDROID_WEBCAL_SCHEMES,
   IOS_ALLOWED_BACKGROUND_MODES,
-  IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER,
+  IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER,
+  IOS_BACKGROUND_TASK_IDENTIFIERS,
   IOS_EXTENSION_KEYS,
   IOS_FILE_PROVIDER_PODFILE_MARKER,
   IOS_MAIL_CLIENT_ENTITLEMENT,
@@ -1322,21 +1324,39 @@ describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
 describe('iOS background mode and Android permission hygiene plugin', () => {
   it('configures iOS UIBackgroundModes, BGTaskSchedulerPermittedIdentifiers, Maps query schemes, and camera/photo/microphone usage strings idempotently', () => {
     const infoPlist = applyIosBackgroundAndPermissionInfoPlist({
-      UIBackgroundModes: ['fetch'],
-      BGTaskSchedulerPermittedIdentifiers: [],
+      UIBackgroundModes: ['location'],
+      BGTaskSchedulerPermittedIdentifiers: ['com.expo.modules.backgroundtask.processing'],
       LSApplicationQueriesSchemes: ['comgooglemaps'],
       NSMicrophoneUsageDescription: 'stale microphone string',
     });
 
-    expect(IOS_ALLOWED_BACKGROUND_MODES).toEqual(['processing', 'audio', 'remote-notification']);
-    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
-    expect(infoPlist.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
-    expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
-      IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+    expect(IOS_ALLOWED_BACKGROUND_MODES).toEqual([
+      'processing',
+      'fetch',
+      'audio',
+      'remote-notification',
     ]);
-    expect(IOS_BACKGROUND_MAIL_TASK_IDENTIFIER).toBe(
-      'com.expo.modules.backgroundtask.processing',
+    expect(infoPlist.UIBackgroundModes).toEqual([
+      'processing',
+      'fetch',
+      'audio',
+      'remote-notification',
+    ]);
+    expect(infoPlist.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
+    expect(IOS_BACKGROUND_APP_REFRESH_TASK_IDENTIFIER).toBe(
+      'com.tumbleweedlabs.outpost.background.refresh',
     );
+    expect(IOS_BACKGROUND_PROCESSING_TASK_IDENTIFIER).toBe(
+      'com.tumbleweedlabs.outpost.background.processing',
+    );
+    expect(IOS_BACKGROUND_TASK_IDENTIFIERS).toEqual([
+      'com.tumbleweedlabs.outpost.background.refresh',
+      'com.tumbleweedlabs.outpost.background.processing',
+    ]);
+    expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
+      'com.tumbleweedlabs.outpost.background.refresh',
+      'com.tumbleweedlabs.outpost.background.processing',
+    ]);
     expect(typeof infoPlist.NSCameraUsageDescription).toBe('string');
     expect(infoPlist.NSCameraUsageDescription).toMatch(/QR/i);
     expect(infoPlist.NSCameraUsageDescription).toMatch(/photo/i);
@@ -1349,10 +1369,16 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
 
     // Idempotent when applied twice (no duplicate entries).
     const appliedAgain = applyIosBackgroundAndPermissionInfoPlist(infoPlist);
-    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
+    expect(appliedAgain.UIBackgroundModes).toEqual([
+      'processing',
+      'fetch',
+      'audio',
+      'remote-notification',
+    ]);
     expect(appliedAgain.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(appliedAgain.BGTaskSchedulerPermittedIdentifiers).toEqual([
-      'com.expo.modules.backgroundtask.processing',
+      'com.tumbleweedlabs.outpost.background.refresh',
+      'com.tumbleweedlabs.outpost.background.processing',
     ]);
   });
 
@@ -1483,7 +1509,10 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
       expect(infoPlistRes.modResults.LSApplicationQueriesSchemes).toEqual(
         expect.arrayContaining(['comgooglemaps', 'waze']),
       );
-      expect(infoPlistRes.modResults.BGTaskSchedulerPermittedIdentifiers).toContain(
+      expect(infoPlistRes.modResults.BGTaskSchedulerPermittedIdentifiers).toEqual(
+        expect.arrayContaining([...IOS_BACKGROUND_TASK_IDENTIFIERS]),
+      );
+      expect(infoPlistRes.modResults.BGTaskSchedulerPermittedIdentifiers).not.toContain(
         'com.expo.modules.backgroundtask.processing',
       );
       expect(infoPlistRes.modResults.NSCameraUsageDescription).toBeTruthy();
@@ -1592,12 +1621,18 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
 });
 
 describe('Android R8/ProGuard keep rules plugin', () => {
-  it('appends RoomDatabase no-arg constructor keep rule idempotently', () => {
+  it('appends RoomDatabase no-arg constructor and background refresh worker/consumer keep rules idempotently', () => {
     const base = '# Default rules\n-keep class com.swmansion.reanimated.** { *; }\n';
     const first = applyAndroidProguardRules(base);
     expect(first).toContain(ANDROID_PROGUARD_RULES_MARKER);
     expect(first).toContain('-keep class * extends androidx.room.RoomDatabase {');
     expect(first).toContain('<init>();');
+    expect(first).toContain(
+      '-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshConsumer { *; }',
+    );
+    expect(first).toContain(
+      '-keep class com.tumbleweedlabs.outpost.backgroundrefresh.OutpostBackgroundRefreshWorker { *; }',
+    );
 
     const second = applyAndroidProguardRules(first);
     expect(second).toBe(first);

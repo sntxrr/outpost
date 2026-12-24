@@ -169,24 +169,24 @@ test('creates, renames and deletes folders from the sidebar', async ({ page, con
   await expect(side.folder('2026')).toBeVisible();
 
   // Delete refuses a folder with folders inside it, then takes the empty ones.
-  await (await side.actions('Bills')).getByRole('menuitem', { name: 'Delete' }).click();
+  await (await side.actions('Bills')).getByRole('menuitem', { name: 'Delete permanently' }).click();
   await expect(dialog).toHaveAttribute('role', 'alertdialog');
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
-  await dialog.getByRole('button', { name: 'Delete folder' }).click();
+  await dialog.getByRole('button', { name: 'Delete folder permanently' }).click();
   await expect(dialog.getByRole('alert')).toHaveText('This folder has folders inside it. Delete or move those first.');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
-  await (await side.actions('2026')).getByRole('menuitem', { name: 'Delete' }).click();
-  await dialog.getByRole('button', { name: 'Delete folder' }).click();
+  await (await side.actions('2026')).getByRole('menuitem', { name: 'Delete permanently' }).click();
+  await dialog.getByRole('button', { name: 'Delete folder permanently' }).click();
   await expect(dialog).toHaveCount(0);
   await expect(side.folder('2026')).toHaveCount(0);
-  await (await side.actions('Bills')).getByRole('menuitem', { name: 'Delete' }).click();
-  await dialog.getByRole('button', { name: 'Delete folder' }).click();
+  await (await side.actions('Bills')).getByRole('menuitem', { name: 'Delete permanently' }).click();
+  await dialog.getByRole('button', { name: 'Delete folder permanently' }).click();
   await expect(side.folder('Bills')).toHaveCount(0);
 
   // A folder that holds mail explains instead of offering Delete.
-  await (await side.actions('Projects')).getByRole('menuitem', { name: 'Delete' }).click();
+  await (await side.actions('Projects')).getByRole('menuitem', { name: 'Delete permanently' }).click();
   await expect(dialog).toContainText('This folder has 1 message.');
-  await expect(dialog.getByRole('button', { name: 'Delete folder' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Delete folder permanently' })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Close' }).click();
   await expect(side.folder('Projects')).toBeVisible();
 
@@ -195,7 +195,7 @@ test('creates, renames and deletes folders from the sidebar', async ({ page, con
     const menu = await side.actions(special);
     await expect(menu.getByRole('menuitem', { name: 'New folder inside' })).toBeVisible();
     await expect(menu.getByRole('menuitem', { name: 'Rename' })).toHaveCount(0);
-    await expect(menu.getByRole('menuitem', { name: 'Delete' })).toHaveCount(0);
+    await expect(menu.getByRole('menuitem', { name: 'Delete permanently' })).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(menu).toBeHidden();
   }
@@ -530,7 +530,7 @@ test('opens the shared folder actions on right-click with protected guards and S
   const ctxMenu = await side.contextActions('Projects');
   await expect(projectsRow).toHaveAttribute('data-menu-target', '');
   expect(await ctxMenu.getByRole('menuitem').allTextContents()).toEqual(dotLabels);
-  expect(dotLabels).toEqual(['New folder inside', 'Rename', 'Delete']);
+  expect(dotLabels).toEqual(['New folder inside', 'Rename', 'Delete permanently']);
   await page.keyboard.press('Escape');
   await expect(ctxMenu).toBeHidden();
   await expect(projectsRow).not.toHaveAttribute('data-menu-target');

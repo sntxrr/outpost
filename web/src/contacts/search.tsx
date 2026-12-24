@@ -130,7 +130,7 @@ export function ContactSearch({ userID, activeBook, draft, setDraft, books, allB
   draggingIDs?: ReadonlySet<string>;
   onDragStart?: (event: DragEvent, hit: { id: string; addressBookID: string; name: string }) => void;
   onDragEnd?: () => void;
-  onSelect: (id: string, book: string, trashed?: boolean) => void;
+  onSelect: (id: string, book: string, trashed?: boolean, addressBookTrashID?: string) => void;
   onShowing: (showing: boolean) => void;
 }) {
   const held = useHeldDeletes();
@@ -237,7 +237,7 @@ export function ContactSearch({ userID, activeBook, draft, setDraft, books, allB
               onDragEnd={onDragEnd}
             >
               <button type="button" disabled={disabled} aria-current={selected === hit.id || undefined}
-                onClick={() => onSelect(hit.id, hit.address_book_id, hit.trashed)}>
+                onClick={() => onSelect(hit.id, hit.address_book_id, hit.trashed, hit.address_book_trash_id)}>
                 <ContactAvatar src={hit.photo_url} size={36} {...avatarLook(hit.id, name)} />
                 <span className="contact-list-text">
                   <bdi className="contact-list-name"><HighlightedTextView value={hit.name_highlight} /></bdi>
@@ -251,7 +251,7 @@ export function ContactSearch({ userID, activeBook, draft, setDraft, books, allB
                   </bdi>}
                   {(showBook || hit.trashed) && (
                     <bdi className="contact-list-detail contacts-hit-book">
-                      {[hit.trashed ? 'In Trash' : '', showBook ? hit.address_book : ''].filter(Boolean).join(' · ')}
+                      {[hit.trashed ? 'In Trash' : '', (showBook || hit.trashed) ? hit.address_book : ''].filter(Boolean).join(' · ')}
                     </bdi>
                   )}
                 </span>

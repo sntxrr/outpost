@@ -1,6 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import {
   keepPreviousData,
+  onlineManager,
   QueryClient,
   QueryClientContext,
   QueryClientProvider,
@@ -37,6 +38,7 @@ import {
   useOptionalCoreRuntime,
   useOptionalMobileRuntime,
   usePullToRefresh,
+  type PullToRefreshUpstreamSyncContext,
 } from '@/core';
 import {
   createMailHtmlOfflineCache,
@@ -73,6 +75,7 @@ import {
   type MailCalendarQuickSeed,
 } from '@/screens/tasks/cross-app-helpers';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
+import { setMailTabFocused } from '@/sync';
 import {
   ConfirmSheet,
   TwoPaneLayout,
@@ -80,6 +83,7 @@ import {
   showToast,
   showTrashToast,
 } from '@/surfaces';
+import type { CapabilitySource } from '@/auth/capabilities';
 import { useTheme } from '@/theme';
 
 import { APPEARANCE_PREFERENCES_QUERY_KEY } from '../settings/appearance-sync';
@@ -96,6 +100,7 @@ import {
 } from './EmailThreadView';
 import { useMailPreferences } from './mail-preferences';
 import {
+  CACHE_MAIL_CURSOR_PREFIX,
   EMPTY_SENDER_PHOTOS,
   accountHasArchiveFolder,
   applyMailViewManualOverride,
@@ -111,8 +116,11 @@ import {
   executeMailTriageAction,
   extractWaitingToSendItems,
   fetchMailListPage,
+  isCacheMailCursor,
+  readCachedMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
+  triggerMailUpstreamSync,
   normalizeSenderEmail,
   normalizeSenderPhotoRecord,
   MAIL_QUERY_KEYS,
@@ -123,15 +131,29 @@ import {
   serializeMailSelection,
   undoKindForMailAction,
   type EmailListItem,
+  type MailAccountResource,
   type MailBadgeMode,
   type MailDraftsViewItem,
+  type MailFolderResource,
+  type MailFollowUpResource,
   type MailListPageResult,
   type MailListSort,
+  type MailOutboxResource,
   type MailSelection,
   type MailTriageActionKind,
+  type MailViewResource,
   type ResolvedSwipeAction,
   type WaitingToSendItemSummary,
 } from './mail-queries';
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_OPTIMISTIC_PATCHES: Readonly<Record<string, OptimisticRowPatch>> = {};
+const EMPTY_ACCOUNTS: readonly MailAccountResource[] = [];
+const EMPTY_FOLDERS: readonly MailFolderResource[] = [];
+const EMPTY_VIEWS: readonly MailViewResource[] = [];
+const EMPTY_DRAFTS_VIEW_ITEMS: readonly MailDraftsViewItem[] = [];
+const EMPTY_OUTBOX_ITEMS: readonly MailOutboxResource[] = [];
+const EMPTY_FOLLOW_UP_ITEMS: readonly MailFollowUpResource[] = [];
 
 const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
@@ -186,6 +208,8 @@ export interface EmailScreenProps {
   readonly onPrint?: (html: string) => Promise<void> | void;
   /** Optional clock override for deterministic tests. */
   readonly now?: Date;
+  /** Optional server capabilities override (defaults to signed-in session capabilities). */
+  readonly capabilities?: CapabilitySource;
 }
 
 interface OptimisticRowPatch {
@@ -205,6 +229,7 @@ function EmailScreenInner({
   renderDetailPane,
   onPrint,
   now,
+  capabilities: explicitCapabilities,
 }: EmailScreenProps & { readonly queryClient: QueryClient }) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -229,6 +254,12 @@ function EmailScreenInner({
 
   const authState = coreRuntime?.authSession.state;
   const authSession = coreRuntime?.authSession;
+  const capabilities =
+    explicitCapabilities !== undefined
+      ? explicitCapabilities
+      : authState?.status === 'signed_in'
+        ? authState.capabilities
+        : undefined;
   const instanceUrl =
     explicitInstanceUrl !== undefined
       ? explicitInstanceUrl
@@ -278,8 +309,19 @@ function EmailScreenInner({
     readonly targets: readonly EmailListItem[];
     readonly missingAccountIds: readonly string[];
     readonly extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string };
+    readonly clearSelection?: boolean;
   } | null>(null);
   const [createArchiveBusy, setCreateArchiveBusy] = useState(false);
+  const [permanentDeletePrompt, setPermanentDeletePrompt] = useState<{
+    readonly targets: readonly EmailListItem[];
+    readonly extra?: {
+      readonly destinationFolderId?: string;
+      readonly wakeAt?: string;
+      readonly suppressToast?: boolean;
+    };
+    readonly clearSelection?: boolean;
+  } | null>(null);
+  const [permanentDeleteBusy, setPermanentDeleteBusy] = useState(false);
   const [singleAddToTasksItem, setSingleAddToTasksItem] = useState<EmailListItem | null>(null);
   const [singleCalendarSeed, setSingleCalendarSeed] = useState<MailCalendarQuickSeed | null>(null);
 
@@ -308,6 +350,12 @@ function EmailScreenInner({
   }, []);
 
   const isRouteActive = useIsShellRouteActive('email');
+  useEffect(() => {
+    setMailTabFocused(isRouteActive);
+    return () => {
+      setMailTabFocused(false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -574,16 +622,31 @@ function EmailScreenInner({
     },
   });
 
-  const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
-  const folders = useMemo(() => foldersQuery.data ?? [], [foldersQuery.data]);
-  const views = useMemo(() => viewsQuery.data ?? [], [viewsQuery.data]);
+  const accounts = accountsQuery.data ?? EMPTY_ACCOUNTS;
+  const folders = foldersQuery.data ?? EMPTY_FOLDERS;
+  const views = viewsQuery.data ?? EMPTY_VIEWS;
 
-  const activeSelection = useMemo<MailSelection>(() => {
+  const rawSelection = useMemo<MailSelection>(() => {
     if (pickedSelection) {
       return pickedSelection;
     }
     return defaultMailSelection(accounts, folders, syncedPrefs.startupAccountId);
   }, [accounts, folders, pickedSelection, syncedPrefs.startupAccountId]);
+
+  // Stabilize selection identity by primitive kind/id so background account/folder refetches
+  // do not churn downstream memoized props when the selected mailbox has not changed.
+  const rawSelectionKind = rawSelection.kind;
+  const rawSelectionId = 'id' in rawSelection ? rawSelection.id : null;
+  const activeSelection = useMemo<MailSelection>(() => {
+    if (
+      rawSelectionKind === 'unified' ||
+      rawSelectionKind === 'folder' ||
+      rawSelectionKind === 'mail_view'
+    ) {
+      return { kind: rawSelectionKind, id: rawSelectionId } as MailSelection;
+    }
+    return { kind: rawSelectionKind };
+  }, [rawSelectionId, rawSelectionKind]);
 
   const selectionKey = useMemo(
     () => serializeMailSelection(activeSelection),
@@ -610,6 +673,11 @@ function EmailScreenInner({
     },
   });
 
+  const listQueryKey = useMemo(
+    () => MAIL_QUERY_KEYS.list(selectionKey, syncedPrefs.conversationGrouping, sort),
+    [selectionKey, sort, syncedPrefs.conversationGrouping],
+  );
+
   const listQuery = useInfiniteQuery<
     MailListPageResult,
     Error,
@@ -617,43 +685,160 @@ function EmailScreenInner({
     ReturnType<typeof MAIL_QUERY_KEYS.list>,
     string | undefined
   >({
-    queryKey: MAIL_QUERY_KEYS.list(selectionKey, syncedPrefs.conversationGrouping, sort),
-    enabled: Boolean(apiClient) && isStandardListSelection,
+    queryKey: listQueryKey,
+    // Offline reads come directly from indexed cache.db tables so unvisited folders
+    // open instantaneously even when TanStack Query marks the device offline (#1322).
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    enabled: (Boolean(apiClient) || Boolean(cacheStore)) && isStandardListSelection,
     initialPageParam: undefined,
-    getNextPageParam: (lastPage) =>
-      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
+    getNextPageParam: (lastPage, allPages) => {
+      if (!lastPage.hasMore || !lastPage.nextCursor) {
+        return undefined;
+      }
+      const currentlyOffline = isOffline || !onlineManager.isOnline();
+      if (!currentlyOffline && isCacheMailCursor(lastPage.nextCursor)) {
+        // Never send a phone-only `cache:` offset marker to the live server.
+        return undefined;
+      }
+      if (currentlyOffline && !isCacheMailCursor(lastPage.nextCursor)) {
+        // Transitioned offline after loading live page(s): advance by loaded item count.
+        const loadedCount = allPages.reduce((sum, page) => sum + page.items.length, 0);
+        return `${CACHE_MAIL_CURSOR_PREFIX}${loadedCount}`;
+      }
+      return lastPage.nextCursor;
+    },
     queryFn: async ({ pageParam, signal }) => {
-      if (!apiClient) {
-        return { items: [], nextCursor: null, hasMore: false, totalCount: 0 };
+      const currentlyOffline = isOffline || !onlineManager.isOnline();
+      if (!apiClient || currentlyOffline) {
+        const existingData =
+          queryClient.getQueryData<InfiniteData<MailListPageResult, string | undefined>>(
+            listQueryKey,
+          );
+        const loadedItemCount = existingData
+          ? existingData.pages.reduce((sum, page) => sum + page.items.length, 0)
+          : 0;
+        const cached = await readCachedMailListPage(cacheStore, {
+          selection: activeSelection,
+          grouping: syncedPrefs.conversationGrouping,
+          sort,
+          cursor: pageParam,
+          loadedItemCount,
+          accounts,
+          folders,
+        });
+        if (cached.items.length > 0) {
+          return cached;
+        }
+        // Preserve previously hydrated snapshot data if an offline refetch finds an empty
+        // bulk table (e.g. immediately after upgrading or during offline triage invalidation).
+        if (!pageParam && existingData?.pages?.[0] && existingData.pages[0].items.length > 0) {
+          return existingData.pages[0];
+        }
+        if (!apiClient || !onlineManager.isOnline()) {
+          return cached;
+        }
       }
       return fetchMailListPage(apiClient, {
         selection: activeSelection,
         grouping: syncedPrefs.conversationGrouping,
         sort,
-        cursor: pageParam,
+        cursor: pageParam && !isCacheMailCursor(pageParam) ? pageParam : undefined,
         signal,
         cacheStore,
         queryClient,
+        accounts,
+        folders,
       });
     },
   });
 
+  // When folders finish hydrating offline for a unified view that initially rendered empty,
+  // re-run the local cache read so the unified filter resolves folder roles cleanly.
+  const offlineFoldersHydratedRef = useRef(false);
+  useEffect(() => {
+    const hasFolders = folders.length > 0;
+    const becameReady = hasFolders && !offlineFoldersHydratedRef.current;
+    offlineFoldersHydratedRef.current = hasFolders;
+    if (
+      becameReady &&
+      (isOffline || !onlineManager.isOnline()) &&
+      isStandardListSelection &&
+      activeSelection.kind !== 'folder' &&
+      (listQuery.data?.pages?.[0]?.items.length ?? 0) === 0
+    ) {
+      void listQuery.refetch();
+    }
+  }, [activeSelection.kind, folders.length, isOffline, isStandardListSelection, listQuery]);
+
+  // Instant online open for unvisited folders/views: if QueryClient has no pages yet
+  // while the live network fetch is in flight, seed page 1 from indexed cache.db tables.
+  useEffect(() => {
+    if (isOffline || !cacheStore || !isStandardListSelection) {
+      return;
+    }
+    if (queryClient.getQueryData(listQueryKey) !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void readCachedMailListPage(cacheStore, {
+      selection: activeSelection,
+      grouping: syncedPrefs.conversationGrouping,
+      sort,
+      accounts,
+      folders,
+    })
+      .then((cachedPage) => {
+        if (
+          cancelled ||
+          cachedPage.items.length === 0 ||
+          queryClient.getQueryData(listQueryKey) !== undefined
+        ) {
+          return;
+        }
+        queryClient.setQueryData<InfiniteData<MailListPageResult, string | undefined>>(
+          listQueryKey,
+          {
+            pages: [cachedPage],
+            pageParams: [undefined],
+          },
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accounts,
+    activeSelection,
+    cacheStore,
+    folders,
+    isOffline,
+    isStandardListSelection,
+    listQueryKey,
+    queryClient,
+    sort,
+    syncedPrefs.conversationGrouping,
+  ]);
+
   const scopeKey = `${selectionKey}:${syncedPrefs.conversationGrouping}`;
 
   const selectedIds = useMemo<ReadonlySet<string>>(
-    () => (scopedSelectedIds.scopeKey === scopeKey ? scopedSelectedIds.ids : new Set()),
+    () => (scopedSelectedIds.scopeKey === scopeKey ? scopedSelectedIds.ids : EMPTY_STRING_SET),
     [scopeKey, scopedSelectedIds],
   );
   const optimisticRemovedIds = useMemo<ReadonlySet<string>>(
     () =>
       scopedOptimisticRemoved.scopeKey === scopeKey
         ? scopedOptimisticRemoved.ids
-        : new Set(),
+        : EMPTY_STRING_SET,
     [scopeKey, scopedOptimisticRemoved],
   );
   const optimisticPatches = useMemo<Readonly<Record<string, OptimisticRowPatch>>>(
     () =>
-      scopedOptimisticPatches.scopeKey === scopeKey ? scopedOptimisticPatches.patches : {},
+      scopedOptimisticPatches.scopeKey === scopeKey
+        ? scopedOptimisticPatches.patches
+        : EMPTY_OPTIMISTIC_PATCHES,
     [scopeKey, scopedOptimisticPatches],
   );
 
@@ -721,9 +906,46 @@ function EmailScreenInner({
     return out;
   }, [listQuery.data?.pages, optimisticPatches, optimisticRemovedIds]);
 
-  const ownMailAddresses = useMemo(
-    () => buildOwnMailAddressSet(accounts, [mobileRuntime?.userProfile?.email]),
+  // Prune optimistically removed IDs once a server refetch confirms they are absent
+  // from the loaded query pages so a later move-back to this mailbox is never hidden.
+  const [prevListPages, setPrevListPages] = useState(listQuery.data?.pages);
+  if (prevListPages !== listQuery.data?.pages) {
+    setPrevListPages(listQuery.data?.pages);
+    if (optimisticRemovedIds.size > 0 && listQuery.data?.pages) {
+      const serverIds = new Set<string>();
+      for (const page of listQuery.data.pages) {
+        for (const row of page.items) {
+          serverIds.add(row.id);
+        }
+      }
+      let changed = false;
+      const retained = new Set<string>();
+      for (const id of optimisticRemovedIds) {
+        if (serverIds.has(id)) {
+          retained.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        setScopedOptimisticRemoved({
+          scopeKey,
+          ids: retained.size > 0 ? retained : EMPTY_STRING_SET,
+        });
+      }
+    }
+  }
+
+  const ownMailAddressesKey = useMemo(
+    () =>
+      [...buildOwnMailAddressSet(accounts, [mobileRuntime?.userProfile?.email])]
+        .sort()
+        .join('\0'),
     [accounts, mobileRuntime?.userProfile?.email],
+  );
+  const ownMailAddresses = useMemo<ReadonlySet<string>>(
+    () => (ownMailAddressesKey ? new Set(ownMailAddressesKey.split('\0')) : EMPTY_STRING_SET),
+    [ownMailAddressesKey],
   );
 
   const senderPhotoBatchKey = useMemo(
@@ -799,12 +1021,29 @@ function EmailScreenInner({
 
   useShellHeaderSlot('email', headerSlot);
 
+  const handleUpstreamMailSync = useCallback(
+    async ({ signal, maxWaitMs, syncEngine }: PullToRefreshUpstreamSyncContext) => {
+      await triggerMailUpstreamSync({
+        apiClient,
+        isOffline,
+        selection: activeSelection,
+        accounts,
+        folders,
+        syncEngine,
+        maxWaitMs,
+        signal,
+      });
+    },
+    [accounts, activeSelection, apiClient, folders, isOffline],
+  );
+
   const handleRefreshMail = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
   }, [queryClient]);
 
-  const { refreshControl } = usePullToRefresh({
+  const { refreshing, onRefresh } = usePullToRefresh({
     testID: 'email-refresh-control',
+    onUpstreamSync: handleUpstreamMailSync,
     onRefresh: handleRefreshMail,
   });
 
@@ -828,6 +1067,8 @@ function EmailScreenInner({
         readonly destinationFolderId?: string;
         readonly wakeAt?: string;
         readonly skipArchiveCheck?: boolean;
+        readonly skipDeleteConfirm?: boolean;
+        readonly clearSelectionOnConfirm?: boolean;
         readonly suppressToast?: boolean;
       },
     ): Promise<boolean> => {
@@ -836,6 +1077,21 @@ function EmailScreenInner({
       }
 
       const targetIds = targets.map((t) => t.id);
+
+      // Require ConfirmSheet confirmation before executing permanent delete (single or bulk).
+      if (
+        actionKind === 'delete' &&
+        !extra?.skipDeleteConfirm &&
+        !isOffline &&
+        apiClient
+      ) {
+        setPermanentDeletePrompt({
+          targets,
+          extra,
+          clearSelection: Boolean(extra?.clearSelectionOnConfirm),
+        });
+        return false;
+      }
 
       // If archiving online in an account with no Archive folder, offer to create it first.
       if (
@@ -853,14 +1109,32 @@ function EmailScreenInner({
           ),
         ];
         if (missingIds.length > 0) {
-          setCreateArchivePrompt({ targets, missingAccountIds: missingIds, extra });
+          setCreateArchivePrompt({
+            targets,
+            missingAccountIds: missingIds,
+            extra,
+            clearSelection: Boolean(extra?.clearSelectionOnConfirm),
+          });
           return false;
         }
       }
-      // Snapshot ALL thread message_ids in grouped mode (from query cache or conversation endpoint)
-      // rather than acting only on latest_message_id.
+      // For permanent delete in a grouped Trash/Spam folder, send conversation_ids +
+      // folder_id (matching Web) so the server atomically removes every message in
+      // that folder without failing when other messages of the thread live elsewhere.
+      const scopeFolderId =
+        activeSelection.kind === 'folder' ? activeSelection.id : undefined;
+      const deleteConversationIdSet = new Set<string>();
       const resolvedMessageIdSet = new Set<string>();
       for (const target of targets) {
+        if (
+          actionKind === 'delete' &&
+          target.mode === 'grouped' &&
+          target.threadId &&
+          scopeFolderId
+        ) {
+          deleteConversationIdSet.add(target.threadId);
+          continue;
+        }
         let ids: readonly string[] = target.messageIds;
         if (target.mode === 'grouped' && target.messageCount > ids.length && target.threadId) {
           const cachedConv = queryClient.getQueryData<{
@@ -889,9 +1163,13 @@ function EmailScreenInner({
         }
       }
       const messageIds = [...resolvedMessageIdSet];
+      const conversationIds = [...deleteConversationIdSet];
       const result = await executeMailTriageAction({
         actionKind,
         messageIds,
+        ...(conversationIds.length > 0
+          ? { conversationIds, folderId: scopeFolderId }
+          : {}),
         destinationFolderId: extra?.destinationFolderId,
         wakeAt: extra?.wakeAt,
         displayLabel:
@@ -1160,12 +1438,15 @@ function EmailScreenInner({
         await ensureArchiveFolderForAccount(apiClient, accountId, folders);
       }
       await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
-      const { targets, extra } = createArchivePrompt;
+      const { targets, extra, clearSelection } = createArchivePrompt;
       setCreateArchivePrompt(null);
-      await applyTriageToItems(targets, 'archive', {
+      const ok = await applyTriageToItems(targets, 'archive', {
         ...extra,
         skipArchiveCheck: true,
       });
+      if (ok && clearSelection) {
+        setSelectedIds(new Set());
+      }
     } catch (err) {
       showToast({
         message: err instanceof Error ? err.message : 'Could not create Archive folder.',
@@ -1175,7 +1456,36 @@ function EmailScreenInner({
     } finally {
       setCreateArchiveBusy(false);
     }
-  }, [apiClient, applyTriageToItems, createArchivePrompt, folders, queryClient]);
+  }, [apiClient, applyTriageToItems, createArchivePrompt, folders, queryClient, setSelectedIds]);
+
+  const handleConfirmPermanentDelete = useCallback(async () => {
+    if (!permanentDeletePrompt) {
+      return;
+    }
+    const prompt = permanentDeletePrompt;
+    setPermanentDeleteBusy(true);
+    try {
+      const ok = await applyTriageToItems(prompt.targets, 'delete', {
+        ...prompt.extra,
+        skipDeleteConfirm: true,
+      });
+      if (ok && prompt.clearSelection) {
+        setSelectedIds(new Set());
+      }
+    } catch (err) {
+      showToast({
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not delete permanently.',
+        tone: 'error',
+      });
+      bumpRowResetVersions(prompt.targets.map((t) => t.id));
+    } finally {
+      setPermanentDeleteBusy(false);
+      setPermanentDeletePrompt(null);
+    }
+  }, [applyTriageToItems, bumpRowResetVersions, permanentDeletePrompt, setSelectedIds]);
 
   const handleDiscardDraftItem = useCallback(
     async (draftItem: MailDraftsViewItem): Promise<boolean> => {
@@ -1195,23 +1505,17 @@ function EmailScreenInner({
           }
           showToast({ message: 'Discarded draft' });
         } else {
-          const res = await executeMailTriageAction({
-            actionKind: 'trash',
-            messageIds: [draftItem.id],
-            displayLabel: draftItem.subject || '(No subject)',
-            isOffline,
-            queueEngine,
-            apiClient,
+          const res = await apiClient.POST('/api/v1/mail/drafts/discard', {
+            body: { message_ids: [draftItem.id] },
           });
-          if (res.status === 'error' || res.status === 'offline_blocked') {
-            showToast({ message: res.message, tone: 'error' });
-            bumpRowResetVersions([draftKey]);
-            return false;
+          if (!res.response.ok) {
+            if (res.response.status === 404) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            }
+            const detail = (res.error as { detail?: string } | undefined)?.detail;
+            throw new Error(detail || `Could not discard draft (${res.response.status}).`);
           }
-          showTrashToast({
-            title: draftItem.subject || '(No subject)',
-            singularLabel: 'draft',
-          });
+          showToast({ message: 'Discarded draft' });
         }
         void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
         return true;
@@ -1224,7 +1528,7 @@ function EmailScreenInner({
         return false;
       }
     },
-    [apiClient, bumpRowResetVersions, isOffline, queryClient, queueEngine],
+    [apiClient, bumpRowResetVersions, isOffline, queryClient],
   );
 
   const handleSelectItem = useCallback(
@@ -1294,8 +1598,15 @@ function EmailScreenInner({
       const targets = extra?.targetItem
         ? [extra.targetItem]
         : visibleItems.filter((item) => selectedIds.has(item.id));
-      void applyTriageToItems(targets, actionKind, extra).then(() => {
-        if (!extra?.targetItem) {
+      if (!extra?.targetItem && targets.length === 0) {
+        setSelectedIds(new Set());
+        return;
+      }
+      void applyTriageToItems(targets, actionKind, {
+        ...extra,
+        clearSelectionOnConfirm: !extra?.targetItem,
+      }).then((executed) => {
+        if (executed && !extra?.targetItem) {
           setSelectedIds(new Set());
         }
       });
@@ -1648,6 +1959,17 @@ function EmailScreenInner({
     openBrowser: openWebBrowser,
   });
 
+  const handleEmptyFolder = useCallback(
+    async (folderId: string) => {
+      if (!apiClient) {
+        throw new Error('Not connected to Outpost server.');
+      }
+      await emptyTrashOrSpamFolder(apiClient, folderId, isOffline);
+      await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
   const drawerContent = (
     <EmailDrawerContent
       selection={activeSelection}
@@ -1688,17 +2010,211 @@ function EmailScreenInner({
         await deleteCustomMailFolder(apiClient, folderId);
         await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
       }}
-      onEmptyFolder={async (folderId) => {
-        if (!apiClient) {
-          return;
-        }
-        await emptyTrashOrSpamFolder(apiClient, folderId, isOffline);
-        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-      }}
+      onEmptyFolder={handleEmptyFolder}
       onOpenWebReconnect={(url) => {
         void handleOpenExternalUrl(url);
       }}
     />
+  );
+
+  const {
+    hasNextPage: listHasNextPage,
+    isFetchingNextPage: listIsFetchingNextPage,
+    fetchNextPage: fetchNextListPage,
+  } = listQuery;
+
+  const handleLoadMore = useCallback(() => {
+    if (listHasNextPage && !listIsFetchingNextPage) {
+      void fetchNextListPage();
+    }
+  }, [fetchNextListPage, listHasNextPage, listIsFetchingNextPage]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(EMPTY_STRING_SET);
+  }, [setSelectedIds]);
+
+  const handleSelectAll = useCallback(() => {
+    setSelectedIds(new Set(visibleItems.map((i) => i.id)));
+  }, [setSelectedIds, visibleItems]);
+
+  const handleOpenDraft = useCallback((draftId: string, accountId: string) => {
+    openComposer({ mode: 'draft', draftId, accountId, source: 'draft' });
+  }, []);
+
+  const handleOpenFollowUp = useCallback((followUp: MailFollowUpResource) => {
+    if (followUp.thread_id) {
+      setSelectedItemId(followUp.thread_id);
+      setExplicitDetailTarget({
+        id: followUp.thread_id,
+        mode: 'grouped',
+        threadId: followUp.thread_id,
+        messageId: followUp.sent_message_id || undefined,
+      });
+      setDetailOpen(true);
+    } else if (followUp.sent_message_id) {
+      setSelectedItemId(followUp.sent_message_id);
+      setExplicitDetailTarget({
+        id: followUp.sent_message_id,
+        mode: 'flat',
+        messageId: followUp.sent_message_id,
+      });
+      setDetailOpen(true);
+    } else {
+      showToast({ message: 'Sent message is still syncing to your account.' });
+    }
+  }, []);
+
+  const handleOpenScheduled = useCallback(
+    (outboxItem: MailOutboxResource) => {
+      if (outboxItem.calendar) {
+        showToast({ message: 'Calendar invitation sends cannot be edited as drafts.' });
+        return;
+      }
+      if (isOffline || !apiClient) {
+        showToast({
+          message: 'Connect to edit or cancel scheduled messages.',
+          tone: 'error',
+        });
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/outbox/{id}/undo', {
+          params: { path: { id: outboxItem.id } },
+        })
+        .then((res) => {
+          if (res.response.ok && res.data?.id) {
+            void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            openComposer({
+              mode: 'draft',
+              draftId: res.data.id,
+              accountId: res.data.account_id,
+              source: 'draft',
+            });
+          } else {
+            showToast({
+              message: 'This scheduled message can no longer be edited.',
+              tone: 'error',
+            });
+          }
+        })
+        .catch(() => {
+          showToast({
+            message: 'Could not reopen scheduled message.',
+            tone: 'error',
+          });
+        });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleOpenOutbox = useCallback(
+    (outboxItem: MailOutboxResource) => {
+      if (outboxItem.calendar) {
+        showToast({ message: 'Calendar invitation is waiting in Outbox.' });
+        return;
+      }
+      if (isOffline || !apiClient) {
+        showToast({
+          message: 'Connect to inspect or cancel server Outbox messages.',
+          tone: 'error',
+        });
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/outbox/{id}/undo', {
+          params: { path: { id: outboxItem.id } },
+        })
+        .then((res) => {
+          if (res.response.ok && res.data?.id) {
+            void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+            openComposer({
+              mode: 'draft',
+              draftId: res.data.id,
+              accountId: res.data.account_id,
+              source: 'draft',
+            });
+          } else {
+            showToast({
+              message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
+              tone: outboxItem.last_error ? 'error' : 'neutral',
+            });
+          }
+        })
+        .catch(() => {
+          showToast({
+            message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
+            tone: 'error',
+          });
+        });
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleSingleReply = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'reply'),
+    [handleSingleCompose],
+  );
+  const handleSingleReplyAll = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'reply_all'),
+    [handleSingleCompose],
+  );
+  const handleSingleForward = useCallback(
+    (item: EmailListItem) => handleSingleCompose(item, 'forward'),
+    [handleSingleCompose],
+  );
+  const handleSingleAddToCalendarPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSingleAddToCalendar(item);
+    },
+    [handleSingleAddToCalendar],
+  );
+  const handleSingleToggleVipPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSingleToggleVip(item);
+    },
+    [handleSingleToggleVip],
+  );
+  const handleSinglePrintPress = useCallback(
+    (item: EmailListItem) => {
+      void handleSinglePrint(item);
+    },
+    [handleSinglePrint],
+  );
+  const handleOpenWaitingToSend = useCallback(
+    () => handleSelectMailbox({ kind: 'waiting_to_send' }),
+    [handleSelectMailbox],
+  );
+  const handleCompleteFollowUp = useCallback(
+    (followUpId: string) => {
+      if (!apiClient) {
+        return;
+      }
+      void apiClient
+        .POST('/api/v1/mail/follow-ups/{id}/done', {
+          params: { path: { id: followUpId } },
+        })
+        .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+    },
+    [apiClient, queryClient],
+  );
+  const handleCancelFollowUp = useCallback(
+    (followUpId: string) => {
+      if (!apiClient) {
+        return;
+      }
+      void apiClient
+        .DELETE('/api/v1/mail/follow-ups/{id}', {
+          params: { path: { id: followUpId } },
+        })
+        .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+    },
+    [apiClient, queryClient],
+  );
+  const handleOpenWebReconnect = useCallback(
+    (url: string) => {
+      void handleOpenExternalUrl(url);
+    },
+    [handleOpenExternalUrl],
   );
 
   const listPane = (
@@ -1708,11 +2224,11 @@ function EmailScreenInner({
       accounts={accounts}
       folders={folders}
       views={views}
-      draftsViewItems={draftsViewQuery.data?.items ?? []}
-      scheduledItems={scheduledQuery.data?.items ?? []}
-      serverOutboxItems={outboxQuery.data ?? []}
-      followUpsDue={followUpsQuery.data?.due ?? []}
-      followUpsWaiting={followUpsQuery.data?.waiting ?? []}
+      draftsViewItems={draftsViewQuery.data?.items ?? EMPTY_DRAFTS_VIEW_ITEMS}
+      scheduledItems={scheduledQuery.data?.items ?? EMPTY_OUTBOX_ITEMS}
+      serverOutboxItems={outboxQuery.data ?? EMPTY_OUTBOX_ITEMS}
+      followUpsDue={followUpsQuery.data?.due ?? EMPTY_FOLLOW_UP_ITEMS}
+      followUpsWaiting={followUpsQuery.data?.waiting ?? EMPTY_FOLLOW_UP_ITEMS}
       waitingToSendItems={waitingToSendItems}
       senderPhotos={safeSenderPhotos}
       ownAddresses={ownMailAddresses}
@@ -1730,164 +2246,45 @@ function EmailScreenInner({
       hasMore={Boolean(listQuery.hasNextPage)}
       rowResetVersions={rowResetVersions}
       vipEmails={vipEmails}
-      refreshControl={refreshControl}
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      refreshControlTestID="email-refresh-control"
       now={now}
       weekStart={
         prefsQuery.data?.calendar_week_start === 'monday' ? 'monday' : 'sunday'
       }
       timeZone={prefsQuery.data?.calendar_timezone || undefined}
-      onLoadMore={() => {
-        if (listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
-          void listQuery.fetchNextPage();
-        }
-      }}
+      onLoadMore={handleLoadMore}
       onSelectItem={handleSelectItem}
       onToggleCheck={handleToggleCheck}
       onLongPressItem={handleLongPressItem}
-      onClearSelection={() => setSelectedIds(new Set())}
-      onSelectAll={() => setSelectedIds(new Set(visibleItems.map((i) => i.id)))}
-      onOpenDraft={(draftId, accountId) =>
-        openComposer({ mode: 'draft', draftId, accountId, source: 'draft' })
-      }
-      onDiscardDraftItem={(draftItem) => handleDiscardDraftItem(draftItem)}
-      onOpenFollowUp={(followUp) => {
-        if (followUp.thread_id) {
-          setSelectedItemId(followUp.thread_id);
-          setExplicitDetailTarget({
-            id: followUp.thread_id,
-            mode: 'grouped',
-            threadId: followUp.thread_id,
-            messageId: followUp.sent_message_id || undefined,
-          });
-          setDetailOpen(true);
-        } else if (followUp.sent_message_id) {
-          setSelectedItemId(followUp.sent_message_id);
-          setExplicitDetailTarget({
-            id: followUp.sent_message_id,
-            mode: 'flat',
-            messageId: followUp.sent_message_id,
-          });
-          setDetailOpen(true);
-        } else {
-          showToast({ message: 'Sent message is still syncing to your account.' });
-        }
-      }}
-      onOpenScheduled={(outboxItem) => {
-        if (outboxItem.calendar) {
-          showToast({ message: 'Calendar invitation sends cannot be edited as drafts.' });
-          return;
-        }
-        if (isOffline || !apiClient) {
-          showToast({
-            message: 'Connect to edit or cancel scheduled messages.',
-            tone: 'error',
-          });
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/outbox/{id}/undo', {
-            params: { path: { id: outboxItem.id } },
-          })
-          .then((res) => {
-            if (res.response.ok && res.data?.id) {
-              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-              openComposer({
-                mode: 'draft',
-                draftId: res.data.id,
-                accountId: res.data.account_id,
-                source: 'draft',
-              });
-            } else {
-              showToast({
-                message: 'This scheduled message can no longer be edited.',
-                tone: 'error',
-              });
-            }
-          })
-          .catch(() => {
-            showToast({
-              message: 'Could not reopen scheduled message.',
-              tone: 'error',
-            });
-          });
-      }}
-      onOpenOutbox={(outboxItem) => {
-        if (outboxItem.calendar) {
-          showToast({ message: 'Calendar invitation is waiting in Outbox.' });
-          return;
-        }
-        if (isOffline || !apiClient) {
-          showToast({
-            message: 'Connect to inspect or cancel server Outbox messages.',
-            tone: 'error',
-          });
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/outbox/{id}/undo', {
-            params: { path: { id: outboxItem.id } },
-          })
-          .then((res) => {
-            if (res.response.ok && res.data?.id) {
-              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
-              openComposer({
-                mode: 'draft',
-                draftId: res.data.id,
-                accountId: res.data.account_id,
-                source: 'draft',
-              });
-            } else {
-              showToast({
-                message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
-                tone: outboxItem.last_error ? 'error' : 'neutral',
-              });
-            }
-          })
-          .catch(() => {
-            showToast({
-              message: outboxItem.last_error || `Outbox status: ${outboxItem.status}`,
-              tone: 'error',
-            });
-          });
-      }}
+      onClearSelection={handleClearSelection}
+      onSelectAll={handleSelectAll}
+      onOpenDraft={handleOpenDraft}
+      onDiscardDraftItem={handleDiscardDraftItem}
+      onOpenFollowUp={handleOpenFollowUp}
+      onOpenScheduled={handleOpenScheduled}
+      onOpenOutbox={handleOpenOutbox}
       onExecuteSwipeAction={handleExecuteSwipeAction}
       onBulkAction={handleBulkAction}
-      onSingleReply={(item) => handleSingleCompose(item, 'reply')}
-      onSingleReplyAll={(item) => handleSingleCompose(item, 'reply_all')}
-      onSingleForward={(item) => handleSingleCompose(item, 'forward')}
+      onSingleReply={handleSingleReply}
+      onSingleReplyAll={handleSingleReplyAll}
+      onSingleForward={handleSingleForward}
       onSingleAddToTasks={handleSingleAddToTasks}
-      onSingleAddToCalendar={(item) => void handleSingleAddToCalendar(item)}
-      onSingleToggleVip={(item) => void handleSingleToggleVip(item)}
-      onSinglePrint={(item) => void handleSinglePrint(item)}
+      onSingleAddToCalendar={handleSingleAddToCalendarPress}
+      onSingleToggleVip={handleSingleToggleVipPress}
+      onSinglePrint={handleSinglePrintPress}
       onApplyViewOverride={handleApplyViewOverride}
-      onOpenWaitingToSend={() => handleSelectMailbox({ kind: 'waiting_to_send' })}
+      onOpenWaitingToSend={handleOpenWaitingToSend}
       onCancelWaitingToSend={handleCancelWaitingToSend}
       onEditWaitingToSend={handleEditWaitingToSend}
       onConfirmExpiredWaitingToSend={handleConfirmExpiredWaitingToSend}
       onConfirmCalendarWaitingToSend={handleConfirmCalendarWaitingToSend}
-      onCompleteFollowUp={(followUpId) => {
-        if (!apiClient) {
-          return;
-        }
-        void apiClient
-          .POST('/api/v1/mail/follow-ups/{id}/done', {
-            params: { path: { id: followUpId } },
-          })
-          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
-      }}
-      onCancelFollowUp={(followUpId) => {
-        if (!apiClient) {
-          return;
-        }
-        void apiClient
-          .DELETE('/api/v1/mail/follow-ups/{id}', {
-            params: { path: { id: followUpId } },
-          })
-          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
-      }}
-      onOpenWebReconnect={(url) => {
-        void handleOpenExternalUrl(url);
-      }}
+      onCompleteFollowUp={handleCompleteFollowUp}
+      onCancelFollowUp={handleCancelFollowUp}
+      onOpenWebReconnect={handleOpenWebReconnect}
+      capabilities={capabilities}
+      onEmptyFolder={handleEmptyFolder}
     />
   );
 
@@ -1921,6 +2318,7 @@ function EmailScreenInner({
             messageId={selectedItem.latestMessageId}
             item={selectedItem}
             senderPhotos={safeSenderPhotos}
+            folderId={activeSelection.kind === 'folder' ? activeSelection.id : undefined}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -1957,6 +2355,7 @@ function EmailScreenInner({
             threadId={explicitDetailTarget.threadId}
             messageId={explicitDetailTarget.messageId}
             senderPhotos={safeSenderPhotos}
+            folderId={activeSelection.kind === 'folder' ? activeSelection.id : undefined}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -1971,6 +2370,12 @@ function EmailScreenInner({
             cacheStore={cacheStore}
             instanceUrl={instanceUrl}
             isOffline={isOffline}
+            onClose={() => {
+              setExplicitDetailTarget(null);
+              if (isPhoneLayout) {
+                setDetailOpen(false);
+              }
+            }}
             onApplyViewOverride={(viewId, action, msgIds) =>
               handleApplyViewOverride(viewId, action, msgIds)
             }
@@ -1991,6 +2396,27 @@ function EmailScreenInner({
       })
       .join(', ');
   }, [accounts, createArchivePrompt]);
+
+  const permanentDeleteCopy = useMemo(() => {
+    if (!permanentDeletePrompt || permanentDeletePrompt.targets.length === 0) {
+      return { title: 'Delete permanently?', message: '' };
+    }
+    const count = permanentDeletePrompt.targets.length;
+    const noun =
+      permanentDeletePrompt.targets[0]?.mode === 'grouped'
+        ? 'conversation'
+        : 'message';
+    if (count === 1) {
+      return {
+        title: `Delete ${noun} permanently?`,
+        message: `This ${noun} will be permanently deleted. This cannot be undone.`,
+      };
+    }
+    return {
+      title: `Delete ${count} ${noun}s permanently?`,
+      message: `These ${count} ${noun}s will be permanently deleted. This cannot be undone.`,
+    };
+  }, [permanentDeletePrompt]);
 
   return (
     <View style={styles.root}>
@@ -2033,6 +2459,31 @@ function EmailScreenInner({
         testID="email-create-archive"
         sheetTestID="email-create-archive-dialog"
         backdropAccessibilityLabel="Close create archive prompt"
+        tabletMaxWidth={380}
+      />
+
+      <ConfirmSheet
+        visible={permanentDeletePrompt !== null}
+        destructive
+        title={permanentDeleteCopy.title}
+        message={permanentDeleteCopy.message}
+        confirmLabel="Delete permanently"
+        cancelLabel="Cancel"
+        busy={permanentDeleteBusy}
+        confirmDisabled={isOffline}
+        onConfirm={() => void handleConfirmPermanentDelete()}
+        onDismiss={() => {
+          if (permanentDeleteBusy) {
+            return;
+          }
+          if (permanentDeletePrompt) {
+            bumpRowResetVersions(permanentDeletePrompt.targets.map((t) => t.id));
+          }
+          setPermanentDeletePrompt(null);
+        }}
+        testID="email-permanent-delete-confirm"
+        sheetTestID="email-permanent-delete-confirm-dialog"
+        backdropAccessibilityLabel="Close permanent delete confirmation"
         tabletMaxWidth={380}
       />
 

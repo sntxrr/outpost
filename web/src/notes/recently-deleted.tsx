@@ -148,25 +148,25 @@ export function RecentlyDeletedList({ userID, notesPath, canDelete, onRestored }
     onSuccess: (queued, item) => {
       setPurging(undefined);
       void refresh();
-      showToast({ message: queued ? 'Deletion queued in Activity & Uploads.' : `Deleted “${displayName(item)}” permanently` });
+      showToast({ message: queued ? `Deleting “${displayName(item)}” permanently…` : `Deleted “${displayName(item)}” permanently` });
     },
   });
 
-  if (query.isPending || (loadingAll && items.length === 0)) return <p className="notes-list-status">Loading recently deleted notes…</p>;
+  if (query.isPending || (loadingAll && items.length === 0)) return <p className="notes-list-status">Loading Trash…</p>;
   if (isIndexing(query.error) && !query.data) return <p className="notes-list-status">Indexing notes…</p>;
   if (query.isError && !query.data) return (
-    <button type="button" className="secondary-button" onClick={() => void query.refetch()}>Reload recently deleted notes</button>
+    <button type="button" className="secondary-button" onClick={() => void query.refetch()}>Reload Trash</button>
   );
 
   return (
     <>
       <p className="notes-deleted-hint">Deleted notes stay here for {retention} days, then are removed for good.</p>
-      {items.length === 0 && !query.hasNextPage ? <p className="notes-list-status">No recently deleted notes</p> : items.length > 0 && (
+      {items.length === 0 && !query.hasNextPage ? <p className="notes-list-status">Trash is empty.</p> : items.length > 0 && (
         <ContextMenu<DeletedMenuTarget>
           triggerClassName="notes-list-context"
           actions={deletedMenuActions}
           markTarget
-          label={(state) => (state ? `Actions for ${state.target.name}` : 'Recently deleted actions')}
+          label={(state) => (state ? `Actions for ${state.target.name}` : 'Trash actions')}
           resolveTarget={(event) => {
             if (!canDelete) return null;
             const target = event.target;

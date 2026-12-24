@@ -59,7 +59,16 @@ export function FolderDialog({
   if (state.kind === 'empty') {
     const current = folders?.find((f) => f.id === state.folder.id) ?? state.folder;
     const draftCount = current.role === 'drafts' ? (draftsAccountCounts?.[current.account_id] ?? current.total_count) : undefined;
-    return <EmptyFolderDialog userID={userID} folder={current} draftCount={draftCount} onEmptied={onEmptied} onClose={onClose} />;
+    return (
+      <EmptyFolderDialog
+        userID={userID}
+        folder={current}
+        accountName={state.accountName}
+        draftCount={draftCount}
+        onEmptied={onEmptied}
+        onClose={onClose}
+      />
+    );
   }
   return <NameFolderDialog userID={userID} state={state} onClose={onClose} />;
 }
@@ -163,7 +172,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
       role="alertdialog"
     >
       <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
-      <h1 id={titleID}>Delete “{folderLabel(folder)}”?</h1>
+      <h1 id={titleID}>Delete “{folderLabel(folder)}” permanently?</h1>
       {hasMail ? (
         <p>
           This folder has {count === 1 ? '1 message' : `${count} messages`}. Move {count === 1 ? 'it' : 'them'} to
@@ -188,7 +197,7 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
             disabled={del.isPending}
             onClick={() => del.mutate(folder.id, { onSuccess: () => modal.closeDialog() })}
           >
-            {del.isPending ? 'Deleting…' : 'Delete folder'}
+            {del.isPending ? 'Deleting…' : 'Delete folder permanently'}
           </button>
         )}
       </div>
@@ -199,12 +208,14 @@ function DeleteFolderDialog({ userID, folder, onClose }: { userID: string; folde
 function EmptyFolderDialog({
   userID,
   folder,
+  accountName,
   draftCount,
   onEmptied,
   onClose,
 }: {
   userID: string;
   folder: MailFolder;
+  accountName?: string;
   draftCount?: number;
   onEmptied?: (folder: MailFolder) => void;
   onClose: () => void;
@@ -215,6 +226,7 @@ function EmptyFolderDialog({
   const isDrafts = folder.role === 'drafts';
   const roleLabel = folder.role === 'spam' ? 'Spam' : isDrafts ? 'Drafts' : 'Trash';
   const actionLabel = `Empty ${roleLabel}`;
+  const accountSuffix = accountName ? ` for ${accountName}` : '';
   const count = isDrafts ? (draftCount ?? folder.total_count) : folder.total_count;
   const isEmpty = count === 0;
   return (
@@ -226,16 +238,16 @@ function EmptyFolderDialog({
       role="alertdialog"
     >
       <div className={PHONE_OVERLAY_CLASSES.handle} aria-hidden="true" data-testid="mail-folder-dialog-handle" />
-      <h1 id={titleID}>{actionLabel}?</h1>
+      <h1 id={titleID}>{actionLabel}{accountSuffix}?</h1>
       {isEmpty ? (
-        <p>{roleLabel} is already empty.</p>
+        <p>{roleLabel}{accountSuffix} is already empty.</p>
       ) : isDrafts ? (
         <p>
-          Permanently discard {count === 1 ? '1 draft' : `all ${count} drafts`} in Drafts? This can’t be undone.
+          Permanently discard {count === 1 ? '1 draft' : `all ${count} drafts`} in Drafts{accountSuffix}? This can’t be undone.
         </p>
       ) : (
         <p>
-          Permanently delete {count === 1 ? '1 message' : `all ${count} messages`} in {roleLabel}? This can’t be undone.
+          Permanently delete {count === 1 ? '1 message' : `all ${count} messages`} in {roleLabel}{accountSuffix}? This can’t be undone.
         </p>
       )}
       {empty.isError && (

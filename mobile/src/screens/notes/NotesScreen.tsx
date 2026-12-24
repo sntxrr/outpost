@@ -27,6 +27,7 @@ import {
 } from '@/shares';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
 import { ConfirmSheet, TwoPaneLayout, showToast, showTrashToast } from '@/surfaces';
+import { setTabFocused } from '@/sync';
 import { useTheme } from '@/theme';
 
 import { NotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
@@ -312,6 +313,12 @@ function NotesScreenInner({
   // ---------------------------------------------------------------------------
 
   const isRouteActive = useIsShellRouteActive('notes');
+  useEffect(() => {
+    setTabFocused('notes', isRouteActive);
+    return () => {
+      setTabFocused('notes', false);
+    };
+  }, [isRouteActive]);
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -756,7 +763,8 @@ function NotesScreenInner({
           rememberScope(ALL_NOTES_SCOPE);
         }
         if (queuedJob) {
-          notify('Delete queued in Activity & Uploads.');
+          const folderName = folder.name.trim();
+          notify(folderName ? `Moving "${folderName}" to Trash…` : 'Moving 1 folder to Trash…');
           return;
         }
         showTrashToast({
@@ -786,7 +794,7 @@ function NotesScreenInner({
       setTrashBusyId(item.id);
       try {
         const { queued } = await restoreDeletedNote(ctx, item);
-        notify(queued ? 'Restore queued in Activity & Uploads.' : 'Restored');
+        notify(queued ? 'Restoring…' : 'Restored');
         await trashQuery.refetch();
       } catch (error) {
         notify(errorMessage(error, 'Could not restore.'), true);
@@ -804,7 +812,7 @@ function NotesScreenInner({
         await deleteNoteForever(ctx, item);
         await trashQuery.refetch();
       } catch (error) {
-        notify(errorMessage(error, 'Could not delete forever.'), true);
+        notify(errorMessage(error, 'Could not delete permanently.'), true);
       } finally {
         setTrashBusyId(null);
       }
@@ -830,7 +838,7 @@ function NotesScreenInner({
       return 'Scratchpad';
     }
     if (scopeId === RECENTLY_DELETED_SCOPE) {
-      return 'Recently deleted';
+      return 'Trash';
     }
     return foldersById.get(scopeId)?.name ?? 'Notes';
   }, [foldersById, scopeId]);

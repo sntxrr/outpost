@@ -1,5 +1,5 @@
 import type { OutpostApiClient, components } from '@outpost/api-client';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo } from 'react';
 
 import { hasCapability, MOBILE_CAPABILITIES, type CapabilitySource } from '@/auth/capabilities';
@@ -684,7 +684,7 @@ export async function fetchNotesTrash(
     if (!result.response.ok || !result.data) {
       throw new NotesRequestError(
         result.response.status,
-        notesProblemMessage(result.error, 'Could not load Recently deleted.'),
+        notesProblemMessage(result.error, 'Could not load Trash.'),
       );
     }
     retentionDays = result.data.retention_days;
@@ -721,7 +721,7 @@ export const NOTES_QUERY_KEYS = {
   preferences: ['me', 'preferences'] as const,
 };
 
-const FOLDERS_SNAPSHOT_KEY = 'notes.folders_snapshot';
+export const NOTES_FOLDERS_SNAPSHOT_KEY = 'notes.folders_snapshot';
 
 // -----------------------------------------------------------------------------
 // Library hook
@@ -778,6 +778,7 @@ export function useNotesLibrary({
   capabilities: explicitCapabilities,
 }: UseNotesLibraryOptions): NotesLibrary {
   const coreRuntime = useOptionalCoreRuntime();
+  const queryClient = useQueryClient();
   const live = !isOffline && apiClient !== null;
 
   const sessionState = coreRuntime?.authSession.state;
@@ -819,19 +820,30 @@ export function useNotesLibrary({
   const sort: NotesSort = preferencesQuery.data?.notes_sort ?? 'modified';
   const layout: NotesLayout = preferencesQuery.data?.notes_layout ?? 'comfortable';
 
+  const foldersSnapshotQuery = useQuery<NoteFolderList | null>({
+    queryKey: [...NOTES_QUERY_KEYS.folders, 'snapshot'],
+    networkMode: 'always',
+    enabled: cacheStore !== null,
+    queryFn: async () =>
+      cacheStore
+        ? await cacheStore.getValue<NoteFolderList>(NOTES_FOLDERS_SNAPSHOT_KEY).catch(() => null)
+        : null,
+  });
+
   const foldersQuery = useQuery<NoteFolderList | null>({
     queryKey: [...NOTES_QUERY_KEYS.folders, live ? 'live' : 'offline'],
     networkMode: 'always',
     enabled: live || cacheStore !== null,
     queryFn: async ({ signal }) => {
       const readSnapshot = async () =>
-        cacheStore ? await cacheStore.getValue<NoteFolderList>(FOLDERS_SNAPSHOT_KEY) : null;
+        cacheStore ? await cacheStore.getValue<NoteFolderList>(NOTES_FOLDERS_SNAPSHOT_KEY) : null;
       if (!live) {
         return readSnapshot();
       }
       try {
         const list = await fetchNoteFolderTree(apiClient!, signal);
-        await cacheStore?.setValue(FOLDERS_SNAPSHOT_KEY, list).catch(() => undefined);
+        await cacheStore?.setValue(NOTES_FOLDERS_SNAPSHOT_KEY, list).catch(() => undefined);
+        queryClient.setQueryData([...NOTES_QUERY_KEYS.folders, 'snapshot'], list);
         return list;
       } catch (error) {
         if (isLikelyNotesNetworkError(error)) {
@@ -885,22 +897,42 @@ export function useNotesLibrary({
   const liveFailedOffline =
     liveListQuery.isError && isLikelyNotesNetworkError(liveListQuery.error);
   const useOfflineRows = !live || liveFailedOffline;
+  const hasLiveListData = live && !liveFailedOffline && liveListQuery.data !== undefined;
   const source: 'live' | 'offline' = live && !liveFailedOffline ? 'live' : 'offline';
+
+  const offlineScopedRows = useMemo<NoteListItem[]>(() => {
+    if (scopeId === SCRATCHPAD_SCOPE || scopeId === RECENTLY_DELETED_SCOPE) {
+      return [];
+    }
+    const filtered = filterNoteItemsForScope(
+      offlineItems ?? [],
+      scopeId,
+      scopeId === RECENT_NOTES_SCOPE ? [] : tags,
+    );
+    if (scopeId === RECENT_NOTES_SCOPE) {
+      return [...filtered].sort(compareNotesByRecent);
+    }
+    return sortNoteItems(filtered, sort);
+  }, [offlineItems, scopeId, sort, tags]);
+
+  // Instant cache-open even when online: while the live list request is still in flight
+  // (cold start or switching folder/tag/Recent/Pinned), show cached rows from `cache.db`
+  // immediately when this scope has cached items, and reconcile quietly once the server
+  // responds. Undownloaded/empty scopes stay in loading state until the server confirms.
+  const useCachedWhileLoading =
+    !useOfflineRows &&
+    !hasLiveListData &&
+    !liveListQuery.isError &&
+    cacheStore !== null &&
+    offlineItems !== undefined &&
+    offlineScopedRows.length > 0;
 
   const notes = useMemo<NoteListItem[]>(() => {
     if (scopeId === SCRATCHPAD_SCOPE || scopeId === RECENTLY_DELETED_SCOPE) {
       return [];
     }
-    if (useOfflineRows) {
-      const filtered = filterNoteItemsForScope(
-        offlineItems ?? [],
-        scopeId,
-        scopeId === RECENT_NOTES_SCOPE ? [] : tags,
-      );
-      if (scopeId === RECENT_NOTES_SCOPE) {
-        return [...filtered].sort(compareNotesByRecent);
-      }
-      return sortNoteItems(filtered, sort);
+    if (useOfflineRows || useCachedWhileLoading) {
+      return offlineScopedRows;
     }
     const tagsById = new Map((offlineItems ?? []).map((item) => [item.id, item.tags] as const));
     // A note that moved across a page boundary between fetches shows once.
@@ -910,32 +942,45 @@ export function useNotesLibrary({
       .filter((note) => !seen.has(note.id) && Boolean(seen.add(note.id)))
       .map((note) => noteItemFromListed(note, tagsById));
     return orderNotesForScope(rows, scopeId, serverRecent);
-  }, [liveListQuery.data, offlineItems, scopeId, serverRecent, sort, tags, useOfflineRows]);
+  }, [
+    liveListQuery.data,
+    offlineItems,
+    offlineScopedRows,
+    scopeId,
+    serverRecent,
+    useCachedWhileLoading,
+    useOfflineRows,
+  ]);
 
-  const savedFolders = foldersQuery.data?.items ?? null;
-  const foldersSnapshotLoading = foldersQuery.isLoading;
+  const effectiveFolderList =
+    live && !liveFailedOffline && foldersQuery.data
+      ? foldersQuery.data
+      : (foldersSnapshotQuery.data ?? foldersQuery.data ?? null);
+  const savedFolders = effectiveFolderList?.items ?? null;
+  const foldersSnapshotLoading =
+    cacheStore !== null ? foldersSnapshotQuery.isLoading : foldersQuery.isLoading;
   const folders = useMemo<readonly NoteFolder[] | null>(() => {
     if (savedFolders) {
       return savedFolders;
     }
     // Rebuild from note paths only once the saved snapshot has been read and
     // came back empty; deriving earlier would drop empty folders for a moment.
-    if (!live && !foldersSnapshotLoading && offlineItems && offlineItems.length > 0) {
+    if (!foldersSnapshotLoading && offlineItems && offlineItems.length > 0) {
       return deriveNoteFoldersFromItems(offlineItems);
     }
     return null;
-  }, [foldersSnapshotLoading, live, offlineItems, savedFolders]);
+  }, [foldersSnapshotLoading, offlineItems, savedFolders]);
   const foldersById = useMemo(
     () => new Map((folders ?? []).map((folder) => [folder.id, folder] as const)),
     [folders],
   );
 
   const counts = useMemo<NoteCounts>(() => {
-    if (live && foldersQuery.data && !liveFailedOffline) {
-      return countNotesFromFolderList(foldersQuery.data);
+    if (!useOfflineRows && effectiveFolderList) {
+      return countNotesFromFolderList(effectiveFolderList);
     }
     return countNoteItems(offlineItems ?? []);
-  }, [foldersQuery.data, live, liveFailedOffline, offlineItems]);
+  }, [effectiveFolderList, offlineItems, useOfflineRows]);
 
   const tagCounts = useMemo<readonly NotesTagCount[]>(() => {
     if (live && tagsQuery.data) {
@@ -957,10 +1002,10 @@ export function useNotesLibrary({
   const refetchTags = tagsQuery.refetch;
 
   const handleFetchNextPage = useCallback(() => {
-    if (!useOfflineRows && hasNextPage && !isFetchingNextPage) {
+    if (!useOfflineRows && !useCachedWhileLoading && hasNextPage && !isFetchingNextPage) {
       void fetchNextPage();
     }
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage, useOfflineRows]);
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage, useCachedWhileLoading, useOfflineRows]);
 
   const handleRefetch = useCallback(async () => {
     await Promise.all([
@@ -975,7 +1020,7 @@ export function useNotesLibrary({
     folders,
     foldersById,
     notesFolder: folders?.[0] ?? null,
-    unavailableReason: foldersQuery.data?.unavailable?.trim() || null,
+    unavailableReason: effectiveFolderList?.unavailable?.trim() || null,
     counts,
     tags: tagCounts,
     notes,
@@ -986,9 +1031,11 @@ export function useNotesLibrary({
     source,
     isLoading: useOfflineRows
       ? offlineQuery.isPending && cacheStore !== null
-      : recentCapabilitiesPending || liveListQuery.isPending,
+      : useCachedWhileLoading
+        ? false
+        : recentCapabilitiesPending || liveListQuery.isPending,
     error: listError,
-    hasNextPage: !useOfflineRows && Boolean(hasNextPage),
+    hasNextPage: !useOfflineRows && !useCachedWhileLoading && Boolean(hasNextPage),
     fetchNextPage: handleFetchNextPage,
     refetch: handleRefetch,
   };

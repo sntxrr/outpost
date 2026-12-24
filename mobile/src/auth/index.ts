@@ -10,6 +10,7 @@ export {
   hasCapability,
   mergeCapabilities,
   normalizeCapabilities,
+  supportsUnifiedContacts,
   type CapabilityGate,
   type CapabilityName,
   type CapabilitySource,
@@ -110,6 +111,7 @@ export {
   type WipeInProgressMarkerStore,
 } from './signout';
 export {
+  DEFAULT_ACCESS_TOKEN_CACHE_TTL_MS,
   UNREADABLE_CREDENTIALS_MESSAGE,
   createAuthStore,
   isUnreadableCredentialsState,

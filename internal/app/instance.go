@@ -374,7 +374,7 @@ func (i *Instance) Start(ctx context.Context) error {
 
 	// Phase 6: Pillar services in strict dependency order
 	// (webpush -> pushcoord -> mail -> calendar -> contacts -> tasks -> syncconn -> dav).
-	webpushSvc, err := i.startWebPush(ctx, store, cryptoSvc, jobsMgr)
+	webpushSvc, err := i.startWebPush(ctx, store, cryptoSvc, syncSvc, jobsMgr)
 	if err != nil {
 		return i.closeOnStartErr(err)
 	}
@@ -382,7 +382,7 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.webpushSvc = webpushSvc
 	i.mu.Unlock()
 
-	mobilepushSvc, err := i.startMobilePush(store, cryptoSvc, jobsMgr, settingsSvc, adminStream)
+	mobilepushSvc, err := i.startMobilePush(store, cryptoSvc, syncSvc, jobsMgr, settingsSvc, adminStream)
 	if err != nil {
 		return i.closeOnStartErr(err)
 	}

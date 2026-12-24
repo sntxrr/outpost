@@ -45,6 +45,7 @@ func init() {
 		{http.MethodGet, calendarEventsPath + "/{id}/export"}:     {target: calendarEventIsolationTarget, allowed: http.StatusOK},
 		{http.MethodGet, calendarsPath + "/{id}"}:                 {target: calendarIsolationTarget, allowed: http.StatusOK},
 		{http.MethodPatch, calendarsPath + "/{id}"}:               {target: renameCalendarIsolationTarget, allowed: http.StatusOK},
+		{http.MethodDelete, calendarsPath + "/{id}"}:              {target: calendarIsolationTarget, allowed: http.StatusNoContent},
 		{http.MethodPost, calendarEventsPath}:                     {target: calendarEventCreateIsolationTarget, allowed: http.StatusCreated},
 		{http.MethodGet, calendarEventsPath + "/{id}"}: {target: func(t *testing.T, f isolationFixture) isolationTarget {
 			cal := createCalendarHTTP(t, f)
@@ -67,9 +68,37 @@ func init() {
 				}}
 			}, allowed: http.StatusOK,
 		},
-		{http.MethodPost, "/api/v1/calendar/trash/{id}/restore"}: {target: calendarTrashIsolationTarget, allowed: http.StatusOK},
-		{http.MethodDelete, "/api/v1/calendar/trash/{id}"}:       {target: calendarTrashIsolationTarget, allowed: http.StatusNoContent},
+		{http.MethodPost, "/api/v1/calendar/trash/{id}/restore"}:           {target: calendarTrashIsolationTarget, allowed: http.StatusOK},
+		{http.MethodDelete, "/api/v1/calendar/trash/{id}"}:                 {target: calendarTrashIsolationTarget, allowed: http.StatusNoContent},
+		{http.MethodGet, "/api/v1/calendar/trash/calendars/{id}"}:          {target: calendarCollectionTrashIsolationTarget, allowed: http.StatusOK},
+		{http.MethodPost, "/api/v1/calendar/trash/calendars/{id}/restore"}: {target: calendarCollectionTrashIsolationTarget, allowed: http.StatusOK},
+		{http.MethodDelete, "/api/v1/calendar/trash/calendars/{id}"}:       {target: calendarCollectionTrashIsolationTarget, allowed: http.StatusNoContent},
 	})
+}
+
+func TestCalendarTrashRestoreForeignCalendarIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+	aliceEvt := calendarTrashIsolationTarget(t, f)
+
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, calendarsPath, map[string]any{"name": "Bob Cal"}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	bobCal := decodeIsolation[httpapi.CalendarResource](t, body)
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/"+aliceEvt.id+"/restore?calendar_id="+url.QueryEscape(bobCal.ID), nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+}
+
+func calendarCollectionTrashIsolationTarget(t *testing.T, f isolationFixture) isolationTarget {
+	t.Helper()
+	target := calendarIsolationTarget(t, f)
+	headers := sameOriginHeaders(f.ti)
+	for k, v := range target.headers {
+		headers[k] = v
+	}
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, calendarsPath+"/"+target.id, nil, f.aliceCookie, headers)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	return isolationTarget{id: target.id}
 }
 
 func calendarTrashIsolationTarget(t *testing.T, f isolationFixture) isolationTarget {
@@ -206,5 +235,87 @@ func TestCalendarLinkedEmailWorkspaceIsolation(t *testing.T) {
 	aliceGot := readScopedEvent(t, f, aliceEvt.ID)
 	if aliceGot.LinkedEmail == nil || aliceGot.LinkedEmail.Status != "deleted" || aliceGot.LinkedEmail.Subject != "Alice Private Email" {
 		t.Fatalf("Alice's link leaked or failed to mark deleted when Bob held same Message-ID: %+v", aliceGot.LinkedEmail)
+	}
+}
+
+func TestLocalCalendarBundleTrashRelinksFollowingTask(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserFixture(t)
+
+	cal := createCalendarHTTP(t, f)
+	evt := createCalendarEventHTTP(t, f, map[string]string{
+		"calendar_id": cal.ID,
+		"icalendar":   scopedCalendarFixture("UID:bundle-follow-task@example.test", "DTSTART;VALUE=DATE:20270515", "SUMMARY:Launch Day"),
+	}, "")
+	following := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title": "Prep launch checklist",
+		"follow": map[string]any{
+			"kind":     "event",
+			"event_id": evt.ID,
+		},
+	})
+
+	// Move local Calendar to Trash -> Task stays alive, keeps its due date,
+	// and sets follow_event_deleted=true while preserving follow_event_uid.
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete, calendarsPath+"/"+cal.ID, nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	afterDelete := getTaskHTTP(t, f, f.aliceCookie, following.ID)
+	if !afterDelete.FollowEventDeleted || afterDelete.DueDate == nil || *afterDelete.DueDate != "2027-05-15" {
+		t.Fatalf("following task after local Calendar delete = %+v, want follow_event_deleted=true due=2027-05-15", afterDelete)
+	}
+
+	// Atomically restore the Calendar bundle -> Task relinks automatically!
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/calendars/"+cal.ID+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+
+	afterRestore := getTaskHTTP(t, f, f.aliceCookie, following.ID)
+	if afterRestore.FollowEventDeleted || afterRestore.Follow == nil || afterRestore.Follow.EventID == nil || *afterRestore.Follow.EventID != evt.ID {
+		t.Fatalf("following task after local Calendar restore = %+v, want relinked to event %s", afterRestore, evt.ID)
+	}
+}
+
+func TestCalendarPartialTrashWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	cal := createCalendarHTTP(t, f)
+	series := createCalendarEventHTTP(t, f, map[string]string{
+		"calendar_id": cal.ID,
+		"icalendar":   searchSeries,
+	}, "")
+
+	// Alice deletes a single occurrence -> receives X-Outpost-Trash-Id != series.ID.
+	delHeaders := sameOriginHeaders(f.ti)
+	delHeaders["If-Match"] = series.ETag
+	resp, body := doJSONReq(t, f.ti, http.MethodDelete,
+		calendarEventsPath+"/"+series.ID+"?scope=occurrence&recurrence_id="+url.QueryEscape("2027-03-10T23:30:00Z"),
+		nil, f.aliceCookie, delHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+	trashID := resp.Header.Get("X-Outpost-Trash-Id")
+	if trashID == "" || trashID == series.ID {
+		t.Fatalf("expected unique X-Outpost-Trash-Id header, got %q (series=%q)", trashID, series.ID)
+	}
+
+	// Bob and Admin cannot restore or permanently delete Alice's partial Trash entry.
+	for _, actor := range []struct {
+		name   string
+		cookie *http.Cookie
+	}{
+		{"bob", f.bobCookie},
+		{"admin", f.adminCookie},
+	} {
+		resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/"+trashID+"/restore", nil, actor.cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+		resp, body = doJSONReq(t, f.ti, http.MethodDelete, "/api/v1/calendar/trash/"+trashID, nil, actor.cookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+
+	// Alice can restore her partial occurrence cleanly back into the parent series.
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, "/api/v1/calendar/trash/"+trashID+"/restore", nil, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	restored := decodeIsolation[httpapi.CalendarEventDocument](t, body)
+	if restored.ID != series.ID {
+		t.Fatalf("expected Alice restore to re-attach into parent %s, got %s", series.ID, restored.ID)
 	}
 }

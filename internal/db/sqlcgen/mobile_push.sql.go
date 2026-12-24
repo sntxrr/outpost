@@ -88,6 +88,43 @@ func (q *Queries) CountMobilePushUnregisterOutbox(ctx context.Context) (int64, e
 	return count, err
 }
 
+const deleteAllAPIMobilePushDevicesForUser = `-- name: DeleteAllAPIMobilePushDevicesForUser :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id
+`
+
+type DeleteAllAPIMobilePushDevicesForUserRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteAllAPIMobilePushDevicesForUser(ctx context.Context, userID string) ([]DeleteAllAPIMobilePushDevicesForUserRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteAllAPIMobilePushDevicesForUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteAllAPIMobilePushDevicesForUserRow{}
+	for rows.Next() {
+		var i DeleteAllAPIMobilePushDevicesForUserRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteMobilePushDevice = `-- name: DeleteMobilePushDevice :execrows
 DELETE FROM mobile_push_devices
 WHERE workspace_id = ? AND id = ?
@@ -106,17 +143,38 @@ func (q *Queries) DeleteMobilePushDevice(ctx context.Context, arg DeleteMobilePu
 	return result.RowsAffected()
 }
 
-const deleteMobilePushDeviceByTokenHash = `-- name: DeleteMobilePushDeviceByTokenHash :execrows
+const deleteMobilePushDeviceByTokenHash = `-- name: DeleteMobilePushDeviceByTokenHash :many
 DELETE FROM mobile_push_devices
 WHERE token_hash = ?
+RETURNING id, workspace_id
 `
 
-func (q *Queries) DeleteMobilePushDeviceByTokenHash(ctx context.Context, tokenHash string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteMobilePushDeviceByTokenHash, tokenHash)
+type DeleteMobilePushDeviceByTokenHashRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteMobilePushDeviceByTokenHash(ctx context.Context, tokenHash string) ([]DeleteMobilePushDeviceByTokenHashRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteMobilePushDeviceByTokenHash, tokenHash)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []DeleteMobilePushDeviceByTokenHashRow{}
+	for rows.Next() {
+		var i DeleteMobilePushDeviceByTokenHashRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deleteMobilePushDeviceIfTokenHashMatches = `-- name: DeleteMobilePushDeviceIfTokenHashMatches :execrows
@@ -136,6 +194,166 @@ func (q *Queries) DeleteMobilePushDeviceIfTokenHashMatches(ctx context.Context, 
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteMobilePushDevicesByOAuthFamily = `-- name: DeleteMobilePushDevicesByOAuthFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id = ?
+RETURNING id, workspace_id
+`
+
+type DeleteMobilePushDevicesByOAuthFamilyRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteMobilePushDevicesByOAuthFamily(ctx context.Context, oauthFamilyID string) ([]DeleteMobilePushDevicesByOAuthFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteMobilePushDevicesByOAuthFamily, oauthFamilyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteMobilePushDevicesByOAuthFamilyRow{}
+	for rows.Next() {
+		var i DeleteMobilePushDevicesByOAuthFamilyRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deleteMobilePushDevicesBySessionOAuthFamilies = `-- name: DeleteMobilePushDevicesBySessionOAuthFamilies :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.session_id = ? AND f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id
+`
+
+type DeleteMobilePushDevicesBySessionOAuthFamiliesParams struct {
+	SessionID sql.NullString `json:"session_id"`
+	UserID    string         `json:"user_id"`
+}
+
+type DeleteMobilePushDevicesBySessionOAuthFamiliesRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteMobilePushDevicesBySessionOAuthFamilies(ctx context.Context, arg DeleteMobilePushDevicesBySessionOAuthFamiliesParams) ([]DeleteMobilePushDevicesBySessionOAuthFamiliesRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteMobilePushDevicesBySessionOAuthFamilies, arg.SessionID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteMobilePushDevicesBySessionOAuthFamiliesRow{}
+	for rows.Next() {
+		var i DeleteMobilePushDevicesBySessionOAuthFamiliesRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deleteMobilePushDevicesByUserAPIOAuthFamily = `-- name: DeleteMobilePushDevicesByUserAPIOAuthFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.id = ? AND f.user_id = ? AND f.purpose = 'api'
+)
+RETURNING id, workspace_id
+`
+
+type DeleteMobilePushDevicesByUserAPIOAuthFamilyParams struct {
+	ID     string `json:"id"`
+	UserID string `json:"user_id"`
+}
+
+type DeleteMobilePushDevicesByUserAPIOAuthFamilyRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteMobilePushDevicesByUserAPIOAuthFamily(ctx context.Context, arg DeleteMobilePushDevicesByUserAPIOAuthFamilyParams) ([]DeleteMobilePushDevicesByUserAPIOAuthFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteMobilePushDevicesByUserAPIOAuthFamily, arg.ID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteMobilePushDevicesByUserAPIOAuthFamilyRow{}
+	for rows.Next() {
+		var i DeleteMobilePushDevicesByUserAPIOAuthFamilyRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deleteMobilePushDevicesByUserMobileOAuthFamily = `-- name: DeleteMobilePushDevicesByUserMobileOAuthFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.id = ? AND f.user_id = ? AND f.purpose = 'api' AND f.client_id = 'outpost-mobile'
+)
+RETURNING id, workspace_id
+`
+
+type DeleteMobilePushDevicesByUserMobileOAuthFamilyParams struct {
+	ID     string `json:"id"`
+	UserID string `json:"user_id"`
+}
+
+type DeleteMobilePushDevicesByUserMobileOAuthFamilyRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteMobilePushDevicesByUserMobileOAuthFamily(ctx context.Context, arg DeleteMobilePushDevicesByUserMobileOAuthFamilyParams) ([]DeleteMobilePushDevicesByUserMobileOAuthFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteMobilePushDevicesByUserMobileOAuthFamily, arg.ID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteMobilePushDevicesByUserMobileOAuthFamilyRow{}
+	for rows.Next() {
+		var i DeleteMobilePushDevicesByUserMobileOAuthFamilyRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deleteMobilePushUnregisterOutboxByID = `-- name: DeleteMobilePushUnregisterOutboxByID :execrows
@@ -167,6 +385,94 @@ func (q *Queries) DeleteMobilePushUnregisterOutboxByToken(ctx context.Context, a
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const deleteOtherMobilePushDevicesExceptFamily = `-- name: DeleteOtherMobilePushDevicesExceptFamily :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = ?1
+      AND f.purpose = 'api'
+      AND f.id != ?2
+)
+RETURNING id, workspace_id
+`
+
+type DeleteOtherMobilePushDevicesExceptFamilyParams struct {
+	UserID       string `json:"user_id"`
+	KeepFamilyID string `json:"keep_family_id"`
+}
+
+type DeleteOtherMobilePushDevicesExceptFamilyRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteOtherMobilePushDevicesExceptFamily(ctx context.Context, arg DeleteOtherMobilePushDevicesExceptFamilyParams) ([]DeleteOtherMobilePushDevicesExceptFamilyRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteOtherMobilePushDevicesExceptFamily, arg.UserID, arg.KeepFamilyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteOtherMobilePushDevicesExceptFamilyRow{}
+	for rows.Next() {
+		var i DeleteOtherMobilePushDevicesExceptFamilyRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deleteOtherMobilePushDevicesForUser = `-- name: DeleteOtherMobilePushDevicesForUser :many
+DELETE FROM mobile_push_devices
+WHERE oauth_family_id IN (
+    SELECT f.id FROM oauth_families f
+    WHERE f.user_id = ?1
+      AND f.purpose = 'api'
+      AND (f.session_id IS NULL OR f.session_id != CAST(?2 AS TEXT))
+)
+RETURNING id, workspace_id
+`
+
+type DeleteOtherMobilePushDevicesForUserParams struct {
+	UserID    string `json:"user_id"`
+	SessionID string `json:"session_id"`
+}
+
+type DeleteOtherMobilePushDevicesForUserRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) DeleteOtherMobilePushDevicesForUser(ctx context.Context, arg DeleteOtherMobilePushDevicesForUserParams) ([]DeleteOtherMobilePushDevicesForUserRow, error) {
+	rows, err := q.db.QueryContext(ctx, deleteOtherMobilePushDevicesForUser, arg.UserID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DeleteOtherMobilePushDevicesForUserRow{}
+	for rows.Next() {
+		var i DeleteOtherMobilePushDevicesForUserRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getActiveMobilePushDevice = `-- name: GetActiveMobilePushDevice :one
@@ -693,18 +999,39 @@ func (q *Queries) ListWorkspacesWithActiveMobilePushDevices(ctx context.Context)
 	return items, nil
 }
 
-const markAllMobilePushDevicesNeedsReregister = `-- name: MarkAllMobilePushDevicesNeedsReregister :execrows
+const markAllMobilePushDevicesNeedsReregister = `-- name: MarkAllMobilePushDevicesNeedsReregister :many
 UPDATE mobile_push_devices
 SET registration_state = 'needs_reregister'
 WHERE registration_state <> 'needs_reregister'
+RETURNING id, workspace_id
 `
 
-func (q *Queries) MarkAllMobilePushDevicesNeedsReregister(ctx context.Context) (int64, error) {
-	result, err := q.db.ExecContext(ctx, markAllMobilePushDevicesNeedsReregister)
+type MarkAllMobilePushDevicesNeedsReregisterRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) MarkAllMobilePushDevicesNeedsReregister(ctx context.Context) ([]MarkAllMobilePushDevicesNeedsReregisterRow, error) {
+	rows, err := q.db.QueryContext(ctx, markAllMobilePushDevicesNeedsReregister)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []MarkAllMobilePushDevicesNeedsReregisterRow{}
+	for rows.Next() {
+		var i MarkAllMobilePushDevicesNeedsReregisterRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markMobilePushDeviceNeedsReregister = `-- name: MarkMobilePushDeviceNeedsReregister :execrows
@@ -730,17 +1057,38 @@ func (q *Queries) MarkMobilePushDeviceNeedsReregister(ctx context.Context, arg M
 	return result.RowsAffected()
 }
 
-const pruneInactiveMobilePushDevices = `-- name: PruneInactiveMobilePushDevices :execrows
+const pruneInactiveMobilePushDevices = `-- name: PruneInactiveMobilePushDevices :many
 DELETE FROM mobile_push_devices
 WHERE COALESCE(last_seen_at, created_at) < ?1
+RETURNING id, workspace_id
 `
 
-func (q *Queries) PruneInactiveMobilePushDevices(ctx context.Context, inactiveBefore sql.NullString) (int64, error) {
-	result, err := q.db.ExecContext(ctx, pruneInactiveMobilePushDevices, inactiveBefore)
+type PruneInactiveMobilePushDevicesRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) PruneInactiveMobilePushDevices(ctx context.Context, inactiveBefore sql.NullString) ([]PruneInactiveMobilePushDevicesRow, error) {
+	rows, err := q.db.QueryContext(ctx, pruneInactiveMobilePushDevices, inactiveBefore)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	items := []PruneInactiveMobilePushDevicesRow{}
+	for rows.Next() {
+		var i PruneInactiveMobilePushDevicesRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const touchMobilePushDeviceLastPush = `-- name: TouchMobilePushDeviceLastPush :exec

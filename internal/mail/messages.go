@@ -47,18 +47,19 @@ var (
 
 // MailFolderResource is the public JSON representation of a synced Mail folder.
 type MailFolderResource struct {
-	ID           string `json:"id"`
-	AccountID    string `json:"account_id"`
-	IMAPName     string `json:"imap_name"`
-	DisplayName  string `json:"display_name"`
-	Delimiter    string `json:"delimiter"`
-	Role         string `json:"role,omitempty"`
-	DetectedRole string `json:"detected_role,omitempty" doc:"Role found from SPECIAL-USE or the folder name, before User overrides."`
-	ParentID     string `json:"parent_id,omitempty" doc:"Parent folder (mfl_...) in the account's folder tree, if any."`
-	Selectable   bool   `json:"selectable" doc:"False for folders that only hold other folders (\\Noselect)."`
-	UnreadCount  int64  `json:"unread_count"`
-	TotalCount   int64  `json:"total_count"`
-	LastSyncedAt string `json:"last_synced_at,omitempty"`
+	ID             string              `json:"id"`
+	AccountID      string              `json:"account_id"`
+	IMAPName       string              `json:"imap_name"`
+	DisplayName    string              `json:"display_name"`
+	Delimiter      string              `json:"delimiter"`
+	Role           string              `json:"role,omitempty"`
+	DetectedRole   string              `json:"detected_role,omitempty" doc:"Role found from SPECIAL-USE or the folder name, before User overrides."`
+	ParentID       string              `json:"parent_id,omitempty" doc:"Parent folder (mfl_...) in the account's folder tree, if any."`
+	Selectable     bool                `json:"selectable" doc:"False for folders that only hold other folders (\\Noselect)."`
+	UnreadCount    int64               `json:"unread_count"`
+	TotalCount     int64               `json:"total_count"`
+	LastSyncedAt   string              `json:"last_synced_at,omitempty"`
+	POP3TrashUsage *MailPOP3TrashUsage `json:"pop3_trash_usage,omitempty" readOnly:"true" doc:"Read-only combined local Trash and Spam storage usage against the 500 MiB warning cap, set on Trash and Spam folders of POP3 Mail Accounts."`
 }
 
 // MailMessageSummary is the compact list-row representation returned by GET /api/v1/mail/messages.
@@ -153,9 +154,31 @@ func (s *Service) ListFolders(ctx context.Context, workspaceID, accountID string
 	if err != nil {
 		return nil, err
 	}
+	var pop3UsageByAcct map[string]*MailPOP3TrashUsage
+	if accountID != "" {
+		usage, err := pop3TrashUsageForAccountTx(ctx, s.store.Queries(), workspaceID, accountID)
+		if err != nil {
+			return nil, err
+		}
+		if usage != nil {
+			pop3UsageByAcct = map[string]*MailPOP3TrashUsage{accountID: usage}
+		}
+	} else {
+		pop3UsageByAcct, err = pop3TrashUsageByAccountTx(ctx, s.store.Queries(), workspaceID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	items := make([]MailFolderResource, 0, len(rows))
 	for _, r := range rows {
-		items = append(items, folderFromRow(r))
+		it := folderFromRow(r)
+		if r.Role == RoleTrash || r.Role == RoleSpam {
+			if usage, ok := pop3UsageByAcct[r.MailAccountID]; ok {
+				copyUsage := *usage
+				it.POP3TrashUsage = &copyUsage
+			}
+		}
+		items = append(items, it)
 	}
 	assignFolderParents(items)
 	return items, nil

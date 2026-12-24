@@ -474,6 +474,8 @@ export interface NoteSearchItemInput {
   readonly contentBytes?: number;
   readonly etag?: string | null;
   readonly modifiedAt?: string | null;
+  /** Last time the user opened this note on this device (`0` = never opened). */
+  readonly lastOpenedMs?: number;
 }
 
 export interface NoteOfflineRecord {
@@ -492,6 +494,7 @@ export interface NoteOfflineRecord {
   readonly contentBytes: number;
   readonly etag: string;
   readonly modifiedAt: string;
+  readonly lastOpenedMs: number;
 }
 
 export interface NoteSearchHit {
@@ -514,7 +517,10 @@ export interface NoteSearchHit {
 }
 
 export interface UpsertNotesOfflineTextOptions {
-  /** Optional byte ceiling; when provided, evicts oldest-modified notes past `maxBytes`. */
+  /**
+   * Optional byte ceiling; when provided, evicts never-opened notes oldest-modified
+   * first, then least-recently-opened notes (`last_opened_ms ASC`) past `maxBytes`.
+   */
   readonly maxBytes?: number;
   readonly now?: string;
 }
@@ -3531,6 +3537,7 @@ interface RawNoteOfflineRow {
   readonly content_bytes: number;
   readonly etag: string;
   readonly modified_at: string;
+  readonly last_opened_ms: number;
   readonly [key: string]: unknown;
 }
 
@@ -3647,7 +3654,7 @@ async function evictOfflineNotesToBudgetTx(
   const candidates = await tx.getAll<{ note_id: string; content_bytes: number }>(
     `SELECT note_id, content_bytes
      FROM notes_offline_text
-     ORDER BY modified_ms ASC, note_id DESC`,
+     ORDER BY last_opened_ms ASC, modified_ms ASC, note_id DESC`,
   );
 
   const evictedIds: string[] = [];
@@ -3666,7 +3673,8 @@ async function evictOfflineNotesToBudgetTx(
 /**
  * Upserts full Markdown notes into `notes_offline_text` (and `notes_search_fts`
  * via SQLite triggers), optionally enforcing the `maxBytes` ceiling by evicting
- * oldest-modified bodies in the same transaction.
+ * never-opened notes oldest-modified first, then least-recently-opened notes in
+ * the same transaction.
  */
 export async function upsertNotesOfflineText(
   cache: CacheStore,
@@ -3714,6 +3722,10 @@ export async function upsertNotesOfflineText(
                 : utf8ByteLength(content);
             const modifiedAt = (item.modifiedAt ?? '').trim();
             const modifiedMs = parseDateMs(modifiedAt);
+            const lastOpenedMs =
+              item.lastOpenedMs !== undefined && Number.isFinite(item.lastOpenedMs)
+                ? Math.max(0, Math.floor(item.lastOpenedMs))
+                : 0;
 
             await tx.run(
               `INSERT INTO notes_offline_text (
@@ -3734,8 +3746,9 @@ export async function upsertNotesOfflineText(
                 etag,
                 modified_at,
                 modified_ms,
+                last_opened_ms,
                 indexed_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(note_id) DO UPDATE SET
                 title = excluded.title,
                 name = excluded.name,
@@ -3753,6 +3766,7 @@ export async function upsertNotesOfflineText(
                 etag = excluded.etag,
                 modified_at = excluded.modified_at,
                 modified_ms = excluded.modified_ms,
+                last_opened_ms = MAX(notes_offline_text.last_opened_ms, excluded.last_opened_ms),
                 indexed_at = excluded.indexed_at`,
               [
                 noteId,
@@ -3772,6 +3786,7 @@ export async function upsertNotesOfflineText(
                 (item.etag ?? '').trim(),
                 modifiedAt,
                 modifiedMs,
+                lastOpenedMs,
                 indexedAt,
               ],
             );
@@ -3802,6 +3817,27 @@ export async function upsertNotesOfflineText(
   });
 }
 
+export async function touchOfflineNoteOpened(
+  cache: CacheStore,
+  noteId: string,
+  openedAtMs: number = Date.now(),
+): Promise<boolean> {
+  const trimmed = noteId.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const timestampMs = Number.isFinite(openedAtMs) ? Math.max(0, Math.floor(openedAtMs)) : Date.now();
+  return cache.withTransaction(async (tx) => {
+    const res = await tx.run(
+      `UPDATE notes_offline_text
+       SET last_opened_ms = MAX(last_opened_ms, ?)
+       WHERE note_id = ?`,
+      [timestampMs, trimmed],
+    );
+    return res.changes > 0;
+  });
+}
+
 export async function getOfflineNoteText(
   cache: CacheStore,
   noteId: string,
@@ -3814,7 +3850,7 @@ export async function getOfflineNoteText(
     const row = await db.getFirst<RawNoteOfflineRow>(
       `SELECT note_id, title, name, path, rel_path, parent_id, note_folder_id,
               in_note_folder, pinned, tags_json, headings_json, content,
-              content_bytes, etag, modified_at
+              content_bytes, etag, modified_at, last_opened_ms
        FROM notes_offline_text
        WHERE note_id = ?`,
       [trimmed],
@@ -3838,6 +3874,7 @@ export async function getOfflineNoteText(
       contentBytes: Number(row.content_bytes),
       etag: row.etag,
       modifiedAt: row.modified_at,
+      lastOpenedMs: Number(row.last_opened_ms ?? 0),
     };
   });
 }
@@ -3872,7 +3909,7 @@ export async function listOfflineNotes(
     const rows = await db.getAll<RawNoteOfflineRow>(
       `SELECT note_id, title, name, path, rel_path, parent_id, note_folder_id,
               in_note_folder, pinned, tags_json, headings_json, content,
-              content_bytes, etag, modified_at
+              content_bytes, etag, modified_at, last_opened_ms
        FROM notes_offline_text
        ${whereSql}
        ORDER BY pinned DESC, modified_ms DESC, note_id ASC
@@ -3895,6 +3932,7 @@ export async function listOfflineNotes(
       contentBytes: Number(row.content_bytes),
       etag: row.etag,
       modifiedAt: row.modified_at,
+      lastOpenedMs: Number(row.last_opened_ms ?? 0),
     }));
   });
 }

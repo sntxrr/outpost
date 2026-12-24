@@ -26,6 +26,11 @@ const (
 	// number observed in a response snapshot or when an SSE stream registers.
 	HeaderLatestSeq = "X-Outpost-Latest-Seq"
 
+	// PillarSettings and ResourcePushDevice identify workspace_changes and SSE
+	// item.changed events for push-device and browser-subscription mutations.
+	PillarSettings     = "settings"
+	ResourcePushDevice = "push_device"
+
 	// PillarDrive is the canonical change-log and SSE pillar name for Drive.
 	PillarDrive = "drive"
 )

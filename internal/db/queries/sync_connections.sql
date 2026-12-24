@@ -18,6 +18,15 @@ WHERE workspace_id = sqlc.arg(workspace_id) AND id = sqlc.arg(id) RETURNING *;
 -- name: DeleteSubscriptionCalendar :exec
 DELETE FROM calendars WHERE workspace_id = ? AND id = ?;
 
+-- name: ListCalendarEventTrashIDsByCalendar :many
+SELECT id FROM calendar_event_trash
+WHERE workspace_id = ? AND calendar_id = ?
+ORDER BY id ASC;
+
+-- name: DeleteCalendarEventTrashByCalendar :execrows
+DELETE FROM calendar_event_trash
+WHERE workspace_id = ? AND calendar_id = ?;
+
 -- name: ListSubscriptionEvents :many
 SELECT * FROM calendar_events WHERE workspace_id = ? AND calendar_id = ?;
 

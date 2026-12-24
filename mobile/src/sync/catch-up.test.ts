@@ -651,4 +651,170 @@ describe('runDeltaCatchUp', () => {
       temp.cleanup();
     }
   });
+
+  it('never regresses sync_cursor backwards when a concurrent live SSE event advances it during catch-up', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const reachability = createInstanceReachabilityTracker();
+
+    try {
+      await storage.cache.setSyncCursor('10');
+
+      let resolvePage1!: (response: Response) => void;
+      const page1Pending = new Promise<Response>((resolve) => {
+        resolvePage1 = resolve;
+      });
+      let resolvePage1Started!: () => void;
+      const page1Started = new Promise<void>((resolve) => {
+        resolvePage1Started = resolve;
+      });
+      let fetchCalls = 0;
+
+      const catchUpPromise = runDeltaCatchUp({
+        instanceUrl: 'https://outpost.example.test',
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: createAuthSession(),
+        reachability,
+        fetchImpl: async (input) => {
+          fetchCalls += 1;
+          const url = typeof input === 'string' ? input : input.toString();
+          if (fetchCalls === 1) {
+            expect(url).toContain('since=10');
+            resolvePage1Started();
+            return page1Pending;
+          }
+          expect(url).toContain('since=11');
+          return jsonResponse({
+            items: [],
+            latest_seq: 11,
+            has_more: false,
+          });
+        },
+      });
+
+      await page1Started;
+
+      // A concurrent live foreground SSE event advances the persisted cursor to 15.
+      await storage.cache.setSyncCursor('15');
+
+      // Page 1 returns an older snapshot (seq 11 with has_more=true), followed by
+      // page 2 returning latest_seq=11. Neither page may overwrite cursor 15.
+      resolvePage1(
+        jsonResponse({
+          items: [
+            {
+              seq: 11,
+              pillar: 'mail',
+              resource_type: 'mail_message',
+              resource_id: 'msg_11',
+              op: 'upsert',
+            },
+          ],
+          latest_seq: 11,
+          has_more: true,
+        }),
+      );
+
+      const result = await catchUpPromise;
+      expect(result.status).toBe('caught_up');
+      if (result.status === 'caught_up') {
+        expect(result.cursor).toBe('15');
+        expect(result.changesApplied).toBe(1);
+      }
+      expect((await storage.cache.getSyncCursor())?.lastSeq).toBe('15');
+    } finally {
+      queryClient.clear();
+      reachability.dispose();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('aborts or times out cleanly when response headers arrive but the JSON body stalls', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const reachability = createInstanceReachabilityTracker();
+
+    try {
+      const makeStalledResponse = () => {
+        const cancel = jest.fn(async () => undefined);
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          body: { cancel },
+          json: () => new Promise<unknown>(() => undefined),
+        } as unknown as Response;
+      };
+
+      // 1. Caller AbortSignal aborts a stalled response body read cleanly.
+      const abortController = new AbortController();
+      let resolveBodyReadStarted!: () => void;
+      const bodyReadStarted = new Promise<void>((resolve) => {
+        resolveBodyReadStarted = resolve;
+      });
+      const abortPromise = runDeltaCatchUp({
+        instanceUrl: 'https://outpost.example.test',
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: createAuthSession(),
+        reachability,
+        signal: abortController.signal,
+        fetchImpl: async () => {
+          resolveBodyReadStarted();
+          return makeStalledResponse();
+        },
+      });
+      await bodyReadStarted;
+      abortController.abort();
+      expect(await abortPromise).toEqual({ status: 'aborted' });
+
+      // 2. Per-request timeout fires even after response headers already returned.
+      let timeoutCb: (() => void) | null = null;
+      const manualClock = {
+        now: () => Date.parse('2026-12-19T00:00:00.000Z'),
+        nowIso: () => '2026-12-19T00:00:00.000Z',
+        setTimeout: (cb: () => void) => {
+          timeoutCb = cb;
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: () => {
+          timeoutCb = null;
+        },
+      };
+      let resolveTimeoutFetchStarted!: () => void;
+      const timeoutFetchStarted = new Promise<void>((resolve) => {
+        resolveTimeoutFetchStarted = resolve;
+      });
+      const onTimeoutProbe = jest.fn();
+      const timeoutPromise = runDeltaCatchUp({
+        instanceUrl: 'https://outpost.example.test',
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: createAuthSession(),
+        reachability,
+        clock: manualClock as never,
+        requestTimeoutMs: 5_000,
+        onTimeoutProbe,
+        fetchImpl: async () => {
+          resolveTimeoutFetchStarted();
+          return makeStalledResponse();
+        },
+      });
+      await timeoutFetchStarted;
+      expect(timeoutCb).not.toBeNull();
+      timeoutCb!();
+      const timedOutResult = await timeoutPromise;
+      expect(timedOutResult.status).toBe('error');
+      expect(onTimeoutProbe).toHaveBeenCalledTimes(1);
+    } finally {
+      queryClient.clear();
+      reachability.dispose();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
 });

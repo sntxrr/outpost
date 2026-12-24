@@ -2132,12 +2132,175 @@ describe('ContactsTrashView', () => {
       await offlineView.unmount();
     }
   });
+
+  it('renders trashed local Address Book bundles alongside separate individually-trashed contacts with preview, atomic restore, permanent delete confirmation, and offline guards', async () => {
+    const metrics = mockViewport(390, 844);
+    const items = [
+      {
+        id: 'tr_solo',
+        address_book_id: '',
+        address_book_name: 'Clients',
+        display_name: 'Individually Trashed Grace',
+        deleted_at: '2026-12-18T12:00:00Z',
+      },
+    ];
+    const books = [
+      {
+        id: 'ab_clients',
+        name: 'Clients',
+        slug: 'clients',
+        color: '#8b5cf6',
+        dav_exposed: true,
+        contact_count: 2,
+        group_count: 1,
+        deleted_at: '2026-12-19T12:00:00Z',
+      },
+    ];
+    const onRestore = jest.fn().mockResolvedValue(undefined);
+    const onDeletePermanent = jest.fn().mockResolvedValue(undefined);
+    const onRestoreBook = jest.fn().mockResolvedValue(undefined);
+    const onDeletePermanentBook = jest.fn().mockResolvedValue(undefined);
+    const onLoadBookDetail = jest.fn().mockResolvedValue({
+      ...books[0]!,
+      groups: [{ id: 'grp_vip', name: 'VIP', member_count: 2 }],
+      contacts: [
+        {
+          id: 'cnt_bundled_1',
+          address_book_id: '',
+          address_book_name: 'Clients',
+          address_book_trash_id: 'ab_clients',
+          display_name: 'Bundled Ada',
+          organization: 'Analytical Engine',
+          deleted_at: '2026-12-19T12:00:00Z',
+        },
+      ],
+    });
+    const onEmptyTrash = jest.fn().mockResolvedValue(undefined);
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsTrashView
+            items={items}
+            books={books}
+            retentionDays={30}
+            isLoading={false}
+            onRestore={onRestore}
+            onDeletePermanent={onDeletePermanent}
+            onRestoreBook={onRestoreBook}
+            onDeletePermanentBook={onDeletePermanentBook}
+            onLoadBookDetail={onLoadBookDetail}
+            onEmptyTrash={onEmptyTrash}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // Single bundle entry for trashed Address Book + separate row for individually-trashed contact.
+      expect(screen.getByTestId('contacts-trash-book-row-ab_clients')).toBeTruthy();
+      expect(screen.getByTestId('contacts-trash-row-tr_solo')).toBeTruthy();
+      expect(screen.getByText('Clients')).toBeTruthy();
+      expect(screen.getByText('Address Book')).toBeTruthy();
+      expect(screen.getByText(/2 contacts · 1 group/)).toBeTruthy();
+      expect(screen.getByText(/Formerly in Clients/)).toBeTruthy();
+      expect(screen.queryByText('Bundled Ada')).toBeNull();
+
+      // Tapping bundle row opens read-only preview sheet with groups and bundled contacts.
+      await fireEvent.press(screen.getByTestId('contacts-trash-book-preview-trigger-ab_clients'));
+      await waitFor(() => {
+        expect(onLoadBookDetail).toHaveBeenCalledWith('ab_clients');
+        expect(screen.getByTestId('contacts-trash-book-preview-sheet')).toBeTruthy();
+        expect(screen.getByText('VIP (2)')).toBeTruthy();
+        expect(screen.getByText('Bundled Ada')).toBeTruthy();
+      });
+
+      // Restore directly from bundle row.
+      await fireEvent.press(screen.getByTestId('contacts-trash-restore-book-ab_clients'));
+      expect(onRestoreBook).toHaveBeenCalledWith('ab_clients');
+
+      // Delete permanently opens ConfirmSheet for the Address Book bundle.
+      await fireEvent.press(screen.getByTestId('contacts-trash-delete-book-ab_clients'));
+      expect(screen.getByTestId('contacts-trash-confirm-delete-book')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-delete-book-confirm'));
+      expect(onDeletePermanentBook).toHaveBeenCalledWith('ab_clients');
+    } finally {
+      await view.unmount();
+    }
+
+    // Book-only Trash still exposes Empty Trash and disables bundle actions when offline.
+    const bookOnlyOfflineView = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="dark">
+          <ContactsTrashView
+            items={[]}
+            books={books}
+            retentionDays={30}
+            isLoading={false}
+            isOffline
+            onRestore={onRestore}
+            onDeletePermanent={onDeletePermanent}
+            onRestoreBook={onRestoreBook}
+            onDeletePermanentBook={onDeletePermanentBook}
+            onEmptyTrash={onEmptyTrash}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      expect(screen.getByTestId('contacts-trash-empty-button')).toBeTruthy();
+      expect(
+        screen.getByTestId('contacts-trash-restore-book-ab_clients').props.accessibilityState
+          ?.disabled,
+      ).toBe(true);
+      expect(
+        screen.getByTestId('contacts-trash-delete-book-ab_clients').props.accessibilityState
+          ?.disabled,
+      ).toBe(true);
+    } finally {
+      await bookOnlyOfflineView.unmount();
+    }
+  });
 });
 
-function createFullContactsScreenServer() {
+function createFullContactsScreenServer(options?: {
+  trashBooks?: {
+    id: string;
+    name: string;
+    slug: string;
+    color: string;
+    dav_exposed: boolean;
+    contact_count: number;
+    group_count: number;
+    deleted_at: string;
+    groups?: { id: string; name: string; member_count: number }[];
+    contacts?: {
+      id: string;
+      address_book_id: string;
+      address_book_name: string;
+      address_book_trash_id?: string;
+      display_name: string;
+      organization?: string;
+      deleted_at: string;
+    }[];
+  }[];
+  serverSupportsAddressBookTrash?: boolean;
+  failAddressBookTrashList?: boolean;
+  initialTrashItems?: {
+    id: string;
+    address_book_id: string;
+    address_book_name: string;
+    display_name: string;
+    organization?: string;
+    deleted_at: string;
+  }[];
+}) {
   const requests: RecordedRequest[] = [];
-  const books: AddressBook[] = [
+  let restoredBookSeq = 0;
+  let books: AddressBook[] = [
     makeBook({ id: 'ab_personal', name: 'Personal', writable: true, photos_writable: true }),
+    makeBook({ id: 'ab_projects', name: 'Projects', color: '#8b5cf6', writable: true, photos_writable: true }),
     makeBook({
       id: 'ab_synced',
       name: 'iCloud',
@@ -2155,6 +2318,9 @@ function createFullContactsScreenServer() {
       photos_writable: false,
     }),
   ];
+  const supportsBookTrash = options?.serverSupportsAddressBookTrash ?? true;
+  let failBookTrashList = options?.failAddressBookTrashList ?? false;
+  let trashBooks = [...(options?.trashBooks ?? [])];
 
   let detailsById: Record<string, ContactDetail> = {
     cnt_ada: makeDetail({
@@ -2183,7 +2349,7 @@ function createFullContactsScreenServer() {
     }),
   };
 
-  let trashItems = [
+  let trashItems = options?.initialTrashItems ?? [
     {
       id: 'tr_old',
       address_book_id: 'ab_personal',
@@ -2246,6 +2412,96 @@ function createFullContactsScreenServer() {
       return jsonResponse({ items: [], inline_categories: [], has_more: false, next_cursor: null });
     }
 
+    if (method === 'GET' && url.pathname === '/api/v1/contacts/trash/address-books') {
+      if (!supportsBookTrash) {
+        return jsonResponse({ title: 'Not found' }, 404);
+      }
+      if (failBookTrashList) {
+        return jsonResponse({ title: 'Service unavailable', detail: 'Could not load trashed books' }, 503);
+      }
+      return jsonResponse({
+        items: trashBooks.map(({ groups: _g, contacts: _c, ...summary }) => summary),
+        retention_days: 30,
+        has_more: false,
+        next_cursor: null,
+      });
+    }
+    const trashBookDetailMatch = /^\/api\/v1\/contacts\/trash\/address-books\/([^/]+)$/.exec(
+      url.pathname,
+    );
+    if (method === 'GET' && trashBookDetailMatch) {
+      if (!supportsBookTrash) {
+        return jsonResponse({ title: 'Not found' }, 404);
+      }
+      const found = trashBooks.find((b) => b.id === trashBookDetailMatch[1]);
+      if (!found) return jsonResponse({ title: 'Not found' }, 404);
+      return jsonResponse({
+        ...found,
+        groups: found.groups ?? [],
+        contacts: found.contacts ?? [],
+      });
+    }
+    const trashBookRestoreMatch =
+      /^\/api\/v1\/contacts\/trash\/address-books\/([^/]+)\/restore$/.exec(url.pathname);
+    if (method === 'POST' && trashBookRestoreMatch) {
+      const id = trashBookRestoreMatch[1]!;
+      const found = trashBooks.find((b) => b.id === id);
+      trashBooks = trashBooks.filter((b) => b.id !== id);
+      const restoredId = `ab_restored_${++restoredBookSeq}`;
+      const restoredBook = makeBook({
+        id: restoredId,
+        name: found?.name ?? 'Restored Book',
+        slug: found?.slug ?? 'restored-book',
+        color: found?.color ?? '#8b5cf6',
+        contact_count: found?.contact_count ?? 0,
+      });
+      books = [...books, restoredBook];
+      return jsonResponse({
+        address_book: restoredBook,
+        restored_contacts: found?.contact_count ?? 0,
+        restored_groups: found?.group_count ?? 0,
+      });
+    }
+    if (method === 'DELETE' && trashBookDetailMatch) {
+      trashBooks = trashBooks.filter((b) => b.id !== trashBookDetailMatch[1]);
+      return jsonResponse(undefined, 204);
+    }
+
+    const addressBookDeleteMatch = /^\/api\/v1\/address-books\/([^/]+)$/.exec(url.pathname);
+    if (method === 'DELETE' && addressBookDeleteMatch) {
+      const id = addressBookDeleteMatch[1]!;
+      const existing = books.find((b) => b.id === id);
+      books = books.filter((b) => b.id !== id);
+      if (supportsBookTrash && existing) {
+        trashBooks = [
+          {
+            id: existing.id,
+            name: existing.name,
+            slug: existing.slug,
+            color: existing.color,
+            dav_exposed: existing.dav_exposed,
+            contact_count: existing.contact_count,
+            group_count: 1,
+            deleted_at: '2026-12-20T12:00:00Z',
+            groups: [{ id: 'grp_proj', name: 'Core Team', member_count: 1 }],
+            contacts: [
+              {
+                id: 'cnt_proj_1',
+                address_book_id: '',
+                address_book_name: existing.name,
+                address_book_trash_id: existing.id,
+                display_name: 'Katherine Johnson',
+                organization: 'NASA',
+                deleted_at: '2026-12-20T12:00:00Z',
+              },
+            ],
+          },
+          ...trashBooks,
+        ];
+      }
+      return jsonResponse(undefined, 204);
+    }
+
     if (method === 'GET' && url.pathname === '/api/v1/contacts/trash') {
       return jsonResponse({
         items: trashItems,
@@ -2268,8 +2524,9 @@ function createFullContactsScreenServer() {
       return jsonResponse(undefined, 204);
     }
     if (method === 'POST' && url.pathname === '/api/v1/contacts/trash/empty') {
-      const count = trashItems.length;
+      const count = trashItems.length + trashBooks.length;
       trashItems = [];
+      trashBooks = [];
       return jsonResponse({ deleted_count: count }, 200);
     }
 
@@ -2309,7 +2566,13 @@ function createFullContactsScreenServer() {
     fetch: fakeFetch,
     auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
   });
-  return { apiClient, requests };
+  return {
+    apiClient,
+    requests,
+    setFailBookTrashList(fail: boolean) {
+      failBookTrashList = fail;
+    },
+  };
 }
 
 describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, and tablet 3-Surface parity', () => {
@@ -2438,6 +2701,275 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
     } finally {
       await view.unmount();
       queryClient.clear();
+    }
+  });
+
+  it('supports local Address Book bundle Trash, Undo toast, preview, and atomic restore when address_book_trash is advertised', async () => {
+    const metrics = mockViewport(1180, 820);
+    const server = createFullContactsScreenServer();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={server.apiClient}
+              capabilities={[
+                MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+                MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
+              ]}
+              instanceUrl="https://outpost.example.test"
+            />
+            <ToastHost reduceMotion />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('drawer-book-ab_projects')).toBeTruthy();
+      });
+
+      // Move local Address Book to Trash -> Undo toast appears and atomically restores it under a fresh ID.
+      await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_projects'));
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).getByText('Move to Trash')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_projects'));
+      expect(screen.getByText('Move "Projects" to Trash?')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
+
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) => r.method === 'DELETE' && r.path === '/api/v1/address-books/ab_projects',
+          ),
+        ).toBe(true);
+        expect(screen.getByText('Undo')).toBeTruthy();
+      });
+
+      // Tapping Undo on the toast atomically restores the local Address Book bundle (server assigns a new ID).
+      await fireEvent.press(screen.getByText('Undo'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) =>
+              r.method === 'POST' &&
+              r.path === '/api/v1/contacts/trash/address-books/ab_projects/restore',
+          ),
+        ).toBe(true);
+        expect(screen.getByTestId('drawer-book-actions-ab_restored_1')).toBeTruthy();
+      });
+
+      // Move the restored book to Trash again so we can inspect and permanently delete its bundle.
+      await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_restored_1'));
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_restored_1'));
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
+
+      // Navigate to Trash and inspect + permanently delete the bundle entry while solo contact stays separate.
+      await fireEvent.press(screen.getByTestId('drawer-contacts-trash'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-book-row-ab_restored_1')).toBeTruthy();
+        expect(screen.getByTestId('contacts-trash-row-tr_old')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('contacts-trash-book-preview-trigger-ab_restored_1'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-book-preview-sheet')).toBeTruthy();
+        expect(screen.getByText('Core Team (1)')).toBeTruthy();
+        expect(screen.getByText('Katherine Johnson')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('contacts-trash-preview-delete-book'));
+      expect(screen.getByTestId('contacts-trash-confirm-delete-book')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-delete-book-confirm'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) =>
+              r.method === 'DELETE' &&
+              r.path === '/api/v1/contacts/trash/address-books/ab_restored_1',
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('never calls /api/v1/contacts/trash/address-books and keeps permanent-delete copy without Undo when address_book_trash is absent', async () => {
+    const metrics = mockViewport(1180, 820);
+    const server = createFullContactsScreenServer({ serverSupportsAddressBookTrash: false });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={server.apiClient}
+              capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
+              instanceUrl="https://outpost.example.test"
+            />
+            <ToastHost reduceMotion />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('drawer-book-ab_projects')).toBeTruthy();
+      });
+
+      await fireEvent.press(screen.getByTestId('drawer-book-actions-ab_projects'));
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).queryByText('Move to Trash')).toBeNull();
+      expect(within(screen.getByTestId('drawer-book-delete-ab_projects')).getByText('Delete permanently')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-ab_projects'));
+      expect(screen.getByText('Delete "Projects" permanently?')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drawer-book-delete-confirm-confirm'));
+
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) => r.method === 'DELETE' && r.path === '/api/v1/address-books/ab_projects',
+          ),
+        ).toBe(true);
+        expect(screen.getByText('Deleted "Projects" permanently')).toBeTruthy();
+      });
+
+      // Older server: toast has landed with permanent-delete confirmation and zero Undo button.
+      expect(screen.queryByText('Undo')).toBeNull();
+      expect(screen.queryByText(/Moved "Projects" to Trash/)).toBeNull();
+
+      await fireEvent.press(screen.getByTestId('drawer-contacts-trash'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-view')).toBeTruthy();
+        expect(screen.getByText('Charles Babbage')).toBeTruthy();
+      });
+
+      expect(
+        server.requests.some((r) => r.path.startsWith('/api/v1/contacts/trash/address-books')),
+      ).toBe(false);
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('surfaces load error with retry instead of empty state when trashed books fail to load, and keeps Empty Trash warning honest about address books', async () => {
+    const metrics = mockViewport(1180, 820);
+
+    // Case A: zero solo contacts + trashed books request fails -> shows load error & retry, never "Trash is empty".
+    const emptySoloServer = createFullContactsScreenServer({
+      initialTrashItems: [],
+      failAddressBookTrashList: true,
+      trashBooks: [
+        {
+          id: 'ab_lost',
+          name: 'Hidden Book',
+          slug: 'hidden-book',
+          color: '#3b82f6',
+          dav_exposed: true,
+          contact_count: 1,
+          group_count: 0,
+          deleted_at: '2026-12-20T12:00:00Z',
+        },
+      ],
+    });
+    const qcA = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const viewA = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={qcA}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={emptySoloServer.apiClient}
+              capabilities={[
+                MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+                MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
+              ]}
+              instanceUrl="https://outpost.example.test"
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('drawer-contacts-trash')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('drawer-contacts-trash'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-load-error')).toBeTruthy();
+        expect(screen.getByTestId('contacts-trash-load-error-empty')).toBeTruthy();
+      });
+      expect(screen.queryByTestId('contacts-trash-empty')).toBeNull();
+
+      // Recovery on retry reveals the trashed Address Book bundle.
+      emptySoloServer.setFailBookTrashList(false);
+      await fireEvent.press(screen.getByTestId('contacts-trash-retry-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-book-row-ab_lost')).toBeTruthy();
+        expect(screen.queryByTestId('contacts-trash-load-error')).toBeNull();
+      });
+    } finally {
+      await viewA.unmount();
+      qcA.clear();
+    }
+
+    // Case B: solo contact loaded while trashed books failed -> Empty Trash still warns about address books.
+    const partialServer = createFullContactsScreenServer({
+      failAddressBookTrashList: true,
+    });
+    const qcB = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const viewB = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={qcB}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={partialServer.apiClient}
+              capabilities={[
+                MOBILE_CAPABILITIES.UNIFIED_CONTACTS,
+                MOBILE_CAPABILITIES.ADDRESS_BOOK_TRASH,
+              ]}
+              instanceUrl="https://outpost.example.test"
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('drawer-contacts-trash')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('drawer-contacts-trash'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contacts-trash-load-error')).toBeTruthy();
+        expect(screen.getByTestId('contacts-trash-empty-button')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('contacts-trash-empty-button'));
+      expect(screen.getByTestId('contacts-trash-confirm-empty')).toBeTruthy();
+      expect(
+        screen.getByText(
+          'Every contact and address book in Contacts Trash will be permanently deleted. This cannot be undone.',
+        ),
+      ).toBeTruthy();
+    } finally {
+      await viewB.unmount();
+      qcB.clear();
     }
   });
 

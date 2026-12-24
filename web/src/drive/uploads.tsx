@@ -475,7 +475,7 @@ const operationLabel = {
   rename: 'Rename item',
   trash: 'Move to Trash',
   restore: 'Restore from Trash',
-  purge: 'Delete from Trash',
+  purge: 'Delete permanently',
   empty: 'Empty Trash',
 };
 

@@ -95,7 +95,7 @@ const archiveSlot: Slot = { action: 'archive', label: 'Archive', icon: Archive }
 const notSpamSlot: Slot = { action: 'not_spam', label: 'Not spam', icon: ShieldCheck };
 const moveToInboxSlot: Slot = { action: 'move_to_inbox', label: 'Move to Inbox', icon: Inbox };
 const trashSlot: Slot = { action: 'trash', label: 'Trash', icon: Trash2 };
-const deleteSlot: Slot = { action: 'delete', label: 'Delete forever', icon: XCircle, tone: 'danger' };
+const deleteSlot: Slot = { action: 'delete', label: 'Delete permanently', icon: XCircle, tone: 'danger' };
 
 const groupLabels: Record<ThreadBarGroup, string> = {
   move: 'Move',
@@ -145,7 +145,7 @@ type DesktopAction =
  * Archive, Trash, Move | Snooze, Star, Mark read | Spam, Print | ⋯ (View source).
  * Leading move slots stay predictable across folders: in Spam the first button
  * is Not spam, in Archive it is Move to Inbox, and in Trash the second is
- * Delete forever; in Trash, custom folders, and mixed views where both Archive
+ * Delete permanently; in Trash, custom folders, and mixed views where both Archive
  * and Move to Inbox apply, Move to Inbox appears at the end of the Move group.
  * As the reader pane narrows, primary labels fold away first and lower-priority
  * actions move into `⋯` ("More actions") so no control ever wraps or clips.

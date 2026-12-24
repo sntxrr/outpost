@@ -62,7 +62,7 @@ test('shows live read-only Birthdays and opens the source Contact', async ({ pag
   await expect(details.getByRole('heading', { name: 'Ada Lovelace’s birthday' })).toBeVisible();
   await expect(details.getByText('Birthdays · Read only')).toBeVisible();
   await expect(details.getByRole('button', { name: 'Edit event' })).toHaveCount(0);
-  await expect(details.getByRole('button', { name: 'Delete event' })).toHaveCount(0);
+  await expect(details.getByRole('button', { name: 'Move to Trash' })).toHaveCount(0);
   await details.getByRole('link', { name: 'View contact' }).click();
   await expect(page).toHaveURL(new RegExp('/contacts\\?contact=' + contact.id + '$'));
   await expect(page.getByRole('heading', { name: 'Ada Lovelace', exact: true })).toBeVisible();

@@ -2,9 +2,11 @@ import {
   frontmatterRange,
   normalizeCanonicalTag,
   tokenizeInlineTags,
-} from '@outpost/notes-editor-core/text';
+} from '@outpost/notes-editor-core/tags';
 
-import { normalizeTagPath } from './notes-queries';
+function normalizeTagPath(tag: string): string {
+  return tag.trim().replace(/^#/, '').toLowerCase();
+}
 
 // -----------------------------------------------------------------------------
 // Bulk Tag (inline `#tag`s & YAML frontmatter `tags:`)

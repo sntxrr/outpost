@@ -44,6 +44,8 @@ import {
   SHEET_ACTIVE_OFFSET_Y,
   SHEET_CLOSE_SPRING_CONFIG,
   SHEET_FAIL_OFFSET_X,
+  SHEET_HORIZONTAL_ACTIVE_OFFSET_X,
+  SHEET_HORIZONTAL_FAIL_OFFSET_Y,
   SHEET_OFFSCREEN_MARGIN,
   SHEET_OPEN_SPRING_CONFIG,
   SHEET_RUBBER_BAND_MAX,
@@ -54,6 +56,7 @@ import {
   computeSheetDragFrame,
   computeSheetMaxHeight,
   resolveDetentHeights,
+  resolveSheetHorizontalSwipe,
   resolveSheetRelease,
   type SwipeDismissSheetDetent,
 } from './swipe-dismiss-sheet-math';
@@ -96,6 +99,11 @@ export interface SwipeDismissSheetProps {
   readonly onDetentIndexChange?: (index: number) => void;
   /** Called when the user swipes up past the top detent (e.g. Month day sheet → Day view). */
   readonly onSwipeUp?: () => void;
+  /**
+   * Optional horizontal swipe callback (`1` = swipe left / next, `-1` = swipe right / previous),
+   * raced against the vertical dismiss/expand pan so vertical gestures stay intact.
+   */
+  readonly onSwipeHorizontal?: (direction: -1 | 1) => void;
   /** Swipe gestures on/off (default on). Backdrop, Back and escape still dismiss. */
   readonly swipeEnabled?: boolean;
   /** Whether tapping the backdrop dismisses (default true). */
@@ -222,6 +230,7 @@ function SwipeDismissSheetHost({
   initialDetentIndex = 0,
   onDetentIndexChange,
   onSwipeUp,
+  onSwipeHorizontal,
   swipeEnabled = true,
   dismissOnBackdropPress = true,
   showGrabHandle = true,
@@ -473,6 +482,13 @@ function SwipeDismissSheetHost({
     onSwipeUp?.();
   }, [onSwipeUp]);
 
+  const handleSwipeHorizontal = useCallback(
+    (direction: -1 | 1) => {
+      onSwipeHorizontal?.(direction);
+    },
+    [onSwipeHorizontal],
+  );
+
   const panGesture = useMemo(() => {
     const pan = Gesture.Pan()
       .enabled(swipeEnabled)
@@ -657,6 +673,36 @@ function SwipeDismissSheetHost({
     translateY,
   ]);
 
+  const horizontalPanGesture = useMemo(() => {
+    if (!onSwipeHorizontal) {
+      return null;
+    }
+    return Gesture.Pan()
+      .enabled(swipeEnabled)
+      .activeOffsetX([-SHEET_HORIZONTAL_ACTIVE_OFFSET_X, SHEET_HORIZONTAL_ACTIVE_OFFSET_X])
+      .failOffsetY([-SHEET_HORIZONTAL_FAIL_OFFSET_Y, SHEET_HORIZONTAL_FAIL_OFFSET_Y])
+      .withTestId(`${testID}-horizontal-pan`)
+      .onEnd((event, success) => {
+        'worklet';
+        if (!success || dismissingSV.value || confirmingSV.value) {
+          return;
+        }
+        const direction = resolveSheetHorizontalSwipe({
+          translationX: event.translationX,
+          translationY: event.translationY,
+          velocityX: event.velocityX,
+        });
+        if (direction !== 0) {
+          scheduleOnRN(handleSwipeHorizontal, direction);
+        }
+      });
+  }, [confirmingSV, dismissingSV, handleSwipeHorizontal, onSwipeHorizontal, swipeEnabled, testID]);
+
+  const sheetGesture = useMemo(
+    () => (horizontalPanGesture ? Gesture.Race(panGesture, horizontalPanGesture) : panGesture),
+    [horizontalPanGesture, panGesture],
+  );
+
   const handleSheetLayout = useCallback(
     (event: LayoutChangeEvent) => {
       const measured = event.nativeEvent.layout.height;
@@ -733,7 +779,7 @@ function SwipeDismissSheetHost({
           />
         </Animated.View>
 
-        <GestureDetector gesture={panGesture}>
+        <GestureDetector gesture={sheetGesture}>
           <Animated.View
             style={[
               isBottomSheet ? styles.wrapperBottom : [styles.wrapperCentered, { maxWidth: tabletMaxWidth }],

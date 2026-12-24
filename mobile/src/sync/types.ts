@@ -81,4 +81,19 @@ export interface SyncEngineSnapshot {
 
 export type SyncEngineListener = (snapshot: SyncEngineSnapshot) => void;
 
+/**
+ * Parsed SSE event forwarded by `MobileSyncEngine.subscribeEvents` so callers
+ * (e.g. pull-to-refresh waiting on `job.updated`) can observe operational SSE
+ * frames without interfering with query invalidation.
+ */
+export interface SyncEngineEvent {
+  readonly event: string;
+  readonly data: string;
+  readonly id?: string;
+  /** Parsed JSON object when `data` is a JSON object, otherwise `null`. */
+  readonly payload: Readonly<Record<string, unknown>> | null;
+}
+
+export type SyncEngineEventListener = (event: SyncEngineEvent) => void;
+
 export { MOBILE_PROTOCOL_HEADER };
