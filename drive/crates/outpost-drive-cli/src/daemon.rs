@@ -427,12 +427,23 @@ impl DaemonState {
     fn publish_status_changed(&self) {
         let state_token = self.state_token.load(Ordering::SeqCst);
         let mounted = self.mounted.load(Ordering::SeqCst);
+        let (pending_changes_count, conflicts_count, failed_pending_error) = self.storage_summary();
         let state = self
             .counters
             .read()
-            .map(|c| c.state.clone())
+            .map(|c| {
+                effective_sync_state(
+                    &c.state,
+                    c.online,
+                    c.paused,
+                    c.locked,
+                    c.signed_in,
+                    c.last_error.clone(),
+                    failed_pending_error.clone(),
+                )
+                .0
+            })
             .unwrap_or_else(|_| "error".to_string());
-        let (pending_changes_count, conflicts_count) = self.storage_counts();
         self.publish_event(IpcEvent::StatusChanged {
             state,
             mounted,
@@ -450,12 +461,21 @@ impl DaemonState {
             .tray_snapshot_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (pending_changes_count, conflicts_count) = self.storage_counts();
+        let (pending_changes_count, conflicts_count, failed_pending_error) = self.storage_summary();
         let mounted = self.mounted.load(Ordering::SeqCst);
         let snap = self
             .counters
             .read()
             .map(|c| {
+                let (state, last_error) = effective_sync_state(
+                    &c.state,
+                    c.online,
+                    c.paused,
+                    c.locked,
+                    c.signed_in,
+                    c.last_error.clone(),
+                    failed_pending_error.clone(),
+                );
                 let status = DaemonStatus {
                     daemon_pid: std::process::id(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -469,7 +489,7 @@ impl DaemonState {
                         lock_reason: c.lock_reason.clone(),
                     },
                     sync: outpost_drive_ipc::protocol::SyncStatusSummary {
-                        state: c.state.clone(),
+                        state,
                         online: c.online,
                         paused: c.paused,
                         cursor_seq: 0,
@@ -477,7 +497,7 @@ impl DaemonState {
                         active_transfers: c.active_transfers,
                         conflicts_count,
                         state_token: self.state_token.load(Ordering::SeqCst),
-                        last_error: c.last_error.clone(),
+                        last_error,
                     },
                     tray_mode: self.tray_mode.snapshot(),
                     cache: None,
@@ -551,18 +571,16 @@ impl DaemonState {
         }
     }
 
-    fn storage_counts(&self) -> (usize, usize) {
+    fn storage_summary(&self) -> (usize, usize, Option<String>) {
         let acct = self.account.read().ok().and_then(|g| g.clone());
         let Some(acct) = acct else {
-            return (0, 0);
+            return (0, 0, None);
         };
-        let pending = acct
-            .storage
-            .list_pending_changes()
-            .map(|v| v.len())
-            .unwrap_or(0);
+        let pending_list = acct.storage.list_pending_changes().unwrap_or_default();
+        let failed_error = first_failed_pending_error(&pending_list);
+        let pending = pending_list.len();
         let conflicts = acct.storage.list_conflicts().map(|v| v.len()).unwrap_or(0);
-        (pending, conflicts)
+        (pending, conflicts, failed_error)
     }
 
     /// Atomically denies all future mounts and triggers an immediate FUSE unmount
@@ -825,20 +843,28 @@ impl DaemonState {
                 )
             });
 
-        let (cursor_seq, pending_changes_count, conflicts_count, cache_summary) =
+        let (cursor_seq, pending_changes_count, conflicts_count, failed_pending_error, cache_summary) =
             if let Some(ref acct) = acct_opt {
                 let cursor_seq = acct.storage.sync_state().map(|s| s.cursor_seq).unwrap_or(0);
-                let pending = acct
-                    .storage
-                    .list_pending_changes()
-                    .map(|v| v.len())
-                    .unwrap_or(0);
+                let pending_list = acct.storage.list_pending_changes().unwrap_or_default();
+                let failed_error = first_failed_pending_error(&pending_list);
+                let pending = pending_list.len();
                 let conflicts = acct.storage.list_conflicts().map(|v| v.len()).unwrap_or(0);
                 let cache = compute_cache_status(acct).ok();
-                (cursor_seq, pending, conflicts, cache)
+                (cursor_seq, pending, conflicts, failed_error, cache)
             } else {
-                (0, 0, 0, None)
+                (0, 0, 0, None, None)
             };
+
+        let (effective_state, effective_last_error) = effective_sync_state(
+            &counters.0,
+            counters.1,
+            counters.2,
+            counters.5,
+            counters.7,
+            counters.4,
+            failed_pending_error,
+        );
 
         DaemonStatus {
             daemon_pid: std::process::id(),
@@ -853,7 +879,7 @@ impl DaemonState {
                 lock_reason: counters.6,
             },
             sync: outpost_drive_ipc::protocol::SyncStatusSummary {
-                state: counters.0,
+                state: effective_state,
                 online: counters.1,
                 paused: counters.2,
                 cursor_seq,
@@ -861,7 +887,7 @@ impl DaemonState {
                 active_transfers: counters.3,
                 conflicts_count,
                 state_token: self.state_token.load(Ordering::SeqCst),
-                last_error: counters.4,
+                last_error: effective_last_error,
             },
             tray_mode: self.tray_mode.snapshot(),
             cache: cache_summary,
@@ -1398,7 +1424,7 @@ impl IpcHandler for DaemonIpcHandler {
                     .await?;
 
                     let token = self.daemon.bump_state_token();
-                    let (_, conflicts_count) = self.daemon.storage_counts();
+                    let (_, conflicts_count, _) = self.daemon.storage_summary();
                     self.daemon.publish_event(IpcEvent::ConflictsChanged {
                         conflicts_count,
                         state_token: token,
@@ -3820,7 +3846,7 @@ fn spawn_replay_task(
                 paths: Vec::new(),
             });
             if conflicts_added {
-                let (_, conflicts_count) = daemon.storage_counts();
+                let (_, conflicts_count, _) = daemon.storage_summary();
                 daemon.publish_event(IpcEvent::ConflictsChanged {
                     conflicts_count,
                     state_token,
@@ -4818,4 +4844,76 @@ mod tests {
             "failed export must NOT detach active account!"
         );
     }
+
+    #[test]
+    fn build_daemon_status_surfaces_failed_pending_change_as_error() {
+        let (_tmp, daemon, runtime) = test_daemon_and_runtime("http://127.0.0.1:9");
+        {
+            let mut c = daemon.counters.write().unwrap();
+            c.signed_in = true;
+            c.online = true;
+            c.paused = false;
+            c.locked = false;
+            c.state = "idle".to_string();
+            c.last_error = None;
+        }
+        runtime
+            .storage
+            .upsert_pending_change(&PendingChangeRecord {
+                id: "pch_failed_1".to_string(),
+                item_id: Some("itm_1".to_string()),
+                op: "rename".to_string(),
+                local_path: Some("Important/test.pdf".to_string()),
+                state: "failed".to_string(),
+                last_error: Some("Drive job failed: A source item changed".to_string()),
+                created_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let status = daemon.build_daemon_status();
+        assert_eq!(status.sync.state, "error");
+        assert_eq!(status.sync.pending_changes_count, 1);
+        assert_eq!(
+            status.sync.last_error.as_deref(),
+            Some("Drive job failed: A source item changed")
+        );
+    }
+}
+
+fn first_failed_pending_error(pending: &[outpost_drive_core::storage::PendingChangeRecord]) -> Option<String> {
+    pending.iter().find_map(|p| {
+        if p.state == "failed" {
+            let detail = p
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Sync operation failed");
+            Some(detail.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn effective_sync_state(
+    base_state: &str,
+    online: bool,
+    paused: bool,
+    locked: bool,
+    signed_in: bool,
+    base_error: Option<String>,
+    failed_pending_error: Option<String>,
+) -> (String, Option<String>) {
+    if signed_in && !locked && !paused && online && failed_pending_error.is_some() {
+        let state = if base_state == "error" {
+            base_state.to_string()
+        } else {
+            "error".to_string()
+        };
+        let err = base_error.or(failed_pending_error);
+        return (state, err);
+    }
+    (base_state.to_string(), base_error)
 }

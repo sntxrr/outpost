@@ -222,18 +222,35 @@ func (b *s3StorageBackend) children(ctx context.Context, parent string, visit fu
 }
 
 func (b *s3StorageBackend) equivalentChild(ctx context.Context, parent, name, except string) (s3Child, error) {
-	var match s3Child
+	var candidates []s3Child
 	_, err := b.children(ctx, parent, func(child s3Child) bool {
 		if equivalentName(child.name) != equivalentName(name) || child.name == except {
 			return false
 		}
+		candidates = append(candidates, child)
+		return false
+	})
+	if err != nil {
+		return s3Child{}, err
+	}
+	var match s3Child
+	for _, child := range candidates {
+		if child.folder {
+			// Versioned S3-compatible stores (such as iDrive e2) can still
+			// return CommonPrefixes for deleted folders that only have delete
+			// markers left. Confirm at least one live object exists under it.
+			if err := b.RequireFolder(ctx, itemPath(parent, child.name)); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return s3Child{}, err
+			}
+		}
 		// Prefer an exact match. Otherwise a different spelling also collides.
-		if match.name == "" || child.name == name || child.name < match.name {
+		if match.name == "" || child.name == name || (match.name != name && child.name < match.name) {
 			match = child
 		}
-		return child.name == name && child.folder
-	})
-	return match, err
+	}
+	return match, nil
 }
 
 func (b *s3StorageBackend) LookupEquivalentChild(ctx context.Context, parentPath, name, except string) (storageChild, error) {
@@ -259,6 +276,18 @@ func (b *s3StorageBackend) CreateFolder(ctx context.Context, parentPath, name st
 	if existing.name != "" {
 		if reuseExisting && existing.folder {
 			rel := itemPath(parentPath, existing.name)
+			// Ensure an explicit 0-byte folder placeholder exists so S3 discovery
+			// does not prune the folder if its prefix only contains excluded or
+			// transient keys.
+			markerKey := b.target.objectKey(rel + "/")
+			if _, headErr := b.client.HeadObject(ctx, markerKey); errors.Is(headErr, ErrNotFound) {
+				token := uuid.NewString()
+				if err := b.client.putObject(ctx, markerKey, nil, 0, "", token, ""); err != nil && !errors.Is(err, errS3Condition) {
+					return storageFolderResult{}, err
+				}
+			} else if headErr != nil {
+				return storageFolderResult{}, headErr
+			}
 			return storageFolderResult{
 				Existing: &foundItem{relPath: rel, isDir: true, class: s3Class(rel, true)},
 			}, nil

@@ -110,4 +110,16 @@ func registerDriveJobs(api huma.API, deps Dependencies) {
 		}
 		return acceptedDriveJob(input.ID), nil
 	})
+	dismiss := driveWriteOperation("dismissDriveJob", http.MethodPost, driveJobsPath+"/{id}/dismiss", "Dismiss a failed S3 operation from Activity & Uploads")
+	dismiss.DefaultStatus = http.StatusNoContent
+	huma.Register(api, dismiss, func(ctx context.Context, input *getJobInput) (*struct{}, error) {
+		svc, principal, err := driveRequest(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		if err := svc.DismissS3Job(ctx, principal.WorkspaceID, input.ID); err != nil {
+			return nil, mapDriveError(ctx, deps, err)
+		}
+		return nil, nil
+	})
 }

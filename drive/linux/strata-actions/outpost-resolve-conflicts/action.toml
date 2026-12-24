@@ -2,7 +2,7 @@
 
 schema_version = 1
 id = "outpost-resolve-conflicts"
-name = "Resolve Conflict…"
+name = "Outpost Drive: Resolve Conflicts"
 description = "Open Outpost Drive Sync Conflicts to review and resolve conflicting edits."
 icon = "triangle-alert"
 enabled = true

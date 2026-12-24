@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Model.js" as Model
 
 // Status & Activity tab: sync state, live transfers, Pending Changes, errors,
 // server compatibility warnings / 426 refusals, and opt-out update notices.
@@ -25,6 +26,29 @@ Column {
 
   readonly property var st: service ? service.status : null
   readonly property bool reachable: !!(service && service.daemonReachable)
+  readonly property bool hasActiveInput: serverUrlField.activeFocus
+  readonly property bool needsSignIn: root.reachable && (!root.st || !root.st.account.signedIn || root.st.account.locked)
+  readonly property bool hasUnsavedChanges: !!(root.st && (root.st.sync.pendingChangesCount > 0 || root.st.sync.conflictsCount > 0))
+  property bool confirmSignOut: false
+
+  function submitSignIn() {
+    if (!root.service || root.service.authBusy) return
+    var url = serverUrlField.text.trim()
+    if (!url && root.st && root.st.account.instanceUrl) {
+      url = root.st.account.instanceUrl
+    }
+    if (!url) return
+    root.service.signIn(url)
+  }
+
+  onStChanged: {
+    if (root.st && root.st.account.instanceUrl && serverUrlField.text.trim() === "") {
+      serverUrlField.text = root.st.account.instanceUrl
+    }
+    if (!root.st || !root.st.account.signedIn) {
+      confirmSignOut = false
+    }
+  }
 
   // Degraded standalone notice when running under a service-less replacement bar
   BorderSurface {
@@ -90,6 +114,33 @@ Column {
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.WordWrap
       }
+
+      TextField {
+        id: serverUrlField
+        visible: root.needsSignIn
+        width: parent.width
+        placeholderText: root.strings.t("status.serverUrlPlaceholder")
+        foreground: root.foreground
+        accent: root.accentColor
+        onAccepted: root.submitSignIn()
+      }
+
+      Button {
+        visible: root.needsSignIn
+        width: parent.width
+        focusable: true
+        text: (root.service && root.service.authBusy)
+          ? root.strings.t("action.signingIn")
+          : root.strings.t("action.signIn")
+        bordered: true
+        active: true
+        enabled: !!(root.service && !root.service.authBusy && serverUrlField.text.trim() !== "")
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        onClicked: root.submitSignIn()
+      }
     }
   }
 
@@ -99,20 +150,41 @@ Column {
     readonly property string errMsg: root.st && root.st.sync.lastError ? root.st.sync.lastError : ""
     visible: errMsg !== ""
     width: parent.width
-    implicitHeight: errText.implicitHeight + Style.space(14)
+    implicitHeight: errCol.implicitHeight + Style.space(14)
     color: Qt.rgba(root.urgentColor.r, root.urgentColor.g, root.urgentColor.b, 0.14)
     borderSpec: Border.controlSpec("normal", root.urgentColor, root.urgentColor)
     radius: Style.cornerRadius
 
-    PlainText {
-      id: errText
-      anchors.fill: parent
+    Column {
+      id: errCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
       anchors.margins: Style.space(7)
-      text: errorBanner.errMsg
-      color: root.urgentColor
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WordWrap
+      spacing: Style.space(6)
+
+      PlainText {
+        id: errText
+        width: parent.width
+        text: errorBanner.errMsg
+        color: root.urgentColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
+      }
+
+      Button {
+        focusable: true
+        visible: root.reachable && !!(root.st && root.st.account.signedIn && !root.st.account.locked)
+        text: root.strings.t("action.retrySync")
+        bordered: true
+        enabled: !!(root.service && !root.service.busy && root.st && !root.st.sync.paused)
+        foreground: root.urgentColor
+        accent: root.urgentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: if (root.service) root.service.syncNow()
+      }
     }
   }
 
@@ -297,14 +369,14 @@ Column {
       Button {
         Layout.fillWidth: true
         focusable: true
-        text: root.strings.t("action.openFolio")
+        text: root.strings.t("action.openFolder")
         bordered: true
         enabled: !!(root.st && root.st.mountpoint)
         foreground: root.foreground
         accent: root.accentColor
         fontFamily: root.fontFamily
         fontSize: Style.font.bodySmall
-        onClicked: if (root.service && root.st) root.service.openInFolio(root.st.mountpoint)
+        onClicked: if (root.service && root.st) root.service.openFolder(root.st.mountpoint)
       }
 
       Button {
@@ -318,6 +390,28 @@ Column {
         fontFamily: root.fontFamily
         fontSize: Style.font.bodySmall
         onClicked: if (root.service) root.service.syncNow()
+      }
+    }
+
+    BorderSurface {
+      visible: !!(root.service && root.service.defaultFileManager && !root.service.defaultFileManager.supported)
+      width: parent.width
+      implicitHeight: fmWarnText.implicitHeight + Style.space(12)
+      color: Qt.rgba(root.warningColor.r, root.warningColor.g, root.warningColor.b, 0.12)
+      borderSpec: Border.controlSpec("normal", root.warningColor, root.warningColor)
+      radius: Style.cornerRadius
+
+      PlainText {
+        id: fmWarnText
+        anchors.fill: parent
+        anchors.margins: Style.space(6)
+        text: (root.service && root.service.defaultFileManager)
+          ? Model.formatTemplate(root.strings.t("status.unsupportedFileManager"), [root.service.defaultFileManager.name])
+          : ""
+        color: root.warningColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
     }
   }
@@ -405,6 +499,133 @@ Column {
         fontFamily: root.fontFamily
         fontSize: Style.font.caption
         onClicked: root.openConflictsTab()
+      }
+    }
+  }
+
+  PanelSeparator {
+    visible: root.reachable && !!(root.st && root.st.account.signedIn)
+    foreground: root.foreground
+  }
+
+  // Sign out controls with inline confirmation and unsaved-changes guard
+  Column {
+    visible: root.reachable && !!(root.st && root.st.account.signedIn)
+    width: parent.width
+    spacing: Style.space(6)
+
+    Button {
+      visible: !root.confirmSignOut
+      width: parent.width
+      focusable: true
+      text: (root.service && root.service.authBusy)
+        ? root.strings.t("action.signingOut")
+        : root.strings.t("action.signOut")
+      bordered: true
+      enabled: !!(root.service && !root.service.authBusy)
+      foreground: root.dimColor
+      accent: root.urgentColor
+      fontFamily: root.fontFamily
+      fontSize: Style.font.caption
+      onClicked: root.confirmSignOut = true
+    }
+
+    PlainText {
+      visible: root.confirmSignOut && root.hasUnsavedChanges
+      width: parent.width
+      text: root.strings.t("status.signOutUnsavedWarning")
+      color: root.warningColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    RowLayout {
+      visible: root.confirmSignOut && !root.hasUnsavedChanges
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        Layout.fillWidth: true
+        focusable: true
+        text: root.strings.t("action.confirmSignOut")
+        bordered: true
+        active: true
+        enabled: !!(root.service && !root.service.authBusy)
+        foreground: root.urgentColor
+        accent: root.urgentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: {
+          root.confirmSignOut = false
+          if (root.service) root.service.signOut("normal")
+        }
+      }
+
+      Button {
+        focusable: true
+        text: root.strings.t("action.cancel")
+        bordered: true
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: root.confirmSignOut = false
+      }
+    }
+
+    Column {
+      visible: root.confirmSignOut && root.hasUnsavedChanges
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        width: parent.width
+        focusable: true
+        text: root.strings.t("action.signOutExport")
+        bordered: true
+        active: true
+        enabled: !!(root.service && !root.service.authBusy)
+        foreground: root.foreground
+        accent: root.accentColor
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: {
+          root.confirmSignOut = false
+          if (root.service) root.service.signOut("export")
+        }
+      }
+
+      RowLayout {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          Layout.fillWidth: true
+          focusable: true
+          text: root.strings.t("action.signOutDiscard")
+          bordered: true
+          enabled: !!(root.service && !root.service.authBusy)
+          foreground: root.urgentColor
+          accent: root.urgentColor
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          onClicked: {
+            root.confirmSignOut = false
+            if (root.service) root.service.signOut("discard")
+          }
+        }
+
+        Button {
+          focusable: true
+          text: root.strings.t("action.cancel")
+          bordered: true
+          foreground: root.foreground
+          accent: root.accentColor
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          onClicked: root.confirmSignOut = false
+        }
       }
     }
   }

@@ -839,3 +839,56 @@ func TestS3StorageBackendFallbackSerializesConcurrentWrites(t *testing.T) {
 		t.Fatalf("losing concurrent create = %v, want ErrNameTaken", loser)
 	}
 }
+
+func TestS3EquivalentChildIgnoresGhostCommonPrefix(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fc := clock.NewFake(time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC))
+
+	// Simulate a versioned S3 store (such as iDrive e2) where deleting a folder
+	// leaves a delete marker so ListObjectsV2(delimiter="/") still reports
+	// CommonPrefixes=["ws/alice/Test1/"], while ListObjectsV2(prefix="ws/alice/Test1/")
+	// returns zero live objects.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		q := r.URL.Query()
+		if q.Get("delimiter") == "/" && q.Get("prefix") == "ws/alice/" {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>` +
+				`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+				`<Name>bucket</Name><Prefix>ws/alice/</Prefix><Delimiter>/</Delimiter>` +
+				`<IsTruncated>false</IsTruncated>` +
+				`<CommonPrefixes><Prefix>ws/alice/Test1/</Prefix></CommonPrefixes>` +
+				`</ListBucketResult>`))
+			return
+		}
+		if q.Get("prefix") == "ws/alice/Test1/" {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>` +
+				`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+				`<Name>bucket</Name><Prefix>ws/alice/Test1/</Prefix>` +
+				`<IsTruncated>false</IsTruncated>` +
+				`</ListBucketResult>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := config.S3Settings{
+		Endpoint:        srv.URL,
+		Region:          "us-east-1",
+		Bucket:          "bucket",
+		AccessKeyID:     "test-access",
+		SecretAccessKey: "test-secret",
+		PathStyle:       true,
+	}
+	client := newS3Client(cfg, srv.Client(), fc)
+	b := newS3StorageBackend(s3WorkspaceTarget{permissions: s3Delete, cfg: cfg, prefix: "ws/alice"}, client)
+
+	child, err := b.LookupEquivalentChild(ctx, ".", "Test1", "new folder")
+	if err != nil {
+		t.Fatalf("LookupEquivalentChild(Test1) error = %v", err)
+	}
+	if child.Name != "" {
+		t.Fatalf("LookupEquivalentChild(Test1) = %+v, want empty (ghost CommonPrefix must be ignored)", child)
+	}
+}

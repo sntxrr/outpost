@@ -1,9 +1,11 @@
 //! Built-in safe ignore matcher for Outpost Drive (ADR-0039).
 //!
 //! Filters OS/app junk, temp, lock, and swap files (`.DS_Store`, `desktop.ini`,
-//! `Thumbs.db`, `.directory`, `.stfolder`, `.outpost-drive-status.json`, `.~lock.*#`,
-//! `*.swp`, `*.swo`, `*~`, `#*#`) and `.git/` at any depth while syncing all other
-//! hidden files and folders (including `.obsidian/` and dotfiles inside `.obsidian/`).
+//! `Thumbs.db`, `.directory`, `.stfolder`, `.outpost-drive-status.json`,
+//! `.strata-copy-*`, `.goutputstream-*`, `*.part`, `*.crdownload`, `.~lock.*#`,
+//! `*.swp`, `*.swo`, `*~`, `#*#`) and `.git/` at any depth while syncing all
+//! other hidden files and folders (including `.obsidian/` and dotfiles inside
+//! `.obsidian/`).
 
 /// Stateless built-in safe ignore matcher shared across Outpost Drive sync,
 /// offline hydration, FUSE3, and offline write queueing.
@@ -42,6 +44,16 @@ pub fn is_ignored_name(name: &str) -> bool {
         return true;
     }
     if name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db") {
+        return true;
+    }
+    if (name.starts_with(".strata-copy-") && name.len() > ".strata-copy-".len())
+        || (name.starts_with(".goutputstream-") && name.len() > ".goutputstream-".len())
+    {
+        return true;
+    }
+    if (name.ends_with(".part") && name.len() > ".part".len())
+        || (name.ends_with(".crdownload") && name.len() > ".crdownload".len())
+    {
         return true;
     }
     if name.starts_with(".~lock.") && name.ends_with('#') && name.len() >= ".~lock.#".len() {
@@ -98,6 +110,14 @@ mod tests {
             ".outpost-drive-status.json",
             "Notes/.outpost-drive-status.json",
             "Notes/Sub/.outpost-drive-status.json",
+            ".strata-copy-fc569f02-594b-479b-9a76-b8c65c9c77ab",
+            "Important/.strata-copy-dec842fb-b9a5-4ff1-93b6-7ddafe53cd3a",
+            ".goutputstream-A1B2C3",
+            "Docs/.goutputstream-9Z8Y7X",
+            "report.pdf.part",
+            "Downloads/archive.tar.gz.part",
+            "video.mp4.crdownload",
+            "Downloads/installer.iso.crdownload",
             ".~lock.Budget.ods#",
             "Finance/.~lock.Budget.ods#",
             ".~lock.#",
@@ -175,6 +195,10 @@ mod tests {
             "Docs/#",
             "Docs/.~lock.not-closed.odt",
             "Docs/notes.md.swp.bak",
+            "Docs/report.part.txt",
+            "Docs/.part",
+            "Docs/.crdownload",
+            "Docs/.goutputstream-",
             "Docs/regular.md",
         ];
         for path in synced {

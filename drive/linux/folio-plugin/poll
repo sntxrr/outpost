@@ -81,13 +81,7 @@ def _build_live_output(status: dict[str, object]) -> dict[str, object]:
 
     actions: list[str] = []
     if signed_in and mounted and not locked:
-        actions = [
-            "make-available-offline",
-            "free-up-space",
-            "copy-share-link",
-        ]
-        if conflicts_count > 0:
-            actions.append("resolve-conflicts")
+        actions = ["outpost-drive"]
 
     output: dict[str, object] = {
         "actions": actions,

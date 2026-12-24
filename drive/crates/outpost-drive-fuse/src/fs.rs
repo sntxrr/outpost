@@ -1012,8 +1012,23 @@ impl OutpostFuseFs {
             )
         };
         let blocks = compute_synced_st_blocks(item, &self.content_cache, open_dirty_size);
-        let mtime = mtime_override.unwrap_or(item.modified_at);
+        let mtime = match (item.is_dir, mtime_override) {
+            (true, Some(ov)) => item.modified_at.max(ov),
+            (false, Some(ov)) => ov,
+            (_, None) => item.modified_at,
+        };
         self.make_attr(ino, kind, size, blocks, mtime, perm)
+    }
+
+    /// Bumps the local in-memory directory mtime override for `parent_id`
+    /// (`None` or `""` for the mount root) so polling watchers observe an
+    /// immediate, monotonic mtime change after local mutations without
+    /// returning a synthetic `SystemTime::now()` on every idle `stat()`.
+    fn touch_dir_mtime(&self, parent_id: Option<&str>) {
+        let key = parent_id.unwrap_or("").to_string();
+        if let Ok(mut state) = self.lock_state() {
+            state.mtime_overrides.insert(key, SystemTime::now());
+        }
     }
 
     fn attr_for_local_disk(
@@ -1979,6 +1994,10 @@ impl OutpostFuseFs {
                     .map_err(drive_err_to_errno)?;
             }
         }
+        self.touch_dir_mtime(Some(src_parent_id));
+        if !same_parent {
+            self.touch_dir_mtime(dst_parent_id);
+        }
         self.invalidate_tree_cache();
         self.notify_local_mutation();
         Ok(())
@@ -2230,12 +2249,21 @@ impl AsyncFilesystem for OutpostFuseFs {
         let kind = self.resolve_node_kind(ino.0)?;
         match kind {
             NodeKind::Root => {
+                let tree_mtime = self
+                    .load_tree()
+                    .map(|t| t.root_mtime())
+                    .unwrap_or(UNIX_EPOCH);
+                let override_mtime = self
+                    .lock_state()
+                    .ok()
+                    .and_then(|s| s.mtime_overrides.get("").copied())
+                    .unwrap_or(UNIX_EPOCH);
                 let attr = self.make_attr(
                     INodeNo::ROOT.0,
                     FileType::Directory,
                     0,
                     0,
-                    SystemTime::now(),
+                    tree_mtime.max(override_mtime),
                     DIR_PERM,
                 );
                 Ok(AttrResponse::new(METADATA_TTL, attr))
@@ -2573,6 +2601,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_create_folder(parent_id, name_str)
                     .map_err(drive_err_to_errno)?;
+                self.touch_dir_mtime(parent_id);
                 self.invalidate_tree_cache();
                 self.notify_local_mutation();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
@@ -2810,6 +2839,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_create_file(parent_id, name_str, &[])
                     .map_err(drive_err_to_errno)?;
+                self.touch_dir_mtime(parent_id);
                 self.invalidate_tree_cache();
                 self.notify_local_mutation();
                 let item_id = rec.item_id.ok_or(Errno::EIO)?;
@@ -3662,6 +3692,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
+                self.touch_dir_mtime(parent_info.synced_parent_id.as_deref());
                 self.invalidate_tree_cache();
                 self.notify_local_mutation();
                 let mut state = self.lock_state()?;
@@ -3746,6 +3777,7 @@ impl AsyncFilesystem for OutpostFuseFs {
                     .offline_engine
                     .queue_trash(&item.id)
                     .map_err(drive_err_to_errno)?;
+                self.touch_dir_mtime(parent_info.synced_parent_id.as_deref());
                 self.invalidate_tree_cache();
                 self.notify_local_mutation();
                 if let Ok(shadow_dir) = self.disk_path_for_ignored(&item.rel_path) {

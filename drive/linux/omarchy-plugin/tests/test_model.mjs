@@ -46,7 +46,44 @@ const Model = require("../Model.js")
     Model.buildWlCopyArgv("-n test"),
     ["wl-copy", "--", "-n test"]
   )
+  assert.deepEqual(Model.buildOpenFolderArgv("--bad"), [])
+  assert.deepEqual(
+    Model.buildOpenFolderArgv("/home/alice/Outpost Drive/Notes"),
+    ["xdg-open", "/home/alice/Outpost Drive/Notes"]
+  )
   assert.deepEqual(Model.buildFolioOpenArgv("--bad"), [])
+  assert.deepEqual(
+    Model.buildDetectFileManagerArgv(),
+    ["xdg-mime", "query", "default", "inode/directory"]
+  )
+  assert.deepEqual(Model.classifyFileManagerDesktopId("io.github.lgse.Strata.desktop\n"), {
+    desktopId: "io.github.lgse.Strata.desktop",
+    name: "Strata",
+    supported: true
+  })
+  assert.deepEqual(Model.classifyFileManagerDesktopId("org.gnome.Nautilus.desktop"), {
+    desktopId: "org.gnome.Nautilus.desktop",
+    name: "Files",
+    supported: true
+  })
+  assert.deepEqual(Model.classifyFileManagerDesktopId("thunar.desktop"), {
+    desktopId: "thunar.desktop",
+    name: "Thunar",
+    supported: false
+  })
+  assert.equal(Model.classifyFileManagerDesktopId("").supported, true)
+
+  // Login / logout CLI argv builders
+  assert.deepEqual(
+    Model.buildCliLoginArgv("https://cloud.tumbleweedlabs.com"),
+    ["outpost-drive", "--json", "login", "--server", "https://cloud.tumbleweedlabs.com"]
+  )
+  assert.deepEqual(Model.buildCliLoginArgv("http://evil.example"), [])
+  assert.deepEqual(Model.buildCliLoginArgv("--bad"), [])
+  assert.deepEqual(Model.buildCliLogoutArgv("normal"), ["outpost-drive", "--json", "logout"])
+  assert.deepEqual(Model.buildCliLogoutArgv("export"), ["outpost-drive", "--json", "logout", "--export-unsaved"])
+  assert.deepEqual(Model.buildCliLogoutArgv("discard"), ["outpost-drive", "--json", "logout", "--discard"])
+  assert.deepEqual(Model.buildCliLogoutArgv("bogus"), [])
   assert.deepEqual(
     Model.buildFolderPickerArgv("zenity", "/home/alice/Outpost Drive", "Choose folder"),
     ["zenity", "--file-selection", "--directory", "--title=Choose folder", "--filename=/home/alice/Outpost Drive/"]
@@ -73,7 +110,8 @@ const Model = require("../Model.js")
   assert.equal(body.includes("<"), false)
   assert.equal(body.includes(">"), false)
   assert.ok(notif.includes("Resolve Conflict"))
-  assert.ok(notif.includes("Show in Folio"))
+  assert.ok(notif.includes("Open folder"))
+  assert.ok(notif.includes("xdg-open"))
   assert.ok(notif.includes("/home/alice/Outpost Drive/Docs"))
 
   // Single-pass template substitution preserves $& and %2 in filenames
@@ -180,6 +218,30 @@ const Model = require("../Model.js")
   assert.equal(Model.formatShortTimestamp("", "Unknown time"), "Unknown time")
   assert.equal(Model.formatShortTimestamp(null, "Unknown time"), "Unknown time")
   assert.equal(Model.formatShortTimestamp("not-a-timestamp"), "not-a-timestamp")
+
+  // Bar icon glyphs map every state to Material Design Cloud Nerd Font glyphs
+  const idleSt = Model.defaultStatus()
+  idleSt.account.signedIn = true
+  idleSt.sync.online = true
+  idleSt.sync.state = "idle"
+  const idleBar = Model.computeBarState(idleSt, true)
+  assert.equal(idleBar.iconGlyph, Model.BAR_ICON_GLYPHS.idle)
+  assert.equal(idleBar.syncing, false)
+
+  const syncSt = JSON.parse(JSON.stringify(idleSt))
+  syncSt.sync.state = "syncing"
+  const syncBar = Model.computeBarState(syncSt, true)
+  assert.equal(syncBar.iconGlyph, Model.BAR_ICON_GLYPHS.syncing)
+  assert.equal(syncBar.syncing, true)
+
+  const errSt = JSON.parse(JSON.stringify(idleSt))
+  errSt.sync.state = "error"
+  const errBar = Model.computeBarState(errSt, true)
+  assert.equal(errBar.iconGlyph, Model.BAR_ICON_GLYPHS.conflict)
+  assert.equal(errBar.alarming, true)
+
+  const stoppedBar = Model.computeBarState(idleSt, false)
+  assert.equal(stoppedBar.iconGlyph, Model.BAR_ICON_GLYPHS.paused)
 }
 
 console.log("Model.js Node.js test suite passed")

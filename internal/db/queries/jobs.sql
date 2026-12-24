@@ -346,6 +346,7 @@ SELECT id, status, attempts, progress_json, last_error,
        CAST(COALESCE(json_extract(payload_json, '$.Name'), '') AS TEXT) AS name
 FROM jobs
 WHERE workspace_id = ? AND kind = 'drive.s3_mutation'
+  AND (status != 'failed' OR cleared_at IS NULL)
 ORDER BY status IN ('queued', 'running') DESC, created_at DESC, id DESC
 LIMIT 25;
 

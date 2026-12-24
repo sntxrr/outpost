@@ -45,6 +45,8 @@ pub struct EffectiveSyncedItem {
 pub struct EffectiveTree {
     pub items_by_id: BTreeMap<String, EffectiveSyncedItem>,
     pub children_by_parent: BTreeMap<String, Vec<String>>,
+    /// Derived stable modification time for the mount root (`max` of top-level children).
+    pub root_modified_at: Option<SystemTime>,
 }
 
 impl EffectiveTree {
@@ -258,10 +260,53 @@ impl EffectiveTree {
             });
         }
 
+        // Propagate latest child modification times bottom-up into folders so
+        // directory mtimes reflect actual content instead of UNIX_EPOCH (1969-12-31)
+        // and stay stable between stat() calls.
+        let mut dir_ids: Vec<(usize, String)> = items
+            .values()
+            .filter(|item| item.is_dir)
+            .map(|item| (item.rel_path.matches('/').count(), item.id.clone()))
+            .collect();
+        dir_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, dir_id) in dir_ids {
+            if let Some(children) = children_by_parent.get(&dir_id) {
+                let mut latest = items
+                    .get(&dir_id)
+                    .map(|d| d.modified_at)
+                    .unwrap_or(UNIX_EPOCH);
+                for cid in children {
+                    if let Some(child) = items.get(cid) {
+                        if child.modified_at > latest {
+                            latest = child.modified_at;
+                        }
+                    }
+                }
+                if let Some(dir) = items.get_mut(&dir_id) {
+                    dir.modified_at = latest;
+                }
+            }
+        }
+        let root_modified_at = children_by_parent
+            .get("")
+            .and_then(|roots| {
+                roots
+                    .iter()
+                    .filter_map(|cid| items.get(cid).map(|c| c.modified_at))
+                    .max()
+            })
+            .filter(|t| *t > UNIX_EPOCH);
+
         Self {
             items_by_id: items,
             children_by_parent,
+            root_modified_at,
         }
+    }
+
+    /// Returns the derived stable modification time for the mount root.
+    pub fn root_mtime(&self) -> SystemTime {
+        self.root_modified_at.unwrap_or(UNIX_EPOCH)
     }
 
     /// Looks up a child by `(parent_id, name)`. `parent_id == ""` represents mount root.

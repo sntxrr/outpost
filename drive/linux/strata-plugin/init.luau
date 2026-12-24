@@ -79,7 +79,7 @@ local STATE_SPECS: { [string]: StateSpec } = {
 		sort_rank = 30,
 	},
 	online_only = {
-		tone = "muted",
+		tone = "info",
 		icon = "strata-cloud",
 		label_key = "Online only",
 		a11y_key = "Outpost Drive: Online only",

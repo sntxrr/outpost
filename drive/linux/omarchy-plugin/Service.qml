@@ -24,8 +24,10 @@ Item {
   property bool daemonReachable: false
   property bool leaseActive: false
   property bool busy: false
+  property bool authBusy: false
   readonly property bool degradedStandalone: false
 
+  property var defaultFileManager: ({ desktopId: "", name: "", supported: true })
   property var status: Model.defaultStatus()
   property var offlineItems: []
   property int offlineTotalCount: 0
@@ -51,10 +53,13 @@ Item {
   property var _pendingCallbacks: ({})
   property var _seenConflictIds: ({})
   property bool _copyExitHandled: false
+  property string _authMode: ""
+  property bool _authExitHandled: false
 
   signal openPanelRequested(string tab)
   signal offlineMarked(string path)
   signal shareCreated()
+  signal signedIn()
 
   Commons.Translations {
     id: strings
@@ -248,7 +253,7 @@ Item {
       bodyWithDevice: strings.t("conflicts.notifyBody"),
       bodyNoDevice: strings.t("conflicts.notifyBodyNoDevice"),
       actionResolve: strings.t("conflicts.notifyActionResolve"),
-      actionFolio: strings.t("conflicts.notifyActionFolio")
+      actionOpenFolder: strings.t("conflicts.notifyActionOpenFolder")
     }
     var argv = Model.buildConflictNotificationArgv(newConflicts[0], totalCount, status.mountpoint, labels)
     if (argv.length > 0) {
@@ -344,6 +349,7 @@ Item {
   }
 
   function refreshAll() {
+    detectDefaultFileManager()
     if (!ipcSocket.connected) {
       if (!reconnectTimer.running && !_destroying) _connectSocket()
       return
@@ -352,6 +358,62 @@ Item {
     refreshOffline()
     refreshConflicts()
     refreshShares()
+  }
+
+  function detectDefaultFileManager() {
+    if (fmDetectProc.running) return
+    var argv = Model.buildDetectFileManagerArgv()
+    if (argv.length === 0) return
+    fmDetectProc.command = argv
+    fmDetectProc.running = true
+  }
+
+  function _extractCliError(stdoutText, stderrText, fallback) {
+    var rawOut = String(stdoutText || "").trim()
+    if (rawOut) {
+      try {
+        var parsed = JSON.parse(rawOut)
+        if (parsed && typeof parsed === "object") {
+          if (parsed.error && typeof parsed.error === "object" && parsed.error.message) {
+            return String(parsed.error.message)
+          }
+          if (typeof parsed.error === "string" && parsed.error) return parsed.error
+          if (typeof parsed.message === "string" && parsed.message) return parsed.message
+        }
+      } catch (e) {}
+    }
+    var rawErr = String(stderrText || "").trim()
+    return rawErr || rawOut || fallback
+  }
+
+  function signIn(serverUrl) {
+    if (authBusy || authProc.running) return false
+    var argv = Model.buildCliLoginArgv(serverUrl)
+    if (argv.length === 0) {
+      _setActionError(strings.t("error.invalidServerUrl"))
+      return false
+    }
+    clearActionError()
+    authBusy = true
+    _authMode = "login"
+    _authExitHandled = false
+    _setNotice(strings.t("feedback.signInBrowser"))
+    authProc.command = argv
+    authProc.running = true
+    return true
+  }
+
+  function signOut(mode) {
+    if (authBusy || authProc.running) return false
+    var argv = Model.buildCliLogoutArgv(mode)
+    if (argv.length === 0) return false
+    clearActionError()
+    authBusy = true
+    _authMode = "logout"
+    _authExitHandled = false
+    authProc.command = argv
+    authProc.running = true
+    return true
   }
 
   function togglePause() {
@@ -448,10 +510,14 @@ Item {
     if (argv.length > 0) Quickshell.execDetached(argv)
   }
 
-  function openInFolio(absPath) {
+  function openFolder(absPath) {
     var target = (typeof absPath === "string" && Model.isSafeAbsPath(absPath)) ? absPath : status.mountpoint
-    var argv = Model.buildFolioOpenArgv(target)
+    var argv = Model.buildOpenFolderArgv(target)
     if (argv.length > 0) Quickshell.execDetached(argv)
+  }
+
+  function openInFolio(absPath) {
+    openFolder(absPath)
   }
 
   function resolveConflict(conflictId, choice) {
@@ -615,6 +681,52 @@ Item {
   }
 
   Process {
+    id: fmDetectProc
+    running: false
+    command: []
+    stdout: StdioCollector { id: fmStdout; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.defaultFileManager = Model.classifyFileManagerDesktopId(fmStdout.text)
+      }
+    }
+  }
+
+  Process {
+    id: authProc
+    running: false
+    command: []
+    stdout: StdioCollector { id: authStdout; waitForEnd: true }
+    stderr: StdioCollector { id: authStderr; waitForEnd: true }
+    onExited: function(exitCode) {
+      root._authExitHandled = true
+      root.authBusy = false
+      var mode = root._authMode
+      root._authMode = ""
+      if (exitCode === 0) {
+        root.clearActionError()
+        if (mode === "login") {
+          root._setNotice(strings.t("feedback.signedIn"))
+          root.signedIn()
+        } else {
+          root._setNotice(strings.t("feedback.signedOut"))
+        }
+        root.refreshAll()
+      } else {
+        root._setActionError(root._extractCliError(authStdout.text, authStderr.text, strings.t("hero.state.error")))
+      }
+    }
+    onRunningChanged: {
+      if (!running && !root._authExitHandled && root.authBusy) {
+        root._authExitHandled = true
+        root.authBusy = false
+        root._authMode = ""
+        root._setActionError(strings.t("error.cliUnavailable"))
+      }
+    }
+  }
+
+  Process {
     id: copyProc
     property bool _fromShareCreate: false
     running: false
@@ -681,6 +793,7 @@ Item {
   }
 
   Component.onCompleted: {
+    detectDefaultFileManager()
     _connectSocket()
   }
 
